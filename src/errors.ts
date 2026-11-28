@@ -17,6 +17,7 @@ const messages: Record<string, string> = {
   computer_backup_storage_failed: 'Frameleaf couldn’t write to Computer backup’s storage. Try again.',
   computer_backup_stopped: 'The backup was stopped. The next one carries on from where it got to.',
   computer_backup_key_wrong: 'This recovery key doesn’t open these backups. Check that it’s the key for this computer.',
+  computer_backup_partial: 'Backed up, with problems.',
   computer_backup_failed: 'Computer backup couldn’t finish. Try again.',
   computer_backup_nothing_yet: 'Nothing is backed up yet. Back up once, then try again.',
   computer_backup_not_connected: 'This computer isn’t connected to Frameleaf Cloud. Set up Computer backup again.',

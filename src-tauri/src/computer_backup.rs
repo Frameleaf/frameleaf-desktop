@@ -268,6 +268,16 @@ pub(crate) struct Sizes {
     pub bytes: u64,
 }
 
+/// A chosen folder that the last backup does not hold as it is now.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PartialFolder {
+    pub name: String,
+    /// `missing` (not there) or `unread`: its last copy was kept. `lost`: some of it is only in earlier backups.
+    /// `never`: it could not be read and this backup has no copy of it.
+    pub why: String,
+}
+
 type Mounts = std::collections::BTreeMap<String, PathBuf>;
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -286,6 +296,9 @@ pub(crate) struct State {
     pub last_success: Option<i64>,
     pub last_prune: Option<i64>,
     pub problem: Option<String>,
+    /// What `computer_backup_partial` is about.
+    #[serde(default)]
+    pub partial: Vec<PartialFolder>,
     #[serde(default)]
     pub offline: bool,
     /// Bytes: this computer's bucket, the account's total and the plan's allowance.
@@ -855,6 +868,37 @@ fn unread_folders(problems: &[engine::BackupProblem]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// The chosen folders a backup does not hold as they are, and why (`held`: the backup has a copy of the folder;
+/// `gone`: the folder is not there).
+fn partial_folders(
+    unread: &BTreeSet<&str>,
+    lost: &Lost,
+    held: impl Fn(&str) -> bool,
+    gone: impl Fn(&str) -> bool,
+) -> Vec<PartialFolder> {
+    let lost: BTreeSet<&str> = lost
+        .iter()
+        .filter_map(|path| path.first())
+        .map(String::as_str)
+        .collect();
+    unread
+        .union(&lost)
+        .map(|name| PartialFolder {
+            name: (*name).into(),
+            why: if lost.contains(name) {
+                "lost"
+            } else if !held(name) {
+                "never"
+            } else if gone(name) {
+                "missing"
+            } else {
+                "unread"
+            }
+            .into(),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- one backup
 
 pub(crate) struct RunOptions {
@@ -900,10 +944,11 @@ pub(crate) fn run(options: &RunOptions) -> Result<bool, String> {
                 // What it could was kept, but this backup is not all of it.
                 let problem = finished
                     .partial()
-                    .then(|| "computer_backup_failed".to_string());
+                    .then(|| "computer_backup_partial".to_string());
                 state.last_success = Some(now_ms());
                 state.offline = false;
                 state.problem = problem.clone();
+                state.partial = finished.folders.clone();
                 state.skipped = finished.problems;
                 record(
                     state,
@@ -923,6 +968,7 @@ pub(crate) fn run(options: &RunOptions) -> Result<bool, String> {
             Err(code) => {
                 state.offline = code == cloud::UNREACHABLE;
                 state.problem = Some(code.clone());
+                state.partial.clear();
                 record_failure(
                     state,
                     RunRecord {
@@ -951,13 +997,13 @@ struct Finished {
     problems: u64,
     /// Something is only in earlier backups.
     lost: bool,
-    /// A whole chosen folder was not there.
-    folder_missing: bool,
+    /// The chosen folders it does not hold as they are.
+    folders: Vec<PartialFolder>,
 }
 
 impl Finished {
     fn partial(&self) -> bool {
-        self.folder_missing || self.lost
+        self.lost || !self.folders.is_empty()
     }
 }
 
@@ -1237,7 +1283,12 @@ fn backup_with_lease(
     let _ = note_while_linked(&lost_path(), &lost, linked);
 
     // What each folder holds, for the page.
-    let top = engine::list_folder(&repository, &result.snapshot, &[]).unwrap_or_default();
+    let top = engine::list_folder(&repository, &result.snapshot, &[]);
+    let held: Option<BTreeSet<String>> = top
+        .as_ref()
+        .ok()
+        .map(|top| top.iter().map(|entry| entry.name.clone()).collect());
+    let top = top.unwrap_or_default();
     let mut places = settings.places.clone();
     let unread = unread_folders(&result.problems);
     // Where a folder that was not there was before still holds.
@@ -1287,7 +1338,19 @@ fn backup_with_lease(
         manifest: descriptor.manifest.object_key,
         problems: result.problems.len() as u64,
         lost: !lost.is_empty(),
-        folder_missing: !unread.is_empty(),
+        folders: partial_folders(
+            &unread,
+            &lost,
+            |name| held.as_ref().is_none_or(|held| held.contains(name)),
+            |name| {
+                chosen.iter().any(|folder| {
+                    folder.name == name
+                        && (!Path::new(&folder.path).is_dir()
+                            || known.contains_key(&folder.path)
+                                && !mounted_now.contains_key(&folder.path))
+                })
+            },
+        ),
         stats: result.snapshot.stats,
     })
 }
@@ -2046,15 +2109,50 @@ mod tests {
 
     #[test]
     fn a_backup_that_lost_something_is_reported_as_partial() {
-        let finished = |lost, folder_missing| Finished {
+        let finished = |lost, folders: &[&str]| Finished {
             stats: engine::Stats::default(),
             manifest: String::new(),
             problems: 0,
             lost,
-            folder_missing,
+            folders: folders
+                .iter()
+                .map(|name| PartialFolder {
+                    name: (*name).into(),
+                    why: "missing".into(),
+                })
+                .collect(),
         };
-        assert!(finished(true, false).partial() && finished(false, true).partial());
-        assert!(!finished(false, false).partial());
+        assert!(finished(true, &[]).partial() && finished(false, &["Drive"]).partial());
+        assert!(!finished(false, &[]).partial());
+    }
+
+    #[test]
+    fn a_partial_backup_names_its_folders_and_why() {
+        let unread = BTreeSet::from(["Drive", "Documents", "Never", "New"]);
+        let lost = Lost::from([
+            vec!["Never".to_string()],
+            vec!["Photos".to_string(), "2019".to_string()],
+        ]);
+        let named = partial_folders(
+            &unread,
+            &lost,
+            |name| name != "New" && name != "Never",
+            |name| name == "Drive" || name == "Never",
+        );
+        let named: Vec<_> = named
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.why.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Documents", "unread"),
+                ("Drive", "missing"),
+                ("Never", "lost"),
+                ("New", "never"),
+                ("Photos", "lost"),
+            ]
+        );
     }
 
     /// The whole journey against tools/computer_backup_stand_in.mjs (Cloud and versioned S3, both local):
@@ -2300,7 +2398,14 @@ mod tests {
         fs::rename(home.join("Downloads"), home.join("unplugged")).unwrap();
         assert!(run(&now).unwrap());
         let state = load_state();
-        assert_eq!(state.problem.as_deref(), Some("computer_backup_failed"));
+        assert_eq!(state.problem.as_deref(), Some("computer_backup_partial"));
+        assert_eq!(
+            state.partial,
+            [PartialFolder {
+                name: "Downloads".into(),
+                why: "missing".into(),
+            }]
+        );
         assert!(!state.runs[0].ok && state.skipped == 1);
         assert!(state.last_prune.is_some(), "kept, so nothing is lost");
         assert_eq!(state.sizes["Downloads"].files, 1);
@@ -2309,6 +2414,7 @@ mod tests {
         assert!(run(&now).unwrap());
         let state = load_state();
         assert!(state.runs[0].ok && state.problem.is_none() && state.skipped == 0);
+        assert!(state.partial.is_empty());
         let mut earlier = settings.clone();
         earlier.places = load_settings().places;
         assert!(!earlier.places.iter().any(|(name, _)| name == "Never"));
