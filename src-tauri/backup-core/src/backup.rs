@@ -19,6 +19,8 @@ const LIST_CHUNKS: usize = 32_768;
 pub struct BackupProblem {
     pub path: Vec<String>,
     pub message: String,
+    /// What is at `path` was not read: it is what the last backup held, or not in this one.
+    pub unread: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,9 @@ pub struct Progress {
     pub bytes: u64,
     pub stored_bytes: u64,
 }
+
+/// Given the paths only earlier backups hold.
+pub type LostNoter<'a> = &'a dyn Fn(&[Vec<String>]) -> Result<()>;
 
 #[derive(Default)]
 pub struct BackupOptions<'a> {
@@ -43,6 +48,9 @@ pub struct BackupOptions<'a> {
     pub stop: Option<&'a AtomicBool>,
     /// Called after every file, and after every chunk of a file being read.
     pub on_progress: Option<&'a dyn Fn(Progress)>,
+    /// Given `BackupResult::lost` before the snapshot is written, so it can be noted first. An error ends the
+    /// run without a snapshot.
+    pub on_lost: Option<LostNoter<'a>>,
 }
 
 #[derive(Debug)]
@@ -55,6 +63,10 @@ pub struct BackupResult {
     pub version_id: Option<String>,
     /// Files that could not be read, or changed while they were read. The backup still finishes.
     pub problems: Vec<BackupProblem>,
+    /// What the last backup held, or may have held, and this one does not: it could not be read now and
+    /// could not be kept either. Earlier backups may hold the only copy, so nothing should be cleaned up
+    /// until each is backed up again.
+    pub lost: Vec<Vec<String>>,
     /// Files taken from the previous backup without being read again.
     pub unchanged: u64,
 }
@@ -72,6 +84,7 @@ struct Run<'a> {
     data: PackWriter,
     trees: PackWriter,
     problems: Vec<BackupProblem>,
+    lost: Vec<Vec<String>>,
     stats: Stats,
     unchanged: u64,
 }
@@ -150,26 +163,60 @@ impl Run<'_> {
         Ok((ids, bytes))
     }
 
+    /// Whether storage really holds everything of a file in the last backup.
+    fn holds(&self, before: &Entry) -> Result<bool> {
+        match file_chunks(self.repository, before) {
+            Ok(ids) => Ok(ids.iter().all(|id| self.repository.index.contains_key(id))),
+            Err(error) if error.is_damage() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn unread(&mut self, path: &[String], message: String) {
+        self.problems.push(BackupProblem {
+            path: path.to_vec(),
+            message,
+            unread: true,
+        });
+    }
+
+    /// What the last backup held of something that can't be read today, if storage really holds it.
+    /// `unknown` when what its folder held is not known.
+    fn kept(
+        &mut self,
+        path: &[String],
+        before: Option<&Entry>,
+        unknown: bool,
+    ) -> Result<Option<Entry>> {
+        let kept = match before {
+            Some(file) if file.kind == EntryType::File && !self.holds(file)? => None,
+            before => before.cloned(),
+        };
+        if kept.is_none() && (before.is_some() || unknown) {
+            self.lost.push(path.to_vec());
+        }
+        Ok(kept)
+    }
+
     fn file(
         &mut self,
         path: &[String],
         now: &SourceEntry,
         before: Option<&Entry>,
+        unknown: bool,
     ) -> Result<Option<Entry>> {
         let mut entry = stored_entry(now);
         if let Some(before) = before.filter(|before| same(before, now)) {
-            // Reuse only what storage really holds; anything else is read again.
-            if let Ok(ids) = file_chunks(self.repository, before) {
-                if ids.iter().all(|id| self.repository.index.contains_key(id)) {
-                    self.unchanged += 1;
-                    entry.size = before.size;
-                    if before.lists.is_some() {
-                        entry.lists = before.lists.clone();
-                    } else {
-                        entry.chunks = Some(before.chunks.clone().unwrap_or_default());
-                    }
-                    return Ok(Some(entry));
+            // Anything storage does not really hold is read again.
+            if self.holds(before)? {
+                self.unchanged += 1;
+                entry.size = before.size;
+                if before.lists.is_some() {
+                    entry.lists = before.lists.clone();
+                } else {
+                    entry.chunks = Some(before.chunks.clone().unwrap_or_default());
                 }
+                return Ok(Some(entry));
             }
         }
         let read = match self.read_file(path) {
@@ -179,6 +226,7 @@ impl Run<'_> {
                     self.problems.push(BackupProblem {
                         path: path.to_vec(),
                         message: "This file changed while it was being backed up".into(),
+                        unread: false,
                     });
                 }
             }),
@@ -186,13 +234,15 @@ impl Run<'_> {
         };
         let (ids, bytes) = match read {
             Ok(read) => read,
-            // Only a file that can't be read is skipped. A storage failure or a stop ends the run.
+            // Only a file that can't be read is passed over, keeping what it held in the last backup. A storage
+            // failure or a stop ends the run.
             Err(ReadFailure::Source(message)) => {
-                self.problems.push(BackupProblem {
-                    path: path.to_vec(),
-                    message,
-                });
-                return Ok(None);
+                self.unread(path, message);
+                return self.kept(
+                    path,
+                    before.filter(|before| before.kind == EntryType::File),
+                    unknown,
+                );
             }
             Err(ReadFailure::Run(error)) => return Err(error),
         };
@@ -233,8 +283,21 @@ impl Run<'_> {
         (tree, files, bytes)
     }
 
-    fn folder(&mut self, path: &[String], before_tree: Option<&str>) -> Result<(String, u64, u64)> {
-        let earlier = before_tree.and_then(|tree| read_tree(self.repository, tree).ok());
+    /// `unknown` when what the folder above held is not known. None for a folder that can't be listed and
+    /// has nothing to keep: stored as empty, it would look as if it had been backed up.
+    fn folder(
+        &mut self,
+        path: &[String],
+        before_tree: Option<&str>,
+        unknown: bool,
+    ) -> Result<Option<(String, u64, u64)>> {
+        // Storage that doesn't say what the folder held ends the run. A tree that is damaged or gone stays so,
+        // and the folder is read again without it.
+        let earlier = match before_tree.map(|tree| read_tree(self.repository, tree)) {
+            Some(Err(error)) if !error.is_damage() => return Err(error),
+            read => read.and_then(Result::ok),
+        };
+        let unknown = earlier.is_none() && (unknown || before_tree.is_some());
         let before: HashMap<String, Entry> = earlier
             .iter()
             .flatten()
@@ -243,15 +306,15 @@ impl Run<'_> {
         let listed = match self.source.list(path) {
             Ok(listed) => listed,
             Err(error) => {
-                self.problems.push(BackupProblem {
-                    path: path.to_vec(),
-                    message: error.to_string(),
-                });
+                self.unread(path, error.to_string());
                 // A folder that can't be listed today keeps what it held in the last backup, instead of looking empty.
                 if let (Some(tree), Some(earlier)) = (before_tree, &earlier) {
-                    return Ok(Run::totals(tree.to_string(), earlier));
+                    return Ok(Some(Run::totals(tree.to_string(), earlier)));
                 }
-                Vec::new()
+                if unknown {
+                    self.lost.push(path.to_vec());
+                }
+                return Ok(None);
             }
         };
         let mut entries = Vec::new();
@@ -264,17 +327,15 @@ impl Run<'_> {
                     path: child,
                     message: "This name can’t be stored: it would not restore inside its folder"
                         .into(),
+                    unread: false,
                 });
                 continue;
             }
             let earlier = before.get(&now.name);
             if let Some(unreadable) = &now.unreadable {
                 // One entry that can't be looked at today keeps what it held in the last backup.
-                self.problems.push(BackupProblem {
-                    path: child,
-                    message: unreadable.clone(),
-                });
-                entries.extend(earlier.cloned());
+                self.unread(&child, unreadable.clone());
+                entries.extend(self.kept(&child, earlier, unknown)?);
                 continue;
             }
             match now.kind {
@@ -284,7 +345,9 @@ impl Run<'_> {
                         earlier
                             .filter(|e| e.kind == EntryType::Dir)
                             .and_then(|e| e.tree.as_deref()),
+                        unknown,
                     )?;
+                    let Some(below) = below else { continue };
                     let mut entry = stored_entry(now);
                     entry.target = None;
                     (entry.size, entry.files, entry.tree) = (below.2, Some(below.1), Some(below.0));
@@ -297,7 +360,7 @@ impl Run<'_> {
                     entries.push(entry);
                 }
                 EntryType::File => {
-                    if let Some(stored) = self.file(&child, now, earlier)? {
+                    if let Some(stored) = self.file(&child, now, earlier, unknown)? {
                         self.stats.files += 1;
                         self.stats.bytes += stored.size;
                         entries.push(stored);
@@ -307,7 +370,7 @@ impl Run<'_> {
             }
         }
         let tree = self.store_tree(&encode_tree(&entries))?;
-        Ok(Run::totals(tree, &entries))
+        Ok(Some(Run::totals(tree, &entries)))
     }
 }
 
@@ -341,16 +404,22 @@ pub fn backup(
         data: PackWriter::new(target),
         trees: PackWriter::new(target),
         problems: Vec::new(),
+        lost: Vec::new(),
         stats: Stats::default(),
         unchanged: 0,
     };
 
     // A stop that arrives after the last file still stops: no snapshot is written.
     let walked = run
-        .folder(&[], parent.as_ref().map(|parent| parent.tree.as_str()))
+        .folder(
+            &[],
+            parent.as_ref().map(|parent| parent.tree.as_str()),
+            false,
+        )
         .and_then(|tree| run.stopped().map(|()| tree));
     let tree = match walked {
-        Ok((tree, _, _)) => tree,
+        Ok(Some((tree, _, _))) => tree,
+        Ok(None) => run.store_tree(&encode_tree(&[]))?,
         Err(error) => {
             // A stopped run keeps what it has: the next run adopts these packs and sends none of it again.
             if matches!(error, Error::Stopped) {
@@ -371,6 +440,9 @@ pub fn backup(
     run.repository.write_index(&written)?;
     // A stop that arrives while the last packs and the index are written still stops.
     run.stopped()?;
+    if let Some(on_lost) = options.on_lost {
+        on_lost(&run.lost)?;
+    }
     run.stats.stored_bytes = run.data.stored_bytes + run.trees.stored_bytes;
     let time = iso(options.time.unwrap_or_else(time::OffsetDateTime::now_utc));
     let snapshot = run.repository.write_snapshot(
@@ -390,6 +462,7 @@ pub fn backup(
         ciphertext_sha256: snapshot.ciphertext_sha256,
         version_id: snapshot.version_id,
         problems: run.problems,
+        lost: run.lost,
         unchanged: run.unchanged,
     })
 }
