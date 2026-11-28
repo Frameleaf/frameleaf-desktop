@@ -122,23 +122,21 @@ pub(crate) fn on_battery() -> bool {
     false
 }
 
-/// Whether a disk is mounted at `path` itself. Windows needs no check: a folder there whose disk is gone
-/// can't be listed, so it never looks empty.
-pub(crate) fn is_mount_point(path: &Path) -> bool {
+/// Where `path` really is, when a disk is mounted there itself. Windows needs no check: a folder there whose
+/// disk is gone can't be listed, so it never looks empty.
+pub(crate) fn mount_point(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let device = |path: &Path| fs::metadata(path).map(|info| info.dev());
-        return fs::canonicalize(path).is_ok_and(|real| {
-            real.parent().is_some_and(|parent| {
-                matches!((device(&real), device(parent)), (Ok(here), Ok(above)) if here != above)
-            })
-        });
+        let real = fs::canonicalize(path).ok()?;
+        let above = device(real.parent()?).ok()?;
+        return (device(&real).ok()? != above).then_some(real);
     }
     #[allow(unreachable_code)]
     {
         let _ = path;
-        false
+        None
     }
 }
 

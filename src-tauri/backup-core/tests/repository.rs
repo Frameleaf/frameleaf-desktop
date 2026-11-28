@@ -1031,9 +1031,15 @@ fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
         }
     }
     // Gone from storage: backed up again if it can be read, and named if not.
-    for left in [0, 1] {
-        for away in [false, true] {
-            let (silent, mut repository) = silent(Some(404), Some("NoSuchKey"));
+    for (left, away, status, code) in [
+        (0, false, 404, Some("NoSuchKey")),
+        (0, true, 404, Some("NoSuchKey")),
+        (1, false, 404, Some("NoSuchKey")),
+        (1, true, 404, Some("NoSuchKey")),
+        (1, true, 416, None),
+    ] {
+        {
+            let (silent, mut repository) = silent(Some(status), code);
             backup(&mut repository, &Away(false), &options()).unwrap();
             silent.left.store(left, Ordering::SeqCst);
             let noted = std::cell::RefCell::new(Vec::new());
@@ -1056,6 +1062,14 @@ fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
             };
             assert_eq!(result.lost, expected);
             assert_eq!(noted.into_inner(), expected);
+            // Not stored as if it were empty.
+            silent.left.store(usize::MAX, Ordering::SeqCst);
+            assert_eq!(
+                list_folder(&repository, &result.snapshot, &[])
+                    .unwrap()
+                    .len(),
+                usize::from(!away)
+            );
         }
     }
     // What could not be noted is not backed up over.

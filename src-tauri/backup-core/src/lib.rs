@@ -85,7 +85,9 @@ impl Error {
             Error::Unseal | Error::MissingBlob(_) | Error::Invalid(_) => true,
             Error::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
             Error::S3 { status, code, .. } => {
-                *status == Some(404) && code.as_deref() == Some("NoSuchKey")
+                // 416: the object is shorter than what it should hold.
+                *status == Some(416)
+                    || (*status == Some(404) && code.as_deref() == Some("NoSuchKey"))
             }
             Error::ObjectExists(_) | Error::Stopped => false,
         }

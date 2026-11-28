@@ -335,7 +335,9 @@ pub async fn computer_backup_set_folders(
             folder.on = choice.on;
         }
     }
-    backup::save_settings(&settings)
+    backup::save_settings(&settings)?;
+    backup::update_state(|state| backup::forget_mounts(state, &settings));
+    Ok(())
 }
 
 /// Another folder, chosen in the system's folder picker.

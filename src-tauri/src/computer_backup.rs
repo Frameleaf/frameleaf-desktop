@@ -268,6 +268,8 @@ pub(crate) struct Sizes {
     pub bytes: u64,
 }
 
+type Mounts = std::collections::BTreeMap<String, PathBuf>;
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct State {
@@ -297,9 +299,10 @@ pub(crate) struct State {
     pub lease: Option<String>,
     #[serde(default)]
     pub skipped: u64,
-    /// The chosen folders that were where a disk is mounted, when they were last backed up.
+    /// The chosen folders that were where a disk is mounted when they were last backed up, and where that
+    /// really was.
     #[serde(default)]
-    pub mounted: BTreeSet<String>,
+    pub mounted: Mounts,
 }
 
 pub(crate) fn state_path() -> PathBuf {
@@ -323,6 +326,14 @@ pub(crate) fn update_state(change: impl FnOnce(&mut State)) -> State {
 pub(crate) fn record(state: &mut State, run: RunRecord) {
     state.runs.insert(0, run);
     state.runs.truncate(20);
+}
+
+/// A folder that was turned off starts over when it is turned on: what is there then is what it is.
+pub(crate) fn forget_mounts(state: &mut State, settings: &Settings) {
+    state.mounted.retain(|path, _| {
+        let mut folders = settings.folders.iter();
+        folders.any(|folder| folder.on && &folder.path == path)
+    });
 }
 
 /// A run that failed as the one before it did takes that one's place, so trying again does not push the
@@ -353,21 +364,24 @@ pub(crate) fn forget_lost() {
     let _ = fs::remove_file(lost_path());
 }
 
-/// What is noted in `file`. A note that can't be read may have named anything that is backed up.
+/// What is noted in `file`, or None when it can't be read.
+fn noted(file: &Path) -> Option<Lost> {
+    match fs::read(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Lost::new()),
+        noted => serde_json::from_slice(&noted.ok()?).ok(),
+    }
+}
+
+/// A note that can't be read may have named anything that is backed up.
 fn read_lost(file: &Path, settings: &Settings) -> Lost {
-    let noted = match fs::read(file) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Lost::new(),
-        noted => noted
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
-    };
-    noted.unwrap_or_else(|| {
+    noted(file).unwrap_or_else(|| {
         let on = settings.folders.iter().filter(|folder| folder.on);
         on.map(|folder| vec![folder.name.clone()]).collect()
     })
 }
 
-/// On the disk itself before it returns, so nothing that happens next can forget it.
+/// On the disk itself before it returns, so nothing that happens next can forget it. Where there is no room
+/// to write, a note that can't be read is left, which needs none.
 fn note_lost(file: &Path, lost: &Lost) -> io::Result<()> {
     // Very many are noted as the chosen folders they are in.
     let lost: Lost = if lost.len() > 500 {
@@ -377,38 +391,66 @@ fn note_lost(file: &Path, lost: &Lost) -> io::Result<()> {
     } else {
         lost.clone()
     };
-    let temporary = file.with_extension("tmp");
-    let mut writing = fs::File::create(&temporary)?;
-    io::Write::write_all(&mut writing, &serde_json::to_vec(&lost)?)?;
-    writing.sync_all()?;
-    drop(writing);
-    fs::rename(&temporary, file)?;
-    #[cfg(unix)]
-    fs::File::open(file.parent().unwrap_or(Path::new(".")))?.sync_all()?;
-    Ok(())
+    if noted(file).as_ref() == Some(&lost) {
+        return Ok(());
+    }
+    let write = || -> io::Result<()> {
+        let temporary = file.with_extension("tmp");
+        let mut writing = fs::File::create(&temporary)?;
+        io::Write::write_all(&mut writing, &serde_json::to_vec(&lost)?)?;
+        writing.sync_all()?;
+        drop(writing);
+        fs::rename(&temporary, file)?;
+        #[cfg(unix)]
+        fs::File::open(file.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+        Ok(())
+    };
+    write().or_else(|_| fs::File::create(file)?.sync_all())
 }
 
-/// Of `lost`, what is not backed up again: `stored` says whether the newest backup holds a path, `problems`
-/// what of it was not read. A folder that was turned off is no longer waited for.
+/// Notes `lost` for a run, unless the computer was disconnected meanwhile: those backups are no longer its own.
+fn note_while_linked(file: &Path, lost: &Lost, linked: impl Fn() -> bool) -> engine::Result<()> {
+    note_lost(file, lost)?;
+    if linked() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(file);
+    Err(engine::Error::Stopped)
+}
+
+/// Of `lost`, what is not backed up again. While its folder, or one above it, is not read (`chosen`: the
+/// folders that were looked at) nothing is known. Otherwise what was not read and is not `stored` is still
+/// lost, at that path or below it; the rest is backed up again, or was deleted. A folder that was turned off
+/// is no longer waited for.
 fn still_lost(
     lost: Lost,
     settings: &Settings,
+    chosen: &[&Folder],
     problems: &[engine::BackupProblem],
     stored: impl Fn(&[String]) -> bool,
 ) -> Lost {
-    let on = |name: &str| {
+    let unread = || problems.iter().filter(|problem| problem.unread);
+    let mut still = Lost::new();
+    for path in lost {
+        let Some(top) = path.first() else { continue };
         let mut folders = settings.folders.iter();
-        folders.any(|folder| folder.on && folder.name == name)
-    };
-    let unread = |path: &[String]| {
-        problems.iter().any(|problem| {
-            problem.unread && (path.starts_with(&problem.path) || problem.path.starts_with(path))
-        })
-    };
-    lost.into_iter()
-        .filter(|path| path.first().is_none_or(|top| on(top)))
-        .filter(|path| unread(path) || !stored(path))
-        .collect()
+        if !folders.any(|folder| folder.on && &folder.name == top) {
+            continue;
+        }
+        if chosen.iter().all(|folder| &folder.name != top)
+            || unread().any(|problem| path.starts_with(&problem.path))
+        {
+            still.insert(path);
+            continue;
+        }
+        let below = unread().filter(|problem| problem.path.starts_with(&path));
+        still.extend(
+            below
+                .filter(|problem| !stored(&problem.path))
+                .map(|problem| problem.path.clone()),
+        );
+    }
+    still
 }
 
 fn stop_path() -> PathBuf {
@@ -569,10 +611,13 @@ pub(crate) fn due(
     last + offset_ms < slot
 }
 
+/// The agent's next check.
+const CHECK: i64 = 15 * 60_000;
+
 const RETRY_AFTER: [i64; 2] = [3_600_000, 4 * 3_600_000];
 
 /// Failures that stay until the person, or Cloud, changes something: the schedule's next time is soon enough.
-const LASTING: [&str; 15] = [
+const LASTING: [&str; 14] = [
     "entitlement-missing",
     "grant-revoked",
     "backup-read-only",
@@ -587,7 +632,6 @@ const LASTING: [&str; 15] = [
     "computer_backup_key_damaged",
     "computer_backup_cloud_too_old",
     "computer_backup_storage_unsafe",
-    "computer_backup_no_folders",
 ];
 
 fn retry_at(failures: u32, now_ms: i64) -> Option<i64> {
@@ -615,10 +659,15 @@ fn begin(state: &mut State, retry: bool, started: i64) {
     });
 }
 
-/// A run ended. One that finished or was stopped waits for the schedule, as does a failure that lasts.
+/// A run ended. One that finished or was stopped waits for the schedule, as does a failure that lasts. While
+/// the computer is offline, or no chosen folder is there, it looks again at every check for as long as it takes.
 fn settle(state: &mut State, failure: Option<&str>, now_ms: i64) {
     state.running = None;
     match failure {
+        Some(cloud::UNREACHABLE | "computer_backup_no_folders") => {
+            state.failures = state.failures.saturating_sub(1);
+            state.retry_at = Some(now_ms + CHECK);
+        }
         Some(code) if code != "computer_backup_stopped" && !LASTING.contains(&code) => {
             state.retry_at = retry_at(state.failures, now_ms);
         }
@@ -693,13 +742,18 @@ fn skipped(path: &[String], entry: &engine::SourceEntry) -> bool {
 struct ChosenFolder<'a> {
     disk: Box<dyn Source>,
     path: &'a Path,
-    was_mounted: bool,
+    /// Where its disk was mounted.
+    mounted: Option<&'a PathBuf>,
 }
 
 impl Source for ChosenFolder<'_> {
     fn list(&self, path: &[String]) -> io::Result<Vec<engine::SourceEntry>> {
         let entries = engine::filter_source(self.disk.as_ref(), skipped).list(path)?;
-        if self.was_mounted && !crate::computer_backup_platform::is_mount_point(self.path) {
+        // A folder that is somewhere else now (a link that was changed) is what is there.
+        let moved = |at: &PathBuf| fs::canonicalize(self.path).is_ok_and(|here| here != *at);
+        if self.mounted.is_some_and(|at| {
+            !moved(at) && crate::computer_backup_platform::mount_point(self.path).is_none()
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "The disk this folder is on is not mounted",
@@ -720,6 +774,14 @@ struct Chosen<'a> {
     lost: Lost,
 }
 
+fn any_there(settings: &Settings) -> Result<(), String> {
+    let mut folders = settings.folders.iter();
+    folders
+        .any(|folder| folder.on && Path::new(&folder.path).is_dir())
+        .then_some(())
+        .ok_or_else(|| "computer_backup_no_folders".into())
+}
+
 /// The folders that are on and there, and those the last backup can keep (`held`, None when that can't be
 /// known: then one that is not there may have been in it). One that is not there and
 /// never was backed up is left out. Only when none is there is there nothing to back up.
@@ -727,11 +789,9 @@ fn chosen_folders<'a>(
     settings: &'a Settings,
     held: Option<&BTreeSet<String>>,
 ) -> Result<Chosen<'a>, String> {
+    any_there(settings)?;
     let there = |folder: &Folder| Path::new(&folder.path).is_dir();
     let on = || settings.folders.iter().filter(|folder| folder.on);
-    if !on().any(there) {
-        return Err("computer_backup_no_folders".into());
-    }
     let (folders, away): (Vec<&Folder>, Vec<&Folder>) = on()
         .partition(|folder| there(folder) || held.is_some_and(|held| held.contains(&folder.name)));
     let lost = away
@@ -759,19 +819,21 @@ fn last_held(repository: &mut Repository) -> engine::Result<Option<BTreeSet<Stri
     }
 }
 
-/// The chosen folders where a disk is mounted now.
-fn mounted(chosen: &[&Folder]) -> BTreeSet<String> {
+/// The chosen folders where a disk is mounted now, and where that really is.
+fn mounted(chosen: &[&Folder]) -> Mounts {
     chosen
         .iter()
-        .filter(|folder| crate::computer_backup_platform::is_mount_point(Path::new(&folder.path)))
-        .map(|folder| folder.path.clone())
+        .filter_map(|folder| {
+            let at = crate::computer_backup_platform::mount_point(Path::new(&folder.path))?;
+            Some((folder.path.clone(), at))
+        })
         .collect()
 }
 
 /// Each chosen folder as a source, in order. `mounted` is where disks were mounted.
 fn sources<'a>(
     chosen: &[&'a Folder],
-    mounted: &BTreeSet<String>,
+    mounted: &'a Mounts,
     read_path: impl Fn(&Path) -> PathBuf,
 ) -> Vec<ChosenFolder<'a>> {
     chosen
@@ -779,7 +841,7 @@ fn sources<'a>(
         .map(|folder| ChosenFolder {
             disk: Box::new(engine::fs_source(read_path(Path::new(&folder.path)))),
             path: Path::new(&folder.path),
-            was_mounted: mounted.contains(&folder.path),
+            mounted: mounted.get(&folder.path),
         })
         .collect()
 }
@@ -917,6 +979,7 @@ fn backup_once(
 ) -> Result<Finished, String> {
     let link = link()?.ok_or("computer_backup_not_connected")?;
     let key = recovery_key()?.ok_or("computer_backup_key_missing")?;
+    any_there(settings)?;
     let cloud = Arc::new(Cloud::new(link.clone()));
     let lease = load_state()
         .lease
@@ -1078,8 +1141,7 @@ fn backup_with_lease(
             .collect(),
     );
     let mounted_now = mounted(&chosen);
-    let known = &load_state().mounted | &mounted_now;
-    update_state(|state| state.mounted.extend(mounted_now.iter().cloned()));
+    let known = update_state(|state| state.mounted.extend(mounted_now.clone())).mounted;
     let folders = sources(&chosen, &known, |path| snapshot.read_path(path));
     let mounts = chosen
         .iter()
@@ -1110,9 +1172,15 @@ fn backup_with_lease(
         }
     };
     // Noted before the snapshot is written, so a run that ends right after it does not forget.
+    let linked = || {
+        // A credential store that doesn't answer is not a disconnect.
+        self::link().map_or(true, |link| {
+            link.is_some_and(|link| link.instance_id == cloud.link.instance_id)
+        })
+    };
     let on_lost = |found: &[Vec<String>]| {
         let lost: Lost = lost.iter().chain(found).cloned().collect();
-        Ok(note_lost(&lost_path(), &lost)?)
+        note_while_linked(&lost_path(), &lost, linked)
     };
     let result = engine::backup(
         &mut repository,
@@ -1129,7 +1197,7 @@ fn backup_with_lease(
     .map_err(|e| engine_code(&e))?;
     drop(snapshot);
     lost.extend(result.lost.iter().cloned());
-    let lost = still_lost(lost, settings, &result.problems, |path| {
+    let lost = still_lost(lost, settings, &chosen, &result.problems, |path| {
         engine::find(&repository, &result.snapshot, path).is_ok_and(|found| found.is_some())
     });
 
@@ -1165,28 +1233,28 @@ fn backup_with_lease(
         )
         .map_err(|r| r.code())?;
 
-    // Only now is this backup one to rely on.
-    note_lost(&lost_path(), &lost).map_err(|_| "computer_backup_storage_failed")?;
+    // Only now is this backup one to rely on. The note from before it says no less, so it may also stay.
+    let _ = note_while_linked(&lost_path(), &lost, linked);
 
     // What each folder holds, for the page.
     let top = engine::list_folder(&repository, &result.snapshot, &[]).unwrap_or_default();
     let mut places = settings.places.clone();
     let unread = unread_folders(&result.problems);
-    // What a folder that was not there was before still holds.
-    let was_mounted = chosen
+    // Where a folder that was not there was before still holds.
+    let was_mounted: Mounts = chosen
         .iter()
-        .filter(|folder| {
-            let place = if unread.contains(folder.name.as_str()) {
+        .filter_map(|folder| {
+            let places = if unread.contains(folder.name.as_str()) {
                 &known
             } else {
                 &mounted_now
             };
-            place.contains(&folder.path)
+            Some((folder.path.clone(), places.get(&folder.path)?.clone()))
         })
-        .map(|folder| folder.path.clone())
         .collect();
     update_state(|state| {
         state.mounted = was_mounted;
+        forget_mounts(state, &load_settings());
         state.sizes = top
             .iter()
             .map(|entry| {
@@ -1201,9 +1269,11 @@ fn backup_with_lease(
             .collect();
     });
     for folder in &chosen {
-        if !places
-            .iter()
-            .any(|(name, path)| name == &folder.name && path == &folder.path)
+        // One that was never read is not a place anything came from.
+        if !unread.contains(folder.name.as_str())
+            && !places
+                .iter()
+                .any(|(name, path)| name == &folder.name && path == &folder.path)
         {
             places.push((folder.name.clone(), folder.path.clone()));
         }
@@ -1595,7 +1665,7 @@ mod tests {
     fn back_up(
         repository: &mut Repository,
         settings: &Settings,
-        mounted: &BTreeSet<String>,
+        mounted: &Mounts,
     ) -> engine::BackupResult {
         let held = last_held(repository).unwrap();
         let chosen = chosen_folders(settings, held.as_ref()).unwrap().folders;
@@ -1634,7 +1704,7 @@ mod tests {
     #[test]
     fn a_folder_that_is_not_there_keeps_what_it_held_until_it_is_turned_off() {
         let (root, mut settings, mut repository) = two_folders();
-        let none = BTreeSet::new();
+        let none = Mounts::new();
         let first = back_up(&mut repository, &settings, &none);
         assert!(first.problems.is_empty());
 
@@ -1669,7 +1739,9 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         settings.folders[1].on = true;
         assert_eq!(
-            chosen_folders(&settings, Some(&none)).err().unwrap(),
+            chosen_folders(&settings, Some(&BTreeSet::new()))
+                .err()
+                .unwrap(),
             "computer_backup_no_folders"
         );
     }
@@ -1682,7 +1754,7 @@ mod tests {
             let held = last_held(&mut repository).unwrap();
             let chosen = chosen_folders(&settings, held.as_ref()).unwrap();
             assert!(chosen.lost.is_empty());
-            let result = back_up(&mut repository, &settings, &BTreeSet::new());
+            let result = back_up(&mut repository, &settings, &Mounts::new());
             assert!(result.problems.is_empty() && result.lost.is_empty());
             assert_eq!(names(&repository, &result, &[]), ["Documents"]);
         }
@@ -1705,8 +1777,9 @@ mod tests {
     #[test]
     fn a_folder_whose_disk_is_no_longer_mounted_keeps_what_it_held() {
         let (root, settings, mut repository) = two_folders();
-        let was = BTreeSet::from([root.join("Drive").to_string_lossy().into_owned()]);
-        back_up(&mut repository, &settings, &BTreeSet::new());
+        let drive = root.join("Drive").to_string_lossy().into_owned();
+        let was = Mounts::from([(drive.clone(), fs::canonicalize(&drive).unwrap())]);
+        back_up(&mut repository, &settings, &Mounts::new());
         fs::remove_file(root.join("Drive/file.txt")).unwrap();
         fs::write(root.join("Drive/stub"), "left in its place").unwrap();
         let unmounted = back_up(&mut repository, &settings, &was);
@@ -1716,20 +1789,33 @@ mod tests {
             BTreeSet::from(["Drive"])
         );
 
+        // Somewhere else now (a link that was changed): what is there is what it is.
+        let elsewhere = Mounts::from([(drive.clone(), root.join("another disk"))]);
+        let moved = back_up(&mut repository, &settings, &elsewhere);
+        assert!(moved.problems.is_empty());
+        assert_eq!(names(&repository, &moved, &["Drive"]), ["stub"]);
         fs::remove_file(root.join("Drive/stub")).unwrap();
 
         // A folder that never was a mounted disk, emptied by the person, is empty.
-        let emptied = back_up(&mut repository, &settings, &BTreeSet::new());
+        let emptied = back_up(&mut repository, &settings, &Mounts::new());
         assert!(emptied.problems.is_empty());
         assert!(names(&repository, &emptied, &["Drive"]).is_empty());
 
         // Every Unix has a file system of its own at /dev.
-        assert!(crate::computer_backup_platform::is_mount_point(Path::new(
-            "/dev"
-        )));
-        assert!(!crate::computer_backup_platform::is_mount_point(
-            &root.join("Drive")
-        ));
+        assert!(crate::computer_backup_platform::mount_point(Path::new("/dev")).is_some());
+        assert!(crate::computer_backup_platform::mount_point(Path::new(&drive)).is_none());
+
+        // Turned off, it starts over.
+        let mut state = State {
+            mounted: was,
+            ..Default::default()
+        };
+        let mut settings = settings;
+        forget_mounts(&mut state, &settings);
+        assert_eq!(state.mounted.len(), 1);
+        settings.folders[1].on = false;
+        forget_mounts(&mut state, &settings);
+        assert!(state.mounted.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1750,7 +1836,16 @@ mod tests {
         assert_eq!(state.retry_at, Some(61 * MIN));
         assert!(!retry_due(&state, 60 * MIN) && retry_due(&state, 61 * MIN));
         begin(&mut state, true, 61 * MIN);
-        settle(&mut state, Some(cloud::UNREACHABLE), 62 * MIN);
+        // Offline, or with no folder there: looked at again at every check, and not counted.
+        for code in [cloud::UNREACHABLE, "computer_backup_no_folders"] {
+            for _ in 0..10 {
+                settle(&mut state, Some(code), 61 * MIN);
+                assert_eq!(state.retry_at, Some(76 * MIN));
+                begin(&mut state, true, 61 * MIN);
+            }
+        }
+        assert_eq!(state.failures, 2);
+        settle(&mut state, Some("rate-limited"), 62 * MIN);
         assert_eq!(state.retry_at, Some(302 * MIN));
         begin(&mut state, true, 302 * MIN);
         settle(&mut state, Some("region-unavailable"), 303 * MIN);
@@ -1850,62 +1945,102 @@ mod tests {
     }
 
     #[test]
-    fn what_is_only_in_earlier_backups_is_remembered_until_it_is_backed_up_again() {
+    fn what_is_only_in_earlier_backups_is_remembered_until_it_is_read_again_or_gone() {
         let (root, mut settings, mut repository) = two_folders();
-        let file = root.join("lost.json");
-        assert!(read_lost(&file, &settings).is_empty());
         let path = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let drive = path(&["Drive"]);
         let lost = Lost::from([
-            path(&["Documents", "old.txt"]),
+            path(&["Documents", "deleted", "old.txt"]),
             path(&["Documents", "file.txt"]),
-            path(&["Drive"]),
+            drive.clone(),
         ]);
+        back_up(&mut repository, &settings, &Mounts::new());
+        let mut still = |settings: &Settings, lost: &Lost| {
+            let result = back_up(&mut repository, settings, &Mounts::new());
+            let held = last_held(&mut repository).unwrap();
+            let chosen = chosen_folders(settings, held.as_ref()).unwrap().folders;
+            still_lost(lost.clone(), settings, &chosen, &result.problems, |path| {
+                engine::find(&repository, &result.snapshot, path).is_ok_and(|found| found.is_some())
+            })
+        };
+        // Read again, and deleted: no longer waited for. Not there: still waited for.
+        fs::rename(root.join("Drive"), root.join("away")).unwrap();
+        assert_eq!(still(&settings, &lost), Lost::from([drive.clone()]));
+        // There again, but for what could not be read and is not kept either.
+        fs::rename(root.join("away"), root.join("Drive")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = root.join("Drive/locked");
+            let may =
+                |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+            fs::create_dir(&locked).unwrap();
+            fs::write(locked.join("file"), "x").unwrap();
+            may(0o000);
+            // The superuser reads everything.
+            if fs::read_dir(&locked).is_err() {
+                let below = Lost::from([path(&["Drive", "locked"])]);
+                for _ in 0..2 {
+                    assert_eq!(still(&settings, &Lost::from([drive.clone()])), below);
+                }
+                may(0o755);
+                assert!(still(&settings, &below).is_empty());
+                // Not read, but kept.
+                may(0o000);
+                assert!(still(&settings, &Lost::from([drive.clone()])).is_empty());
+            }
+            may(0o755);
+        }
+        assert!(still(&settings, &lost).is_empty());
+        // Turned off.
+        fs::remove_dir_all(root.join("Drive")).unwrap();
+        settings.folders[1].on = false;
+        assert!(still(&settings, &lost).is_empty());
+
+        // On, but not among the folders looked at: nothing is known.
+        settings.folders[1].on = true;
+        let only = Lost::from([drive]);
+        let documents = [&settings.folders[0]];
+        assert_eq!(
+            still_lost(only.clone(), &settings, &documents, &[], |_| true),
+            only
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_note_is_written_only_when_it_changed_and_is_never_lost() {
+        let (root, settings, _) = two_folders();
+        let file = root.join("lost.json");
+        let path = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let lost = Lost::from([path(&["Documents", "old.txt"])]);
+        let everything = Lost::from([path(&["Documents"]), path(&["Drive"])]);
+        // Nothing to note, nothing written.
+        note_lost(&file, &Lost::new()).unwrap();
+        assert!(!file.exists());
         note_lost(&file, &lost).unwrap();
         assert_eq!(read_lost(&file, &settings), lost);
 
-        // Not stored, or stored but not read this time: still waited for.
-        let still = |settings: &Settings,
-                     result: &engine::BackupResult,
-                     repository: &Repository| {
-            still_lost(lost.clone(), settings, &result.problems, |path| {
-                engine::find(repository, &result.snapshot, path).is_ok_and(|found| found.is_some())
-            })
-        };
-        back_up(&mut repository, &settings, &BTreeSet::new());
-        fs::rename(root.join("Drive"), root.join("away")).unwrap();
-        let away = back_up(&mut repository, &settings, &BTreeSet::new());
-        assert_eq!(
-            still(&settings, &away, &repository),
-            Lost::from([path(&["Documents", "old.txt"]), path(&["Drive"])])
-        );
-        // Something below a folder that was not read.
-        let below = [engine::BackupProblem {
-            path: path(&["Drive", "deep"]),
-            message: String::new(),
-            unread: true,
-        }];
-        let drive = Lost::from([path(&["Drive"])]);
-        assert_eq!(
-            still_lost(drive.clone(), &settings, &below, |_| true),
-            drive
-        );
-        fs::rename(root.join("away"), root.join("Drive")).unwrap();
-        let back = back_up(&mut repository, &settings, &BTreeSet::new());
-        assert_eq!(
-            still(&settings, &back, &repository),
-            Lost::from([path(&["Documents", "old.txt"])])
-        );
-        settings.folders[0].on = false;
-        let off = back_up(&mut repository, &settings, &BTreeSet::new());
-        assert!(still(&settings, &off, &repository).is_empty());
+        // No room for another file: the same note needs none, and a new one is still not forgotten.
+        fs::create_dir(file.with_extension("tmp")).unwrap();
+        note_lost(&file, &lost).unwrap();
+        assert_eq!(read_lost(&file, &settings), lost);
+        note_lost(&file, &Lost::from([path(&["Drive", "new"])])).unwrap();
+        assert_eq!(read_lost(&file, &settings), everything);
+        fs::remove_dir(file.with_extension("tmp")).unwrap();
 
-        // A note that can't be read may have named anything.
-        fs::write(&file, "{").unwrap();
-        assert_eq!(read_lost(&file, &settings), drive);
         // A great many are noted by their folder.
         let many = (0..501).map(|n| path(&["Drive", &n.to_string()])).collect();
         note_lost(&file, &many).unwrap();
-        assert_eq!(read_lost(&file, &settings), drive);
+        assert_eq!(read_lost(&file, &settings), Lost::from([path(&["Drive"])]));
+
+        // Disconnected meanwhile: the note goes too, and no backup is written.
+        note_while_linked(&file, &lost, || true).unwrap();
+        assert!(matches!(
+            note_while_linked(&file, &lost, || false),
+            Err(engine::Error::Stopped)
+        ));
+        assert!(!file.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2219,7 +2354,26 @@ mod tests {
         waiting.schedule.stop_by = None;
         save_settings(&waiting).unwrap();
         assert!(!run(&scheduled).unwrap(), "already ran");
+        let runs = |settings: &Settings| {
+            save_settings(settings).unwrap();
+            run(&now).unwrap_err()
+        };
+        let mut gone = load_settings();
+        gone.folders
+            .retain(|folder| !Path::new(&folder.path).is_dir());
+        gone.folders.push(Folder {
+            id: "gone".into(),
+            name: "Gone".into(),
+            path: home.join("Gone").to_string_lossy().into_owned(),
+            on: true,
+            photos: false,
+        });
+        // Looked at here, before Cloud is asked for anything.
         let other = uuid::Uuid::new_v4().to_string();
+        cloud.take_lease(&other, "backup").unwrap();
+        assert_eq!(runs(&gone), "computer_backup_no_folders");
+        save_settings(&waiting).unwrap();
+        cloud.release_lease(&other);
         cloud.take_lease(&other, "backup").unwrap();
         assert_eq!(run(&now).unwrap_err(), "lease-held");
         assert!(load_state().retry_at.is_some_and(|at| at > now_ms()));

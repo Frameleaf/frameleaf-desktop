@@ -283,13 +283,14 @@ impl Run<'_> {
         (tree, files, bytes)
     }
 
-    /// `unknown` when what the folder above held is not known.
+    /// `unknown` when what the folder above held is not known. None for a folder that can't be listed and
+    /// has nothing to keep: stored as empty, it would look as if it had been backed up.
     fn folder(
         &mut self,
         path: &[String],
         before_tree: Option<&str>,
         unknown: bool,
-    ) -> Result<(String, u64, u64)> {
+    ) -> Result<Option<(String, u64, u64)>> {
         // Storage that doesn't say what the folder held ends the run. A tree that is damaged or gone stays so,
         // and the folder is read again without it.
         let earlier = match before_tree.map(|tree| read_tree(self.repository, tree)) {
@@ -308,12 +309,12 @@ impl Run<'_> {
                 self.unread(path, error.to_string());
                 // A folder that can't be listed today keeps what it held in the last backup, instead of looking empty.
                 if let (Some(tree), Some(earlier)) = (before_tree, &earlier) {
-                    return Ok(Run::totals(tree.to_string(), earlier));
+                    return Ok(Some(Run::totals(tree.to_string(), earlier)));
                 }
                 if unknown {
                     self.lost.push(path.to_vec());
                 }
-                Vec::new()
+                return Ok(None);
             }
         };
         let mut entries = Vec::new();
@@ -346,6 +347,7 @@ impl Run<'_> {
                             .and_then(|e| e.tree.as_deref()),
                         unknown,
                     )?;
+                    let Some(below) = below else { continue };
                     let mut entry = stored_entry(now);
                     entry.target = None;
                     (entry.size, entry.files, entry.tree) = (below.2, Some(below.1), Some(below.0));
@@ -368,7 +370,7 @@ impl Run<'_> {
             }
         }
         let tree = self.store_tree(&encode_tree(&entries))?;
-        Ok(Run::totals(tree, &entries))
+        Ok(Some(Run::totals(tree, &entries)))
     }
 }
 
@@ -416,7 +418,8 @@ pub fn backup(
         )
         .and_then(|tree| run.stopped().map(|()| tree));
     let tree = match walked {
-        Ok((tree, _, _)) => tree,
+        Ok(Some((tree, _, _))) => tree,
+        Ok(None) => run.store_tree(&encode_tree(&[]))?,
         Err(error) => {
             // A stopped run keeps what it has: the next run adopts these packs and sends none of it again.
             if matches!(error, Error::Stopped) {
