@@ -17,5 +17,10 @@ const result = await new Promise((resolve) => {
 });
 const routes = [...new Set(running.state.log)].sort();
 console.log(`stand-in saw ${running.state.log.length} Cloud requests on ${routes.length} routes; ${running.objects.size} stored objects`);
+// The latest report of each run: every one ended, and those that stored a backup named it.
+const ended = [...new Map(running.state.runs.map((run) => [run.runId, run])).values()];
+const reported = ended.some((run) => run.status === 'partial') && ended.some((run) => run.status === 'succeeded')
+  && ended.every((run) => run.status !== 'running' && (run.manifestKey !== null) === ['partial', 'succeeded'].includes(run.status));
+if (!reported) console.error('Cloud was not told how every run ended', ended);
 await running.close();
-process.exit(result ?? 1);
+process.exit((result ?? 1) || (reported ? 0 : 1));

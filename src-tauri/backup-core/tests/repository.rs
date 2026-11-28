@@ -819,6 +819,96 @@ fn reports_a_file_it_cannot_read_and_an_unsafe_name_and_still_finishes() {
 }
 
 #[test]
+fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
+    /// Two files, whose content is gone (`None`) or fails half way.
+    struct Files(Vec<(&'static str, i64, Option<&'static [u8]>)>);
+    impl Source for Files {
+        fn list(&self, _: &[String]) -> io::Result<Vec<SourceEntry>> {
+            Ok(self
+                .0
+                .iter()
+                .map(|(name, mtime, _)| SourceEntry {
+                    name: name.to_string(),
+                    kind: frameleaf_backup_core::EntryType::File,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    mtime: *mtime,
+                    size: 3,
+                    target: None,
+                    unreadable: None,
+                    key: None,
+                })
+                .collect())
+        }
+        fn read<'a>(&'a self, at: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            /// A disk that goes away after the first bytes.
+            struct Gone;
+            impl io::Read for Gone {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("the disk is gone"))
+                }
+            }
+            let (_, mtime, body) = self.0.iter().find(|(name, ..)| *name == at[0]).unwrap();
+            match body {
+                Some(body) => Ok(Box::new(*body)),
+                None if *mtime == 3 => Ok(Box::new(io::Read::chain(&b"v"[..], Gone))),
+                None => Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+            }
+        }
+    }
+    let store = Arc::new(MemoryStore::new());
+    let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, Some(CHUNKER)).unwrap();
+    backup(
+        &mut repository,
+        &Files(vec![("held", 1, Some(b"one"))]),
+        &options(),
+    )
+    .unwrap();
+
+    // Locked, and then cut off half way: kept both times. A file never backed up has nothing to keep.
+    for mtime in [2, 3] {
+        let result = backup(
+            &mut repository,
+            &Files(vec![("held", mtime, None), ("new", 1, None)]),
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(result.problems.len(), 2);
+        assert_eq!(content(&repository, &result.snapshot, "held"), b"one");
+        assert!(find(&repository, &result.snapshot, &path(&["new"]))
+            .unwrap()
+            .is_none());
+        assert!(!result.lost);
+    }
+    // Readable again, it is read again.
+    let result = backup(
+        &mut repository,
+        &Files(vec![("held", 4, Some(b"two"))]),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(content(&repository, &result.snapshot, "held"), b"two");
+    assert!(result.problems.is_empty() && !result.lost);
+
+    // What storage no longer has is never pointed at, and the caller is told.
+    let data_pack = {
+        let entry = find(&repository, &result.snapshot, &path(&["held"]))
+            .unwrap()
+            .unwrap();
+        let id = hex::decode(&entry.chunks.unwrap()[0]).unwrap();
+        let id: frameleaf_backup_core::Id = id.try_into().unwrap();
+        repository.index[&id].pack.clone()
+    };
+    store.delete(&data_pack).unwrap();
+    let result = backup(&mut repository, &Files(vec![("held", 5, None)]), &options()).unwrap();
+    assert!(find(&repository, &result.snapshot, &path(&["held"]))
+        .unwrap()
+        .is_none());
+    assert!(result.lost);
+}
+
+#[test]
 fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
     /// Storage that answers reads with one status once `refusing` is set.
     struct Silent(MemoryStore, AtomicBool, Option<u16>);
@@ -854,6 +944,7 @@ fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
         silent.1.store(true, Ordering::SeqCst);
         let again = backup(&mut repository, &fs_source(&library), &options());
         assert_eq!(again.is_err(), ends, "{status:?}");
+        assert!(again.is_ok_and(|again| again.lost) != ends, "{status:?}");
     }
 }
 

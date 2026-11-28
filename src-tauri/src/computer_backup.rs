@@ -484,10 +484,10 @@ fn retry_at(code: &str, now_ms: i64) -> Option<i64> {
     }
 }
 
-/// Whether the daily clean-up may run. Never after a backup with problems: what it could not read may now
-/// only be in the earlier backups a clean-up would remove.
-fn clean_up_due(problems: u64, last_prune_ms: Option<i64>, now_ms: i64) -> bool {
-    problems == 0 && last_prune_ms.is_none_or(|last| now_ms - last > 86_400_000)
+/// Whether the daily clean-up may run. Never after a backup that lost something: the earlier backups a
+/// clean-up would remove may hold the only copy.
+fn clean_up_due(lost: bool, last_prune_ms: Option<i64>, now_ms: i64) -> bool {
+    !lost && last_prune_ms.is_none_or(|last| now_ms - last > 86_400_000)
 }
 
 /// Whether `stop_by` has come for a run that started at `started_ms`.
@@ -572,14 +572,47 @@ impl Source for ChosenFolder<'_> {
     }
 }
 
-/// The folders to back up: every one that is on, also one that is not there today. Only when none is there
-/// is there nothing to back up.
-fn chosen_folders(settings: &Settings) -> Result<Vec<&Folder>, String> {
-    let chosen: Vec<&Folder> = settings.folders.iter().filter(|folder| folder.on).collect();
-    if !chosen.iter().any(|folder| Path::new(&folder.path).is_dir()) {
+/// What to back up, and what of it is somewhere else today.
+struct Chosen<'a> {
+    folders: Vec<&'a Folder>,
+    /// A folder was backed up once, is not there now, and the last backup does not hold it to keep.
+    lost: bool,
+}
+
+/// The folders that are on and there, and those the last backup (`held`) can keep. One that is not there and
+/// never was backed up is left out. Only when none is there is there nothing to back up.
+fn chosen_folders<'a>(
+    settings: &'a Settings,
+    held: &BTreeSet<String>,
+) -> Result<Chosen<'a>, String> {
+    let there = |folder: &Folder| Path::new(&folder.path).is_dir();
+    let on = || settings.folders.iter().filter(|folder| folder.on);
+    if !on().any(there) {
         return Err("computer_backup_no_folders".into());
     }
-    Ok(chosen)
+    let (folders, away): (Vec<&Folder>, Vec<&Folder>) =
+        on().partition(|folder| there(folder) || held.contains(&folder.name));
+    let lost = away.iter().any(|folder| {
+        settings
+            .places
+            .contains(&(folder.name.clone(), folder.path.clone()))
+    });
+    Ok(Chosen { folders, lost })
+}
+
+/// The names at the top of the last backup.
+fn last_held(repository: &mut Repository) -> engine::Result<BTreeSet<String>> {
+    let Some((key, _)) = repository.list_snapshots()?.pop() else {
+        return Ok(BTreeSet::new());
+    };
+    repository.load_index()?;
+    let snapshot = repository.read_snapshot(&key)?;
+    match engine::list_folder(repository, &snapshot, &[]) {
+        Ok(top) => Ok(top.into_iter().map(|entry| entry.name).collect()),
+        Err(error @ engine::Error::S3 { .. }) => Err(error),
+        // Damaged: nothing can be kept from it.
+        Err(_) => Ok(BTreeSet::new()),
+    }
 }
 
 /// The chosen folders where a disk is mounted now.
@@ -720,6 +753,8 @@ struct Finished {
     stats: engine::Stats,
     manifest: String,
     problems: u64,
+    /// Something backed up before is in neither the source nor this backup.
+    lost: bool,
     /// A whole chosen folder was not there.
     folder_missing: bool,
 }
@@ -819,8 +854,8 @@ fn backup_once(
         Some(json!({"keyMode": "server", "scheduleEnabled": settings.enabled})),
     );
     let finished = result?;
-    // At most one clean-up a day, after a backup that finished and read everything.
-    let prune_due = clean_up_due(finished.problems, load_state().last_prune, now_ms());
+    // At most one clean-up a day, after a backup that finished and lost nothing.
+    let prune_due = clean_up_due(finished.lost, load_state().last_prune, now_ms());
     if let Some(policy) = retention(&settings.schedule.keep).filter(|_| prune_due) {
         if prune(&cloud, &key, policy).is_ok() {
             update_state(|state| state.last_prune = Some(now_ms()));
@@ -862,7 +897,19 @@ fn backup_with_lease(
     };
     let snapshot_id = uuid::Uuid::now_v7();
 
-    let chosen = chosen_folders(settings)?;
+    let all_there = settings
+        .folders
+        .iter()
+        .all(|folder| !folder.on || Path::new(&folder.path).is_dir());
+    let held = if all_there {
+        BTreeSet::new()
+    } else {
+        last_held(&mut repository).map_err(|e| engine_code(&e))?
+    };
+    let Chosen {
+        folders: chosen,
+        lost,
+    } = chosen_folders(settings, &held)?;
     let snapshot = crate::computer_backup_platform::OpenFiles::take(
         chosen
             .iter()
@@ -995,7 +1042,8 @@ fn backup_with_lease(
     Ok(Finished {
         manifest: descriptor.manifest.object_key,
         problems: result.problems.len() as u64,
-        folder_missing: !unread.is_empty(),
+        lost: lost || result.lost,
+        folder_missing: lost || !unread.is_empty(),
         stats: result.snapshot.stats,
     })
 }
@@ -1375,7 +1423,8 @@ mod tests {
         settings: &Settings,
         mounted: &BTreeSet<String>,
     ) -> engine::BackupResult {
-        let chosen = chosen_folders(settings).unwrap();
+        let held = last_held(repository).unwrap();
+        let chosen = chosen_folders(settings, &held).unwrap().folders;
         let folders = sources(&chosen, mounted, Path::to_path_buf);
         let mounts = chosen
             .iter()
@@ -1425,6 +1474,7 @@ mod tests {
                 BTreeSet::from(["Drive"]),
                 "reported"
             );
+            assert!(!away.lost, "kept");
         }
 
         // Back again: read as usual.
@@ -1445,9 +1495,31 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         settings.folders[1].on = true;
         assert_eq!(
-            chosen_folders(&settings).unwrap_err(),
+            chosen_folders(&settings, &none).err().unwrap(),
             "computer_backup_no_folders"
         );
+    }
+
+    #[test]
+    fn a_folder_that_never_was_backed_up_is_left_out_while_it_is_not_there() {
+        let (root, mut settings, mut repository) = two_folders();
+        fs::remove_dir_all(root.join("Drive")).unwrap();
+        for _ in 0..2 {
+            let held = last_held(&mut repository).unwrap();
+            assert!(!chosen_folders(&settings, &held).unwrap().lost);
+            let result = back_up(&mut repository, &settings, &BTreeSet::new());
+            assert!(result.problems.is_empty() && !result.lost);
+            assert_eq!(names(&repository, &result, &[]), ["Documents"]);
+        }
+        // One an earlier backup held, and the last one does not.
+        let drive = &settings.folders[1];
+        settings
+            .places
+            .push((drive.name.clone(), drive.path.clone()));
+        let held = last_held(&mut repository).unwrap();
+        let chosen = chosen_folders(&settings, &held).unwrap();
+        assert!(chosen.lost && chosen.folders.len() == 1);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1481,12 +1553,12 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_cleaned_up_after_a_backup_with_problems() {
-        assert!(clean_up_due(0, None, 5));
-        assert!(clean_up_due(0, Some(0), DAY + 1));
-        assert!(!clean_up_due(0, Some(0), DAY));
-        assert!(!clean_up_due(1, None, 5));
-        assert!(!clean_up_due(1, Some(0), 100 * DAY));
+    fn nothing_is_cleaned_up_after_a_backup_that_lost_something() {
+        assert!(clean_up_due(false, None, 5));
+        assert!(clean_up_due(false, Some(0), DAY + 1));
+        assert!(!clean_up_due(false, Some(0), DAY));
+        assert!(!clean_up_due(true, None, 5));
+        assert!(!clean_up_due(true, Some(0), 100 * DAY));
     }
 
     #[test]
@@ -1730,19 +1802,42 @@ mod tests {
             recovery
         );
 
-        // A chosen folder that is not there keeps what it held, the run says so, and nothing is cleaned up.
+        // A chosen folder that is not there keeps what it held, and the run says so. One that never was backed
+        // up is simply left out; one only an earlier backup holds stops the clean-up.
+        let mut settings = load_settings();
+        add_folder(&mut settings, &home.join("Never")).unwrap();
+        save_settings(&settings).unwrap();
         update_state(|state| state.last_prune = None);
         fs::rename(home.join("Downloads"), home.join("unplugged")).unwrap();
         assert!(run(&now).unwrap());
         let state = load_state();
         assert_eq!(state.problem.as_deref(), Some("computer_backup_failed"));
         assert!(!state.runs[0].ok && state.skipped == 1);
-        assert_eq!(state.last_prune, None);
+        assert!(state.last_prune.is_some(), "kept, so nothing is lost");
         assert_eq!(state.sizes["Downloads"].files, 1);
+        assert!(!state.sizes.contains_key("Never"));
         fs::rename(home.join("unplugged"), home.join("Downloads")).unwrap();
         assert!(run(&now).unwrap());
         let state = load_state();
-        assert!(state.runs[0].ok && state.problem.is_none() && state.last_prune.is_some());
+        assert!(state.runs[0].ok && state.problem.is_none() && state.skipped == 0);
+        let mut earlier = settings.clone();
+        earlier.places = load_settings().places;
+        assert!(!earlier.places.iter().any(|(name, _)| name == "Never"));
+        earlier.places.push((
+            "Never".into(),
+            home.join("Never").to_string_lossy().into_owned(),
+        ));
+        save_settings(&earlier).unwrap();
+        update_state(|state| state.last_prune = None);
+        assert!(run(&now).unwrap());
+        let state = load_state();
+        assert!(!state.runs[0].ok && state.last_prune.is_none());
+        settings.folders.pop();
+        settings.places = earlier.places;
+        save_settings(&settings).unwrap();
+        assert!(run(&now).unwrap());
+        let state = load_state();
+        assert!(state.runs[0].ok && state.last_prune.is_some());
 
         // A scheduled run that could not start is tried again at its time, and then waits for the schedule.
         let scheduled = RunOptions {
@@ -1782,7 +1877,7 @@ mod tests {
         );
         assert_eq!(
             open_browser().unwrap().snapshots.len(),
-            5,
+            7,
             "restores keep working during the hold"
         );
         cloud
@@ -1791,7 +1886,7 @@ mod tests {
         refresh_cloud(&cloud);
         assert!(load_state().purge.is_none());
         assert!(run(&now).unwrap());
-        assert_eq!(open_browser().unwrap().snapshots.len(), 6);
+        assert_eq!(open_browser().unwrap().snapshots.len(), 8);
 
         // Disconnect: Cloud no longer accepts this computer.
         cloud

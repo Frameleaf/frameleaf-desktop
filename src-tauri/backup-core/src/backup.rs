@@ -55,6 +55,9 @@ pub struct BackupResult {
     pub version_id: Option<String>,
     /// Files that could not be read, or changed while they were read. The backup still finishes.
     pub problems: Vec<BackupProblem>,
+    /// Something the last backup held may be in neither: it could not be read now, and could not be kept
+    /// either. Earlier backups may hold the only copy, so nothing should be cleaned up after this one.
+    pub lost: bool,
     /// Files taken from the previous backup without being read again.
     pub unchanged: u64,
 }
@@ -72,6 +75,7 @@ struct Run<'a> {
     data: PackWriter,
     trees: PackWriter,
     problems: Vec<BackupProblem>,
+    lost: bool,
     stats: Stats,
     unchanged: u64,
 }
@@ -150,6 +154,12 @@ impl Run<'_> {
         Ok((ids, bytes))
     }
 
+    /// Whether storage really holds everything of a file in the last backup.
+    fn holds(&self, before: &Entry) -> bool {
+        file_chunks(self.repository, before)
+            .is_ok_and(|ids| ids.iter().all(|id| self.repository.index.contains_key(id)))
+    }
+
     fn file(
         &mut self,
         path: &[String],
@@ -158,18 +168,16 @@ impl Run<'_> {
     ) -> Result<Option<Entry>> {
         let mut entry = stored_entry(now);
         if let Some(before) = before.filter(|before| same(before, now)) {
-            // Reuse only what storage really holds; anything else is read again.
-            if let Ok(ids) = file_chunks(self.repository, before) {
-                if ids.iter().all(|id| self.repository.index.contains_key(id)) {
-                    self.unchanged += 1;
-                    entry.size = before.size;
-                    if before.lists.is_some() {
-                        entry.lists = before.lists.clone();
-                    } else {
-                        entry.chunks = Some(before.chunks.clone().unwrap_or_default());
-                    }
-                    return Ok(Some(entry));
+            // Anything storage does not really hold is read again.
+            if self.holds(before) {
+                self.unchanged += 1;
+                entry.size = before.size;
+                if before.lists.is_some() {
+                    entry.lists = before.lists.clone();
+                } else {
+                    entry.chunks = Some(before.chunks.clone().unwrap_or_default());
                 }
+                return Ok(Some(entry));
             }
         }
         let read = match self.read_file(path) {
@@ -186,13 +194,17 @@ impl Run<'_> {
         };
         let (ids, bytes) = match read {
             Ok(read) => read,
-            // Only a file that can't be read is skipped. A storage failure or a stop ends the run.
+            // Only a file that can't be read is passed over, keeping what it held in the last backup. A storage
+            // failure or a stop ends the run.
             Err(ReadFailure::Source(message)) => {
                 self.problems.push(BackupProblem {
                     path: path.to_vec(),
                     message,
                 });
-                return Ok(None);
+                let before = before.filter(|before| before.kind == EntryType::File);
+                let kept = before.filter(|before| self.holds(before)).cloned();
+                self.lost |= before.is_some() && kept.is_none();
+                return Ok(kept);
             }
             Err(ReadFailure::Run(error)) => return Err(error),
         };
@@ -245,6 +257,7 @@ impl Run<'_> {
             )) => return Err(error),
             read => read.and_then(Result::ok),
         };
+        self.lost |= before_tree.is_some() && earlier.is_none();
         let before: HashMap<String, Entry> = earlier
             .iter()
             .flatten()
@@ -351,6 +364,7 @@ pub fn backup(
         data: PackWriter::new(target),
         trees: PackWriter::new(target),
         problems: Vec::new(),
+        lost: false,
         stats: Stats::default(),
         unchanged: 0,
     };
@@ -400,6 +414,7 @@ pub fn backup(
         ciphertext_sha256: snapshot.ciphertext_sha256,
         version_id: snapshot.version_id,
         problems: run.problems,
+        lost: run.lost,
         unchanged: run.unchanged,
     })
 }

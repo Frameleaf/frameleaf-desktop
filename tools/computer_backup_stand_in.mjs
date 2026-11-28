@@ -248,7 +248,13 @@ export async function standIn({ plan = true } = {}) {
       if (state.lease?.leaseId === url.searchParams.get('leaseId')) state.lease = null;
       send(r, 204);
     },
-    'POST /v1/backup/runs': (i, r, body) => { state.runs.push(body); send(r, 202, {}); },
+    'POST /v1/backup/runs': (i, r, body) => {
+      // Cloud's BackupRunReport: the snapshot's whole key, and one of its statuses.
+      const key = body.manifestKey === null || /^r\/v1\/[0-9a-f-]{36}\/s\/[0-9]{12}-[0-9a-f]{16,64}$/.test(body.manifestKey);
+      if (!key || !['running', 'succeeded', 'partial', 'failed', 'cancelled'].includes(body.status)) return refuse(r, 422, 'request-invalid');
+      state.runs.push(body);
+      send(r, 202, {});
+    },
     'PUT /v1/backup/settings': (i, r, body) => { state.settings = body; send(r, 200, body); },
     'GET /v1/backup/usage': (i, r) => {
       let bytes = 0;
