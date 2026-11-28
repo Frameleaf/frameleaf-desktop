@@ -234,7 +234,17 @@ impl Run<'_> {
     }
 
     fn folder(&mut self, path: &[String], before_tree: Option<&str>) -> Result<(String, u64, u64)> {
-        let earlier = before_tree.and_then(|tree| read_tree(self.repository, tree).ok());
+        // Storage that doesn't answer ends the run: what the folder held is not known, so it can't be kept. A tree
+        // that is damaged or gone stays so, and the folder is read again without it.
+        let earlier = match before_tree.map(|tree| read_tree(self.repository, tree)) {
+            Some(Err(
+                error @ Error::S3 {
+                    status: None | Some(429 | 500..),
+                    ..
+                },
+            )) => return Err(error),
+            read => read.and_then(Result::ok),
+        };
         let before: HashMap<String, Entry> = earlier
             .iter()
             .flatten()

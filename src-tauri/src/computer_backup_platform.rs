@@ -122,6 +122,26 @@ pub(crate) fn on_battery() -> bool {
     false
 }
 
+/// Whether a disk is mounted at `path` itself. Windows needs no check: a folder there whose disk is gone
+/// can't be listed, so it never looks empty.
+pub(crate) fn is_mount_point(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = |path: &Path| fs::metadata(path).map(|info| info.dev());
+        return fs::canonicalize(path).is_ok_and(|real| {
+            real.parent().is_some_and(|parent| {
+                matches!((device(&real), device(parent)), (Ok(here), Ok(above)) if here != above)
+            })
+        });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = path;
+        false
+    }
+}
+
 // ---------------------------------------------------------------- Full Disk Access (macOS)
 
 /// Whether macOS lets this app read protected places. TCC's own database is readable only with Full Disk

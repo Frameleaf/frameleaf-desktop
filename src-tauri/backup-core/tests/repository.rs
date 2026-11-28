@@ -13,8 +13,8 @@ use common::{
 };
 use frameleaf_backup_core::{
     backup, find, fs_source, list_folder, prune, read_file, restore, retain, verify, BackupOptions,
-    DirStore, Error, MemoryStore, PruneOptions, Repository, RetentionPolicy, Snapshot, Source,
-    SourceEntry, Store,
+    ByteRange, DirStore, Error, MemoryStore, PruneOptions, Repository, RetentionPolicy, Snapshot,
+    Source, SourceEntry, Store, StoredObject,
 };
 
 fn options() -> BackupOptions<'static> {
@@ -816,6 +816,45 @@ fn reports_a_file_it_cannot_read_and_an_unsafe_name_and_still_finishes() {
     assert_eq!(result.problems[0].message, "permission denied");
     assert_eq!(result.snapshot.stats.files, 1);
     assert_eq!(content(&repository, &result.snapshot, "fine"), b"abc");
+}
+
+#[test]
+fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
+    /// Storage that answers reads with one status once `refusing` is set.
+    struct Silent(MemoryStore, AtomicBool, Option<u16>);
+    impl Store for Silent {
+        fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>, Error> {
+            self.0.put(key, body)
+        }
+        fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>, Error> {
+            // Trees and chunks are read by range; the config, index and snapshots are read whole.
+            if range.is_some() && self.1.load(Ordering::SeqCst) {
+                return Err(Error::S3 {
+                    message: "no answer".into(),
+                    status: self.2,
+                    code: None,
+                });
+            }
+            self.0.get(key, range)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
+            self.0.list(prefix)
+        }
+        fn delete(&self, key: &str) -> Result<(), Error> {
+            self.0.delete(key)
+        }
+    }
+    let work = tempfile::tempdir().unwrap();
+    let library = library(work.path());
+    for (status, ends) in [(None, true), (Some(503), true), (Some(404), false)] {
+        let silent = Arc::new(Silent(MemoryStore::new(), AtomicBool::new(false), status));
+        let store: Arc<dyn Store> = silent.clone();
+        let mut repository = Repository::init(store, &ROOT_KEY, None, Some(CHUNKER)).unwrap();
+        backup(&mut repository, &fs_source(&library), &options()).unwrap();
+        silent.1.store(true, Ordering::SeqCst);
+        let again = backup(&mut repository, &fs_source(&library), &options());
+        assert_eq!(again.is_err(), ends, "{status:?}");
+    }
 }
 
 #[test]
