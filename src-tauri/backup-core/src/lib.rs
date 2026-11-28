@@ -77,6 +77,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Storage answered, and what was asked for is damaged or not there. Anything else (no answer, a refusal,
+    /// credentials that ran out) says nothing about what storage holds.
+    pub fn is_damage(&self) -> bool {
+        match self {
+            Error::Unseal | Error::MissingBlob(_) | Error::Invalid(_) => true,
+            Error::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Error::S3 { status, code, .. } => {
+                *status == Some(404) && code.as_deref() == Some("NoSuchKey")
+            }
+            Error::ObjectExists(_) | Error::Stopped => false,
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Error::Io(error)

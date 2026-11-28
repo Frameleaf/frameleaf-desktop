@@ -710,6 +710,7 @@ pub async fn computer_backup_disconnect(
         settings.plan = None;
         backup::save_settings(&settings)?;
         backup::update_state(|current| *current = backup::State::default());
+        backup::forget_lost();
         Ok(())
     })
     .await?;

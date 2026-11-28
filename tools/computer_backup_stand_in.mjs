@@ -138,6 +138,8 @@ export async function standIn({ plan = true } = {}) {
   }
 
   const routes = {
+    // Not Cloud's: the next receipt is refused, as when a run ends right after its snapshot is stored.
+    'POST /stand-in/refuse-receipt': (q, r) => { state.refuseReceipt = true; send(r, 204); },
     'GET /.well-known/frameleaf-services': (q, r) => send(r, 200, { version: 1, issuer: cloudOrigin, api: cloudOrigin }),
     'POST /device/auth': (q, r, url, form) => {
       if (form.get('client_id') !== 'frameleaf-link' || !form.get('jkt')) return send(r, 400, { error: 'invalid_request' });
@@ -269,6 +271,7 @@ export async function standIn({ plan = true } = {}) {
     'GET /v1/backup/escrow': (i, r) => (state.escrow ? send(r, 200, state.escrow) : refuse(r, 404, 'not-found')),
     'DELETE /v1/backup/escrow': (i, r) => { state.escrow = null; send(r, 204); },
     'POST /v2/backup/snapshots': (i, r, body) => {
+      if (state.refuseReceipt) { state.refuseReceipt = false; return refuse(r, 503, 'region-unavailable'); }
       const d = body.descriptor;
       const head = state.snapshots.get(d?.vaultId)?.at(-1);
       const key = `r/v1/${d?.vaultId}/s/${String(d?.sequence).padStart(12, '0')}-`;

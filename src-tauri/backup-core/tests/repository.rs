@@ -820,8 +820,8 @@ fn reports_a_file_it_cannot_read_and_an_unsafe_name_and_still_finishes() {
 
 #[test]
 fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
-    /// Two files, whose content is gone (`None`) or fails half way.
-    struct Files(Vec<(&'static str, i64, Option<&'static [u8]>)>);
+    /// Files whose content is gone (`None`, half way with time 3), or none of which can be looked at.
+    struct Files(Vec<(&'static str, i64, Option<&'static [u8]>)>, bool);
     impl Source for Files {
         fn list(&self, _: &[String]) -> io::Result<Vec<SourceEntry>> {
             Ok(self
@@ -836,7 +836,7 @@ fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
                     mtime: *mtime,
                     size: 3,
                     target: None,
-                    unreadable: None,
+                    unreadable: self.1.then(|| "cannot be looked at".to_string()),
                     key: None,
                 })
                 .collect())
@@ -861,7 +861,7 @@ fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
     let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, Some(CHUNKER)).unwrap();
     backup(
         &mut repository,
-        &Files(vec![("held", 1, Some(b"one"))]),
+        &Files(vec![("held", 1, Some(b"one"))], false),
         &options(),
     )
     .unwrap();
@@ -870,7 +870,7 @@ fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
     for mtime in [2, 3] {
         let result = backup(
             &mut repository,
-            &Files(vec![("held", mtime, None), ("new", 1, None)]),
+            &Files(vec![("held", mtime, None), ("new", 1, None)], false),
             &options(),
         )
         .unwrap();
@@ -879,17 +879,27 @@ fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
         assert!(find(&repository, &result.snapshot, &path(&["new"]))
             .unwrap()
             .is_none());
-        assert!(!result.lost);
+        assert!(result.lost.is_empty());
     }
     // Readable again, it is read again.
     let result = backup(
         &mut repository,
-        &Files(vec![("held", 4, Some(b"two"))]),
+        &Files(vec![("held", 4, Some(b"two"))], false),
         &options(),
     )
     .unwrap();
     assert_eq!(content(&repository, &result.snapshot, "held"), b"two");
-    assert!(result.problems.is_empty() && !result.lost);
+    assert!(result.problems.is_empty() && result.lost.is_empty());
+
+    // One that can't even be looked at: the same.
+    let result = backup(
+        &mut repository,
+        &Files(vec![("held", 5, Some(b"two"))], true),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(content(&repository, &result.snapshot, "held"), b"two");
+    assert!(result.lost.is_empty());
 
     // What storage no longer has is never pointed at, and the caller is told.
     let data_pack = {
@@ -901,51 +911,216 @@ fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
         repository.index[&id].pack.clone()
     };
     store.delete(&data_pack).unwrap();
-    let result = backup(&mut repository, &Files(vec![("held", 5, None)]), &options()).unwrap();
-    assert!(find(&repository, &result.snapshot, &path(&["held"]))
-        .unwrap()
-        .is_none());
-    assert!(result.lost);
+    for unreadable in [false, true] {
+        let store: Arc<dyn Store> = Arc::new(store.copy());
+        let mut repository = Repository::open(store, &ROOT_KEY).unwrap();
+        let result = backup(
+            &mut repository,
+            &Files(vec![("held", 5, None)], unreadable),
+            &options(),
+        )
+        .unwrap();
+        assert!(find(&repository, &result.snapshot, &path(&["held"]))
+            .unwrap()
+            .is_none());
+        assert_eq!(result.lost, [path(&["held"])]);
+    }
+}
+
+/// Storage whose reads by range (trees and chunks; the rest is read whole) fail after the first few.
+struct Silent {
+    inner: MemoryStore,
+    /// Reads by range that still answer.
+    left: std::sync::atomic::AtomicUsize,
+    status: Option<u16>,
+    code: Option<&'static str>,
+}
+
+impl Store for Silent {
+    fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>, Error> {
+        self.inner.put(key, body)
+    }
+    fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>, Error> {
+        let answers = |left: usize| left.checked_sub(1);
+        if range.is_some()
+            && self
+                .left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, answers)
+                .is_err()
+        {
+            return Err(Error::S3 {
+                message: "no answer".into(),
+                status: self.status,
+                code: self.code.map(Into::into),
+            });
+        }
+        self.inner.get(key, range)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
+        self.inner.list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<(), Error> {
+        self.inner.delete(key)
+    }
+}
+
+fn silent(status: Option<u16>, code: Option<&'static str>) -> (Arc<Silent>, Repository) {
+    let silent = Arc::new(Silent {
+        inner: MemoryStore::new(),
+        left: usize::MAX.into(),
+        status,
+        code,
+    });
+    let store: Arc<dyn Store> = silent.clone();
+    let repository = Repository::init(store, &ROOT_KEY, None, Some(CHUNKER)).unwrap();
+    (silent, repository)
 }
 
 #[test]
 fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
-    /// Storage that answers reads with one status once `refusing` is set.
-    struct Silent(MemoryStore, AtomicBool, Option<u16>);
-    impl Store for Silent {
-        fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>, Error> {
-            self.0.put(key, body)
-        }
-        fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>, Error> {
-            // Trees and chunks are read by range; the config, index and snapshots are read whole.
-            if range.is_some() && self.1.load(Ordering::SeqCst) {
-                return Err(Error::S3 {
-                    message: "no answer".into(),
-                    status: self.2,
-                    code: None,
-                });
+    /// A folder with one folder in it, which can't be listed once it is away.
+    struct Away(bool);
+    impl Source for Away {
+        fn list(&self, at: &[String]) -> io::Result<Vec<SourceEntry>> {
+            if !at.is_empty() && self.0 {
+                return Err(io::Error::other("away"));
             }
-            self.0.get(key, range)
+            let kind = if at.is_empty() {
+                frameleaf_backup_core::EntryType::Dir
+            } else {
+                frameleaf_backup_core::EntryType::File
+            };
+            Ok(vec![SourceEntry {
+                name: if at.is_empty() { "Drive" } else { "file" }.into(),
+                kind,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+                size: 3,
+                target: None,
+                unreadable: None,
+                key: None,
+            }])
         }
-        fn list(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
-            self.0.list(prefix)
-        }
-        fn delete(&self, key: &str) -> Result<(), Error> {
-            self.0.delete(key)
+        fn read<'a>(&'a self, _: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            Ok(Box::new(&b"abc"[..]))
         }
     }
-    let work = tempfile::tempdir().unwrap();
-    let library = library(work.path());
-    for (status, ends) in [(None, true), (Some(503), true), (Some(404), false)] {
-        let silent = Arc::new(Silent(MemoryStore::new(), AtomicBool::new(false), status));
-        let store: Arc<dyn Store> = silent.clone();
-        let mut repository = Repository::init(store, &ROOT_KEY, None, Some(CHUNKER)).unwrap();
-        backup(&mut repository, &fs_source(&library), &options()).unwrap();
-        silent.1.store(true, Ordering::SeqCst);
-        let again = backup(&mut repository, &fs_source(&library), &options());
-        assert_eq!(again.is_err(), ends, "{status:?}");
-        assert!(again.is_ok_and(|again| again.lost) != ends, "{status:?}");
+    for (status, code) in [
+        (None, None),
+        (Some(0), Some("computer_backup_cloud_unreachable")),
+        (Some(401), Some("invalid_client")),
+        (Some(403), Some("AccessDenied")),
+        (Some(404), Some("not-found")),
+        (Some(404), Some("NoSuchBucket")),
+        (Some(404), None),
+        (Some(408), None),
+        (Some(409), Some("lease-lost")),
+        (Some(429), None),
+        (Some(503), None),
+    ] {
+        // The folder's own tree, and the one above it.
+        for left in [0, 1] {
+            let (silent, mut repository) = silent(status, code);
+            backup(&mut repository, &Away(false), &options()).unwrap();
+            silent.left.store(left, Ordering::SeqCst);
+            let again = backup(&mut repository, &Away(true), &options());
+            assert!(again.is_err(), "{status:?} {code:?}");
+            assert_eq!(repository.list_snapshots().unwrap().len(), 1);
+        }
     }
+    // Gone from storage: backed up again if it can be read, and named if not.
+    for left in [0, 1] {
+        for away in [false, true] {
+            let (silent, mut repository) = silent(Some(404), Some("NoSuchKey"));
+            backup(&mut repository, &Away(false), &options()).unwrap();
+            silent.left.store(left, Ordering::SeqCst);
+            let noted = std::cell::RefCell::new(Vec::new());
+            let result = backup(
+                &mut repository,
+                &Away(away),
+                &BackupOptions {
+                    on_lost: Some(&|lost: &[Vec<String>]| {
+                        noted.borrow_mut().extend(lost.to_vec());
+                        Ok(())
+                    }),
+                    ..options()
+                },
+            )
+            .unwrap();
+            let expected = if away {
+                vec![path(&["Drive"])]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(result.lost, expected);
+            assert_eq!(noted.into_inner(), expected);
+        }
+    }
+    // What could not be noted is not backed up over.
+    let (silent, mut repository) = silent(Some(404), Some("NoSuchKey"));
+    backup(&mut repository, &Away(false), &options()).unwrap();
+    silent.left.store(0, Ordering::SeqCst);
+    let refuse = |_: &[Vec<String>]| Err(io::Error::other("the disk is full").into());
+    assert!(backup(
+        &mut repository,
+        &Away(true),
+        &BackupOptions {
+            on_lost: Some(&refuse),
+            ..options()
+        },
+    )
+    .is_err());
+    assert_eq!(repository.list_snapshots().unwrap().len(), 1);
+}
+
+#[test]
+fn ends_the_run_when_storage_does_not_say_what_a_big_file_held() {
+    /// More chunks than a folder's tree holds itself.
+    struct Big(Vec<u8>, bool, i64);
+    impl Source for Big {
+        fn list(&self, _: &[String]) -> io::Result<Vec<SourceEntry>> {
+            Ok(vec![SourceEntry {
+                name: "big".into(),
+                kind: frameleaf_backup_core::EntryType::File,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: self.2,
+                size: self.0.len() as u64,
+                target: None,
+                unreadable: None,
+                key: None,
+            }])
+        }
+        fn read<'a>(&'a self, _: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            if self.1 {
+                return Err(io::Error::other("locked"));
+            }
+            Ok(Box::new(&self.0[..]))
+        }
+    }
+    let body = noise(8_000_000, 5);
+    let (silent, mut repository) = silent(Some(403), Some("AccessDenied"));
+    let first = backup(&mut repository, &Big(body.clone(), false, 1), &options()).unwrap();
+    let entry = find(&repository, &first.snapshot, &path(&["big"]))
+        .unwrap()
+        .unwrap();
+    assert!(entry.lists.is_some(), "more chunks than fit");
+    // The tree answers, the file's own list does not.
+    for (locked, mtime) in [(true, 2), (false, 1)] {
+        silent.left.store(1, Ordering::SeqCst);
+        assert!(backup(
+            &mut repository,
+            &Big(body.clone(), locked, mtime),
+            &options()
+        )
+        .is_err());
+    }
+    silent.left.store(usize::MAX, Ordering::SeqCst);
+    let kept = backup(&mut repository, &Big(body, true, 2), &options()).unwrap();
+    assert!(kept.lost.is_empty() && kept.problems[0].unread);
 }
 
 #[test]
