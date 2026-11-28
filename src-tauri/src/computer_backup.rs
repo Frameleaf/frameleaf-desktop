@@ -274,7 +274,7 @@ pub(crate) struct Sizes {
 pub(crate) struct PartialFolder {
     pub name: String,
     /// `missing` (not there) or `unread`: its last copy was kept. `lost`: some of it is only in earlier backups.
-    /// `never`: it could not be read and no backup holds it.
+    /// `never`: it could not be read and this backup has no copy of it.
     pub why: String,
 }
 

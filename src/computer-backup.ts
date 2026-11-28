@@ -102,7 +102,7 @@ export const partialFolders = (view: ComputerBackupView): PartialFolder[] =>
 export const partialLine: Record<PartialFolder['why'], [string, string]> = {
   missing: ['', ' couldn’t be found, so the last copy was kept. Connect its drive, or turn the folder off. If the folder has moved for good, turn it off and on again.'],
   unread: ['', ' couldn’t be opened, so the last copy was kept.'],
-  never: ['', ' couldn’t be opened, so it isn’t backed up yet.'],
+  never: ['', ' couldn’t be opened, so it isn’t in the latest backup.'],
   lost: ['Some files in ', ' couldn’t be read and are only in earlier backups. Earlier backups are kept until they’re backed up again.'],
 };
 

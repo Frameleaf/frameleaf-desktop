@@ -70,7 +70,7 @@ test('a backup with problems names each folder and what to do', () => {
   assert.match(say('missing'), /^Archive couldn’t be found, so the last copy was kept\. Connect its drive, or turn the folder off\. If the folder has moved for good, turn it off and on again\.$/);
   assert.match(say('lost'), /^Some files in Archive couldn’t be read and are only in earlier backups\. Earlier backups are kept until they’re backed up again\.$/);
   assert.equal(say('unread'), 'Archive couldn’t be opened, so the last copy was kept.');
-  assert.equal(say('never'), 'Archive couldn’t be opened, so it isn’t backed up yet.');
+  assert.equal(say('never'), 'Archive couldn’t be opened, so it isn’t in the latest backup.');
   const run: Run = { at: Date.now(), kind: 'backup', ok: false, files: 10, bytes: 1024, tookMs: 60_000, problem: 'computer_backup_partial', from: null, original: null };
   assert.equal(runRow(run, () => '').title, 'Backed up, with problems');
   assert.match(runRow(run, () => '').detail, /10 files/);
