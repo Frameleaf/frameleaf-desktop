@@ -6,11 +6,11 @@ export type Schedule = { every: 'hour' | 'day'; at: number; stopBy: number | nul
 export type Running = { startedAt: number; files: number; bytes: number; totalFiles: number; totalBytes: number; storedBytes: number };
 export type Run = { at: number; kind: 'backup' | 'restore'; ok: boolean; files: number; bytes: number; tookMs: number; problem: string | null; from: string | null; original: boolean | null };
 /** A chosen folder the last backup does not hold as it is now. */
-export type PartialFolder = { name: string; why: 'missing' | 'unread' | 'lost' };
+export type PartialFolder = { name: string; why: 'missing' | 'unread' | 'lost' | 'never' };
 export type ComputerBackupView = {
   os: 'mac' | 'windows' | 'linux'; computer: string; connected: boolean; connecting: string | null; plan: boolean | null; enabled: boolean;
   folders: Folder[]; schedule: Schedule; running: Running | null; runs: Run[]; lastSuccess: number | null; problem: string | null;
-  partial: PartialFolder[]; retryAt: number | null; offline: boolean; skipped: number; usage: [number, number, number] | null; fullDiskAccess: boolean; keySavedAt: string | null;
+  partial: PartialFolder[]; lastAttempt: number | null; retryAt: number | null; offline: boolean; skipped: number; usage: [number, number, number] | null; fullDiskAccess: boolean; keySavedAt: string | null;
   lockedCopy: boolean; purge: string | null;
 };
 export type Item = { name: string; folder: boolean; size: number; changed: number; files: number | null };
@@ -38,14 +38,26 @@ export function clock(minutes: number): string {
   return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
+/** When the schedule's next backup is due: `now` or earlier is the background agent's next check. */
+function scheduled(schedule: Schedule, lastAttempt: number | null, now: number): number {
+  if (schedule.every === 'hour') return lastAttempt === null ? now : lastAttempt + 3_600_000;
+  const slot = new Date(now);
+  slot.setHours(Math.floor(schedule.at / 60), schedule.at % 60, 0, 0);
+  if (now >= slot.getTime() && lastAttempt !== null && lastAttempt >= slot.getTime()) slot.setDate(slot.getDate() + 1);
+  return slot.getTime();
+}
+
+/** Whether a failed run is tried again before the schedule's next time. */
+const retriesFirst = (schedule: Schedule, lastAttempt: number | null, retryAt: number | null, now: number): retryAt is number =>
+  retryAt !== null && retryAt < scheduled(schedule, lastAttempt, now);
+
 /** "tomorrow at 2:00 AM", "today at 2:00 AM" or "in about an hour". */
 export function nextBackup(schedule: Schedule, lastAttempt: number | null, retryAt: number | null = null, now = Date.now()): string {
-  if (retryAt !== null) return retryAt <= now + 60_000 ? 'in a few minutes' : `in ${about(retryAt - now)}`;
-  if (schedule.every === 'hour') return lastAttempt && now - lastAttempt < 3_600_000 ? `in ${Math.max(1, Math.round((lastAttempt + 3_600_000 - now) / 60_000))} minutes` : 'in a few minutes';
-  const today = new Date(now);
-  today.setHours(Math.floor(schedule.at / 60), schedule.at % 60, 0, 0);
-  const ranToday = lastAttempt !== null && lastAttempt >= today.getTime();
-  return now < today.getTime() || !ranToday ? (now < today.getTime() ? `today at ${clock(schedule.at)}` : 'in a few minutes') : `tomorrow at ${clock(schedule.at)}`;
+  if (retriesFirst(schedule, lastAttempt, retryAt, now)) return `in ${about(retryAt - now)}`;
+  const at = scheduled(schedule, lastAttempt, now);
+  if (at <= now) return 'in a few minutes';
+  if (schedule.every === 'hour') return `in ${Math.max(1, Math.round((at - now) / 60_000))} minutes`;
+  return `${new Date(at).getDate() === new Date(now).getDate() ? 'today' : 'tomorrow'} at ${clock(schedule.at)}`;
 }
 
 export type Health = 'off' | 'noplan' | 'running' | 'warning' | 'offline' | 'on';
@@ -55,6 +67,7 @@ export function health(view: ComputerBackupView): Health {
   if (!view.enabled) return 'off';
   if (view.running) return 'running';
   if (view.offline) return 'offline';
+  if (view.problem === 'computer_backup_partial') return partialFolders(view).length ? 'warning' : 'on';
   if (view.problem && view.problem !== 'computer_backup_stopped') return 'warning';
   return 'on';
 }
@@ -68,19 +81,28 @@ const minutes = (ms: number) => {
   return `${n} minute${n === 1 ? '' : 's'}`;
 };
 
+/** In quarters of an hour, so a screen reader is not told of every minute. */
 const about = (ms: number) => {
+  const quarters = Math.round(ms / 900_000);
+  if (quarters < 1) return 'a few minutes';
+  if (quarters < 4) return `about ${quarters * 15} minutes`;
   const hours = Math.round(ms / 3_600_000);
-  return ms < 45 * 60_000 ? `about ${minutes(ms)}` : hours <= 1 ? 'about an hour' : `about ${hours} hours`;
+  return hours <= 1 ? 'about an hour' : `about ${hours} hours`;
 };
 
 /** After a run that failed: when it is tried again, if that is before the schedule's next time. */
-export const retryLine = (retryAt: number | null, now = Date.now()): string | null =>
-  retryAt === null ? null : retryAt <= now + 60_000 ? 'Trying again in a few minutes.' : `Trying again in ${about(retryAt - now)}.`;
+export const retryLine = (schedule: Schedule, lastAttempt: number | null, retryAt: number | null, now = Date.now()): string | null =>
+  retriesFirst(schedule, lastAttempt, retryAt, now) ? `Trying again in ${about(retryAt - now)}.` : null;
+
+/** What the last backup could not save, of the folders that are still on. */
+export const partialFolders = (view: ComputerBackupView): PartialFolder[] =>
+  view.partial.filter(partial => view.folders.some(folder => folder.on && folder.name === partial.name));
 
 /** What a partial backup says of one folder, around its name. */
 export const partialLine: Record<PartialFolder['why'], [string, string]> = {
   missing: ['', ' couldn’t be found, so the last copy was kept. Connect its drive, or turn the folder off. If the folder has moved for good, turn it off and on again.'],
   unread: ['', ' couldn’t be opened, so the last copy was kept.'],
+  never: ['', ' couldn’t be opened, so it isn’t backed up yet.'],
   lost: ['Some files in ', ' couldn’t be read and are only in earlier backups. Earlier backups are kept until they’re backed up again.'],
 };
 

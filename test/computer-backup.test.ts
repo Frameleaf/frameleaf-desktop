@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatBytes, health, nextBackup, partialLine, protectedTotals, retryLine, runRow, type ComputerBackupView, type Run } from '../src/computer-backup.ts';
+import { formatBytes, health, nextBackup, partialFolders, partialLine, protectedTotals, retryLine, runRow, type ComputerBackupView, type Run } from '../src/computer-backup.ts';
 
 const view = (change: Partial<ComputerBackupView>): ComputerBackupView => ({
   os: 'mac', computer: 'Mac', connected: true, connecting: null, plan: true, enabled: true, folders: [], schedule: { every: 'day', at: 120, stopBy: 420, limitMbps: null, waitOnBattery: true, keep: 'recommended' },
-  running: null, runs: [], lastSuccess: null, problem: null, partial: [], retryAt: null, offline: false, skipped: 0, usage: null, fullDiskAccess: true, keySavedAt: null, lockedCopy: false, purge: null, ...change,
+  running: null, runs: [], lastSuccess: null, problem: null, partial: [], lastAttempt: null, retryAt: null, offline: false, skipped: 0, usage: null, fullDiskAccess: true, keySavedAt: null, lockedCopy: false, purge: null, ...change,
 });
 
 test('the page state follows the plan, set-up, the running backup and the last problem', () => {
@@ -37,21 +37,40 @@ test('recent runs and totals read as the prototype does', () => {
   assert.deepEqual(protectedTotals([{ ...folder, on: true, size: 10, files: 2 }, { ...folder, on: false, size: 99, files: 9 }]), { bytes: 10, files: 2, count: 1 });
 });
 
-test('a failed run says when it is tried again, and the next backup says the same', () => {
-  const now = Date.now();
-  assert.equal(retryLine(null, now), null);
-  assert.equal(retryLine(now + 58 * 60_000, now), 'Trying again in about an hour.');
-  assert.equal(retryLine(now + 15 * 60_000, now), 'Trying again in about 15 minutes.');
-  assert.equal(retryLine(now + 4 * 3_600_000, now), 'Trying again in about 4 hours.');
-  assert.equal(retryLine(now - 1, now), 'Trying again in a few minutes.');
-  assert.equal(nextBackup(view({}).schedule, now, now + 58 * 60_000, now), 'in about an hour');
+test('a failed run says when it is tried again, unless the schedule comes first', () => {
+  const day = new Date(2026, 10, 18);
+  const at = (hours: number, minutes = 0) => new Date(day).setHours(hours, minutes, 0, 0);
+  const { schedule } = view({});
+  const line = (wait: number) => retryLine(schedule, at(9), at(9) + wait, at(9));
+  assert.equal(retryLine(schedule, at(9), null, at(9)), null);
+  assert.equal(line(58 * 60_000), 'Trying again in about an hour.');
+  assert.equal(line(16 * 60_000), 'Trying again in about 15 minutes.');
+  assert.equal(line(4 * 3_600_000), 'Trying again in about 4 hours.');
+  assert.equal(line(-1), 'Trying again in a few minutes.');
+  assert.equal(nextBackup(schedule, at(9), at(10), at(9)), 'in about an hour');
+  const midnight = { ...schedule, at: 0 };
+  assert.equal(retryLine(midnight, at(22), at(27, 30), at(23, 30)), null, 'midnight comes before the retry');
+  assert.match(nextBackup(midnight, at(22), at(27, 30), at(23, 30)), /^tomorrow at /);
+  const hourly = { ...schedule, every: 'hour' as const };
+  assert.equal(retryLine(hourly, at(6), at(10), at(9)), null, 'a long run that failed is due at the next check');
+  assert.equal(nextBackup(hourly, at(6), at(10), at(9)), 'in a few minutes');
+});
+
+test('a folder that was turned off is no longer named, and then there is nothing to warn of', () => {
+  const folder = (name: string, on: boolean) => ({ id: name, name, path: `/${name}`, on, photos: false, size: null, files: null });
+  const partial = [{ name: 'Archive', why: 'missing' as const }, { name: 'Documents', why: 'lost' as const }];
+  const some = view({ problem: 'computer_backup_partial', partial, folders: [folder('Archive', false), folder('Documents', true)] });
+  assert.deepEqual(partialFolders(some).map(({ name }) => name), ['Documents']);
+  assert.equal(health(some), 'warning');
+  assert.equal(health(view({ problem: 'computer_backup_partial', partial, folders: [folder('Archive', false)] })), 'on');
 });
 
 test('a backup with problems names each folder and what to do', () => {
-  const say = (why: 'missing' | 'unread' | 'lost') => partialLine[why].join('Archive');
+  const say = (why: 'missing' | 'unread' | 'lost' | 'never') => partialLine[why].join('Archive');
   assert.match(say('missing'), /^Archive couldn’t be found, so the last copy was kept\. Connect its drive, or turn the folder off\. If the folder has moved for good, turn it off and on again\.$/);
   assert.match(say('lost'), /^Some files in Archive couldn’t be read and are only in earlier backups\. Earlier backups are kept until they’re backed up again\.$/);
   assert.equal(say('unread'), 'Archive couldn’t be opened, so the last copy was kept.');
+  assert.equal(say('never'), 'Archive couldn’t be opened, so it isn’t backed up yet.');
   const run: Run = { at: Date.now(), kind: 'backup', ok: false, files: 10, bytes: 1024, tookMs: 60_000, problem: 'computer_backup_partial', from: null, original: null };
   assert.equal(runRow(run, () => '').title, 'Backed up, with problems');
   assert.match(runRow(run, () => '').detail, /10 files/);

@@ -274,6 +274,7 @@ pub(crate) struct Sizes {
 pub(crate) struct PartialFolder {
     pub name: String,
     /// `missing` (not there) or `unread`: its last copy was kept. `lost`: some of it is only in earlier backups.
+    /// `never`: it could not be read and no backup holds it.
     pub why: String,
 }
 
@@ -867,10 +868,12 @@ fn unread_folders(problems: &[engine::BackupProblem]) -> BTreeSet<&str> {
         .collect()
 }
 
-/// The chosen folders a backup does not hold as they are, and why (`gone`: the folder is not there).
+/// The chosen folders a backup does not hold as they are, and why (`held`: the backup has a copy of the folder;
+/// `gone`: the folder is not there).
 fn partial_folders(
     unread: &BTreeSet<&str>,
     lost: &Lost,
+    held: impl Fn(&str) -> bool,
     gone: impl Fn(&str) -> bool,
 ) -> Vec<PartialFolder> {
     let lost: BTreeSet<&str> = lost
@@ -882,10 +885,14 @@ fn partial_folders(
         .union(&lost)
         .map(|name| PartialFolder {
             name: (*name).into(),
-            why: match (lost.contains(name), gone(name)) {
-                (true, _) => "lost",
-                (false, true) => "missing",
-                (false, false) => "unread",
+            why: if lost.contains(name) {
+                "lost"
+            } else if !held(name) {
+                "never"
+            } else if gone(name) {
+                "missing"
+            } else {
+                "unread"
             }
             .into(),
         })
@@ -1276,7 +1283,12 @@ fn backup_with_lease(
     let _ = note_while_linked(&lost_path(), &lost, linked);
 
     // What each folder holds, for the page.
-    let top = engine::list_folder(&repository, &result.snapshot, &[]).unwrap_or_default();
+    let top = engine::list_folder(&repository, &result.snapshot, &[]);
+    let held: Option<BTreeSet<String>> = top
+        .as_ref()
+        .ok()
+        .map(|top| top.iter().map(|entry| entry.name.clone()).collect());
+    let top = top.unwrap_or_default();
     let mut places = settings.places.clone();
     let unread = unread_folders(&result.problems);
     // Where a folder that was not there was before still holds.
@@ -1326,14 +1338,19 @@ fn backup_with_lease(
         manifest: descriptor.manifest.object_key,
         problems: result.problems.len() as u64,
         lost: !lost.is_empty(),
-        folders: partial_folders(&unread, &lost, |name| {
-            chosen.iter().any(|folder| {
-                folder.name == name
-                    && (!Path::new(&folder.path).is_dir()
-                        || known.contains_key(&folder.path)
-                            && !mounted_now.contains_key(&folder.path))
-            })
-        }),
+        folders: partial_folders(
+            &unread,
+            &lost,
+            |name| held.as_ref().is_none_or(|held| held.contains(name)),
+            |name| {
+                chosen.iter().any(|folder| {
+                    folder.name == name
+                        && (!Path::new(&folder.path).is_dir()
+                            || known.contains_key(&folder.path)
+                                && !mounted_now.contains_key(&folder.path))
+                })
+            },
+        ),
         stats: result.snapshot.stats,
     })
 }
@@ -2111,12 +2128,17 @@ mod tests {
 
     #[test]
     fn a_partial_backup_names_its_folders_and_why() {
-        let unread = BTreeSet::from(["Drive", "Documents", "Never"]);
+        let unread = BTreeSet::from(["Drive", "Documents", "Never", "New"]);
         let lost = Lost::from([
             vec!["Never".to_string()],
             vec!["Photos".to_string(), "2019".to_string()],
         ]);
-        let named = partial_folders(&unread, &lost, |name| name == "Drive" || name == "Never");
+        let named = partial_folders(
+            &unread,
+            &lost,
+            |name| name != "New" && name != "Never",
+            |name| name == "Drive" || name == "Never",
+        );
         let named: Vec<_> = named
             .iter()
             .map(|folder| (folder.name.as_str(), folder.why.as_str()))
@@ -2127,6 +2149,7 @@ mod tests {
                 ("Documents", "unread"),
                 ("Drive", "missing"),
                 ("Never", "lost"),
+                ("New", "never"),
                 ("Photos", "lost"),
             ]
         );
