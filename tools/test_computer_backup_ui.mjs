@@ -35,7 +35,7 @@ function sample(os, change = {}) {
       { at: at(2, 9, 40), kind: 'restore', ok: true, files: 2, bytes: 1000, tookMs: 1000, problem: null, from: new Date(at(4, 2, 10)).toISOString(), original: true },
       { at: at(3, 2, 30), kind: 'backup', ok: false, files: 0, bytes: 0, tookMs: 60_000, problem: 'computer_backup_cloud_unreachable', from: null, original: null },
     ],
-    lastSuccess: at(0, 2, 14), problem: null, offline: false, skipped: 0, usage: [51.6 * GB, 413 * GB, 1024 ** 4], fullDiskAccess: true,
+    lastSuccess: at(0, 2, 14), problem: null, partial: [], retryAt: null, offline: false, skipped: 0, usage: [51.6 * GB, 413 * GB, 1024 ** 4], fullDiskAccess: true,
     keySavedAt: new Date(at(3, 10)).toISOString(), lockedCopy: false, purge: null, ...change,
   };
 }
@@ -53,6 +53,8 @@ const STATES = [
   ['08-setup-3-key', { ...off, connected: true }, 'setup3'], ['09-setup-4-schedule', { ...off, connected: true }, 'setup4'],
   ['10-overview', {}], ['11-overview-running', { running: { startedAt: Date.now() - 4 * 60_000, files: 9000, bytes: 1.2 * GB, totalFiles: 26_556, totalBytes: 2.9 * GB, storedBytes: 0.4 * GB } }],
   ['12-overview-warning', { problem: 'computer_backup_cloud_unreachable' }], ['13-overview-offline', { offline: true, problem: 'computer_backup_cloud_unreachable' }],
+  ['22-overview-failed-retry', { problem: 'computer_backup_storage_failed', retryAt: Date.now() + 58 * 60_000 }],
+  ['23-overview-partial', { problem: 'computer_backup_partial', partial: [{ name: 'Archive', why: 'missing' }, { name: 'Documents', why: 'lost' }, { name: 'Desktop', why: 'unread' }], runs: [{ at: at(0, 2, 14), kind: 'backup', ok: false, files: 26_556, bytes: 1.1 * GB, tookMs: 9 * 60_000, problem: 'computer_backup_partial', from: null, original: null }] }],
   ['14-folders', {}, 'Folders'], ['15-schedule', {}, 'Schedule'], ['16-restore', {}, 'Restore'], ['17-restore-where', {}, 'Restore+'],
   ['18-recovery-key', {}, 'Recovery key'], ['19-settings', {}, 'Settings'], ['20-settings-delete', {}, 'Settings+'],
   ['21-settings-deleted-held', { purge: new Date(Date.now() + 30 * 86_400_000).toISOString() }, 'Settings'],
@@ -125,6 +127,7 @@ await withBrowser(async ({ browser, origin }) => {
           '13-overview-offline': 'This computer is offline', '14-folders': 'Folders to back up', '15-schedule': 'Keep earlier versions for',
           '16-restore': 'As it was on', '17-restore-where': 'Where should they go?', '18-recovery-key': 'Show the recovery key',
           '19-settings': 'Delete this computer’s backups', '20-settings-delete': 'Keep My Backups calls it off', '21-settings-deleted-held': 'stay restorable for 30 more days',
+          '22-overview-failed-retry': 'Trying again in about an hour.', '23-overview-partial': 'couldn’t be found, so the last copy was kept',
         }[name];
         assert.ok(await page.getByText(expect, { exact: false }).first().isVisible(), `${name} (${os}, ${scheme}) shows “${expect}”`);
         if (name === '05-setup-2-folders') assert.equal(await page.getByRole('switch', { name: 'Back up Photos Library' }).count() + await page.getByRole('switch', { name: 'Back up Pictures' }).count(), 0, 'the photo library starts left out');

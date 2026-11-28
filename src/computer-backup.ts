@@ -5,10 +5,12 @@ export type Folder = { id: string; name: string; path: string; on: boolean; phot
 export type Schedule = { every: 'hour' | 'day'; at: number; stopBy: number | null; limitMbps: number | null; waitOnBattery: boolean; keep: 'recommended' | '30d' | '1y' | 'forever' };
 export type Running = { startedAt: number; files: number; bytes: number; totalFiles: number; totalBytes: number; storedBytes: number };
 export type Run = { at: number; kind: 'backup' | 'restore'; ok: boolean; files: number; bytes: number; tookMs: number; problem: string | null; from: string | null; original: boolean | null };
+/** A chosen folder the last backup does not hold as it is now. */
+export type PartialFolder = { name: string; why: 'missing' | 'unread' | 'lost' };
 export type ComputerBackupView = {
   os: 'mac' | 'windows' | 'linux'; computer: string; connected: boolean; connecting: string | null; plan: boolean | null; enabled: boolean;
   folders: Folder[]; schedule: Schedule; running: Running | null; runs: Run[]; lastSuccess: number | null; problem: string | null;
-  offline: boolean; skipped: number; usage: [number, number, number] | null; fullDiskAccess: boolean; keySavedAt: string | null;
+  partial: PartialFolder[]; retryAt: number | null; offline: boolean; skipped: number; usage: [number, number, number] | null; fullDiskAccess: boolean; keySavedAt: string | null;
   lockedCopy: boolean; purge: string | null;
 };
 export type Item = { name: string; folder: boolean; size: number; changed: number; files: number | null };
@@ -37,7 +39,8 @@ export function clock(minutes: number): string {
 }
 
 /** "tomorrow at 2:00 AM", "today at 2:00 AM" or "in about an hour". */
-export function nextBackup(schedule: Schedule, lastAttempt: number | null, now = Date.now()): string {
+export function nextBackup(schedule: Schedule, lastAttempt: number | null, retryAt: number | null = null, now = Date.now()): string {
+  if (retryAt !== null) return retryAt <= now + 60_000 ? 'in a few minutes' : `in ${about(retryAt - now)}`;
   if (schedule.every === 'hour') return lastAttempt && now - lastAttempt < 3_600_000 ? `in ${Math.max(1, Math.round((lastAttempt + 3_600_000 - now) / 60_000))} minutes` : 'in a few minutes';
   const today = new Date(now);
   today.setHours(Math.floor(schedule.at / 60), schedule.at % 60, 0, 0);
@@ -65,6 +68,22 @@ const minutes = (ms: number) => {
   return `${n} minute${n === 1 ? '' : 's'}`;
 };
 
+const about = (ms: number) => {
+  const hours = Math.round(ms / 3_600_000);
+  return ms < 45 * 60_000 ? `about ${minutes(ms)}` : hours <= 1 ? 'about an hour' : `about ${hours} hours`;
+};
+
+/** After a run that failed: when it is tried again, if that is before the schedule's next time. */
+export const retryLine = (retryAt: number | null, now = Date.now()): string | null =>
+  retryAt === null ? null : retryAt <= now + 60_000 ? 'Trying again in a few minutes.' : `Trying again in ${about(retryAt - now)}.`;
+
+/** What a partial backup says of one folder, around its name. */
+export const partialLine: Record<PartialFolder['why'], [string, string]> = {
+  missing: ['', ' couldn’t be found, so the last copy was kept. Connect its drive, or turn the folder off. If the folder has moved for good, turn it off and on again.'],
+  unread: ['', ' couldn’t be opened, so the last copy was kept.'],
+  lost: ['Some files in ', ' couldn’t be read and are only in earlier backups. Earlier backups are kept until they’re backed up again.'],
+};
+
 /** One line of Recent. */
 export function runRow(run: Run, explain: (code: string) => string, now = Date.now()): { title: string; detail: string; tone: 'ok' | 'bad'; label: string } {
   if (run.kind === 'restore') {
@@ -72,6 +91,7 @@ export function runRow(run: Run, explain: (code: string) => string, now = Date.n
     return { title: `Restored ${run.files.toLocaleString()} file${run.files === 1 ? '' : 's'}`, detail: `${when(run.at, now)} · ${run.original ? 'Back where they were' : 'Into another folder'}${from}`, tone: 'ok', label: 'Done' };
   }
   if (run.ok) return { title: 'Backed up', detail: `${when(run.at, now)} · ${formatBytes(run.bytes)} new · ${run.files.toLocaleString()} files · took ${minutes(run.tookMs)}`, tone: 'ok', label: 'Done' };
+  if (run.problem === 'computer_backup_partial') return { title: 'Backed up, with problems', detail: `${when(run.at, now)} · ${formatBytes(run.bytes)} new · ${run.files.toLocaleString()} files · took ${minutes(run.tookMs)}`, tone: 'bad', label: 'Needs attention' };
   if (run.problem === 'computer_backup_stopped') return { title: 'Stopped', detail: `${when(run.at, now)} · The next backup carries on from where this one got to.`, tone: 'bad', label: 'Stopped' };
   return { title: 'Didn’t finish', detail: `${when(run.at, now)} · ${explain(run.problem ?? '')} The next backup carried on from where this one got to.`, tone: 'bad', label: 'Stopped' };
 }

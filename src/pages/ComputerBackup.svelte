@@ -8,7 +8,7 @@
   import ErrorText from '../ErrorText.svelte';
   import { explainError } from '../errors';
   import {
-    clock, credentialStore, formatBytes, health, nextBackup, ownerCheck, pills, progress, protectedTotals, runRow, shownPath, when,
+    clock, credentialStore, formatBytes, health, nextBackup, ownerCheck, partialLine, pills, progress, protectedTotals, retryLine, runRow, shownPath, when,
     type BackupDate, type ComputerBackupView, type Item, type Schedule,
   } from '../computer-backup';
 
@@ -430,7 +430,15 @@
     {:else}
       {#if status === 'warning'}
         <div class="inline-msg error" role="alert">
-          <p>The last backup didn’t finish: <ErrorText text={explainError(view.problem)} /> The next backup carries on from where it got to.</p>
+          {#if view.partial.length}
+            <div style="flex:1;display:grid;gap:8px">
+              {#each view.partial as folder (folder.name)}
+                <p>{partialLine[folder.why][0]}<b>{folder.name}</b>{partialLine[folder.why][1]}</p>
+              {/each}
+            </div>
+          {:else}
+            <p>The last backup didn’t finish: <ErrorText text={explainError(view.problem)} /> The next backup carries on from where it got to. {retryLine(view.retryAt) ?? ''}</p>
+          {/if}
           <span class="sp"></span>
           <button class="btn small" disabled={busy} onclick={() => act(() => invoke('computer_backup_run_now'))}>Back Up Now</button>
         </div>
@@ -450,7 +458,7 @@
             </div>
           {:else}
             <div class="row">
-              {@render row('check', view.lastSuccess ? `Last backup ${when(view.lastSuccess)}` : 'No backup yet', `${formatBytes(totals.bytes)} protected in ${totals.count} folders · next backup ${nextBackup(view.schedule, view.runs.find(run => run.kind === 'backup')?.at ?? null)}`)}
+              {@render row('check', view.lastSuccess ? `Last backup ${when(view.lastSuccess)}` : 'No backup yet', `${formatBytes(totals.bytes)} protected in ${totals.count} folders · next backup ${nextBackup(view.schedule, view.runs.find(run => run.kind === 'backup')?.at ?? null, view.retryAt)}`)}
               <button class="btn" disabled={busy || status === 'offline'} onclick={() => act(() => invoke('computer_backup_run_now'))}>Back Up Now</button>
             </div>
           {/if}
