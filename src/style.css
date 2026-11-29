@@ -295,6 +295,7 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 75%, transparent); }
 .welcome .tbar { height: 52px; display: flex; align-items: center; padding: 0 14px; flex-shrink: 0; gap: 8px; }
 .welcome .tbar h1 { flex: 1; text-align: center; font-size: 13px; font-weight: 600; margin: 0; color: var(--text-soft); }
 .welcome .wrap { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 8px 40px 20px; overflow: auto; min-height: 0; }
+.welcome .wrap > * { flex-shrink: 0; }
 .welcome .logo { display: flex; align-items: center; gap: 12px; margin: 6px 0 14px; font-size: 30px; font-weight: 700; letter-spacing: -0.6px; }
 .welcome .logo img { width: 56px; height: 56px; display: block; }
 .welcome .wrap > h2 { font-size: 24px; font-weight: 700; letter-spacing: -0.3px; margin: 0 0 6px; }
