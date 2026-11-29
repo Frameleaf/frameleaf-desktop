@@ -240,7 +240,7 @@ const messages: Record<string, string> = {
   manager_claim_interrupted: 'Manager setup could not be confirmed. Retry with the same password; an existing administrator will not be replaced.',
   manager_claim_proof_changed: 'The private Manager setup proof could not be verified. Check the local installation before retrying.',
   manager_login_details_invalid: 'Enter your Manager password. New Manager passwords need at least 14 characters.',
-  native_manager_not_ready: 'Prepare local Manager before authorizing management.',
+  native_manager_not_ready: 'Choose Start local management before entering your Manager password.',
   native_host_busy: 'Local management is starting or stopping. Wait for that step to finish.',
   manager_recent_auth_required: 'Enter your Manager password to authorize this action.',
   manager_invalid_credentials: 'The Manager password was not accepted. Try again.',

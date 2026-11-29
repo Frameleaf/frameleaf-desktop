@@ -27,7 +27,7 @@ test('local setup names a busy port, offers a companion update and always offers
   const ui = readFileSync(new URL('../src/LocalHost.svelte', import.meta.url), 'utf8');
   assert.match(ui, /\/\^local_port_in_use_\(\\d\+\)\$\/[\s\S]{0,200}using port \$\{port\[1\]\}/);
   assert.match(ui, /value === 'host_manifest_incompatible'\) return outdatedCompanion/);
-  assert.match(ui, /outdated: \{ label: 'Companion update needed'/);
+  assert.match(ui, /outdated: \{ label: 'Server software needs an update'/);
   assert.match(ui, /packageCheck === 'outdated'\) && view\?\.companionPlatform\}<button[^>]*onclick=\{openDownloads\}/);
   assert.match(ui, /'native-host-exit-blocked', \(\) => \{ quitOffered = !profilePending;/);
   assert.match(ui, /quitOffered && view\?\.backgroundActive[^\n]*onclick=\{\(\) => stopAndQuit\(\)\}>Stop and quit</);

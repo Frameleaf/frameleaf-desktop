@@ -65,41 +65,44 @@ try {
   await page.goto(origin);
   await page.getByRole('radio', { name: /Run Frameleaf here/ }).check();
   const setup = page.getByRole('region', { name: 'Local library setup' });
+  // Which file to download is behind Details: the page it opens lists every platform.
+  await setup.getByText('One more download is needed', { exact: true }).waitFor();
+  await setup.getByText('Details', { exact: true }).click();
   await setup.getByText(/Companion Server EXE for Windows x64/).waitFor();
-  await setup.getByRole('button', { name: 'Open companion downloads' }).click();
+  await setup.getByRole('button', { name: 'Open download page' }).click();
   assert.deepEqual(calls.filter(call => call.command === 'open_external'), [
     { command: 'open_external', args: { url: 'https://github.com/Frameleaf/frameleaf-desktop/releases' } },
   ]);
-  assert.equal(await setup.getByRole('button', { name: 'Prepare local Manager' }).count(), 0);
+  assert.equal(await setup.getByRole('button', { name: 'Start local management' }).count(), 0);
 
   packages = [{ ...installed, library: false }];
   await setup.getByRole('button', { name: 'Check installation' }).click();
-  const prepareProfile = setup.getByRole('button', { name: 'Prepare Profile' });
-  await setup.getByText('Companion package refused', { exact: true }).waitFor();
+  const prepareProfile = setup.getByRole('button', { name: 'Create folders' });
+  await setup.getByText('This server software can’t be used', { exact: true }).waitFor();
   assert.ok(await prepareProfile.isDisabled());
   compatibility = 'unknown';
   await setup.getByRole('button', { name: 'Check installation' }).click();
-  await setup.getByText('Compatibility unknown', { exact: true }).waitFor();
+  await setup.getByText('Couldn’t check the server software', { exact: true }).waitFor();
   assert.ok(await prepareProfile.isDisabled());
   assert.equal(calls.filter(call => ['provision_local_host_profile', 'prepare_local_host'].includes(call.command)).length, 0);
   compatibility = 'verified';
   await setup.getByRole('button', { name: 'Check installation' }).click();
-  await setup.getByText('Companion package verified', { exact: true }).waitFor();
-  assert.equal(await setup.getByRole('button', { name: 'Prepare local Manager' }).count(), 0);
+  await setup.getByText('Server software is ready', { exact: true }).waitFor();
+  assert.equal(await setup.getByRole('button', { name: 'Start local management' }).count(), 0);
   await prepareProfile.click();
-  await setup.getByRole('button', { name: 'Prepare local Manager' }).waitFor();
+  await setup.getByRole('button', { name: 'Start local management' }).waitFor();
   assert.equal(calls.filter(call => call.command === 'prepare_local_host').length, 0);
 
   packages = [installed, update];
   await setup.getByRole('button', { name: 'Check installation' }).click();
-  const select = setup.getByLabel('Installed server package');
+  const select = setup.getByLabel('Server software version');
   assert.equal(await select.inputValue(), installed.manifestSha256);
   await select.selectOption(update.manifestSha256);
   // A backend that cannot move a library to another package: no offer to, and one press back to its own.
   await setup.getByText('Your library can’t move to this package yet', { exact: true }).waitFor();
   assert.equal(await setup.getByRole('button', { name: 'Review package change' }).count(), 0);
   await setup.getByRole('button', { name: 'Use My Library’s Package' }).click();
-  await setup.getByRole('button', { name: 'Prepare local Manager' }).waitFor();
+  await setup.getByRole('button', { name: 'Start local management' }).waitFor();
   assert.equal(await select.inputValue(), installed.manifestSha256);
   // A backend that says it can is offered the change, whatever the platform.
   status.packageChangeAvailable = true;
@@ -112,7 +115,7 @@ try {
   await setup.getByRole('button', { name: 'Check installation' }).click();
   compatibility = 'refused';
   await select.selectOption(update.manifestSha256);
-  await setup.getByText('Companion package refused', { exact: true }).waitFor();
+  await setup.getByText('This server software can’t be used', { exact: true }).waitFor();
   const review = setup.getByRole('button', { name: 'Review package change' });
   assert.ok(await review.isDisabled());
   compatibility = 'verified';

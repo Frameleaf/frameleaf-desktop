@@ -48,7 +48,7 @@
 
   // Only the latest load may set the terms: a slower, older answer must not replace what the person read and accepted.
   let consentRequest = 0;
-  // The terms did not load: nothing loads them again by itself, so the form offers Try Again.
+  // The terms did not load: nothing loads them again by itself, so the form offers Try again.
   let termsLoad = $state<'idle' | 'loading' | 'failed'>('idle');
   async function loadConsents() {
     if (!native || consents) return;
@@ -191,7 +191,7 @@
           <button class="link" type="button" disabled={!consents} onclick={() => { if (consents) reading = { title: 'Privacy Notice', content: consents.privacy.content }; }}>Privacy Notice</button>.</label>
       </div>
       {#if termsLoad === 'failed' && !consents}
-        <div class="inline-msg notice" role="status"><p>The Terms of Service and Privacy Notice did not load, so an account can’t be created yet.</p><button class="btn small" type="button" onclick={retryConsents}>Try Again</button></div>
+        <div class="inline-msg notice" role="status"><p>The Terms of Service and Privacy Notice did not load, so an account can’t be created yet.</p><button class="btn small" type="button" onclick={retryConsents}>Try again</button></div>
       {/if}
       <div class="inline-msg" role="note"><p>Joining someone else’s server? Its owner adds you on the server’s web page. If that server uses Frameleaf accounts, this account works there too.</p></div>
     {/if}

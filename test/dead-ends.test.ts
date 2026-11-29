@@ -41,13 +41,13 @@ test('a kept sign-in that needs Two-Step Verification is verified on its own scr
   assert.ok(JSON.parse(source('src-tauri/capabilities/main.json')).permissions.includes('allow-saved-sign-in-verification'));
 });
 
-test('after a library move the confirmation row leaves Prepare local Manager in place', () => {
+test('after a library move the confirmation row leaves Start local management in place', () => {
   const ui = source('src/LocalHost.svelte');
   // Its own block: as a branch of the chain it replaced the row that starts the library.
   assert.match(ui, /\{#if !carrying && carry\?\.previousDatabase && carry\.stage === 'switched'\}[\s\S]*?My library is all here<\/button>\s*<\/div>\s*\{\/if\}\s*\{#if carrying\}/);
   assert.doesNotMatch(ui, /\{:else if carry\?\.previousDatabase/);
   const chain = ui.slice(ui.indexOf('{#if carrying}'));
-  assert.match(chain, /\{:else if selectedPackage && !needsProfile[\s\S]*?'Prepare local Manager'\}<\/button>/);
+  assert.match(chain, /\{:else if selectedPackage && !needsProfile[\s\S]*?'Start local management'\}<\/button>/);
 });
 
 test('a package change is offered where the backend can make it, and otherwise the way back is offered', () => {
@@ -101,7 +101,7 @@ test('terms that did not load can be loaded again', () => {
   const ui = source('src/FrameleafAccount.svelte');
   assert.match(ui, /catch \(error\) \{ if \(asked === consentRequest\) \{ termsLoad = 'failed'; fail\(error\); \} \}/);
   assert.match(ui, /function retryConsents\(\) \{[^}]*void loadConsents\(\); \}/);
-  assert.match(ui, /\{#if termsLoad === 'failed' && !consents\}[\s\S]{0,300}onclick=\{retryConsents\}>Try Again<\/button>/);
+  assert.match(ui, /\{#if termsLoad === 'failed' && !consents\}[\s\S]{0,300}onclick=\{retryConsents\}>Try again<\/button>/);
 });
 
 test('the server address field takes an address with no scheme, and the backend reduces it to an origin', () => {
