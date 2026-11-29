@@ -15,18 +15,18 @@ const buttons = (html: string) => [...html.matchAll(/<button\b([\s\S]*?)<\/butto
   return [whole.slice(0, end), whole.slice(end + 1).trim()] as const;
 });
 const primary = (html: string) => buttons(html).filter(([tag]) => /class="btn primary"/.test(tag));
-const secondaryLabel = 'Sign In with a Server Password Instead';
+const secondaryLabel = 'Sign in with a server Password instead';
 
 test('Welcome starts with Sign in with Frameleaf in the browser, and offers a server Password second', () => {
   const welcome = read('pages/Welcome.svelte');
   const start = markup(welcome).split('<div class="start">')[1]!.split('</div>')[0]!;
   // The one primary action starts the OAuth sign-in directly: no in-app form comes first.
-  assert.deepEqual(primary(start).map(([, text]) => text), ["{cloudLocked ? 'Restore Saved Frameleaf Sign-In' : 'Sign In with Frameleaf'}"]);
+  assert.deepEqual(primary(start).map(([, text]) => text), ["{cloudLocked ? 'Restore saved Frameleaf sign-in' : 'Sign in with Frameleaf'}"]);
   assert.match(primary(start)[0]![0], /onclick=\{\(\) => cloudLocked \? restoreCloud\(true\) : cloudSignIn\(\)\}/);
   assert.match(welcome, /async function cloudSignIn\([\s\S]{0,400}invoke<CloudAccount>\('cloud_sign_in'\)/);
   // Creating an account and a server's own sign-in follow, neither of them primary.
   const others = buttons(start).filter(([tag]) => !/class="btn primary"/.test(tag)).map(([, text]) => text);
-  assert.deepEqual(others, ['Create a Frameleaf Account', secondaryLabel]);
+  assert.deepEqual(others, ['Create a Frameleaf account', secondaryLabel]);
   assert.match(start, new RegExp(`<button class="btn quiet" type="button" onclick=\\{ownSignIn\\}>${secondaryLabel}</button>`));
   // The secondary path asks for the server's address, which may be any local address over plain http.
   assert.match(welcome, /function ownSignIn\(\) \{ step = 'address';/);
@@ -48,9 +48,9 @@ test('a server’s sign-in screen leads with Sign in with Frameleaf and keeps it
   assert.match(html, new RegExp(`\\{#if methods\\.password && !passwordShown\\}\\s*<button class="btn quiet" type="button" aria-expanded="false" disabled=\\{busy\\} onclick=\\{showPassword\\}>${secondaryLabel}</button>`));
   assert.match(html, /\{#if passwordShown\}[\s\S]{0,400}<form id="server-login"/);
   assert.match(html, /\{#if passwordShown\}<button class="btn" class:primary=\{!methods\.frameleaf\} type="submit" form="server-login"/);
-  // Sign In with Frameleaf is primary wherever it is offered, and nothing else on the form is.
+  // Sign in with Frameleaf is primary wherever it is offered, and nothing else on the form is.
   const form = html.split('{:else}\n  <div class="form">')[1]!;
-  assert.deepEqual(primary(form).map(([, text]) => text), ["{busy ? 'Signing in…' : 'Sign In with Frameleaf'}"]);
+  assert.deepEqual(primary(form).map(([, text]) => text), ["{busy ? 'Signing in…' : 'Sign in with Frameleaf'}"]);
   // A linked server offers Frameleaf sign-in; an unlinked home server offers its Password straight away.
   const linked = signInMethods({ frameleafSignIn: true, linked: true, passwordLogin: true, oauth: false, oauthButtonText: '' });
   const home = signInMethods({ frameleafSignIn: true, linked: false, passwordLogin: true, oauth: false, oauthButtonText: '' });
@@ -61,8 +61,8 @@ test('a server’s sign-in screen leads with Sign in with Frameleaf and keeps it
 test('the Frameleaf account screen signs in through the browser first and by emailed Verification Code second', () => {
   const html = markup(read('FrameleafAccount.svelte'));
   const first = html.split('{:else}').at(-1)!;
-  assert.match(first, /\{#if mode !== 'create'\}<button class="btn primary" type="button" disabled=\{busy \|\| !native\} onclick=\{onbrowser\}>Sign In with Frameleaf<\/button>\{\/if\}/);
-  assert.match(first, /<button class="btn" class:primary=\{mode === 'create'\} type="submit" form="frameleaf-account"[^>]*>\{busy \? 'Sending…' : mode === 'create' \? 'Create Account' : 'Email Me a Verification Code'\}<\/button>/);
+  assert.match(first, /\{#if mode !== 'create'\}<button class="btn primary" type="button" disabled=\{busy \|\| !native\} onclick=\{onbrowser\}>Sign in with Frameleaf<\/button>\{\/if\}/);
+  assert.match(first, /<button class="btn" class:primary=\{mode === 'create'\} type="submit" form="frameleaf-account"[^>]*>\{busy \? 'Sending…' : mode === 'create' \? 'Create account' : 'Email me a Verification Code'\}<\/button>/);
   assert.match(first, /<button class="link" type="button" onclick=\{onownlogin\}>Sign in with a server Password instead<\/button>/);
   assert.match(read('pages/Welcome.svelte'), /onownlogin=\{ownSignIn\}/);
 });

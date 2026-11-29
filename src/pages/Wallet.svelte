@@ -48,7 +48,7 @@
       if (data) data = { ...data, wallet: updated && typeof updated === 'object' ? { ...(wallet ?? {}), ...updated } : wallet };
       notice = change.dailyCapUsd !== undefined ? `Daily cap set to ${formatUsdShort(change.dailyCapUsd)}.` : change.autoTopUp ? 'Auto-reload turned on.' : 'Auto-reload turned off.';
     } catch (error) {
-      // `wallet_step_up_required` is explained once, by the error message, which carries Open Settings.
+      // `wallet_step_up_required` is explained once, by the error message, which carries Open settings.
       failed(error, () => { void update(change); });
     } finally { saving = false; }
   }
@@ -78,9 +78,9 @@
   <div class="body">
     <AppBanners />
     {#if !native}<p class="foot" style="margin:0">Open the installed desktop app to see this server’s AI credit.</p>{/if}
-    {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p>{#if String(failure).includes('frameleaf.cloud') && wallet?.settingsUrl}<button class="btn small" onclick={() => open(wallet?.settingsUrl)}>Open Settings</button>{/if}<button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
+    {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p>{#if String(failure).includes('frameleaf.cloud') && wallet?.settingsUrl}<button class="btn small" onclick={() => open(wallet?.settingsUrl)}>Open settings</button>{/if}<button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={() => { stepUp = null; }} />{/key}{/if}
-    {#if notice}<div class="inline-msg" role="status"><p>{notice}</p>{#if notice.includes('frameleaf.cloud') && wallet?.settingsUrl}<button class="btn small" onclick={() => open(wallet?.settingsUrl)}>Open Settings</button>{/if}<button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
+    {#if notice}<div class="inline-msg" role="status"><p>{notice}</p>{#if notice.includes('frameleaf.cloud') && wallet?.settingsUrl}<button class="btn small" onclick={() => open(wallet?.settingsUrl)}>Open settings</button>{/if}<button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
     {#if data?.ml?.detail && connection !== 'ready'}<div class="inline-msg" role="status"><p>{data.ml.detail}</p></div>{/if}
     <div>
       <div class="group">

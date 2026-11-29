@@ -114,20 +114,20 @@ await withBrowser(async ({ browser, origin }) => {
         assert.ok(await sidebar.getByRole('button', { name: 'Recovery points' }).isVisible(), 'Server › Backups shows as Recovery points');
         const button = (label) => page.getByRole('button', { name: label, exact: true });
         if (how.startsWith('setup')) {
-          await button('Set Up Computer Backup…').click();
+          await button('Set up Computer backup…').click();
           const step = Number(how.slice(5));
           if (step >= 3) { await button('Continue').click(); await page.getByText('FLRK-FGF9').waitFor(); }
           if (step >= 4) { await page.getByRole('checkbox').check(); await button('Continue').click(); await page.getByText('When to back up').waitFor(); }
         } else if (how.startsWith('bring')) {
           await button('Restore…').click();
           if (how === 'bring+') {
-            await button('Continue in Browser…').click();
+            await button('Continue in browser…').click();
             await page.getByText('Check the code matches: KMQD-7T2P').waitFor();
             view = { ...view, connecting: null, connectingRestore: false, connected: true, restoring: none };
             await page.getByText('Connected to Frameleaf Cloud').waitFor();
           }
           if (how === 'bring-files' || how === 'bring-done') await page.getByText('412 GB').waitFor();
-          if (how === 'bring-files') { await button('Choose Individual Files').click(); await page.getByText('Back', { exact: true }).waitFor(); }
+          if (how === 'bring-files') { await button('Choose individual files').click(); await page.getByText('Back', { exact: true }).waitFor(); }
           if (how === 'bring-done') { await button('Restore 44.3 GB').click(); await page.getByText('Carry on backing up').waitFor(); }
         } else if (how) {
           await page.getByRole('tab', { name: how.replace('+', '') }).click();
@@ -139,19 +139,19 @@ await withBrowser(async ({ browser, origin }) => {
             assert.equal(await page.getByText('2 selected').count(), 1);
           }
           if (how === 'Restore+') await button('Restore…').click();
-          if (how === 'Settings+') await button('Delete Backups…').click();
+          if (how === 'Settings+') await button('Delete backups…').click();
         }
         await page.waitForTimeout(350);
         // What each state must say, whatever it looks like.
         const expect = {
-          '01-off': 'Set Up Computer Backup…', '02-off-no-plan': 'Not on this account', '03-setup-1-connect': 'Continue in Browser…',
+          '01-off': 'Set up Computer backup…', '02-off-no-plan': 'Not on this account', '03-setup-1-connect': 'Continue in browser…',
           '04-setup-1-waiting': 'Check the code matches: KMQD-7T2P', '05-setup-2-folders': 'Left out', '06-setup-2-folders-full-disk-access': 'Full Disk Access',
-          '07-setup-2-folders-windows': 'Windows snapshot', '08-setup-3-key': 'Download Recovery Kit…', '09-setup-4-schedule': 'Wait while on battery',
+          '07-setup-2-folders-windows': 'Windows snapshot', '08-setup-3-key': 'Download recovery kit…', '09-setup-4-schedule': 'Wait while on battery',
           '10-overview': 'Last backup Today', '11-overview-running': 'Backing up · 41%', '12-overview-warning': 'The last backup didn’t finish',
           '13-overview-offline': 'This computer is offline', '14-folders': 'Folders to back up', '15-schedule': 'Keep earlier versions for',
           '16-restore': 'As it was on', '17-restore-where': 'Where should they go?', '18-recovery-key': 'Show the recovery key',
-          '19-settings': 'Delete this computer’s backups', '20-settings-delete': 'Keep My Backups calls it off', '21-settings-deleted-held': 'stay restorable for 30 more days',
-          '31-restore-off': 'Restore from a backup you already have', '32-restore-connect': 'Continue in Browser…', '32-restore-connected': 'is added to your Frameleaf account as its own computer',
+          '19-settings': 'Delete this computer’s backups', '20-settings-delete': 'Keep my backups calls it off', '21-settings-deleted-held': 'stay restorable for 30 more days',
+          '31-restore-off': 'Restore from a backup you already have', '32-restore-connect': 'Continue in browser…', '32-restore-connected': 'is added to your Frameleaf account as its own computer',
           '33-restore-choose': 'The old computer stops backing up when you approve', '33-restore-turned-down': 'That request was turned down', '34-restore-waiting': 'Only you can approve this',
           '35-restore-key': 'Enter that computer’s recovery key', '36-restore-folders': 'Restore 44.3 GB', '36-restore-files': 'Nothing selected', '37-restore-carry-on': '2 links couldn’t be made',
           '22-overview-failed-retry': 'Trying again in about an hour.', '23-overview-partial': 'couldn’t be found, so the last copy was kept',

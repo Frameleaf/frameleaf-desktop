@@ -53,7 +53,7 @@ test('every Frameleaf account refusal has its own actionable message', () => {
 test('the account screen has every step state and none of the old wording', () => {
   const screen = read('../src/FrameleafAccount.svelte');
   for (const mode of ["mode === 'code'", "mode === 'second'", "mode === 'browser'"]) assert.ok(screen.includes(mode), mode);
-  for (const words of ['Send a New Verification Code', 'aria-label="Verification Code"', 'Enter the Verification Code to finish.', 'Continue in My Browser', 'Use a Passkey in My Browser']) assert.ok(screen.includes(words), words);
+  for (const words of ['Send a new Verification Code', 'aria-label="Verification Code"', 'Enter the Verification Code to finish.', 'Continue in my browser', 'Use a Passkey in my browser']) assert.ok(screen.includes(words), words);
   // The proof goes to the app with its method, and a refused server token opens the server's own sign-in.
   assert.match(screen, /invoke<Completed>\('cloud_email_complete', \{ method: using, proof: given \}\)/);
   assert.match(read('../src/pages/Welcome.svelte'), /'cloud_exchange_interaction_required'\) await openServer\(/);
@@ -74,7 +74,7 @@ test('a step Cloud marks for recovery offers the recovery link directly, and no 
   assert.equal(recoveryUrl, 'https://frameleaf.cloud/recover');
   const screen = read('../src/FrameleafAccount.svelte');
   // Both the second step and the browser hand-off show the link when recovery is offered, opened by the backend.
-  assert.equal(screen.match(/\{#if recovery\}<button [^>]*onclick=\{recover\}>Recover My Account<\/button>\{\/if\}/g)?.length, 2);
+  assert.equal(screen.match(/\{#if recovery\}<button [^>]*onclick=\{recover\}>Recover my account<\/button>\{\/if\}/g)?.length, 2);
   assert.match(screen, /invoke\('open_external', \{ url: recoveryUrl \}\)/);
   assert.match(screen, /recovery = next\.recovery;/);
 });

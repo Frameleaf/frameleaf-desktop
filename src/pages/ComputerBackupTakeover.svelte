@@ -125,10 +125,10 @@
         {:else if view.connecting}
           {@render row('open', 'Finish in your browser', `Frameleaf Cloud opened in your browser. Sign in and approve this computer. Check the code matches: ${view.connecting}`)}
           <span class="pill wait"><i aria-hidden="true"></i>Waiting…</span>
-          <button class="btn quiet" onclick={() => act(() => invoke('computer_backup_connect_again'))}>Open Again</button>
+          <button class="btn quiet" onclick={() => act(() => invoke('computer_backup_connect_again'))}>Open again</button>
         {:else}
           {@render row('cloud', 'Connect to Frameleaf Cloud', `Sign in to your Frameleaf account in your browser to add “${view.computer}”. The app never sees your Cloud password.`)}
-          <button class="btn primary" disabled={busy || !native} onclick={() => act(() => invoke('computer_backup_connect', { restore: true }))}>Continue in Browser…</button>
+          <button class="btn primary" disabled={busy || !native} onclick={() => act(() => invoke('computer_backup_connect', { restore: true }))}>Continue in browser…</button>
         {/if}
       </div>
     </div>
@@ -185,7 +185,7 @@
       </div>
       <div class="row">
         {@render row('lock', 'Use the locked copy in Frameleaf Cloud', 'If you kept one on the old computer, its passphrase opens it here.')}
-        <button class="btn" type="button" disabled={busy} onclick={() => { passphrase = ''; asking = true; }}>Enter Passphrase…</button>
+        <button class="btn" type="button" disabled={busy} onclick={() => { passphrase = ''; asking = true; }}>Enter passphrase…</button>
       </div>
     </form>
     <p class="foot">The key you saved when Computer backup was set up on the old computer. It opens the backups here. Frameleaf never receives it.</p>
@@ -194,7 +194,7 @@
     <button class="btn quiet" disabled={busy} onclick={ondisconnect}>Disconnect…</button>
     <span class="sp"></span>
     <button class="btn quiet" disabled={busy} onclick={onclose}>Close</button>
-    <button class="btn primary" type="submit" form="takeover-key" disabled={busy || !code.trim()}>Open the Backups</button>
+    <button class="btn primary" type="submit" form="takeover-key" disabled={busy || !code.trim()}>Open the backups</button>
   </div>
 {:else if stage === 'folders'}
   <div class="group">
@@ -222,8 +222,8 @@
   </div>
   <div class="actions end">
     {#if !opened && !busy}<button class="btn quiet" onclick={ondisconnect}>Disconnect…</button><span class="sp"></span>{/if}
-    <button class="btn quiet" disabled={busy || !opened} onclick={onfiles}>Choose Individual Files</button>
-    <button class="btn quiet" disabled={busy || !opened} onclick={() => { line = ''; done = true; }}>Skip for Now</button>
+    <button class="btn quiet" disabled={busy || !opened} onclick={onfiles}>Choose individual files</button>
+    <button class="btn quiet" disabled={busy || !opened} onclick={() => { line = ''; done = true; }}>Skip for now</button>
     <button class="btn primary" disabled={busy || !names.length} onclick={restore}>Restore {formatBytes(bytes)}</button>
   </div>
 {:else}
@@ -245,7 +245,7 @@
     <input type="password" aria-label="Passphrase" autocomplete="off" bind:value={passphrase} />
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { asking = false; }}>Cancel</button>
-      <button class="btn primary" type="submit" disabled={busy || !passphrase}>Open the Backups</button>
+      <button class="btn primary" type="submit" disabled={busy || !passphrase}>Open the backups</button>
     {/snippet}
   </Sheet>
 {/if}

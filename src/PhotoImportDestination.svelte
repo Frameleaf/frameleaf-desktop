@@ -52,7 +52,7 @@
   {#if albumMode}
     <div class="search">
       <input type="search" maxlength="100" placeholder="Find an album" aria-label="Album name" bind:value={query} onkeydown={event => { if (event.key === 'Enter') { event.preventDefault(); void search(); } }} disabled={disabled || loading} />
-      <button class="btn small" type="button" onclick={search} disabled={disabled || loading}>Search Albums</button>
+      <button class="btn small" type="button" onclick={search} disabled={disabled || loading}>Search albums</button>
     </div>
     {#if loading}<small role="status">Loading albums…</small>
     {:else if error}<small role="status" class="danger-text"><ErrorText text={error} /></small>

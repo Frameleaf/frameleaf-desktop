@@ -56,7 +56,7 @@ test('a package change is offered where the backend can make it, and otherwise t
   assert.match(ui, /const canMovePackage = \$derived\(view\?\.packageChangeAvailable \?\? \(view\?\.companionPlatform === 'mac' \|\| view\?\.companionPlatform === 'linux'\)\);/);
   // Where it cannot: no claim that it can, the library's own package one press away, and no
   // "install the companion for this version" for a library that could not be moved to it.
-  assert.match(ui, /\{:else if changingPackage && !canMovePackage\}[\s\S]{0,300}onclick=\{useLibraryPackage\}>Use My Library’s Package<\/button>/);
+  assert.match(ui, /\{:else if changingPackage && !canMovePackage\}[\s\S]{0,300}onclick=\{useLibraryPackage\}>Use my library’s package<\/button>/);
   assert.match(ui, /function useLibraryPackage\(\) \{[\s\S]{0,120}selected = libraryPackage\.manifestSha256;\s*void checkSelected\(\);/);
   assert.match(ui, /const libraryStranded = \$derived\(packageCheck === 'outdated' && !canMovePackage && !!libraryPackage && selected === libraryPackage\.manifestSha256\);/);
   assert.match(ui, /\{#if !libraryStranded\}\s*\{#if \(packageCheck === 'refused' \|\| packageCheck === 'outdated'\) && view\?\.companionPlatform\}<button/);
@@ -72,10 +72,10 @@ test('Remote access says why its Cloud switches are off, and AI credit explains 
   const remote = source('src/pages/Remote.svelte');
   assert.match(remote, /if \(link\.status === 'rejected' && status\.status === 'fulfilled'\) failed\(link\.reason, \(\) => \{ void load\(\); \}\);/);
   const wallet = source('src/pages/Wallet.svelte');
-  // The error banner carries the explanation and Open Settings; no notice repeats it.
+  // The error banner carries the explanation and Open settings; no notice repeats it.
   assert.doesNotMatch(wallet, /wallet_step_up_required'[^\n]*notice =/);
   assert.match(errorCopy('wallet_step_up_required')!, /frameleaf\.cloud/);
-  assert.match(wallet, /String\(failure\)\.includes\('frameleaf\.cloud'\) && wallet\?\.settingsUrl\}<button[\s\S]{0,80}>Open Settings</);
+  assert.match(wallet, /String\(failure\)\.includes\('frameleaf\.cloud'\) && wallet\?\.settingsUrl\}<button[\s\S]{0,80}>Open settings</);
 });
 
 test('the last cloud backup is described in words, never with the server’s tokens', () => {
@@ -139,9 +139,9 @@ test('a folder preview says where its files are in plain words and leaves out wh
   assert.match(source('src/PhotoSources.svelte'), /\{#if folder\.availability && availabilityText\(folder\.availability\)\}/);
 });
 
-test('Find OneDrive Folders is offered only where the backend has somewhere to look', () => {
+test('Find OneDrive folders is offered only where the backend has somewhere to look', () => {
   assert.deepEqual([oneDriveDiscovery('mac'), oneDriveDiscovery('windows'), oneDriveDiscovery('linux')], [true, true, false]);
-  assert.match(source('src/PhotoSources.svelte'), /\{#if findOneDrive\}<button[^>]*onclick=\{discover\}>Find OneDrive Folders<\/button>\{\/if\}/);
+  assert.match(source('src/PhotoSources.svelte'), /\{#if findOneDrive\}<button[^>]*onclick=\{discover\}>Find OneDrive folders<\/button>\{\/if\}/);
   // The backend adds candidates only on Windows (environment) and macOS (CloudStorage).
   const backend = source('src-tauri/src/lib.rs');
   assert.match(backend, /let supplied: Vec<_> = if cfg!\(target_os = "windows"\) \{/);

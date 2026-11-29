@@ -100,7 +100,7 @@
     {#if remote && !remote.unavailableReason}
       <button class="toggle" style="margin-left:6px" class:on={!!remote.enabled} role="switch" aria-checked={!!remote.enabled} aria-label="Remote access" disabled={saving || !native} onclick={() => update({ enabled: !remote?.enabled }, remote?.enabled ? 'Remote access turned off.' : 'Remote access turned on.')}></button>
     {/if}
-    <button class="btn" style="margin-left:6px" disabled={testing || !native || !remote?.enabled} onclick={runTest}>{testing ? 'Testing…' : 'Test Connection'}</button>
+    <button class="btn" style="margin-left:6px" disabled={testing || !native || !remote?.enabled} onclick={runTest}>{testing ? 'Testing…' : 'Test connection'}</button>
   </header>
   <div class="body">
     <AppBanners />

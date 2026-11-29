@@ -118,7 +118,7 @@ test('persisted modes reject unknown values without treating them as hosting', (
   assert.equal(safeMode('host'), null);
 });
 test('enrollment never implies qualified inference', () => {
-  assert.equal(workerStatus({ state:'preparing', workerSupported:false }), 'Your server needs a desktop-worker update');
+  assert.equal(workerStatus({ state:'preparing', workerSupported:false }), 'Your server needs an update before this computer can help');
   assert.equal(workerStatus({ state:'awaiting-approval', workerSupported:false }), 'Waiting for administrator approval');
   assert.equal(workerStatus({ state:'preparing', workerSupported:true }), 'Preparing this computer');
   assert.equal(workerStatus({ state:'incompatible', workerSupported:true }), 'This computer is not compatible with the selected models');
@@ -134,7 +134,7 @@ test('automatic runtime and model qualification never claim active processing', 
     ['preparing-models', 'Preparing selected models'],
     ['model-download-required', 'Selected models need downloading'],
     ['qualifying', 'Checking this computer’s models'],
-    ['qualified', 'Models qualified'],
+    ['qualified', 'Models checked'],
     ['paused', 'AI processing paused'],
     ['setup-needs-attention', 'Computer setup needs attention'],
     ['no-eligible-work', 'No AI work is assigned to this computer'],
@@ -210,18 +210,18 @@ test('automatic setup names the exact reason it stopped, never the general model
 
 test('each worker failure family shows its own reason and the action that fixes it', async () => {
   const families: [code: string, headline: RegExp, detail: RegExp][] = [
-    ['model_file_write_failed', /could not be saved/, /disk is full.*Free up disk space.*Retry Setup/],
+    ['model_file_write_failed', /could not be saved/, /disk is full.*Free up disk space.*Retry setup/],
     ['runtime_store_write_failed', /could not be saved/, /Free up disk space/],
-    ['model_download_hash_mismatch', /model download failed/, /Check your connection.*Retry Setup/],
-    ['server_response_interrupted', /did not answer/, /home network.*Retry Setup/],
+    ['model_download_hash_mismatch', /model download failed/, /Check your connection.*Retry setup/],
+    ['server_response_interrupted', /did not answer/, /home network.*Retry setup/],
     ['worker_no_eligible_workloads', /not shared with this computer/, /server’s owner.*machine learning settings/],
     ['server_http_401', /no longer accepts this computer/, /removed from your server.*Signing out will not fix this/],
-    ['runtime_manifest_invalid', /runtime is missing/, /Install Frameleaf again.*Retry Setup/],
-    ['runtime_start_failed', /runtime could not start/, /Quit and reopen Frameleaf.*Retry Setup/],
-    ['worker_no_qualified_workloads', /did not pass the model checks/, /Retry Setup/],
+    ['runtime_manifest_invalid', /runtime is missing/, /Install Frameleaf again.*Retry setup/],
+    ['runtime_start_failed', /runtime could not start/, /Quit and reopen Frameleaf.*Retry setup/],
+    ['worker_no_qualified_workloads', /did not pass the model checks/, /Retry setup/],
     ['worker_lease_invalid', /out of step/, /Update Frameleaf and your server/],
     ['worker_session_required', /setting up again/, /Sign out and sign in again/],
-    ['credential_store_locked_or_unavailable', /Unlock your credential store/, /Unlock.*Retry Setup/],
+    ['credential_store_locked_or_unavailable', /Unlock your credential store/, /Unlock.*Retry setup/],
     ['runtime_epoch_rollback', /needs recovery/, /runtime was rejected/],
   ];
   const generic = await card({ state: 'setup-needs-attention', code: 'brand_new_backend_code' });
@@ -335,7 +335,7 @@ test('the same failure reads as waiting while the worker retries and as needs-yo
   assert.deepEqual([approval.attention, approval.action], ['needs-you', 'check-approval']);
   const offline = await card(null, 'offline');
   assert.deepEqual([offline.headline, offline.attention, offline.action], ['Server unavailable', 'needs-you', 'check-server']);
-  assert.match(offline.detail, /home network.*Check Again/);
+  assert.match(offline.detail, /home network.*Check again/);
 });
 
 test('a worker failure with no copy shows the generic setup message and the code as a reference', async () => {
@@ -417,7 +417,7 @@ test('no worker card text shows a raw code or state name', async () => {
         for (const name of states) if (name.includes('-')) assert.ok(!text.includes(name), `${connectionState}/${state}/${code}: ${text}`);
       }
     }
-  assert.equal((await card({ state: 'unsupported-server' })).headline, 'Your server needs a desktop-worker update');
+  assert.equal((await card({ state: 'unsupported-server' })).headline, 'Your server needs an update before this computer can help');
 });
 
 test('each new stop reason has its own words, and waits or asks as the worker does', async () => {
@@ -426,7 +426,7 @@ test('each new stop reason has its own words, and waits or asks as the worker do
   const general = (await card({ state: 'setup-needs-attention', code: 'brand_new_backend_code' })).detail;
   const stops: [code: string, headline: RegExp, detail: RegExp][] = [
     ['runtime_crash_loop', /keeps stopping/, /three times in a row/],
-    ['clock_invalid', /date and time/, /Correct them.*Retry Setup/],
+    ['clock_invalid', /date and time/, /Correct them.*Retry setup/],
     ['worker_device_refused', /no longer accepts this computer/, /allow this computer again/],
     ['worker_sign_in_required', /setting up again/, /sign-in to your server has ended/],
     ['runtime_qualification_timeout', /model checks/, /took too long/],

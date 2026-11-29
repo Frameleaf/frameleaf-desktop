@@ -211,7 +211,7 @@
         <div class="group">
           <div class="row">
             {@render row('sources', `${photos.name}${photos.size !== null ? ` · ${formatBytes(photos.size)}` : ''}`, 'Your photo library is already protected by Cloud Backup. Adding it here stores it twice and uses more of your plan’s storage.')}
-            <button class="btn quiet" onclick={() => { on = { ...on, [photos.id]: true }; }}>Add Anyway</button>
+            <button class="btn quiet" onclick={() => { on = { ...on, [photos.id]: true }; }}>Add anyway</button>
           </div>
         </div>
       </div>
@@ -349,12 +349,12 @@
               {#if view.connecting}
                 {@render row('open', 'Finish in your browser', `Frameleaf Cloud opened in your browser. Sign in and approve this computer. Check the code matches: ${view.connecting}`)}
                 <span class="pill wait"><i aria-hidden="true"></i>Waiting…</span>
-                <button class="btn quiet" onclick={() => act(() => invoke('computer_backup_connect_again'))}>Open Again</button>
+                <button class="btn quiet" onclick={() => act(() => invoke('computer_backup_connect_again'))}>Open again</button>
               {:else if view.connected}
                 {@render row('check', 'Connected to Frameleaf Cloud', `“${view.computer}” backs up to your Frameleaf account as its own computer.`)}
               {:else}
                 {@render row('cloud', 'Connect to Frameleaf Cloud', `Sign in to your Frameleaf account in your browser to add “${view.computer}”. The app never sees your Cloud password.`)}
-                <button class="btn primary" disabled={busy || !native} onclick={() => act(() => invoke('computer_backup_connect'))}>Continue in Browser…</button>
+                <button class="btn primary" disabled={busy || !native} onclick={() => act(() => invoke('computer_backup_connect'))}>Continue in browser…</button>
               {/if}
             </div>
           </div>
@@ -369,7 +369,7 @@
             <div class="row">
               {@render row('key', key || '…', 'Made on this computer and kept in its secure credential store.')}
               <button class="btn quiet" disabled={!key} onclick={() => copy(key)}><Icon name="copy" />Copy</button>
-              <button class="btn" disabled={!key || busy} onclick={() => act(() => invoke('computer_backup_download_kit'))}>Download Recovery Kit…</button>
+              <button class="btn" disabled={!key || busy} onclick={() => act(() => invoke('computer_backup_download_kit'))}>Download recovery kit…</button>
             </div>
             <div class="row"><label class="check"><input type="checkbox" bind:checked={saved} />I’ve saved my recovery key somewhere other than this computer</label></div>
           </div>
@@ -380,7 +380,7 @@
       {/if}
       <div class="actions end">
         <button class="btn quiet" disabled={busy} onclick={back}>{step === 1 ? 'Cancel' : 'Back'}</button>
-        <button class="btn primary" disabled={busy || (step === 1 && !!view.connecting) || (step === 3 && (!saved || !key))} onclick={next}>{step === 4 ? 'Start First Backup' : 'Continue'}</button>
+        <button class="btn primary" disabled={busy || (step === 1 && !!view.connecting) || (step === 3 && (!saved || !key))} onclick={next}>{step === 4 ? 'Start first backup' : 'Continue'}</button>
       </div>
     {:else if takeover && byFile}
       {@render restoreFiles()}
@@ -398,7 +398,7 @@
             {#if status === 'noplan'}
               <button class="btn primary" disabled={!native} onclick={() => act(() => invoke('computer_backup_open_plans'))}>See Cloud plans…</button>
             {:else}
-              <button class="btn primary" disabled={!native || busy} onclick={begin}>Set Up Computer Backup…</button>
+              <button class="btn primary" disabled={!native || busy} onclick={begin}>Set up Computer backup…</button>
             {/if}
           </div>
           <div class="row">{@render row('restart', 'Restore from a backup you already have', 'Bring another computer’s folders here, then carry on its backups.')}<button class="btn" disabled={!native || busy} onclick={bring}>Restore…</button></div>
@@ -445,7 +445,7 @@
         <div class="inline-msg error" role="status">
           <p>This computer’s backups are deleted and stay restorable for 30 more days, until {until(view.purge)}.</p>
           <span class="sp"></span>
-          <button class="btn small" disabled={busy} onclick={() => act(() => invoke('computer_backup_keep'))}>Keep My Backups</button>
+          <button class="btn small" disabled={busy} onclick={() => act(() => invoke('computer_backup_keep'))}>Keep my backups</button>
         </div>
       {/if}
       <div>
@@ -453,7 +453,7 @@
         <div class="group">
           <div class="row">{@render row('computer', view.computer, 'Backs up to your Frameleaf account as its own computer.')}<span class="pill ok"><i aria-hidden="true"></i>Connected</span></div>
           <div class="row">{@render row(null, 'Disconnect', 'Stops backups and removes this computer from your account. What’s stored is kept, read-only, for 30 days.')}<button class="btn" disabled={busy} onclick={() => { sheet = 'disconnect'; }}>Disconnect…</button></div>
-          <div class="row">{@render row(null, 'Delete this computer’s backups', 'Backups stop. What’s stored stays restorable for 30 days, then is deleted for good. Your photos’ Cloud Backup isn’t affected.')}<button class="btn danger" disabled={busy || !!view.purge} onclick={() => { sheet = 'delete'; }}>Delete Backups…</button></div>
+          <div class="row">{@render row(null, 'Delete this computer’s backups', 'Backups stop. What’s stored stays restorable for 30 days, then is deleted for good. Your photos’ Cloud Backup isn’t affected.')}<button class="btn danger" disabled={busy || !!view.purge} onclick={() => { sheet = 'delete'; }}>Delete backups…</button></div>
         </div>
       </div>
     {:else}
@@ -469,7 +469,7 @@
             <p>The last backup didn’t finish: <ErrorText text={explainError(view.problem)} /> The next backup carries on from where it got to. {retryLine(view.schedule, view.lastAttempt, view.retryAt) ?? ''}</p>
           {/if}
           <span class="sp"></span>
-          <button class="btn small" disabled={busy} onclick={() => act(() => invoke('computer_backup_run_now'))}>Back Up Now</button>
+          <button class="btn small" disabled={busy} onclick={() => act(() => invoke('computer_backup_run_now'))}>Back up now</button>
         </div>
       {/if}
       {#if status === 'offline'}<div class="inline-msg" role="status"><p>This computer is offline. Backups carry on when it’s connected again.</p></div>{/if}
@@ -488,7 +488,7 @@
           {:else}
             <div class="row">
               {@render row('check', view.lastSuccess ? `Last backup ${when(view.lastSuccess)}` : 'No backup yet', `${formatBytes(totals.bytes)} protected in ${totals.count} folders · next backup ${nextBackup(view.schedule, view.lastAttempt, view.retryAt)}`)}
-              <button class="btn" disabled={busy || status === 'offline'} onclick={() => act(() => invoke('computer_backup_run_now'))}>Back Up Now</button>
+              <button class="btn" disabled={busy || status === 'offline'} onclick={() => act(() => invoke('computer_backup_run_now'))}>Back up now</button>
             </div>
           {/if}
           <div class="tile">
@@ -504,7 +504,7 @@
           {#each view.folders.filter(folder => folder.on) as folder (folder.id)}
             <div class="row">{@render row('folder', folder.name, folder.files !== null ? `${folder.files.toLocaleString()} files` : shownPath(folder.path, view.os))}<span class="muted">{folder.size !== null ? formatBytes(folder.size) : ''}</span></div>
           {/each}
-          <div class="row"><span class="sp"></span><button class="btn quiet" onclick={() => { on = Object.fromEntries(view!.folders.map(f => [f.id, f.on])); tab = 'folders'; }}>Change Folders…</button></div>
+          <div class="row"><span class="sp"></span><button class="btn quiet" onclick={() => { on = Object.fromEntries(view!.folders.map(f => [f.id, f.on])); tab = 'folders'; }}>Change folders…</button></div>
         </div>
       </div>
       {#if view.runs.length}
@@ -529,7 +529,7 @@
       <label class="check"><input type="radio" name="where" checked={where === 'other'} onchange={() => { where = 'other'; }} />Into another folder. Your folders aren’t touched.</label>
       <p class="muted">Nothing is deleted, and your backups aren’t changed.</p>
     {:else if sheet === 'delete'}
-      <p>Backups stop now. What’s stored stays restorable for 30 days; until then, Keep My Backups calls it off. After that it’s deleted for good. Confirm with {ownerCheck(view.os)} to continue.</p>
+      <p>Backups stop now. What’s stored stays restorable for 30 days; until then, Keep my backups calls it off. After that it’s deleted for good. Confirm with {ownerCheck(view.os)} to continue.</p>
     {:else if sheet === 'passphrase'}
       <p>The recovery key is locked with this passphrase on this computer before it’s sent. Frameleaf can’t open it, and can’t recover the passphrase.</p>
       <input type="password" aria-label="Passphrase" minlength="12" autocomplete="new-password" bind:value={passphrase} />
@@ -540,7 +540,7 @@
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; }}>Cancel</button>
       <button class="btn {sheet === 'restore' || sheet === 'passphrase' ? 'primary' : 'danger'}" type="submit" disabled={busy || (sheet === 'passphrase' && passphrase.length < 12)}>
-        {sheet === 'restore' ? `Restore ${count} Item${count === 1 ? '' : 's'}` : sheet === 'delete' ? 'Delete Backups' : sheet === 'passphrase' ? 'Turn On' : 'Disconnect'}
+        {sheet === 'restore' ? `Restore ${count} item${count === 1 ? '' : 's'}` : sheet === 'delete' ? 'Delete backups' : sheet === 'passphrase' ? 'Turn on' : 'Disconnect'}
       </button>
     {/snippet}
   </Sheet>

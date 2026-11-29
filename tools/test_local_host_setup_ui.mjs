@@ -101,7 +101,7 @@ try {
   // A backend that cannot move a library to another package: no offer to, and one press back to its own.
   await setup.getByText('Your library can’t move to this package yet', { exact: true }).waitFor();
   assert.equal(await setup.getByRole('button', { name: 'Review package change' }).count(), 0);
-  await setup.getByRole('button', { name: 'Use My Library’s Package' }).click();
+  await setup.getByRole('button', { name: 'Use my library’s package' }).click();
   await setup.getByRole('button', { name: 'Start local management' }).waitFor();
   assert.equal(await select.inputValue(), installed.manifestSha256);
   // A backend that says it can is offered the change, whatever the platform.

@@ -70,15 +70,18 @@
   let summaryRequest = 0; // bumped per request and on every sign-in and sign-out: only the latest reply applies
   // The server can refuse the summary until Two-Step Verification; Overview shows the Verify prompt for it.
   let summaryStepUp = $state<StepUpState>(noStepUp);
+  let summaryLoading = $state(false);
   async function loadSummary() {
     if (!native || !connection) { summary = null; summaryStepUp = noStepUp; return; }
     // A superseded reply (a newer refresh, or a sign-in or sign-out since) is dropped.
     const asked = ++summaryRequest;
+    summaryLoading = !summary;
     let result: ServerSummary | null = null;
     let failed: unknown;
     try { result = await invoke<ServerSummary>('server_summary'); }
     catch (error) { failed = error; }
     if (summaryRequest === asked) {
+      summaryLoading = false;
       summary = result;
       summaryStepUp = summaryStepUpAfter(summaryStepUp, result, failed, () => { summaryStepUp = noStepUp; void loadSummary(); });
       if (result && !availablePage(page, result.me?.isAdmin === true)) page = 'overview';
@@ -373,7 +376,7 @@
     {:else if !connection}
       <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} onlibraries={native && !hostActive ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
     {:else if page === 'overview' || page === 'ai'}
-      <Overview {connection} {setup} {summary} {native} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
+      <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
     {:else if page === 'sources'}
       <PhotoSourcesPage />
     {:else if page === 'computer-backup'}

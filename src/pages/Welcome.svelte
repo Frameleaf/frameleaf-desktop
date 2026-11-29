@@ -206,7 +206,7 @@
             {#if entry.action === 'connect'}
               <button class="btn" class:primary={entry === entries[0]} type="button" disabled={busy || !entry.online || entry.cloud?.status === 'revoked'} onclick={() => connectCloud(entry)}>{connectingKey === entry.key ? 'Connecting…' : 'Connect'}</button>
             {:else}
-              <button class="btn" type="button" disabled={busy} onclick={() => signInTo(entry)}>{entry.action === 'setup' ? 'Set Up…' : 'Sign In…'}</button>
+              <button class="btn" type="button" disabled={busy} onclick={() => signInTo(entry)}>{entry.action === 'setup' ? 'Set up…' : 'Sign in…'}</button>
             {/if}
           </div>
         {/each}
@@ -238,10 +238,10 @@
       </div>
     {:else}
       <div class="start">
-        <button class="btn primary" type="button" disabled={cloudBusy || !native} onclick={() => cloudLocked ? restoreCloud(true) : cloudSignIn()}><Icon name="cloud" />{cloudLocked ? 'Restore Saved Frameleaf Sign-In' : 'Sign In with Frameleaf'}</button>
-        <button class="btn" type="button" disabled={cloudBusy || !native} onclick={createAccount}>Create a Frameleaf Account</button>
+        <button class="btn primary" type="button" disabled={cloudBusy || !native} onclick={() => cloudLocked ? restoreCloud(true) : cloudSignIn()}><Icon name="cloud" />{cloudLocked ? 'Restore saved Frameleaf sign-in' : 'Sign in with Frameleaf'}</button>
+        <button class="btn" type="button" disabled={cloudBusy || !native} onclick={createAccount}>Create a Frameleaf account</button>
         <p class="sub">One free Frameleaf account signs you in to your servers from home or away. Your photos stay on your own server. Accounts are made at Frameleaf, never on someone’s server.</p>
-        <button class="btn quiet" type="button" onclick={ownSignIn}>Sign In with a Server Password Instead</button>
+        <button class="btn quiet" type="button" onclick={ownSignIn}>Sign in with a server Password instead</button>
       </div>
       <div class="list" role="list" aria-label="Servers on this network" aria-busy={looking}>
         <div class="sec">Servers on this network{looking ? ' · Looking…' : ''}</div>
@@ -249,7 +249,7 @@
           <div class="srv" role="listitem">
             <span class="ic" aria-hidden="true"><Icon name="radar" /></span>
             <span class="l"><b>{entry.name}</b><small>{nearbySignIn(entry)} · {entry.host}</small></span>
-            <button class="btn" type="button" disabled={lookingUp || !native} onclick={() => openServer(entry.url)}>{entry.setup === 'needed' && !entry.linked ? 'Set Up…' : 'Sign In…'}</button>
+            <button class="btn" type="button" disabled={lookingUp || !native} onclick={() => openServer(entry.url)}>{entry.setup === 'needed' && !entry.linked ? 'Set up…' : 'Sign in…'}</button>
           </div>
         {:else}
           <div class="empty" role="listitem">{looking ? 'Looking…' : 'None found yet'}</div>
@@ -257,12 +257,12 @@
         <div class="srv" role="listitem">
           <span class="ic" aria-hidden="true"><Icon name="globe" /></span>
           <span class="l"><b>Another server</b><small>Enter its address</small></span>
-          <button class="btn" type="button" onclick={ownSignIn}>Enter Address…</button>
+          <button class="btn" type="button" onclick={ownSignIn}>Enter address…</button>
         </div>
       </div>
       <div class="wfoot">
         <p>Signing in lets this {computer} help your server process photos when compatible workers are available. Local photo folders are connected separately.</p>
-        <button class="btn quiet" type="button" disabled={looking} onclick={lookNearby}>Look Again</button>
+        <button class="btn quiet" type="button" disabled={looking} onclick={lookNearby}>Look again</button>
         <button class="btn quiet" type="button" disabled={busy} onclick={() => { managerOnly = true; }}>Pair a Manager instead…</button>
       </div>
     {/if}

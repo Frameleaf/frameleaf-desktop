@@ -513,7 +513,7 @@
     {/if}
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { confirmation = null; password = ''; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy || deviceChanged}>{confirmation === 'stop' ? 'Stop Server' : 'Restart Server'}</button>
+      <button class="btn danger" type="submit" disabled={busy || deviceChanged}>{confirmation === 'stop' ? 'Stop Server' : 'Restart server'}</button>
     {/snippet}
   </Sheet>
 {/if}
@@ -536,7 +536,7 @@
     <label class="check"><input type="checkbox" bind:checked={restoreApproved} required disabled={busy} />I understand and want to restore this database backup.</label>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { restoreConfirmation = false; restoreApproved = false; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy || !restoreApproved}>Restore Database</button>
+      <button class="btn danger" type="submit" disabled={busy || !restoreApproved}>Restore database</button>
     {/snippet}
   </Sheet>
 {/if}

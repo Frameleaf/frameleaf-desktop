@@ -336,7 +336,7 @@ await withBrowser(async ({ browser, origin }) => {
     finishReview(); await button(table, 'Check review').click();
     await button(table, 'Restore database…').click();
     await dialog.getByRole('heading', { name: 'Restore the database for “Example NAS”?' }).waitFor();
-    assert.equal(await button(dialog, 'Restore Database').isDisabled(), true);
+    assert.equal(await button(dialog, 'Restore database').isDisabled(), true);
   }
   const running = 'Database restore is running. Keep the computer and server connected.';
 
@@ -346,7 +346,7 @@ await withBrowser(async ({ browser, origin }) => {
     await reviewed(state);
     assert.equal(requests(calls, 'restore').length, 0);
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await button(restoreProgress, 'Check').waitFor();
     const first = requests(calls, 'restore')[0].args.command;
     assert.notEqual(first.key, first.reviewId); assert.equal(restores.size, 1);
@@ -369,7 +369,7 @@ await withBrowser(async ({ browser, origin }) => {
     const { dialog, restoreProgress, calls, interruptRestore } = state;
     await reviewed(state);
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await button(restoreProgress, 'Check').waitFor();
     interruptRestore(); await button(restoreProgress, 'Check').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
@@ -386,7 +386,7 @@ await withBrowser(async ({ browser, origin }) => {
     await reviewed(state);
     await page.evaluate(() => { Storage.prototype.setItem = function () { throw new DOMException('synthetic storage failure', 'QuotaExceededError'); }; });
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await ui.getByRole('alert').waitFor({ state: 'attached' });
     assert.equal(requests(calls, 'restore').length, 0);
   });
@@ -396,7 +396,7 @@ await withBrowser(async ({ browser, origin }) => {
     const { ui, dialog, calls, stored } = state;
     await reviewed(state);
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await ui.getByText(managerError('native_restore_review_expired'), { exact: true }).waitFor({ state: 'attached' });
     assert.ok(!(await stored()).includes('frameleaf.manager-restore:'));
     assert.equal(requests(calls, 'restore').length, 1);

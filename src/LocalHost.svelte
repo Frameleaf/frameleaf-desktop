@@ -70,7 +70,7 @@
   // Whether this computer can move an existing library to another package. The backend says so when it
   // knows (`packageChangeAvailable`); one that does not say can only do it on macOS and Linux.
   const canMovePackage = $derived(view?.packageChangeAvailable ?? (view?.companionPlatform === 'mac' || view?.companionPlatform === 'linux'));
-  const packageMoveUnavailable = 'This version of Frameleaf can’t move an existing library to another companion package on this computer. Your library has not been changed. Keep the companion your library last used installed, and choose Use My Library’s Package to go back to it. If that package says Companion update needed, open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
+  const packageMoveUnavailable = 'This version of Frameleaf can’t move an existing library to another companion package on this computer. Your library has not been changed. Keep the companion your library last used installed, and choose Use my library’s package to go back to it. If that package says Companion update needed, open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
   // The library's own package was built for another version of Frameleaf, and this computer cannot move
   // the library to a newer one: installing the companion for this version would lead nowhere.
   const libraryStranded = $derived(packageCheck === 'outdated' && !canMovePackage && !!libraryPackage && selected === libraryPackage.manifestSha256);
@@ -343,7 +343,7 @@
     {:else if changingPackage && !canMovePackage}
       <div class="row">
         <span class="l" role="status"><b>Your library can’t move to this package yet</b><small>{packageMoveUnavailable}</small></span>
-        <button class="btn" disabled={busy || checking || !native} onclick={useLibraryPackage}>Use My Library’s Package</button>
+        <button class="btn" disabled={busy || checking || !native} onclick={useLibraryPackage}>Use my library’s package</button>
       </div>
     {:else if selectedPackage && !needsProfile && (!view?.backgroundActive || view?.state === 'needs-attention')}
       <div class="row">

@@ -224,22 +224,22 @@
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={close}>{preview ? 'Cancel' : 'Close'}</button>
       {#if preview}
-        <button class="btn primary" type="submit" disabled={busy || !allowed || (albumMode && !destination)}>Approve Copy</button>
+        <button class="btn primary" type="submit" disabled={busy || !allowed || (albumMode && !destination)}>Approve copy</button>
       {:else if status}
         {#if !status.consent.registered}
-          <button class="btn primary" type="button" disabled={busy} onclick={approve}>Retry Registration</button>
+          <button class="btn primary" type="button" disabled={busy} onclick={approve}>Retry registration</button>
         {:else if allowance}
           <button class="btn primary" type="button" disabled={busy} onclick={() => control('approve-upload')}>Approve {formatBytes(job!.additionalUploadAllowance)} more</button>
         {:else if job && ['copying', 'queued'].includes(job.state)}
-          <button class="btn" type="button" disabled={busy} onclick={() => control('pause')}>Pause Copy</button>
+          <button class="btn" type="button" disabled={busy} onclick={() => control('pause')}>Pause copy</button>
         {:else if job && !terminal}
-          <button class="btn primary" type="button" disabled={busy} onclick={() => control('resume')}>{job.state === 'ready' ? 'Start Copy' : job.albumPending ? 'Retry Adding to Album' : 'Resume Copy'}</button>
+          <button class="btn primary" type="button" disabled={busy} onclick={() => control('resume')}>{job.state === 'ready' ? 'Start Copy' : job.albumPending ? 'Retry Adding to Album' : 'Resume copy'}</button>
         {/if}
         {#if job && !terminal}
-          <button class="btn quiet" type="button" disabled={busy} onclick={() => control('cancel')}>Cancel Copy</button>
+          <button class="btn quiet" type="button" disabled={busy} onclick={() => control('cancel')}>Cancel copy</button>
         {/if}
         {#if !job || terminal}
-          <button class="btn quiet" type="button" disabled={busy} onclick={() => control('remove')}>Remove Import</button>
+          <button class="btn quiet" type="button" disabled={busy} onclick={() => control('remove')}>Remove import</button>
         {/if}
       {/if}
     {/snippet}

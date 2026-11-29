@@ -273,7 +273,7 @@ export function signInMethods(options: Pick<SignInOptions, 'frameleafSignIn' | '
   return {
     frameleaf: options.frameleafSignIn && options.linked,
     password: options.passwordLogin,
-    oauth: options.oauth ? options.oauthButtonText.trim() || 'Sign In with Single Sign-On' : '',
+    oauth: options.oauth ? options.oauthButtonText.trim() || 'Sign in with single sign-on' : '',
   };
 }
 
@@ -371,5 +371,5 @@ export function backupKeyText(keyMode: string | null | undefined): string {
   }
 }
 
-/** Find OneDrive Folders looks where OneDrive keeps its folders on Windows and macOS. Linux has no such place. */
+/** Find OneDrive folders looks where OneDrive keeps its folders on Windows and macOS. Linux has no such place. */
 export function oneDriveDiscovery(platform: Platform): boolean { return platform !== 'linux'; }
