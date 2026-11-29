@@ -125,9 +125,9 @@
         target = await invoke<string | null>('computer_backup_choose_target');
         if (!target) return;
       }
-      const result = await invoke<{ files: number; renamed: number }>('computer_backup_restore', { backup: chosen, items: Object.values(ticked), target });
+      const result = await invoke<{ files: number; renamed: number; links: number }>('computer_backup_restore', { backup: chosen, items: Object.values(ticked), target });
       sheet = null; ticked = {};
-      notice = `Restored ${result.files.toLocaleString()} file${result.files === 1 ? '' : 's'}${result.renamed ? `. ${result.renamed} already there ${result.renamed === 1 ? 'was' : 'were'} kept and renamed with today’s date` : ''}.`;
+      notice = `Restored ${result.files.toLocaleString()} file${result.files === 1 ? '' : 's'}${result.renamed ? `. ${result.renamed} already there ${result.renamed === 1 ? 'was' : 'were'} kept and renamed with today’s date` : ''}.${result.links ? ` ${result.links.toLocaleString()} link${result.links === 1 ? '' : 's'} couldn’t be made on this computer.` : ''}`;
     });
   }
 

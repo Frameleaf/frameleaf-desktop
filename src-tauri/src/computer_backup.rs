@@ -1576,6 +1576,7 @@ impl Browser {
             total.files += result.files;
             total.bytes += result.bytes;
             total.moved_aside.extend(result.moved_aside);
+            total.links.extend(result.links);
         }
         Ok(total)
     }
@@ -1599,6 +1600,7 @@ fn restore_folder_contents(
         total.files += result.files;
         total.bytes += result.bytes;
         total.moved_aside.extend(result.moved_aside);
+        total.links.extend(result.links);
     }
     Ok(total)
 }

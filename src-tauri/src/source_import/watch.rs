@@ -214,6 +214,7 @@ fn prepare_batch(
     batch: &Journal,
     watch: &mut WatchState,
     sealed: &BTreeSet<String>,
+    set_aside: &BTreeSet<String>,
     observed: &mut BTreeSet<String>,
     consent: &Consent,
     approval: &crate::copy_source::CopyApproval,
@@ -231,7 +232,8 @@ fn prepare_batch(
                 return Ok(());
             }
             let key = file_key(&file)?;
-            if !watch.verified.contains(&key) && !sealed.contains(&key) {
+            if !watch.verified.contains(&key) && !sealed.contains(&key) && !set_aside.contains(&key)
+            {
                 // Wait for a second scan so a file still being written is not imported immediately.
                 if observed.contains(&key) {
                     new.push(file);
@@ -337,6 +339,7 @@ pub(super) async fn run(
     let batch = batch(journal)?;
     let mut observed = BTreeSet::new();
     let mut sealed = Sealed::default();
+    let mut set_aside = BTreeSet::new();
     let mut backfill = true;
     let mut failures = 0;
     while !cancel.load(Ordering::Acquire) {
@@ -359,6 +362,7 @@ pub(super) async fn run(
                     &batch,
                     &mut watch,
                     &sealed.keys,
+                    &set_aside,
                     &mut observed,
                     consent,
                     approval,
@@ -398,6 +402,8 @@ pub(super) async fn run(
                 .map(file_key)
                 .collect::<Result<Vec<_>, _>>()?;
             watch.record(&keys, cursor.position, &cursor.watch_skipped);
+            // A refused file was not verified: it waits for the next start, or for a change to it.
+            set_aside.extend(cursor.refused.keys().map(|index| keys[*index].clone()));
             watch.seal(journal, &mut sealed, identity)?;
             journal.write(STATE, &watch, identity)?;
             Ok(())
@@ -591,6 +597,7 @@ mod tests {
                 &batch,
                 &mut state,
                 &none,
+                &BTreeSet::new(),
                 &mut observed,
                 &consent,
                 approval,
@@ -613,6 +620,7 @@ mod tests {
                 &batch,
                 &mut state,
                 &verified,
+                &BTreeSet::new(),
                 &mut observed,
                 &consent,
                 approval,
@@ -632,6 +640,89 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_file_is_not_selected_again_while_the_rest_of_the_folder_is() {
+        let (base, saved, identity, consent) = watched();
+        let approval = consent.approval(&saved, &identity).unwrap();
+        let journal = Journal::new(&base, consent.source_id()).unwrap();
+        let batch = batch(&journal).unwrap();
+        let mut state = WatchState::load(&journal, &consent, &identity).unwrap();
+        let mut observed = BTreeSet::new();
+        let none = BTreeSet::new();
+        let mut select = |state: &mut WatchState, set_aside: &BTreeSet<String>| {
+            state.active = None;
+            for _ in 0..2 {
+                prepare_batch(
+                    &journal,
+                    &batch,
+                    state,
+                    &none,
+                    set_aside,
+                    &mut observed,
+                    &consent,
+                    approval,
+                    &identity,
+                )
+                .unwrap();
+            }
+            let manifest: Manifest = batch.read("manifest.json", &identity).unwrap();
+            manifest.files
+        };
+        let files = select(&mut state, &BTreeSet::new());
+        assert_eq!(files.len(), 2);
+        let set_aside = BTreeSet::from([file_key(&files[0]).unwrap()]);
+        let rest = select(&mut state, &set_aside);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].relative, files[1].relative);
+        // Once changed, it is considered again.
+        fs::write(
+            base.join("source").join(&files[0].relative),
+            b"changed since",
+        )
+        .unwrap();
+        assert_eq!(select(&mut state, &set_aside).len(), 2);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_goes_on_past_a_refused_file_and_does_not_ask_for_it_again() {
+        let (base, saved, identity, consent) = watched();
+        let journal = Journal::new(&base, consent.source_id()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let server = super::super::tests::refusing(|line| {
+            line.starts_with("POST /api/assets/uploads ").then(|| {
+                crate::copy_upload::tests::protocol(409, "", r#"{"message":"deleted_by_owner"}"#)
+            })
+        });
+        let scans = std::sync::atomic::AtomicUsize::new(0);
+        let notify = |value: ImportView| {
+            if value.state == "watching" && scans.fetch_add(1, Ordering::AcqRel) == 8 {
+                cancel.store(true, Ordering::Release);
+            }
+        };
+        tauri::async_runtime::block_on(run(
+            &transport::client().unwrap(),
+            &server.base,
+            &saved,
+            &identity,
+            &consent,
+            &journal,
+            &base,
+            &cancel,
+            &tokio::sync::Notify::new(),
+            &|| Ok(()),
+            &notify,
+            &ImportTransfer::default(),
+        ))
+        .unwrap();
+        let state = WatchState::load(&journal, &consent, &identity).unwrap();
+        assert_eq!((state.active, state.verified.len()), (None, 1));
+        let requests = server.requests.lock().unwrap();
+        let planned = requests.iter().filter(|(line, _)| line.contains("/items "));
+        assert_eq!(planned.count(), 2);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn checkpoint_reconciles_new_files_and_refuses_a_replaced_root() {
         let (base, saved, identity, consent) = watched();
         let source = base.join("source");
@@ -645,6 +736,7 @@ mod tests {
             &batch,
             &mut state,
             &BTreeSet::new(),
+            &BTreeSet::new(),
             &mut observed,
             &consent,
             approval,
@@ -655,6 +747,7 @@ mod tests {
             &journal,
             &batch,
             &mut state,
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &mut observed,
             &consent,
@@ -681,6 +774,7 @@ mod tests {
             &batch,
             &mut state,
             &BTreeSet::new(),
+            &BTreeSet::new(),
             &mut observed,
             &consent,
             approval,
@@ -691,6 +785,7 @@ mod tests {
             &journal,
             &batch,
             &mut state,
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &mut observed,
             &consent,

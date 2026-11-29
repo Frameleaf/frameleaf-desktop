@@ -596,6 +596,8 @@ pub struct Restored {
     files: u64,
     bytes: u64,
     renamed: usize,
+    /// Links that could not be made on this computer.
+    links: usize,
 }
 
 #[tauri::command]
@@ -649,6 +651,7 @@ pub async fn computer_backup_restore(
         files: result.files,
         bytes: result.bytes,
         renamed: result.moved_aside.len(),
+        links: result.links.len(),
     })
 }
 

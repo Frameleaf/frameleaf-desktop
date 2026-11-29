@@ -161,6 +161,10 @@ struct Cursor {
     /// The reason code for each skipped file, counted. Never a filename.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     skipped_reasons: BTreeMap<String, u64>,
+    /// The skipped files the server refused, by its reason. It knows them as planned items of this
+    /// run and completes no run that still has one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused: BTreeMap<usize, String>,
     /// A later scan found no further batch after this completed one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exhausted: bool,
@@ -194,6 +198,16 @@ fn digest(value: &impl Serialize) -> Result<String, String> {
         )
     ))
 }
+/// A refusal of one file by the server: the file is left out and the import goes on.
+fn refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "source_item_deleted_by_owner"
+            | transport::ITEM_HELD
+            | "source_item_too_large"
+            | "source_item_not_kept"
+    )
+}
 fn uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
 }
@@ -212,9 +226,28 @@ impl Cursor {
             active: None,
             watch_skipped: BTreeSet::new(),
             skipped_reasons: BTreeMap::new(),
+            refused: BTreeMap::new(),
             exhausted: false,
             state: "ready".into(),
         })
+    }
+    /// Leaves out the current file, which the server refused. Its original is untouched; only the
+    /// staged copy goes, once the decision is durable.
+    fn refuse(
+        &mut self,
+        code: String,
+        journal: &Journal,
+        identity: &DeviceIdentity,
+    ) -> Result<(), String> {
+        let active = self.active.take().ok_or("source_journal_invalid")?;
+        self.watch_skipped.insert(self.position);
+        *self.skipped_reasons.entry(code.clone()).or_default() += 1;
+        self.refused.insert(self.position, code);
+        self.position += 1;
+        journal.write("cursor.json", self, identity)?;
+        // What a stop here leaves behind goes when the run completes.
+        let _ = crate::copy_source::release_stage(&journal.root.join("stage"), &active.stage_id);
+        Ok(())
     }
     fn approve_upload(&mut self, manifest: &Manifest) -> Result<(), String> {
         if matches!(self.state.as_str(), "complete" | "cancelled") {
@@ -244,6 +277,10 @@ impl Cursor {
                 .iter()
                 .any(|&index| index >= self.position)
             || self.skipped_reasons.values().sum::<u64>() > self.watch_skipped.len() as u64
+            || self
+                .refused
+                .iter()
+                .any(|(index, code)| !self.watch_skipped.contains(index) || !refusal(code))
             || (self.exhausted && self.state != "complete")
             || !matches!(
                 self.state.as_str(),
@@ -744,7 +781,13 @@ impl SourceApi<'_> {
             .bearer_auth(&self.saved.token)
             .timeout(source_request_timeout(path))
             .json(&body);
-        transport::json(copy_upload::send(request, self.cancel).await?).await
+        let response = copy_upload::send(request, self.cancel).await?;
+        if !response.status().is_success() {
+            let (status, message) = transport::refused(response).await;
+            return Err(transport::item_refusal(status, &message)
+                .map_or_else(|| format!("server_http_{status}"), String::from));
+        }
+        transport::json(response).await
     }
     async fn run(&self, m: &Manifest) -> Result<Value, String> {
         let value = self
@@ -766,6 +809,16 @@ impl SourceApi<'_> {
             return Err("source_run_changed".into());
         }
         Ok(value)
+    }
+    /// Every file is verified or left out. A run the server still holds a refused item of cannot be
+    /// completed there; `cancelled` is its other final state, and the verified items stay verified.
+    async fn close(&self, m: &Manifest, cursor: &Cursor) -> Result<(), String> {
+        let state = if cursor.refused.is_empty() {
+            "complete"
+        } else {
+            "cancelled"
+        };
+        self.state(m, state).await
     }
     async fn state(&self, m: &Manifest, state: &str) -> Result<(), String> {
         let value = self
@@ -911,7 +964,12 @@ async fn execute(
             import_album::require_writable(client, base, saved, destination, cancel).await?;
         }
         let state = api.run(&manifest).await?;
-        if state["state"] == "cancelled" {
+        // A run with a file the server refused ends as cancelled there (see `close`).
+        let closed = state["state"] == "cancelled"
+            && !cursor.refused.is_empty()
+            && cursor.position == manifest.files.len()
+            && cursor.active.is_none();
+        if state["state"] == "cancelled" && !closed {
             cursor.state = "cancelled".into();
             journal.write("cursor.json", &cursor, identity)?;
             // A cancelled run never resumes, so its staged copies are no longer needed.
@@ -919,7 +977,7 @@ async fn execute(
             notify(view(&manifest, &cursor, "cancelled", None));
             return Ok(());
         }
-        if state["state"] == "complete" {
+        if closed || state["state"] == "complete" {
             if cursor.position != manifest.files.len() || cursor.active.is_some() {
                 return Err("source_receipt_invalid".into());
             }
@@ -1054,7 +1112,7 @@ async fn execute(
                         &cursor.active.as_ref().unwrap().item_id,
                     )?;
                     let mut upload = cursor.active.as_ref().unwrap().upload.clone();
-                    let (mut renewed, mut waits) = (false, 0);
+                    let (mut renewed, mut dropped, mut waits) = (false, false, 0);
                     let asset_id = loop {
                         let outcome = copy_upload::transfer(
                             client,
@@ -1088,7 +1146,7 @@ async fn execute(
                         )
                         .await;
                         match outcome {
-                            Ok(UploadOutcome::Ingested { asset_id, .. }) => break asset_id,
+                            Ok(UploadOutcome::Ingested { asset_id, .. }) => break Ok(asset_id),
                             // The server is still processing the bytes it has; ask again shortly.
                             Ok(UploadOutcome::Pending) if waits < PROCESSING_WAITS => {
                                 waits += 1;
@@ -1113,23 +1171,55 @@ async fn execute(
                                 cursor.active.as_mut().unwrap().upload = None;
                                 journal.write("cursor.json", &cursor, identity)?;
                             }
+                            Err(code) if refusal(&code) => break Err(code),
+                            // It took every byte and then dropped the upload: once more from the start.
+                            Err(code) if !dropped && code == copy_upload::RESULT_GONE => {
+                                dropped = true;
+                                upload = None;
+                                cursor.active.as_mut().unwrap().upload = None;
+                                journal.write("cursor.json", &cursor, identity)?;
+                            }
+                            // Every byte arrived twice and it dropped both: it will not keep this file.
+                            Err(code) if code == copy_upload::RESULT_GONE => {
+                                break Err("source_item_not_kept".into())
+                            }
                             Err(code) => return Err(code),
                         }
                     };
+                    let asset_id = match asset_id {
+                        Ok(asset_id) => asset_id,
+                        Err(code) => {
+                            cursor.refuse(code, journal, identity)?;
+                            notify(view(&manifest, &cursor, "copying", None));
+                            continue;
+                        }
+                    };
                     cursor.active.as_mut().unwrap().upload = upload;
-                    asset = Some(asset_id);
+                    asset = Some(asset_id).filter(|id| uuid(id));
                 }
             }
             // A stored receipt is evidence of an earlier acknowledgement, not current NAS file health.
             let active = cursor.active.as_ref().unwrap();
             let upload = active.upload.as_ref().ok_or("source_receipt_invalid")?;
-            let receipt = api
+            let receipt = match api
                 .call(
                     Method::POST,
                     &format!("runs/{}/items/{}/verify", manifest.id, active.item_id),
                     json!({"uploadResourceId":upload.resource_id()}),
                 )
-                .await?;
+                .await
+            {
+                Err(code) if refusal(&code) => match active.receipt.clone() {
+                    // Verified before a restart, and put away on the server since then.
+                    Some(receipt) => receipt,
+                    None => {
+                        cursor.refuse(code, journal, identity)?;
+                        notify(view(&manifest, &cursor, "copying", None));
+                        continue;
+                    }
+                },
+                other => other?,
+            };
             check_receipt(&receipt, saved, &manifest, active, &copy, asset.as_deref())?;
             cursor.active.as_mut().unwrap().receipt = Some(receipt);
             journal.write("cursor.json", &cursor, identity)?;
@@ -1150,7 +1240,7 @@ async fn execute(
             journal.write("cursor.json", &cursor, identity)?;
             notify(view(&manifest, &cursor, "copying", None));
         }
-        api.state(&manifest, "complete").await?;
+        api.close(&manifest, &cursor).await?;
         cursor.state = "complete".into();
         journal.write("cursor.json", &cursor, identity)?;
         // Every original of this run is verified or skipped; nothing staged is still needed.
@@ -2296,79 +2386,91 @@ mod tests {
                 name: "Vacation".into(),
                 shared: false,
             };
-            let f = Fixture::with_destination(Some(album.clone()));
-            let album_reply = protocol(
-                200,
-                "",
-                &json!({
-                    "id": album.id, "albumName": album.name, "kind": "album", "shared": false,
-                    "albumUsers": [{"user": {"id": "owner"}, "role": "owner"}]
-                })
-                .to_string(),
-            );
-
-            let refused = Server::new(vec![preflight()[0].clone(), protocol(400, "", "{}")]);
-            assert_eq!(
-                f.run(&refused, &|| Ok(())).await.unwrap_err(),
-                "source_album_unavailable_for_write"
-            );
-            assert!(!f.journal.root.join("stage").join(&f.stage).exists());
-
-            let mut first = f.replies(f.receipt(), false, false);
-            first.insert(1, album_reply.clone());
-            first.pop();
-            first.push(protocol(503, "", "{}"));
-            let interrupted = Server::new(first);
-            assert_eq!(
-                f.run(&interrupted, &|| Ok(())).await.unwrap_err(),
-                "server_http_503"
-            );
-            let pending: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
-            assert_eq!(pending.position, 0);
-            assert!(view(&f.manifest, &pending, "paused", None).album_pending);
-            assert_eq!(
-                pending.active.as_ref().unwrap().receipt.as_ref().unwrap()["assetId"],
-                ASSET
-            );
-            assert!(f.journal.root.join("stage").join(&f.stage).exists());
-
-            let restarted = Server::new(vec![
-                preflight()[0].clone(),
-                album_reply,
-                f.run_ack("open"),
-                f.state_ack("open"),
-                protocol(
+            for put_away_since in [false, true] {
+                let f = Fixture::with_destination(Some(album.clone()));
+                let album_reply = protocol(
                     200,
                     "",
-                    &json!([{"id": ASSET, "success": false, "error": "duplicate"}]).to_string(),
-                ),
-                protocol(200, "", &f.receipt().to_string()),
-                f.state_ack("complete"),
-            ]);
-            f.run(&restarted, &|| Ok(())).await.unwrap();
-            let requests = restarted.requests.lock().unwrap();
-            let attach = requests
-                .iter()
-                .position(|(header, _)| {
-                    header.starts_with(&format!("PUT /api/albums/{}/assets ", album.id))
-                })
-                .unwrap();
-            let verify = requests
-                .iter()
-                .position(|(header, _)| header.starts_with("POST ") && header.contains("/verify "))
-                .unwrap();
-            assert!(attach < verify);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&requests[attach].1).unwrap(),
-                json!({"ids": [ASSET]})
-            );
-            assert!(requests
-                .iter()
-                .all(|(header, _)| !header.contains("/api/assets/uploads")));
-            let finished: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
-            assert_eq!(finished.state, "complete");
-            assert_eq!(finished.position, 1);
-            assert!(!f.journal.root.join("stage").join(&f.stage).exists());
+                    &json!({
+                        "id": album.id, "albumName": album.name, "kind": "album", "shared": false,
+                        "albumUsers": [{"user": {"id": "owner"}, "role": "owner"}]
+                    })
+                    .to_string(),
+                );
+
+                let refused = Server::new(vec![preflight()[0].clone(), protocol(400, "", "{}")]);
+                assert_eq!(
+                    f.run(&refused, &|| Ok(())).await.unwrap_err(),
+                    "source_album_unavailable_for_write"
+                );
+                assert!(!f.journal.root.join("stage").join(&f.stage).exists());
+
+                let mut first = f.replies(f.receipt(), false, false);
+                first.insert(1, album_reply.clone());
+                first.pop();
+                first.push(protocol(503, "", "{}"));
+                let interrupted = Server::new(first);
+                assert_eq!(
+                    f.run(&interrupted, &|| Ok(())).await.unwrap_err(),
+                    "server_http_503"
+                );
+                let pending: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+                assert_eq!(pending.position, 0);
+                assert!(view(&f.manifest, &pending, "paused", None).album_pending);
+                assert_eq!(
+                    pending.active.as_ref().unwrap().receipt.as_ref().unwrap()["assetId"],
+                    ASSET
+                );
+                assert!(f.journal.root.join("stage").join(&f.stage).exists());
+
+                let restarted = Server::new(vec![
+                    preflight()[0].clone(),
+                    album_reply,
+                    f.run_ack("open"),
+                    f.state_ack("open"),
+                    protocol(
+                        200,
+                        "",
+                        &json!([{"id": ASSET, "success": false, "error": "duplicate"}]).to_string(),
+                    ),
+                    if put_away_since {
+                        protocol(
+                            409,
+                            "",
+                            r#"{"message":"photo_source_managed_original_unavailable"}"#,
+                        )
+                    } else {
+                        protocol(200, "", &f.receipt().to_string())
+                    },
+                    f.state_ack("complete"),
+                ]);
+                f.run(&restarted, &|| Ok(())).await.unwrap();
+                let requests = restarted.requests.lock().unwrap();
+                let attach = requests
+                    .iter()
+                    .position(|(header, _)| {
+                        header.starts_with(&format!("PUT /api/albums/{}/assets ", album.id))
+                    })
+                    .unwrap();
+                let verify = requests
+                    .iter()
+                    .position(|(header, _)| {
+                        header.starts_with("POST ") && header.contains("/verify ")
+                    })
+                    .unwrap();
+                assert!(attach < verify);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&requests[attach].1).unwrap(),
+                    json!({"ids": [ASSET]})
+                );
+                assert!(requests
+                    .iter()
+                    .all(|(header, _)| !header.contains("/api/assets/uploads")));
+                let finished: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+                assert_eq!(finished.state, "complete");
+                assert_eq!(finished.position, 1);
+                assert!(!f.journal.root.join("stage").join(&f.stage).exists());
+            }
         });
     }
 
@@ -3076,6 +3178,265 @@ mod tests {
                 b"abcdefghij"
             );
             assert!(staged(&f).is_empty());
+        });
+    }
+
+    const NIL: &str = "00000000-0000-0000-0000-000000000000";
+    /// A server that shows only the second file's photo, and takes every file except the first one it plans, which `refuse` answers.
+    pub(super) fn refusing(refuse: impl Fn(&str) -> Option<String> + Send + 'static) -> Server {
+        let (mut items, mut refused) = (Vec::<Value>::new(), false);
+        Server::handle(move |headers, body| {
+            let line = headers.lines().next().unwrap();
+            let value: Value = serde_json::from_slice(body).unwrap_or_default();
+            let part = |index| line.split(&['/', ' '][..]).nth(index).unwrap_or_default();
+            let first = items.len() <= 1;
+            if first && (!refused || line.contains("/verify ") || line.contains("/result ")) {
+                if let Some(reply) = refuse(line) {
+                    refused = true;
+                    return reply;
+                }
+            }
+            let mut reply = value.clone();
+            if line.starts_with("GET /api/desktop/capabilities") {
+                preflight()[0].clone()
+            } else if line.starts_with("GET /api/users/me") {
+                preflight()[1].clone()
+            } else if line.starts_with("OPTIONS ") {
+                preflight()[2].clone()
+            } else if line.contains("/api/photo-sources/") {
+                reply["sourceId"] = json!(part(4));
+                if line.contains("/verify ") {
+                    let item = items.iter().find(|item| item["id"] == part(8)).unwrap();
+                    reply = json!({"serverId": "nas", "ownerId": "owner", "sourceId": part(4),
+                        "runId": part(6), "itemId": part(8), "assetId": ASSET, "storage": "managed",
+                        "uploadResourceId": value["uploadResourceId"], "sha256": item["sha256"],
+                        "bytes": item["bytes"], "verifiedAt": "2026-10-16T19:00:00Z"});
+                } else if line.contains("/items ") {
+                    reply = value.clone();
+                    reply["runId"] = json!(part(6));
+                    reply["state"] = json!("planned");
+                    items.push(reply.clone());
+                } else if line.starts_with("PATCH ") {
+                    reply["id"] = json!(part(6));
+                } else {
+                    reply["state"] = json!("open");
+                }
+                protocol(200, "", &reply.to_string())
+            } else if line.starts_with("POST /api/assets/uploads ") {
+                protocol(201, &format!("Location: /api/assets/uploads/{RESOURCE}\r\nUpload-Offset: 0\r\nUpload-Complete: ?0\r\n"), "")
+            } else if line.starts_with("PATCH ") {
+                let at: usize = headers
+                    .lines()
+                    .find_map(|header| {
+                        header
+                            .to_lowercase()
+                            .strip_prefix("upload-offset: ")
+                            .map(String::from)
+                    })
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                protocol(
+                    204,
+                    &format!(
+                        "Upload-Offset: {}\r\nUpload-Complete: ?0\r\n",
+                        at + body.len()
+                    ),
+                    "",
+                )
+            } else {
+                let sha = &items.last().unwrap()["sha256"];
+                protocol(
+                    200,
+                    "",
+                    &json!({"id": if first { NIL } else { ASSET }, "status": "duplicate", "sha256": sha}).to_string(),
+                )
+            }
+        })
+    }
+    fn with_a_second_file() -> Fixture {
+        let mut f = Fixture::new();
+        fs::write(f.base.join("source/zz-later.jpg"), b"0123456789").unwrap();
+        f.manifest = manifest_for(&f.consent, &f.saved, &f.identity, &f.base.join("data")).unwrap();
+        f.journal
+            .write("manifest.json", &f.manifest, &f.identity)
+            .unwrap();
+        f.journal
+            .write(
+                "cursor.json",
+                &Cursor::new(&f.manifest).unwrap(),
+                &f.identity,
+            )
+            .unwrap();
+        f
+    }
+    fn ends(server: &Server) -> Vec<String> {
+        let requests = server.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|(line, _)| line.starts_with("PATCH /api/photo-sources/"))
+            .map(|(_, body)| {
+                serde_json::from_slice::<Value>(body).unwrap()["state"]
+                    .as_str()
+                    .unwrap()
+                    .into()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_the_server_refuses_is_left_out_with_its_reason_and_the_rest_is_imported() {
+        tauri::async_runtime::block_on(async {
+            for (at, status, message, code) in [
+                (
+                    "POST /api/assets/uploads ",
+                    409,
+                    "deleted_by_owner",
+                    "source_item_deleted_by_owner",
+                ),
+                (
+                    "PATCH /api/assets/uploads/",
+                    409,
+                    "deleted_by_owner",
+                    "source_item_deleted_by_owner",
+                ),
+                (
+                    "/result ",
+                    409,
+                    "deleted_by_owner",
+                    "source_item_deleted_by_owner",
+                ),
+                (
+                    "/verify ",
+                    409,
+                    "photo_source_managed_original_unavailable",
+                    transport::ITEM_HELD,
+                ),
+                (
+                    "/verify ",
+                    400,
+                    "Not found or no asset.read access",
+                    transport::ITEM_HELD,
+                ),
+                (
+                    "/result ",
+                    404,
+                    "Upload unavailable",
+                    "source_item_not_kept",
+                ),
+            ] {
+                let f = with_a_second_file();
+                let body = json!({"message": message}).to_string();
+                let server =
+                    refusing(move |line| line.contains(at).then(|| protocol(status, "", &body)));
+                f.run(&server, &|| Ok(()))
+                    .await
+                    .unwrap_or_else(|error| panic!("{at} {message}: {error}"));
+                let cursor: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+                cursor.validate(&f.manifest).unwrap();
+                assert_eq!(
+                    (cursor.state.as_str(), cursor.position),
+                    ("complete", 2),
+                    "{at} {message}"
+                );
+                assert_eq!(cursor.refused, BTreeMap::from([(0, code.to_string())]));
+                let shown = view(&f.manifest, &cursor, "complete", None);
+                assert_eq!((shown.completed, shown.skipped), (1, 1));
+                assert_eq!(
+                    shown.skipped_reasons,
+                    BTreeMap::from([(code.to_string(), 1)])
+                );
+                // The server completes no run with a file it did not take.
+                assert_eq!(ends(&server), ["open", "cancelled"]);
+                assert!(staged(&f).is_empty());
+                assert_eq!(
+                    fs::read(f.base.join("source/photo.jpg")).unwrap(),
+                    b"abcdefghij"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_refusal_that_is_not_about_one_file_stops_the_import_and_keeps_the_staged_copy() {
+        tauri::async_runtime::block_on(async {
+            for (at, status, message, code) in [
+                (
+                    "/verify ",
+                    409,
+                    "photo_source_device_changed",
+                    "server_http_409",
+                ),
+                (
+                    "/verify ",
+                    409,
+                    "photo_source_managed_original_unhealthy",
+                    "server_http_409",
+                ),
+                ("/verify ", 400, "Validation failed", "server_http_400"),
+                (
+                    "POST /api/assets/uploads ",
+                    400,
+                    "Quota has been exceeded!",
+                    "source_upload_http_400",
+                ),
+                (
+                    "POST /api/assets/uploads ",
+                    507,
+                    "Insufficient upload storage",
+                    "source_upload_http_507",
+                ),
+            ] {
+                let f = with_a_second_file();
+                let body = json!({"message": message}).to_string();
+                let server =
+                    refusing(move |line| line.contains(at).then(|| protocol(status, "", &body)));
+                assert_eq!(
+                    f.run(&server, &|| Ok(())).await.unwrap_err(),
+                    code,
+                    "{message}"
+                );
+                let cursor: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+                assert_eq!((cursor.state.as_str(), cursor.position), ("paused", 0));
+                assert!(staged(&f).contains(&cursor.active.unwrap().stage_id));
+            }
+        });
+    }
+
+    #[test]
+    fn a_file_whose_photo_is_not_shown_here_is_copied_once_the_server_verifies_it() {
+        tauri::async_runtime::block_on(async {
+            let f = with_a_second_file();
+            let server = refusing(|_| None);
+            f.run(&server, &|| Ok(())).await.unwrap();
+            let cursor: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+            assert_eq!(view(&f.manifest, &cursor, "complete", None).completed, 2);
+            assert_eq!(ends(&server), ["open", "complete"]);
+        });
+    }
+
+    #[test]
+    fn a_run_closed_on_the_server_without_this_app_hearing_back_is_complete_after_a_restart() {
+        tauri::async_runtime::block_on(async {
+            let f = with_a_second_file();
+            let mut cursor = Cursor::new(&f.manifest).unwrap();
+            (cursor.position, cursor.state) = (2, "paused".into());
+            cursor.watch_skipped.insert(0);
+            cursor.refused.insert(0, transport::ITEM_HELD.into());
+            f.journal
+                .write("cursor.json", &cursor, &f.identity)
+                .unwrap();
+            let run = protocol(
+                201,
+                "",
+                &json!({"id": f.manifest.id, "sourceId": f.manifest.source_id,
+                "maxItems": 2, "maxBytes": 20, "state": "cancelled"})
+                .to_string(),
+            );
+            let server = Server::new(vec![preflight()[0].clone(), run]);
+            f.run(&server, &|| Ok(())).await.unwrap();
+            let cursor: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+            assert_eq!(cursor.state, "complete");
         });
     }
 

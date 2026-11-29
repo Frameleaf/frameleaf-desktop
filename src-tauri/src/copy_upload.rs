@@ -183,6 +183,25 @@ pub(crate) async fn send(
         response=request.send()=>{check_cancel(cancelled)?;response.map_err(|_|String::from("source_upload_interrupted"))}
     }
 }
+/// A finished upload answers 200, one still being taken in 202.
+const RESULT: &[u16] = &[200, 202];
+/// The server took every byte and then dropped the upload.
+pub(crate) const RESULT_GONE: &str = "source_upload_result_gone";
+/// With this much room the server is not full, only too full for one larger file.
+const ROOMY: u64 = 1 << 30;
+/// As `success`, and a refusal of this one file keeps its named reason.
+async fn accepted(response: Response, expected: &[u16]) -> Result<Response, String> {
+    match success(&response, expected) {
+        Ok(()) => Ok(response),
+        Err(code) => {
+            let (status, message) = transport::refused(response).await;
+            if status == 404 && message == "Upload unavailable" && expected == RESULT {
+                return Err(RESULT_GONE.into());
+            }
+            Err(transport::item_refusal(status, &message).map_or(code, String::from))
+        }
+    }
+}
 fn success(response: &Response, expected: &[u16]) -> Result<(), String> {
     if expected.contains(&response.status().as_u16()) {
         Ok(())
@@ -197,8 +216,9 @@ fn protocol(response: &Response) -> Result<(), String> {
         Err("source_upload_protocol_unsupported".into())
     }
 }
-/// The server's per-request byte limit; the sequential PATCH path still caps it at 1 MiB.
-fn limits(response: &Response, bytes: u64) -> Result<u64, String> {
+/// The server's per-request byte limit (the sequential PATCH path still caps it at 1 MiB), and the
+/// largest file it has room for.
+fn limits(response: &Response) -> Result<(u64, u64), String> {
     let mut max_size = None;
     let mut append = None;
     for part in header(response, "upload-limit")?.split(',') {
@@ -222,12 +242,22 @@ fn limits(response: &Response, bytes: u64) -> Result<u64, String> {
             _ => {}
         }
     }
-    if bytes == 0 || bytes > max_size.ok_or("source_upload_response_invalid")? {
-        return Err("source_upload_capacity_exceeded".into());
-    }
     match append {
-        Some(n) if n > 0 => Ok(n),
+        Some(n) if n > 0 => Ok((n, max_size.ok_or("source_upload_response_invalid")?)),
         _ => Err("source_upload_response_invalid".into()),
+    }
+}
+/// The room is half of the server's free space, for the received parts and the whole file they
+/// become. What it already received of a resumed upload is no longer needed.
+fn fits(room: u64, bytes: u64, resumed: Option<u64>) -> Result<(), String> {
+    if bytes > 0 && u128::from(bytes) * 2 <= u128::from(room) * 2 + u128::from(resumed.unwrap_or(0))
+    {
+        Ok(())
+    } else if room >= ROOMY && resumed.is_none() {
+        // It is this file that does not fit: the others still do.
+        Err("source_item_too_large".into())
+    } else {
+        Err("source_upload_capacity_exceeded".into())
     }
 }
 /// FL-1268 servers answer `Upload-Parts: max-parallel=N`; without it the server only knows PATCH.
@@ -382,24 +412,26 @@ async fn parts_listing(
     size: u64,
     policy: &mut PartPolicy,
     cancelled: &AtomicBool,
-) -> Result<std::collections::VecDeque<(u64, u64)>, String> {
+) -> Result<(u64, std::collections::VecDeque<(u64, u64)>), String> {
     let response = send(request(Method::GET, parts), cancelled).await?;
     success(&response, &[200])?;
     protocol(&response)?;
     if response.headers().contains_key("upload-limit") {
-        policy.cap(limits(&response, size)?);
+        policy.cap(limits(&response)?.0);
     }
     let listing: PartsListing = transport::json(response).await?;
     if listing.size != Some(size) {
         return Err("source_upload_response_invalid".into());
     }
     let received: Vec<_> = listing.parts.iter().map(|p| (p.offset, p.size)).collect();
-    upload_parts::gaps(size, listing.offset, &received)
+    let missing = upload_parts::gaps(size, listing.offset, &received)?;
+    Ok((listing.offset, missing))
 }
 /// Sends every missing range as parallel `PUT :id/parts`. Returns the response that completed the
 /// file with a result, or `None` once every part is acknowledged and `GET :id/result` must decide.
 #[allow(clippy::too_many_arguments)]
 async fn put_parts(
+    room: u64,
     request: &impl Fn(Method, &str) -> RequestBuilder,
     path: &str,
     size: u64,
@@ -416,12 +448,14 @@ async fn put_parts(
     // Bumped by every counted failure; parts carry the generation they were sent under.
     let mut generation = 0u32;
     gate()?;
-    let mut queue: std::collections::VecDeque<_> =
-        parts_listing(request, &parts, size, &mut policy, cancelled)
-            .await?
-            .into_iter()
-            .map(|(start, end)| (start, end, Duration::ZERO, false))
-            .collect();
+    let (received, missing) = parts_listing(request, &parts, size, &mut policy, cancelled).await?;
+    if !missing.is_empty() {
+        fits(room, size, Some(received))?;
+    }
+    let mut queue: std::collections::VecDeque<_> = missing
+        .into_iter()
+        .map(|(start, end)| (start, end, Duration::ZERO, false))
+        .collect();
     let mut inflight = FuturesUnordered::new();
     loop {
         while inflight.len() < policy.parallel {
@@ -512,6 +546,9 @@ async fn put_parts(
             }
             409 => {
                 let message = error_text(response).await;
+                if message.contains("\"deleted_by_owner\"") {
+                    return Err("source_item_deleted_by_owner".into());
+                }
                 if message.contains("active request") || message.contains("admission expired") {
                     busy += 1;
                     if busy > MAX_BUSY {
@@ -527,7 +564,8 @@ async fn put_parts(
                     return Err("source_upload_http_409".into());
                 }
                 gate()?;
-                let missing = parts_listing(request, &parts, size, &mut policy, cancelled).await?;
+                let (_, missing) =
+                    parts_listing(request, &parts, size, &mut policy, cancelled).await?;
                 if missing.is_empty() {
                     return Ok(None);
                 }
@@ -669,7 +707,10 @@ pub(crate) async fn transfer(
     let response = send(request(Method::OPTIONS, "api/assets/uploads"), cancelled).await?;
     success(&response, &[204])?;
     protocol(&response)?;
-    let max_append = limits(&response, copy.bytes)?;
+    let (max_append, room) = limits(&response)?;
+    if session.is_none() {
+        fits(room, copy.bytes, None)?;
+    }
     let chunk_size = max_append.min(1024 * 1024) as usize;
     let parallel = parallel_parts(&response)?;
     gate()?;
@@ -688,7 +729,11 @@ pub(crate) async fn transfer(
         .await?;
         success(&response, &[204])?;
         protocol(&response)?;
-        offset(&response, copy.bytes)?
+        let (received, complete) = offset(&response, copy.bytes)?;
+        if !complete {
+            fits(room, copy.bytes, Some(received))?;
+        }
+        (received, complete)
     } else {
         let digest: Vec<u8> = (0..copy.sha256.len())
             .step_by(2)
@@ -722,7 +767,7 @@ pub(crate) async fn transfer(
             }
             pause(upload_parts::backoff(attempts), cancelled).await?;
         };
-        success(&response, &[201])?;
+        let response = accepted(response, &[201]).await?;
         protocol(&response)?;
         let id = resource_id(base, header(&response, "location")?)?;
         let initial = offset(&response, copy.bytes)?;
@@ -746,6 +791,7 @@ pub(crate) async fn transfer(
     if let Some(max_parallel) = parallel {
         // Never PATCH a resource once parts are in play; parts carry the same admission and signing.
         finished = put_parts(
+            room,
             &request,
             &path,
             copy.bytes,
@@ -784,7 +830,7 @@ pub(crate) async fn transfer(
                 cancelled,
             )
             .await?;
-            success(&response, &[200, 202, 204])?;
+            let response = accepted(response, &[200, 202, 204]).await?;
             protocol(&response)?;
             let (ack, _) = offset(&response, copy.bytes)?;
             if ack != expected {
@@ -814,7 +860,7 @@ pub(crate) async fn transfer(
                         }
                         Err(error) => return Err(error),
                     };
-                success(&response, &[200, 202])?;
+                let response = accepted(response, RESULT).await?;
                 protocol(&response)?;
                 if response.status().as_u16() == 200 {
                     break response;
@@ -827,7 +873,9 @@ pub(crate) async fn transfer(
         }
     };
     let result: ResultDto = transport::json(response).await?;
-    if !canonical_uuid(&result.id)
+    // A nil id: the server has these bytes as a photo it does not show this session. Verification
+    // decides whether they count as copied.
+    if !(canonical_uuid(&result.id) || result.id == Uuid::nil().to_string())
         || result.sha256 != copy.sha256
         || !matches!(result.status.as_str(), "created" | "duplicate")
     {

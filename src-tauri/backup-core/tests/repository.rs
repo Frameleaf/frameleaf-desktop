@@ -13,8 +13,8 @@ use common::{
 };
 use frameleaf_backup_core::{
     backup, find, fs_source, list_folder, prune, read_file, restore, retain, verify, BackupOptions,
-    ByteRange, DirStore, Error, MemoryStore, PruneOptions, Repository, RetentionPolicy, Snapshot,
-    Source, SourceEntry, Store, StoredObject,
+    ByteRange, DirStore, EntryType, Error, MemoryStore, PruneOptions, Repository, RetentionPolicy,
+    Snapshot, Source, SourceEntry, Store, StoredObject,
 };
 
 fn options() -> BackupOptions<'static> {
@@ -1195,4 +1195,71 @@ fn never_replaces_an_object_and_leaves_no_half_written_file_behind() {
         .list("")
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn a_link_that_cannot_be_made_is_named_and_everything_else_is_restored() {
+    let work = tempfile::tempdir().unwrap();
+    let (_store, mut repository) = dir_repository(work.path());
+    let entry = |name: &str, kind: EntryType, target: Option<&str>| SourceEntry {
+        name: name.into(),
+        kind,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime: 1_700_000_000_000,
+        size: 0,
+        target: target.map(String::from),
+        unreadable: None,
+        key: None,
+    };
+    struct Fixed(Vec<SourceEntry>);
+    impl Source for Fixed {
+        fn list(&self, _path: &[String]) -> std::io::Result<Vec<SourceEntry>> {
+            Ok(self.0.clone())
+        }
+        fn read<'a>(&'a self, _path: &[String]) -> std::io::Result<Box<dyn std::io::Read + 'a>> {
+            Ok(Box::new(&b"kept"[..]))
+        }
+    }
+    let source = Fixed(vec![
+        // No system makes a link to a name with a NUL in it.
+        entry("My Music", EntryType::Symlink, Some("no\0where")),
+        entry("Notes.txt", EntryType::File, None),
+        entry("same", EntryType::Symlink, Some("Notes.txt")),
+    ]);
+    let made = backup(&mut repository, &source, &options()).unwrap();
+    repository.load_index().unwrap();
+    let target = work.path().join("Documents");
+    fs::create_dir_all(target.join("My Music")).unwrap();
+    let result = restore(&repository, &made.snapshot, &[], &target, None).unwrap();
+    assert_eq!(result.links[0], target.join("My Music"));
+    // What was in the link's place is as it was.
+    assert!(target.join("My Music").is_dir());
+    assert!(result.moved_aside.is_empty());
+    assert_eq!(fs::read(target.join("Notes.txt")).unwrap(), b"kept");
+    let names = |at: &Path| {
+        let mut names: Vec<_> = fs::read_dir(at)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    #[cfg(unix)]
+    {
+        assert_eq!(names(&target), ["My Music", "Notes.txt", "same"]);
+        assert_eq!(
+            fs::read_link(target.join("same")).unwrap(),
+            Path::new("Notes.txt")
+        );
+        // A link that already leads to its target stays; only the file in the way is moved aside.
+        let again = restore(&repository, &made.snapshot, &[], &target, None).unwrap();
+        assert_eq!(again.moved_aside.len(), 1);
+        assert_eq!(again.moved_aside[0].0, target.join("Notes.txt"));
+    }
+    #[cfg(windows)]
+    assert!(names(&target)
+        .iter()
+        .all(|name| !name.starts_with(".frameleaf-link")));
 }
