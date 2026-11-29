@@ -1,6 +1,7 @@
 <script lang="ts">
   // FD-77: Computer backup, as approved in the prototype (Frameleaf/frameleaf-prototype PR 78, FL-1714).
   // The backend does the work (src-tauri/src/computer_backup*.rs); this page shows its status and asks.
+  import AppBanners from '../AppBanners.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import Icon from '../Icon.svelte';
@@ -51,7 +52,7 @@
 
   const status = $derived(view ? health(view) : 'off');
   const off = $derived(status === 'off' || status === 'noplan');
-  const pill = $derived<[string, string]>(takeover && view?.restoring?.asked ? ['wait', 'Waiting'] : takeover && brought && broughtLine ? ['ok', 'Restored'] : pills[status]);
+  const pill = $derived<[string, string]>(takeover && view?.restoring?.asked ? ['wait', 'Waiting'] : takeover && brought && broughtLine ? ['ok', 'Restored'] : takeover ? ['wait', 'Restoring'] : pills[status]);
   const totals = $derived(view ? protectedTotals(view.folders) : { bytes: 0, files: 0, count: 0 });
 
   let acting = 0;
@@ -247,7 +248,7 @@
         <div class="row">
           {@render row(null, 'Upload speed limit', 'Leave room for video calls and streaming.')}
           {#if draft.limitMbps !== null}
-            <input type="number" min="1" max="10000" aria-label="Mbit/s" style="width:56px;flex:none" bind:value={draft.limitMbps} />
+            <input type="number" min="1" max="10000" aria-label="Mbit/s" style="width:84px;flex:none" bind:value={draft.limitMbps} />
             <span class="muted">Mbit/s</span>
           {/if}
           <button class="toggle" class:on={draft.limitMbps !== null} role="switch" aria-checked={draft.limitMbps !== null} aria-label="Limit upload speed" onclick={() => { draft!.limitMbps = draft!.limitMbps === null ? 20 : null; }}></button>
@@ -332,6 +333,7 @@
     {/if}
   </header>
   <div class="body">
+    <AppBanners />
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><span class="sp"></span><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if notice}<div class="inline-msg" role="status"><p>{notice}</p><span class="sp"></span><button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
     {#if !view}

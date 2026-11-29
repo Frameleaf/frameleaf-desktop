@@ -22,13 +22,30 @@
   const stage = $derived(done ? 'done' : takeoverStage(view.restoring, seen));
   const step = $derived({ connect: 1, choose: 2, waiting: 2, key: 3, folders: 4, done: 5 }[stage]);
 
-  let checking = false;
+  // The owner's answer is looked for every 15 seconds while this page is open, and at once with Check now.
+  let checking = $state(false);
+  let checkedAt = $state<number | null>(null);
+  let clockNow = $state(Date.now());
+  async function check(asked = false) {
+    if (!view.restoring?.asked || checking) return;
+    checking = true;
+    try {
+      await invoke('computer_backup_takeover_check');
+      checkedAt = Date.now();
+      await load();
+    } catch (error) {
+      // A look nobody asked for fails quietly and is tried again; one that was asked for says why.
+      if (asked) await act(() => Promise.reject(error));
+    } finally { checking = false; }
+  }
+  const checkedLine = $derived.by(() => {
+    if (checking) return 'Checking for your approval…';
+    if (checkedAt === null) return 'Not approved yet. Frameleaf checks every few seconds while this page is open.';
+    const minutes = Math.floor((clockNow - checkedAt) / 60_000);
+    return `Not approved yet. Checked ${minutes < 1 ? 'just now' : minutes === 1 ? 'a minute ago' : `${minutes} minutes ago`}.`;
+  });
   onMount(() => {
-    const timer = setInterval(() => {
-      if (!view.restoring?.asked || checking) return;
-      checking = true;
-      void invoke('computer_backup_takeover_check').then(load).catch(() => {}).finally(() => { checking = false; });
-    }, 15_000);
+    const timer = setInterval(() => { clockNow = Date.now(); void check(); }, 15_000);
     return () => clearInterval(timer);
   });
 
@@ -131,14 +148,14 @@
           {@render row('computer', machine.name, `Last backup ${when(machine.lastBackupAt)}`)}
         </label>
       {:else}
-        <div class="row"><span class="l"><small>{machines === null ? 'Looking in your account…' : 'No other computer in this account has backups in Frameleaf Cloud.'}</small></span>{#if machines === null && !busy}<button class="btn" onclick={look}>Try Again</button>{/if}</div>
+        <div class="row"><span class="l"><small>{machines === null ? 'Looking in your account…' : 'No other computer in this account has backups in Frameleaf Cloud.'}</small></span>{#if machines === null && !busy}<button class="btn" onclick={look}>Try again</button>{/if}</div>
       {/each}
     </div>
     <p class="foot">{#if view.restoring?.ended}{takeoverEnded(view.restoring.ended)}{:else}The old computer stops backing up when you approve. Its backups carry on from this computer. If the old computer is still in use, it can no longer back up or restore.{/if}</p>
   </div>
   <div class="actions end">
     <button class="btn quiet" disabled={busy} onclick={leave}>Back</button>
-    <button class="btn primary" disabled={busy || !from} onclick={() => act(() => invoke('computer_backup_takeover_ask', { instanceId: from }))}>Ask to Restore from It</button>
+    <button class="btn primary" disabled={busy || !from} onclick={() => act(() => invoke('computer_backup_takeover_ask', { instanceId: from }))}>Ask to restore from this computer</button>
   </div>
 {:else if stage === 'waiting'}
   <div>
@@ -146,14 +163,17 @@
       <div class="row">
         {@render row('open', 'Approve this in Frameleaf Cloud', `We’ve emailed you. Open your Frameleaf Cloud account and approve this computer taking over the backups of “${view.restoring?.asked?.name ?? ''}”. The request ends after three days.`)}
         <span class="pill wait"><i aria-hidden="true"></i>Waiting…</span>
-        <button class="btn quiet" disabled={!native} onclick={() => act(() => invoke('computer_backup_takeover_open'))}>Open Account</button>
+        <button class="btn primary" disabled={!native} onclick={() => act(() => invoke('computer_backup_takeover_open'))}>Open account</button>
+      </div>
+      <div class="row">
+        <span class="l"><small role="status">{checkedLine}</small></span>
+        <button class="btn" disabled={busy || checking || !native} onclick={() => check(true)}>Check now</button>
       </div>
     </div>
-    <p class="foot">Only you can approve this, in your Frameleaf Cloud account.</p>
+    <p class="foot">Only you can approve this, in your Frameleaf Cloud account. Changed your mind? Turn the request down there, or leave it to end by itself. You can close this page: the next step appears here once you approve.</p>
   </div>
   <div class="actions end">
     <button class="btn quiet" disabled={busy} onclick={onclose}>Close</button>
-    <button class="btn primary" disabled>Continue</button>
   </div>
 {:else if stage === 'key'}
   <div>
@@ -195,7 +215,7 @@
           {#if !own(place)}<button class="btn" disabled={busy || !native} onclick={() => pick(place.name)}>Choose…</button>{/if}
         </div>
       {:else}
-        <div class="row"><span class="l"><small>{busy || !opened ? 'Opening the backups…' : 'Nothing is backed up yet.'}</small></span>{#if !opened && !busy}<button class="btn" onclick={openBackups}>Try Again</button>{/if}</div>
+        <div class="row"><span class="l"><small>{busy || !opened ? 'Opening the backups…' : 'Nothing is backed up yet.'}</small></span>{#if !opened && !busy}<button class="btn" onclick={openBackups}>Try again</button>{/if}</div>
       {/each}
     </div>
     <p class="foot">A file already there is kept and renamed with today’s date. Nothing is deleted.</p>
@@ -207,7 +227,7 @@
     <button class="btn primary" disabled={busy || !names.length} onclick={restore}>Restore {formatBytes(bytes)}</button>
   </div>
 {:else}
-  {#if line}<div class="inline-msg" role="status"><p>{line}</p></div>{/if}
+  <div class="inline-msg" role="status"><p>{line || 'Nothing was restored for now. You can bring folders or single files back later from Restore.'}</p></div>
   <div>
     <div class="group">
       <div class="row">
@@ -215,7 +235,7 @@
         <button class="btn primary" disabled={busy} onclick={onschedule}>Continue</button>
       </div>
     </div>
-    <p class="foot">The first backup can start 15 minutes after you approved, once the old computer’s access has ended.</p>
+    <p class="foot">The first backup starts once the old computer’s access has ended. That can take up to 15 minutes after this computer picked up your approval, and Frameleaf waits by itself.</p>
   </div>
 {/if}
 
