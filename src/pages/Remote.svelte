@@ -21,6 +21,8 @@
   let notice = $state('');
   let copied = $state('');
   let dnsOpen = $state(false);
+  // Turning remote access off is confirmed first: it can cut off the people, and this computer, using it.
+  let confirmOff = $state(false);
   let test = $state<RemoteTest | null>(null);
   const explain = connectionError;
   // A request the server refuses until Two-Step Verification is answered in place, then run again.
@@ -33,6 +35,7 @@
   const usage = $derived(data?.usage ?? null);
   const path = $derived(connectionPath(summary?.connections ?? remote?.candidates ?? null, connection.server));
   const steps = $derived(pathIndicator(path.current));
+  const away = $derived(path.current !== null && path.current !== 'local');
   const entries = $derived<PathEntry[]>(path.entries.length ? path.entries : connectionPath(remote?.candidates ?? null, connection.server).entries);
   const pill = $derived(!remote ? { label: busy ? 'Checking' : 'Unavailable', tone: 'off' } : !remote.enabled ? { label: 'Off', tone: 'off' } : remote.status === 'ready' ? { label: 'On', tone: 'ok' } : remote.status === 'error' ? { label: 'Error', tone: 'bad' } : remote.status === 'starting' ? { label: 'Starting', tone: 'wait' } : { label: remote.status === 'unknown' ? 'No recent report' : 'Idle', tone: 'wait' });
   const serverName = $derived(hostOf(connection.server));
@@ -77,14 +80,14 @@
     catch { failure = 'The address could not be copied. Select it and copy it yourself.'; }
   }
   function statusFor(entry: PathEntry): { label: string; tone: string } {
-    if (entry.kind === 'custom') return remote?.customHostnameStatus === 'verified' ? { label: 'Verified', tone: 'ok' } : { label: 'Waiting for CNAME', tone: 'wait' };
+    if (entry.kind === 'custom') return remote?.customHostnameStatus === 'verified' ? { label: 'Verified', tone: 'ok' } : { label: 'Waiting for your domain', tone: 'wait' };
     if (entry.kind === 'relay') return remote?.relayConnected ? { label: 'Connected', tone: 'ok' } : remote?.relayRevoked ? { label: 'Revoked', tone: 'bad' } : { label: 'Not connected', tone: 'off' };
-    if (entry.kind === 'direct') return remote?.wanVerified ? { label: 'Verified by cloud probe', tone: 'ok' } : remote?.wanProblem ? { label: `Not reachable · ${remote.wanProblem}`, tone: 'wait' } : entry.verified ? { label: 'Verified', tone: 'ok' } : { label: 'Reported by server', tone: 'off' };
-    return entry.verified ? { label: 'Verified', tone: 'ok' } : { label: 'Reported by server', tone: 'off' };
+    if (entry.kind === 'direct') return remote?.wanVerified ? { label: 'Checked from outside', tone: 'ok' } : remote?.wanProblem ? { label: `Not reachable · ${remote.wanProblem}`, tone: 'wait' } : entry.verified ? { label: 'Verified', tone: 'ok' } : { label: 'Not checked yet', tone: 'off' };
+    return entry.verified ? { label: 'Verified', tone: 'ok' } : { label: 'Not checked yet', tone: 'off' };
   }
   function detailFor(entry: PathEntry): string {
     if (entry.current) return 'in use now';
-    if (entry.kind === 'direct') return `public, port ${remote?.directPort ?? hostOf(entry.uri).split(':')[1] ?? '443'}${remote?.mappingMethod ? ` via ${remote.mappingMethod === 'upnp' ? 'UPnP' : remote.mappingMethod === 'nat-pmp' ? 'NAT-PMP' : 'manual forwarding'}` : ''}`;
+    if (entry.kind === 'direct') return `public, port ${remote?.directPort ?? hostOf(entry.uri).split(':')[1] ?? '443'}${remote?.mappingMethod ? `, ${remote.mappingMethod === 'upnp' || remote.mappingMethod === 'nat-pmp' ? 'opened by your router' : 'opened by hand'}` : ''}`;
     if (entry.kind === 'relay') return `${remote?.relayRegion ?? 'relay'}${remote?.relayLatencyMs != null ? ` · ${remote.relayLatencyMs} ms` : ''}`;
     if (entry.kind === 'custom') return remote?.mode === 'relay' ? 'relay only' : 'relay and direct';
     return entry.detail;
@@ -97,9 +100,6 @@
     <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
     <span class="sp" data-tauri-drag-region></span>
     <span class="path" aria-label="How this computer is connected: {path.currentLabel}">{#each steps as step (step.key)}<span class:on={step.on}>{step.label}</span>{/each}</span>
-    {#if remote && !remote.unavailableReason}
-      <button class="toggle" style="margin-left:6px" class:on={!!remote.enabled} role="switch" aria-checked={!!remote.enabled} aria-label="Remote access" disabled={saving || !native} onclick={() => update({ enabled: !remote?.enabled }, remote?.enabled ? 'Remote access turned off.' : 'Remote access turned on.')}></button>
-    {/if}
     <button class="btn" style="margin-left:6px" disabled={testing || !native || !remote?.enabled} onclick={runTest}>{testing ? 'Testing…' : 'Test connection'}</button>
   </header>
   <div class="body">
@@ -109,12 +109,21 @@
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={() => { stepUp = null; }} />{/key}{/if}
     {#if notice}<div class="inline-msg" role="status"><p>{notice}</p><button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
     {#if remote?.unavailableReason}<div class="inline-msg" role="status"><p>{remote.unavailableReason}</p></div>{:else if remote?.reason && remote.status !== 'ready'}<div class="inline-msg" role="status"><p>{remote.reason}</p></div>{/if}
+    {#if remote && !remote.unavailableReason}
+      <div class="group">
+        <div class="row">
+          <span class="ic" class:dim={!remote.enabled} aria-hidden="true"><Icon name="globe" /></span>
+          <span class="l"><b>Remote access</b><small>{remote.enabled ? 'On. You and the people you invite can reach this library away from home.' : 'Off. This library can only be reached on your home network.'}</small></span>
+          <button class="toggle" class:on={!!remote.enabled} role="switch" aria-checked={!!remote.enabled} aria-label="Remote access" disabled={saving || !native} onclick={() => { if (remote?.enabled) confirmOff = true; else void update({ enabled: true }, 'Remote access turned on.'); }}></button>
+        </div>
+      </div>
+    {/if}
     {#if test}
       <div>
         <div class="group-head"><h2 class="group-title">Last test{remote?.lastTestAt ? ` · ${relativeTime(remote.lastTestAt)}` : ''}</h2></div>
         <div class="group">
           {#each test.checks ?? test.lastTestChecks ?? [] as check (check.id)}
-            <div class="row"><span class="l"><b>{({ certificate: 'Certificate', listener: 'Listener', api: 'API', relay: 'Relay', direct: 'Direct' } as Record<string, string>)[check.id] ?? check.id}</b><small>{check.detail}</small></span><span class="pill {check.ok ? 'ok' : 'bad'}"><i aria-hidden="true"></i>{check.ok ? 'OK' : 'Failed'}</span></div>
+            <div class="row"><span class="l"><b>{({ certificate: 'Security certificate', listener: 'Server answering', api: 'Library answering', relay: 'Relay', direct: 'Direct connection' } as Record<string, string>)[check.id] ?? check.id}</b><small>{check.detail}</small></span><span class="pill {check.ok ? 'ok' : 'bad'}"><i aria-hidden="true"></i>{check.ok ? 'OK' : 'Failed'}</span></div>
           {/each}
         </div>
       </div>
@@ -168,7 +177,7 @@
           <button class="toggle" class:on={cloud?.cloud?.allowPasswordOverRelay === false} role="switch" aria-checked={cloud?.cloud?.allowPasswordOverRelay === false} aria-label="Require Frameleaf sign-in away from home" disabled={saving || !native || !cloud} onclick={() => update({ allowPasswordOverRelay: cloud?.cloud?.allowPasswordOverRelay === false }, cloud?.cloud?.allowPasswordOverRelay === false ? 'Password sign-in is allowed away from home again.' : 'Frameleaf sign-in is now required away from home.')}></button>
         </div>
         <div class="row">
-          <span class="l"><b>Direct connections</b><small>{remote?.mode === 'relay-and-direct' ? `Port ${remote.directPort ?? ''}${remote.portMapping ? ' opened by the router automatically' : ' forwarded by hand'}${remote.mappingError ? ` · ${remote.mappingError}` : ''}${remote.cgnatSuspected ? ' · your connection may be behind carrier-grade NAT' : ''}` : 'Every remote connection goes through the relay.'}</small></span>
+          <span class="l"><b>Direct connections</b><small>{remote?.mode === 'relay-and-direct' ? `Port ${remote.directPort ?? ''}${remote.portMapping ? ' opened by the router automatically' : ' forwarded by hand'}${remote.mappingError ? ` · ${remote.mappingError}` : ''}${remote.cgnatSuspected ? ' · your internet provider may not allow direct connections' : ''}` : 'Every remote connection goes through the relay.'}</small></span>
           <span class="seg" role="group" aria-label="Remote access mode">
             <button class:on={remote?.mode === 'relay-and-direct'} aria-pressed={remote?.mode === 'relay-and-direct'} disabled={saving || !native || !remote} onclick={() => update({ mode: 'relay-and-direct' }, 'Direct connections turned on.')}>Relay and direct</button>
             <button class:on={remote?.mode === 'relay'} aria-pressed={remote?.mode === 'relay'} disabled={saving || !native || !remote} onclick={() => update({ mode: 'relay' }, 'Remote connections now use the relay only.')}>Relay only</button>
@@ -177,7 +186,7 @@
       </div>
     </div>
     <div>
-      <div class="group-head"><h2 class="group-title">Relay usage{usage?.period ? ` · ${new Date(`${usage.period}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' })}` : ''}</h2></div>
+      <div class="group-head"><h2 class="group-title">Relay usage{usage?.period ? ` · ${new Date(`${usage.period}-01T00:00:00Z`).toLocaleDateString(undefined, { month: 'long', timeZone: 'UTC' })}` : ''}</h2></div>
       <div class="group">
         <div class="row top">
           <span class="l">
@@ -187,7 +196,7 @@
           </span>
         </div>
         <div class="row">
-          <span class="l"><b>Certificate</b><small>{remote?.certificateName ? `${remote.certificateName} · Let’s Encrypt${remote.certificateExpiresAt ? ` · renews ${formatDate(remote.certificateExpiresAt)}` : ''} · keys never leave the server` : remote?.certificateError ?? 'No certificate issued yet'}</small></span>
+          <span class="l"><b>Security certificate</b><small>{remote?.certificateName ? `${remote.certificateName}${remote.certificateExpiresAt ? ` · renews ${formatDate(remote.certificateExpiresAt)}` : ''} · keys never leave the server` : remote?.certificateError ?? 'No certificate issued yet'}</small></span>
           <span class="pill {remote?.certificateError ? 'bad' : remote?.certificateName ? 'ok' : 'off'}"><i aria-hidden="true"></i>{remote?.certificateError ? 'Problem' : remote?.certificateName ? 'Valid' : 'None'}</span>
         </div>
       </div>
@@ -195,6 +204,16 @@
   </div>
 </section>
 
+{#if confirmOff}
+  <Sheet title="Turn off remote access?" kind="warning" busy={saving} onclose={() => { confirmOff = false; }} onsubmit={() => { confirmOff = false; void update({ enabled: false }, 'Remote access turned off.'); }}>
+    <p>Nobody can reach this library away from home until you turn it on again.</p>
+    {#if away}<p>This computer is connected through remote access now, so it loses its connection too. You can turn remote access back on from Photos on your home network.</p>{/if}
+    {#snippet actions()}
+      <button class="btn" type="button" onclick={() => { confirmOff = false; }}>Cancel</button>
+      <button class="btn danger" type="submit" disabled={saving}>Turn off</button>
+    {/snippet}
+  </Sheet>
+{/if}
 {#if dnsOpen && remote?.customHostnameRecords?.length}
   <Sheet title="DNS records for {remote.customHostname}" wide onclose={() => { dnsOpen = false; }}>
     <p>Add these records at your DNS provider. Frameleaf Cloud checks them every few minutes.{remote.customHostnameProblem ? ` ${remote.customHostnameProblem}` : ''}</p>

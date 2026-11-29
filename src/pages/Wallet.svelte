@@ -3,7 +3,7 @@
   import ErrorText from '../ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import Icon from '../Icon.svelte';
+  import Sheet from '../Sheet.svelte';
   import { connectionError } from '../errors';
   import StepUp from '../StepUp.svelte';
   import { verificationRequired, type StepOffer } from '../sign-in-steps';
@@ -26,6 +26,10 @@
   const wallet = $derived<Wallet | null>(data?.wallet ?? data?.ml?.wallet ?? null);
   const settlements = $derived<Settlement[]>(data?.settlements?.items ?? []);
   const caps = [10, 20, 50, 100];
+  // One Add credit button: the amount is chosen in a sheet, then paid for on frameleaf.cloud.
+  const amounts = [25, 50, 100];
+  let adding = $state(false);
+  let amount = $state(50);
   const connection = $derived(data?.ml?.connection ?? null);
   const monthTotal = $derived.by(() => {
     const now = new Date();
@@ -61,7 +65,13 @@
   }
   function jobName(item: Settlement): string {
     const base = workloadName(item.workload);
-    return item.modelSku ? `${base} · ${item.modelSku}` : item.jobName ? `${base} · ${item.jobName}` : base;
+    return item.jobName ? `${base} · ${item.jobName}` : base;
+  }
+  /** "about 2 minutes" of cloud computing, from the seconds the job used. */
+  function computeTime(seconds: number): string {
+    if (seconds < 60) return 'under a minute';
+    const minutes = Math.round(seconds / 60);
+    return minutes < 60 ? `${minutes} min` : `${(minutes / 60).toFixed(1)} h`;
   }
 </script>
 
@@ -71,9 +81,7 @@
     <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
     <span class="sp" data-tauri-drag-region></span>
     <button class="btn quiet" disabled={busy || !native} onclick={load}>Refresh</button>
-    <button class="btn" disabled={!wallet?.topUpUrl || !native} onclick={() => open(wallet?.topUpUrl, 25)}>Add $25</button>
-    <button class="btn" disabled={!wallet?.topUpUrl || !native} onclick={() => open(wallet?.topUpUrl, 50)}>Add $50</button>
-    <button class="btn primary" disabled={!wallet?.topUpUrl || !native} onclick={() => open(wallet?.topUpUrl, 100)}>Add $100</button>
+    <button class="btn primary" disabled={!wallet?.topUpUrl || !native} onclick={() => { adding = true; }}>Add credit…</button>
   </header>
   <div class="body">
     <AppBanners />
@@ -85,9 +93,9 @@
     <div>
       <div class="group">
         <div class="tile">
-          <div><span>Available</span><b>{formatUsd(wallet?.availableUsd)}</b><small>{wallet ? `${formatUsd(wallet.balanceUsd)} balance · ${formatUsd(wallet.heldUsd)} held for running jobs` : 'No wallet read yet'}</small></div>
+          <div><span>Available</span><b>{formatUsd(wallet?.availableUsd)}</b><small>{wallet ? `${formatUsd(wallet.balanceUsd)} balance · ${formatUsd(wallet.heldUsd)} held for running jobs` : busy ? 'Checking…' : 'Not available right now'}</small></div>
           <div><span>Spent today</span><b>{formatUsd(wallet?.spentTodayUsd)}</b><small>{wallet?.dailyCapUsd != null ? `of ${formatUsd(wallet.dailyCapUsd)} daily cap` : 'no daily cap'}</small></div>
-          <div><span>This month</span><b>{formatUsd(monthTotal)}</b><small>{settlements.length ? `${settlements.length} settled jobs listed` : 'no settled jobs yet'}{wallet?.updatedAt ? ` · read ${relativeTime(wallet.updatedAt)}` : ''}</small></div>
+          <div><span>This month</span><b>{formatUsd(monthTotal)}</b><small>{settlements.length ? `${settlements.length} ${settlements.length === 1 ? 'job' : 'jobs'} listed` : 'no jobs yet'}{wallet?.updatedAt ? ` · updated ${relativeTime(wallet.updatedAt)}` : ''}</small></div>
         </div>
         <div class="row">
           <span class="l"><b>Daily cap</b><small>Cloud jobs pause for the day when reached. Nothing is sent elsewhere.{wallet?.settingsUrl ? ' Raising the cap above the account’s limit happens on frameleaf.cloud.' : ''}</small></span>
@@ -110,25 +118,38 @@
       <div class="group-head"><h2 class="group-title">Cloud AI jobs · this month {formatUsd(monthTotal)}</h2>{#if wallet?.settingsUrl}<button class="btn quiet" disabled={!native} onclick={() => open(wallet?.settingsUrl)}>Statements</button>{/if}</div>
       <div class="group">
         {#if settlements.length === 0}
-          <div class="empty">{busy ? 'Loading settled jobs…' : 'No settled cloud jobs yet.'}</div>
+          <div class="empty">{busy ? 'Checking for cloud jobs…' : 'No cloud jobs yet.'}</div>
         {:else}
           <table class="table">
-            <thead><tr><th scope="col">Finished</th><th scope="col">Job</th><th scope="col">Compute</th><th scope="col">Cost</th><th scope="col">Status</th></tr></thead>
+            <thead><tr><th scope="col">Finished</th><th scope="col">Job</th><th scope="col">Time used</th><th scope="col">Cost</th><th scope="col">Status</th></tr></thead>
             <tbody>
               {#each settlements as item (item.cloudJobId)}
                 <tr>
                   <td class="nowrap">{formatWhen(item.finishedAt)}</td>
                   <td>{jobName(item)}</td>
-                  <td>{item.gpuSeconds != null ? `${Math.round(item.gpuSeconds)} s GPU` : item.computeSku ?? '—'}{item.workers ? ` · ${item.workers} workers` : ''}</td>
+                  <td>{item.gpuSeconds != null ? computeTime(item.gpuSeconds) : '—'}</td>
                   <td><span class="mono">{formatUsd(item.costUsd)}</span>{item.estimateUsd != null ? ` · est. ${formatUsd(item.estimateUsd)}` : ''}</td>
-                  <td><span class="pill {item.succeeded ? 'ok' : 'off'}"><i aria-hidden="true"></i>{item.succeeded ? 'Settled' : 'Failed · refunded'}</span></td>
+                  <td><span class="pill {item.succeeded ? 'ok' : 'off'}"><i aria-hidden="true"></i>{item.succeeded ? 'Paid' : 'Failed · refunded'}</span></td>
                 </tr>
               {/each}
             </tbody>
           </table>
         {/if}
       </div>
-      <p class="foot">Cost shows the settled amount when a job finishes. Failures on Frameleaf’s side are refunded in full.</p>
+      <p class="foot">Cost shows the final amount when a job finishes. Failures on Frameleaf’s side are refunded in full.</p>
     </div>
   </div>
 </section>
+
+{#if adding}
+  <Sheet title="Add AI credit" onclose={() => { adding = false; }} onsubmit={() => { adding = false; void open(wallet?.topUpUrl, amount); }}>
+    <p>Choose an amount. You pay on frameleaf.cloud in your browser; the app never sees your card.</p>
+    {#each amounts as value (value)}
+      <label class="check"><input type="radio" name="credit-amount" checked={amount === value} onchange={() => { amount = value; }} />{formatUsdShort(value)}</label>
+    {/each}
+    {#snippet actions()}
+      <button class="btn" type="button" onclick={() => { adding = false; }}>Cancel</button>
+      <button class="btn primary" type="submit">Continue in browser…</button>
+    {/snippet}
+  </Sheet>
+{/if}
