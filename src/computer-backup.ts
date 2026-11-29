@@ -163,4 +163,5 @@ export function shownPath(path: string, os: string): string {
 }
 
 export const credentialStore = (os: string) => os === 'windows' ? 'Windows Credential Manager' : os === 'mac' ? 'your Mac’s Keychain' : 'your secure credential store';
-export const ownerCheck = (os: string) => os === 'windows' ? 'Windows Hello' : 'Touch ID';
+/** How the person confirms it is them, as a sentence start. Only named where the computer is known to have it. */
+export const ownerCheck = (os: string) => os === 'windows' ? 'Confirm with Windows Hello' : os === 'mac' ? 'Confirm with Touch ID or your Mac password' : 'Confirm it’s you';

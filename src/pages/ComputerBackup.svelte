@@ -10,7 +10,7 @@
   import ComputerBackupTakeover from './ComputerBackupTakeover.svelte';
   import { explainError } from '../errors';
   import {
-    clock, credentialStore, formatBytes, health, nextBackup, ownerCheck, partialFolders, partialLine, pills, progress, protectedTotals, restoredLine, retryLine, runRow, shownPath, when,
+    credentialStore, formatBytes, health, nextBackup, ownerCheck, partialFolders, partialLine, pills, progress, protectedTotals, restoredLine, retryLine, runRow, shownPath, when,
     type BackupDate, type ComputerBackupView, type Item, type Restored, type Schedule,
   } from '../computer-backup';
 
@@ -27,7 +27,7 @@
   let byFile = $state(false);
   let brought = $state(false);
   let broughtLine = $state('');
-  let sheet = $state<'restore' | 'delete' | 'disconnect' | 'passphrase' | null>(null);
+  let sheet = $state<'restore' | 'delete' | 'disconnect' | 'passphrase' | 'unsaved' | null>(null);
   let busy = $state(false);
   let failure = $state('');
   let notice = $state('');
@@ -115,9 +115,57 @@
       }
     });
   }
+  // Copy says so on its own button, for a moment.
+  let copied = $state(false);
   async function copy(text: string) {
-    try { await navigator.clipboard.writeText(text); notice = 'Copied.'; } catch { notice = ''; }
+    try { await navigator.clipboard.writeText(text); copied = true; setTimeout(() => { copied = false; }, 2000); } catch { copied = false; }
   }
+
+  // ---- folders and schedule: changes wait for Save, and leaving the tab with some asks first
+  let savedTab = $state<Tab | null>(null);
+  let nextTab = $state<Tab | null>(null);
+  const dirty = $derived.by(() => {
+    if (!view || step || takeover) return false;
+    if (tab === 'folders') return view.folders.some(folder => !!on[folder.id] !== folder.on);
+    if (tab === 'schedule') return !!draft && JSON.stringify(draft) !== JSON.stringify(view.schedule);
+    return false;
+  });
+  function show(id: Tab) {
+    savedTab = null;
+    if (id === 'restore') { void openRestore(); return; }
+    tab = id;
+    if (id === 'folders') on = Object.fromEntries((view?.folders ?? []).map(f => [f.id, f.on]));
+    if (id === 'schedule') draft = view ? { ...view.schedule } : null;
+  }
+  function choose(id: Tab) {
+    if (id === tab) return;
+    if (dirty) { nextTab = id; sheet = 'unsaved'; } else show(id);
+  }
+  async function save() {
+    const saving = tab;
+    await act(async () => {
+      if (saving === 'folders') await saveFolders(); else await invoke('computer_backup_set_schedule', { schedule: draft });
+    });
+    if (!failure) savedTab = saving;
+  }
+  function discard() {
+    if (tab === 'folders') on = Object.fromEntries((view?.folders ?? []).map(f => [f.id, f.on]));
+    if (tab === 'schedule') draft = view ? { ...view.schedule } : null;
+  }
+  function tabKey(event: KeyboardEvent) {
+    const move = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+    if (!move) return;
+    event.preventDefault();
+    const ids = TABS.map(([id]) => id);
+    const next = ids[(ids.indexOf(tab) + move + ids.length) % ids.length]!;
+    choose(next);
+    (event.currentTarget as HTMLElement).querySelector<HTMLElement>(`[data-tab="${next}"]`)?.focus();
+  }
+  const timeValue = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+  const timeMinutes = (value: string, fallback: number) => {
+    const [hours, minutes] = value.split(':').map(Number);
+    return Number.isFinite(hours) && Number.isFinite(minutes) ? hours! * 60 + minutes! : fallback;
+  };
 
   // ---- restore
   let dates = $state<BackupDate[]>([]);
@@ -156,20 +204,22 @@
   // ---- recovery key and settings
   let shown = $state('');
   let passphrase = $state('');
-  async function show() { await act(async () => { shown = await invoke<string>('computer_backup_show_key'); }); }
+  let passphraseAgain = $state('');
+  let passphraseShown = $state(false);
+  async function showKey() { await act(async () => { shown = await invoke<string>('computer_backup_show_key'); }); }
   async function lockedCopy() {
-    if (!view?.lockedCopy) { passphrase = ''; sheet = 'passphrase'; return; }
+    if (!view?.lockedCopy) { passphrase = ''; passphraseAgain = ''; passphraseShown = false; sheet = 'passphrase'; return; }
     await act(() => invoke('computer_backup_locked_copy', { passphrase: null }));
   }
   async function confirmSheet() {
+    if (sheet === 'unsaved') { await save(); if (!failure) { sheet = null; if (nextTab) show(nextTab); nextTab = null; } return; }
     if (sheet === 'restore') return restore();
     if (sheet === 'passphrase') return act(async () => { await invoke('computer_backup_locked_copy', { passphrase }); sheet = null; });
     if (sheet === 'delete') return act(async () => { await invoke('computer_backup_delete'); sheet = null; });
     if (sheet === 'disconnect') return act(async () => { await invoke('computer_backup_disconnect'); sheet = null; takeover = false; tab = 'overview'; });
   }
-  const sheetTitle = $derived(sheet === 'restore' ? 'Where should they go?' : sheet === 'delete' ? `Delete “${view?.computer}” backups?` : sheet === 'passphrase' ? 'Lock the copy with a passphrase' : `Disconnect “${view?.computer}”?`);
+  const sheetTitle = $derived(sheet === 'unsaved' ? 'Save your changes?' : sheet === 'restore' ? 'Where should they go?' : sheet === 'delete' ? `Delete “${view?.computer}” backups?` : sheet === 'passphrase' ? 'Lock the copy with a passphrase' : `Disconnect “${view?.computer}”?`);
   const until = (iso: string) => new Date(iso).toLocaleDateString([], { day: 'numeric', month: 'long' });
-  const times = [0, 60, 120, 180, 720, 1080, 1260];
 </script>
 
 {#snippet row(icon: string | null, title: string, sub: string | null)}
@@ -231,17 +281,13 @@
             <button class:on={draft.every === 'day'} aria-pressed={draft.every === 'day'} onclick={() => { draft!.every = 'day'; }}>Every day</button>
           </div>
           {#if draft.every === 'day'}
-            <select style="width:auto;flex:none" aria-label="Time" bind:value={draft.at}>
-              {#each times as time (time)}<option value={time}>{clock(time)}</option>{/each}
-            </select>
+            <input type="time" step="900" style="width:auto;flex:none" aria-label="Time" value={timeValue(draft.at)} onchange={event => { draft!.at = timeMinutes(event.currentTarget.value, draft!.at); }} />
           {/if}
         </div>
         <div class="row">
           {@render row(null, 'Stop by', 'A long first backup pauses here and picks up the next day.')}
           {#if draft.stopBy !== null}
-            <select style="width:auto;flex:none" aria-label="Stop time" bind:value={draft.stopBy}>
-              {#each [360, 420, 480] as time (time)}<option value={time}>{clock(time)}</option>{/each}
-            </select>
+            <input type="time" step="900" style="width:auto;flex:none" aria-label="Stop time" value={timeValue(draft.stopBy)} onchange={event => { draft!.stopBy = timeMinutes(event.currentTarget.value, draft!.stopBy ?? 420); }} />
           {/if}
           <button class="toggle" class:on={draft.stopBy !== null} role="switch" aria-checked={draft.stopBy !== null} aria-label="Stop by a time" onclick={() => { draft!.stopBy = draft!.stopBy === null ? 420 : null; }}></button>
         </div>
@@ -269,6 +315,15 @@
   {/if}
 {/snippet}
 
+{#snippet saveRow(done: string)}
+  <div class="actions end">
+    <span class="muted" role="status">{dirty ? 'You have changes that are not saved yet.' : savedTab === tab ? done : ''}</span>
+    <span class="sp"></span>
+    {#if dirty}<button class="btn quiet" disabled={busy} onclick={discard}>Discard</button>{/if}
+    <button class="btn primary" disabled={busy || !dirty} onclick={save}>Save</button>
+  </div>
+{/snippet}
+
 {#snippet restoreFiles()}
   <div>
     <div class="group">
@@ -282,9 +337,9 @@
     </div>
   </div>
   <div class="path" aria-label="Folder">
-    <span onclick={() => act(() => browse([]))} onkeydown={event => { if (event.key === 'Enter') void act(() => browse([])); }} role="button" tabindex="0">{view?.restoring?.taken ?? view?.computer}</span>
+    <button type="button" onclick={() => act(() => browse([]))}>{view?.restoring?.taken ?? view?.computer}</button>
     {#each path as name, index (index)}
-      <span class:on={index === path.length - 1} onclick={() => act(() => browse(path.slice(0, index + 1)))} onkeydown={event => { if (event.key === 'Enter') void act(() => browse(path.slice(0, index + 1))); }} role="button" tabindex="0">{name}</span>
+      <button type="button" class:on={index === path.length - 1} aria-current={index === path.length - 1 ? 'location' : undefined} onclick={() => act(() => browse(path.slice(0, index + 1)))}>{name}</button>
     {/each}
   </div>
   <div class="group">
@@ -297,20 +352,26 @@
           if ((event.currentTarget as HTMLInputElement).checked) next[id] = at; else delete next[id];
           ticked = next;
         }} />
-        <span class="ic" aria-hidden="true"><Icon name={item.folder ? 'folder' : 'copy'} /></span>
-        <span class="l"><b>{item.name}</b>{#if !item.folder}<small>Changed {when(item.changed)}</small>{/if}</span>
         {#if item.folder}
-          <button class="btn quiet small" aria-label={`Open ${item.name}`} onclick={() => act(() => browse(at))}><Icon name="chevron" /></button>
+          <!-- The whole row opens the folder, not only its arrow. -->
+          <button type="button" class="row-open" aria-label={`Open ${item.name}`} disabled={busy} onclick={() => act(() => browse(at))}>
+            <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
+            <span class="l"><b>{item.name}</b></span>
+            <Icon name="chevron" size={16} />
+          </button>
         {:else}
+          <span class="ic" aria-hidden="true"><Icon name="copy" /></span>
+          <span class="l"><b>{item.name}</b><small>Changed {when(item.changed)}</small></span>
           <span class="muted">{formatBytes(item.size)}</span>
         {/if}
       </div>
     {:else}
-      <div class="row"><span class="l"><small>{dates.length ? 'This folder was empty.' : 'Nothing is backed up yet.'}</small></span></div>
+      <div class="row"><span class="l"><small role="status">{busy ? 'Opening…' : dates.length ? 'This folder was empty.' : 'Nothing is backed up yet.'}</small></span></div>
     {/each}
   </div>
   <div class="actions end">
     <span class="muted">{count ? `${count} selected` : 'Nothing selected'}</span>
+    {#if count}<button class="btn quiet" onclick={() => { ticked = {}; }}>Clear selection</button>{/if}
     <span class="sp"></span>
     <button class="btn primary" disabled={!count || busy} onclick={() => { where = 'original'; sheet = 'restore'; }}>Restore…</button>
   </div>
@@ -322,22 +383,20 @@
     <span class="pill {pill[0]}"><i aria-hidden="true"></i>{pill[1]}</span>
     <span class="sp" data-tauri-drag-region></span>
     {#if !off && !step && !takeover}
-      <div class="seg" role="tablist" aria-label="Computer backup">
+      <!-- svelte-ignore a11y_interactive_supports_focus -->
+      <div class="seg" role="tablist" aria-label="Computer backup" onkeydown={tabKey}>
         {#each TABS as [id, label] (id)}
-          <button role="tab" aria-selected={tab === id} class:on={tab === id} onclick={() => {
-            if (id === 'restore') void openRestore();
-            else { tab = id; if (id === 'folders') on = Object.fromEntries((view?.folders ?? []).map(f => [f.id, f.on])); if (id === 'schedule') draft = view ? { ...view.schedule } : null; }
-          }}>{label}</button>
+          <button role="tab" data-tab={id} aria-selected={tab === id} aria-controls="cb-panel" tabindex={tab === id ? 0 : -1} class:on={tab === id} onclick={() => choose(id)}>{label}</button>
         {/each}
       </div>
     {/if}
   </header>
-  <div class="body">
+  <div class="body" id="cb-panel" role={!off && !step && !takeover ? 'tabpanel' : undefined} aria-label={!off && !step && !takeover ? TABS.find(([id]) => id === tab)?.[1] : undefined}>
     <AppBanners />
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><span class="sp"></span><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if notice}<div class="inline-msg" role="status"><p>{notice}</p><span class="sp"></span><button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
     {#if !view}
-      <p class="muted" role="status">Loading…</p>
+      <div class="group"><div class="empty" role="status"><span class="spin" aria-hidden="true"></span> Checking Computer backup…</div></div>
     {:else if step}
       <div class="path" aria-label="Set-up steps">
         {#each STEPS as label, index (label)}<span class:on={index + 1 === step}>{index + 1 < step ? '✓ ' : `${index + 1}. `}{label}</span>{/each}
@@ -367,8 +426,9 @@
           <div class="group-head"><h2 class="group-title">Your recovery key</h2></div>
           <div class="group">
             <div class="row">
-              {@render row('key', key || '…', 'Made on this computer and kept in its secure credential store.')}
-              <button class="btn quiet" disabled={!key} onclick={() => copy(key)}><Icon name="copy" />Copy</button>
+              <span class="ic" aria-hidden="true"><Icon name="key" /></span>
+              <span class="l"><b class="keycode">{key || '…'}</b><small>Made on this computer and kept in its secure credential store.</small></span>
+              <button class="btn quiet" disabled={!key} onclick={() => copy(key)}><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy'}</button>
               <button class="btn" disabled={!key || busy} onclick={() => act(() => invoke('computer_backup_download_kit'))}>Download recovery kit…</button>
             </div>
             <div class="row"><label class="check"><input type="checkbox" bind:checked={saved} />I’ve saved my recovery key somewhere other than this computer</label></div>
@@ -417,21 +477,21 @@
       </div>
     {:else if tab === 'folders'}
       {@render folderList()}
-      <div class="actions end"><button class="btn primary" disabled={busy} onclick={() => act(async () => { await saveFolders(); notice = 'Saved. The next backup uses these folders.'; })}>Save</button></div>
+      {@render saveRow('Saved. The next backup uses these folders.')}
     {:else if tab === 'schedule'}
       {@render scheduleRows()}
-      <div class="actions end"><button class="btn primary" disabled={busy} onclick={() => act(async () => { await invoke('computer_backup_set_schedule', { schedule: draft }); notice = 'Saved.'; })}>Save</button></div>
+      {@render saveRow('Saved.')}
     {:else if tab === 'restore'}
       {@render restoreFiles()}
     {:else if tab === 'key'}
       <div>
         <div class="group-head"><h2 class="group-title">Recovery key</h2></div>
         <div class="group">
-          <div class="row">{@render row('key', shown || 'Kept on this computer only', `In ${credentialStore(view.os)}.${view.keySavedAt ? ` You confirmed saving it ${when(view.keySavedAt)}.` : ''} Frameleaf never receives it.`)}</div>
+          <div class="row"><span class="ic" aria-hidden="true"><Icon name="key" /></span><span class="l"><b class:keycode={!!shown}>{shown || 'Kept on this computer only'}</b><small>In {credentialStore(view.os)}.{view.keySavedAt ? ` You confirmed saving it ${when(view.keySavedAt)}.` : ''} Frameleaf never receives it.</small></span></div>
           <div class="row">{@render row('copy', 'Recovery kit', 'A printable page with the key and how to restore.')}<button class="btn" disabled={busy} onclick={() => act(() => invoke('computer_backup_download_kit'))}>Download…</button></div>
           <div class="row">
-            {@render row('lock', 'Show the recovery key', view.os === 'windows' ? 'Confirm with Windows Hello to see it.' : 'Confirm with Touch ID or your Mac password to see it.')}
-            {#if shown}<button class="btn quiet" onclick={() => copy(shown)}><Icon name="copy" />Copy</button>{:else}<button class="btn" disabled={busy} onclick={show}>Show…</button>{/if}
+            {@render row('lock', 'Show the recovery key', `${ownerCheck(view.os)} to see it.`)}
+            {#if shown}<button class="btn quiet" onclick={() => copy(shown)}><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy'}</button>{:else}<button class="btn" disabled={busy} onclick={showKey}>Show…</button>{/if}
           </div>
           <div class="row">
             {@render row('cloud', 'Keep a locked copy in Frameleaf Cloud', view.lockedCopy ? 'On. Locked with your passphrase before it leaves this computer. Frameleaf can’t open it.' : 'Off. If you turn it on, the key is locked with a passphrase only you know before it leaves this computer.')}
@@ -504,7 +564,7 @@
           {#each view.folders.filter(folder => folder.on) as folder (folder.id)}
             <div class="row">{@render row('folder', folder.name, folder.files !== null ? `${folder.files.toLocaleString()} files` : shownPath(folder.path, view.os))}<span class="muted">{folder.size !== null ? formatBytes(folder.size) : ''}</span></div>
           {/each}
-          <div class="row"><span class="sp"></span><button class="btn quiet" onclick={() => { on = Object.fromEntries(view!.folders.map(f => [f.id, f.on])); tab = 'folders'; }}>Change folders…</button></div>
+          <div class="row"><span class="sp"></span><button class="btn quiet" onclick={() => show('folders')}>Change folders…</button></div>
         </div>
       </div>
       {#if view.runs.length}
@@ -529,18 +589,29 @@
       <label class="check"><input type="radio" name="where" checked={where === 'other'} onchange={() => { where = 'other'; }} />Into another folder. Your folders aren’t touched.</label>
       <p class="muted">Nothing is deleted, and your backups aren’t changed.</p>
     {:else if sheet === 'delete'}
-      <p>Backups stop now. What’s stored stays restorable for 30 days; until then, Keep my backups calls it off. After that it’s deleted for good. Confirm with {ownerCheck(view.os)} to continue.</p>
+      <p>Backups stop now. What’s stored stays restorable for 30 days; until then, Keep my backups calls it off. After that it’s deleted for good. {ownerCheck(view.os)} to continue.</p>
     {:else if sheet === 'passphrase'}
       <p>The recovery key is locked with this passphrase on this computer before it’s sent. Frameleaf can’t open it, and can’t recover the passphrase.</p>
-      <input type="password" aria-label="Passphrase" minlength="12" autocomplete="new-password" bind:value={passphrase} />
-      <p class="muted">At least 12 characters.</p>
+      <label for="cb-passphrase">Passphrase</label>
+      <input id="cb-passphrase" type={passphraseShown ? 'text' : 'password'} minlength="12" autocomplete="new-password" spellcheck="false" bind:value={passphrase} />
+      <label for="cb-passphrase-again">Type it again</label>
+      <input id="cb-passphrase-again" type={passphraseShown ? 'text' : 'password'} minlength="12" autocomplete="new-password" spellcheck="false" bind:value={passphraseAgain} />
+      <label class="check"><input type="checkbox" bind:checked={passphraseShown} />Show the passphrase</label>
+      <p class="muted" role="status">{passphrase.length < 12 ? 'At least 12 characters.' : passphrase !== passphraseAgain ? 'Both must match.' : 'They match.'}</p>
+    {:else if sheet === 'unsaved'}
+      <p>{tab === 'folders' ? 'You changed which folders are backed up.' : 'You changed the schedule.'} Save the changes, or discard them.</p>
     {:else}
       <p>Backups stop and this computer is removed from your Frameleaf account. What’s stored is kept, read-only, for 30 days, and Frameleaf emails you before deleting it.</p>
     {/if}
     {#snippet actions()}
-      <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; }}>Cancel</button>
-      <button class="btn {sheet === 'restore' || sheet === 'passphrase' ? 'primary' : 'danger'}" type="submit" disabled={busy || (sheet === 'passphrase' && passphrase.length < 12)}>
-        {sheet === 'restore' ? `Restore ${count} item${count === 1 ? '' : 's'}` : sheet === 'delete' ? 'Delete backups' : sheet === 'passphrase' ? 'Turn on' : 'Disconnect'}
+      {#if sheet === 'unsaved'}
+        <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; nextTab = null; }}>Keep editing</button>
+        <button class="btn" type="button" disabled={busy} onclick={() => { discard(); sheet = null; if (nextTab) show(nextTab); nextTab = null; }}>Discard</button>
+      {:else}
+        <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; }}>Cancel</button>
+      {/if}
+      <button class="btn {sheet === 'restore' || sheet === 'passphrase' || sheet === 'unsaved' ? 'primary' : 'danger'}" type="submit" disabled={busy || (sheet === 'passphrase' && (passphrase.length < 12 || passphrase !== passphraseAgain))}>
+        {sheet === 'unsaved' ? 'Save' : sheet === 'restore' ? `Restore ${count} item${count === 1 ? '' : 's'}` : sheet === 'delete' ? 'Delete backups' : sheet === 'passphrase' ? 'Turn on' : 'Disconnect'}
       </button>
     {/snippet}
   </Sheet>
