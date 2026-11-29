@@ -97,6 +97,9 @@ pub struct RestoreResult {
     pub bytes: u64,
     /// What was already there and was renamed out of the way. Nothing is ever deleted.
     pub moved_aside: Vec<(PathBuf, PathBuf)>,
+    /// Links that could not be made here (Windows asks for a permission most people don't have). What
+    /// was in their place is untouched, and everything else is restored.
+    pub links: Vec<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -124,6 +127,35 @@ fn own(place: &Path, entry: &Entry) {
 fn set_times(file: &File, mtime: i64) -> std::io::Result<()> {
     let at = stamp(mtime);
     file.set_times(FileTimes::new().set_accessed(at).set_modified(at))
+}
+
+/// A free name in the same folder.
+fn beside(place: &Path) -> PathBuf {
+    (1..)
+        .map(|n| place.with_file_name(format!(".frameleaf-link-{n}")))
+        .find(|name| fs::symlink_metadata(name).is_err())
+        .expect("a free name")
+}
+
+#[cfg(unix)]
+fn link(target: &Path, _place: &Path, made: &Path, _entry: &Entry) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, made)
+}
+
+/// Windows has a kind of link for folders and another for files. What the target is here says which;
+/// without one, a backup made on Windows (it has no owners) notes a folder's with a folder's mode.
+#[cfg(windows)]
+fn link(target: &Path, place: &Path, made: &Path, entry: &Entry) -> std::io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let noted = (entry.uid, entry.gid, entry.mode) == (0, 0, 0o755);
+    let here = place
+        .parent()
+        .and_then(|at| fs::metadata(at.join(target)).ok());
+    if here.map_or(noted, |target| target.is_dir()) {
+        symlink_dir(target, made)
+    } else {
+        symlink_file(target, made)
+    }
 }
 
 struct Restorer<'a> {
@@ -182,12 +214,23 @@ impl Restorer<'_> {
                 }
             }
             EntryType::Symlink => {
-                self.clear(place)?;
-                let target = entry.target.as_deref().unwrap_or("");
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, place)?;
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(target, place)?;
+                let target = Path::new(entry.target.as_deref().unwrap_or(""));
+                // A link that already leads there needs nothing.
+                if fs::read_link(place).is_ok_and(|existing| existing == target) {
+                    return Ok(());
+                }
+                // Made beside its place first: only a link that can be made moves anything aside.
+                let made = beside(place);
+                if link(target, place, &made, entry).is_err() {
+                    self.result.links.push(place.to_path_buf());
+                    return Ok(());
+                }
+                let put = self.clear(place);
+                put.and_then(|()| Ok(fs::rename(&made, place)?))
+                    .inspect_err(|_| {
+                        // Windows removes a folder's link as a folder.
+                        drop(fs::remove_file(&made).or_else(|_| fs::remove_dir(&made)))
+                    })?;
             }
             EntryType::File => {
                 self.clear(place)?;

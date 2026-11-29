@@ -144,6 +144,20 @@ pub fn fs_source(root: impl Into<PathBuf>) -> impl Source {
     FsSource { root: root.into() }
 }
 
+/// The links Windows itself keeps in a person's folders for old programs (My Music and the like): hidden
+/// system links to folders that are backed up, or not, in their own right.
+#[cfg(windows)]
+fn windows_own_link(info: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_SYSTEM: u32 = 0x2 | 0x4;
+    info.file_type().is_symlink() && info.file_attributes() & HIDDEN_SYSTEM == HIDDEN_SYSTEM
+}
+
+#[cfg(not(windows))]
+fn windows_own_link(_info: &fs::Metadata) -> bool {
+    false
+}
+
 fn under(root: &Path, path: &[String]) -> PathBuf {
     path.iter()
         .fold(root.to_path_buf(), |at, name| at.join(name))
@@ -161,7 +175,7 @@ impl Source for FsSource {
             // A file deleted between the listing and this look is simply no longer there. Any other trouble is
             // this entry's alone: it is reported, and the rest of the folder is still listed.
             let looked = fs::symlink_metadata(&place).and_then(|info| {
-                let target = if info.file_type().is_symlink() {
+                let target = if info.file_type().is_symlink() && !windows_own_link(&info) {
                     Some(fs::read_link(&place)?)
                 } else {
                     None
@@ -187,6 +201,9 @@ impl Source for FsSource {
                     continue;
                 }
             };
+            if windows_own_link(&info) {
+                continue;
+            }
             let file_type = info.file_type();
             let kind = if file_type.is_file() {
                 EntryType::File
@@ -211,7 +228,11 @@ impl Source for FsSource {
             };
             #[cfg(not(unix))]
             let (mode, uid, gid, key) = {
-                let mode = if file_type.is_dir() {
+                #[cfg(windows)]
+                let folder_link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type);
+                #[cfg(not(windows))]
+                let folder_link = false;
+                let mode = if file_type.is_dir() || folder_link {
                     0o755
                 } else if info.permissions().readonly() {
                     0o444
