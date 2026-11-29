@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -75,6 +76,7 @@
     <button class="btn primary" disabled={!wallet?.topUpUrl || !native} onclick={() => open(wallet?.topUpUrl, 100)}>Add $100</button>
   </header>
   <div class="body">
+    <AppBanners />
     {#if !native}<p class="foot" style="margin:0">Open the installed desktop app to see this server’s AI credit.</p>{/if}
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p>{#if String(failure).includes('frameleaf.cloud') && wallet?.settingsUrl}<button class="btn small" onclick={() => open(wallet?.settingsUrl)}>Open Settings</button>{/if}<button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={() => { stepUp = null; }} />{/key}{/if}

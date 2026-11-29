@@ -1,6 +1,7 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
-  import { onMount } from 'svelte';
+  import { getContext, onMount, type Snippet } from 'svelte';
+  import Icon from './Icon.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Sheet from './Sheet.svelte';
@@ -12,7 +13,14 @@
   type Preview = { selectionId: string; path: string; count: number; bytes: number; skipped: number; folder: boolean; names: string[] };
   type Job = { sourceId: string; state: string; total: number; completed: number; code: string | null; uploadRemaining: number | null; additionalUploadAllowance: number; albumPending: boolean };
   type Status = { consent: { id: string; name: string; registered: boolean; destination: AlbumDestination | null }; job: Job | null };
-  let { connected, visible }: { connected: boolean; visible: boolean } = $props();
+  let { connected }: { connected: boolean } = $props();
+  // Photo sources shows how to drop or send items in its own list; this component owns the state behind it.
+  const hintSlot = getContext<{ content: Snippet | null } | undefined>('photo-drop-hint');
+  onMount(() => {
+    if (!hintSlot) return;
+    hintSlot.content = hint;
+    return () => { hintSlot.content = null; };
+  });
   let preview = $state<Preview | null>(null);
   let status = $state<Status | null>(null);
   let open = $state(false);
@@ -165,23 +173,30 @@
   }
 </script>
 
-{#if visible}
-  <div class="inline-msg drop-entry">
-    <p>Drop one folder or up to 100 photos and videos from the same folder into this window.</p>
-    {#if status}<button class="btn small" onclick={() => { open = true; }}>File import</button>{/if}
-  </div>
-  {#if shortcut !== null || shortcutMessage}
-    <div class="inline-msg drop-entry">
-      {#if shortcut === null}
-        <p role="status">{shortcutMessage}</p>
-        <button class="btn small" type="button" disabled={shortcutBusy} onclick={() => manageShortcut()}>Check Again</button>
-      {:else}
-        <p>{shortcut ? 'In File Explorer, select items and choose Send to → Import to Frameleaf.' : 'Add an Import to Frameleaf shortcut to the File Explorer Send to menu.'}</p>
-        <button class="btn small" type="button" disabled={shortcutBusy} onclick={() => manageShortcut(!shortcut)}>{shortcut ? 'Remove Explorer Shortcut' : 'Add Explorer Shortcut'}</button>
+{#snippet hint()}
+  <div>
+    <div class="group-head"><h2 class="group-title">Drag and drop</h2></div>
+    <div class="group">
+      <div class="row">
+        <span class="ic" aria-hidden="true"><Icon name="sources" /></span>
+        <span class="l"><b>Drop photos into this window</b><small>One folder, or up to 100 photos and videos from the same folder.</small></span>
+        {#if status}<button class="btn" onclick={() => { open = true; }}>File import</button>{/if}
+      </div>
+      {#if shortcut !== null || shortcutMessage}
+        <div class="row">
+          <span class="ic dim" aria-hidden="true"><Icon name="open" /></span>
+          {#if shortcut === null}
+            <span class="l"><small role="status">{shortcutMessage}</small></span>
+            <button class="btn" type="button" disabled={shortcutBusy} onclick={() => manageShortcut()}>Check again</button>
+          {:else}
+            <span class="l"><b>Send from File Explorer</b><small>{shortcut ? 'In File Explorer, select items and choose Send to → Import to Frameleaf.' : 'Add an Import to Frameleaf shortcut to the File Explorer Send to menu.'}</small></span>
+            <button class="btn" type="button" disabled={shortcutBusy} onclick={() => manageShortcut(!shortcut)}>{shortcut ? 'Remove Explorer shortcut' : 'Add Explorer shortcut'}</button>
+          {/if}
+        </div>
       {/if}
     </div>
-  {/if}
-{/if}
+  </div>
+{/snippet}
 
 {#if open}
   <Sheet title={preview ? (preview.folder ? 'Review selected folder' : 'Review selected files') : 'File import'} {busy} onclose={close} onsubmit={preview ? approve : undefined}>
@@ -232,6 +247,5 @@
 {/if}
 
 <style>
-  .drop-entry { margin: 12px 24px 0; }
   .drop-list { max-height: 10rem; overflow: auto; margin: 8px 0; padding-left: 24px; overflow-wrap: anywhere; }
 </style>

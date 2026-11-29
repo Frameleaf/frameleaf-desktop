@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -144,7 +145,7 @@
 
 <section class="page" aria-labelledby="page-title">
   <header class="toolbar" data-tauri-drag-region>
-    <h1 id="page-title" data-tauri-drag-region>{section === 'ai' ? 'AI processing' : 'My computer'}</h1>
+    <h1 id="page-title" data-tauri-drag-region>{section === 'ai' ? 'AI processing' : 'Overview'}</h1>
     <span class="pill {section === 'ai' ? worker.pill.tone : connectionPill.tone}"><i aria-hidden="true"></i>{section === 'ai' ? worker.headline : connectionPill.label}</span>
     <span class="sp" data-tauri-drag-region></span>
     {#if section === 'ai' && canControl}
@@ -157,6 +158,7 @@
     <button class="btn primary" disabled={busy || !native || connection.state === 'identity-changed'} onclick={photos}><Icon name="open" />Open Photos</button>
   </header>
   <div class="body">
+    <AppBanners />
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} reference={failureReference} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={onstepupclose} />{/key}{/if}
     {#if section === 'all'}
@@ -182,7 +184,7 @@
           <div class="row">
             <span class="ic" aria-hidden="true"><Icon name="server" /></span>
             <span class="l"><b>{hostOf(connection.server)}</b><small>Signed in as {connection.name} · {connectionTransport(connection.server)}{summary?.me?.isAdmin ? ' · Administrator' : ''}</small></span>
-            <button class="btn" disabled={busy} onclick={onsignout}>Sign Out…</button>
+            <button class="btn" disabled={busy} onclick={onsignout}>Sign out…</button>
           </div>
           {#if summary?.storage || summary?.version}
             <div class="kv">
@@ -271,7 +273,7 @@
               {/if}
             </span>
             {#each packView.actions as action, index (action)}
-              <button class="btn" class:primary={index === 0 && action === 'download' && !pack?.declined} class:quiet={index > 0} disabled={!native || (packBusy && action !== 'cancel')} onclick={() => packAction(action)}>{action === 'download' ? (pack?.state === 'failed' ? 'Try Again' : 'Download') : action === 'decline' ? 'Not Now' : action === 'cancel' ? 'Cancel' : 'Try Again'}</button>
+              <button class="btn" class:primary={index === 0 && action === 'download' && !pack?.declined} class:quiet={index > 0} disabled={!native || (packBusy && action !== 'cancel')} onclick={() => packAction(action)}>{action === 'download' ? (pack?.state === 'failed' ? 'Try again' : 'Download') : action === 'decline' ? 'Not Now' : action === 'cancel' ? 'Cancel' : 'Try again'}</button>
             {/each}
           </div>
         {/if}

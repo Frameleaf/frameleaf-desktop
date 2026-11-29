@@ -1,5 +1,6 @@
 <script lang="ts">
   import ErrorText from '../ErrorText.svelte';
+  import AppBanners from '../AppBanners.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import mark from '../mark.svg';
@@ -13,7 +14,9 @@
   import { mergeServers, initials, computerWord, platformFromUserAgent, nearbySignIn, type ServerEntry } from '../ui-state';
   import type { Connection, CloudAccount, CloudServer, DiscoveredServer, SignInOptions, SignInOutcome } from '../server-types';
 
-  let { native, hostActive, cloudAccount, managerRevision, onlocked, onconnected, oncloudaccount, onhostactive, onmanagerchange, onmanagerstate }: {
+  let { native, hostActive, cloudAccount, managerRevision, librariesBusy = false, onlibraries = undefined, onlocked, onconnected, oncloudaccount, onhostactive, onmanagerchange, onmanagerstate }: {
+    /** Opens the libraries saved on this computer; left out where switching is not possible. */
+    librariesBusy?: boolean; onlibraries?: (() => void) | undefined;
     native: boolean; hostActive: boolean; cloudAccount: CloudAccount | null; managerRevision: number;
     onlocked: () => void; onconnected: (connection: Connection) => void; oncloudaccount: (account: CloudAccount | null) => void;
     onhostactive: (active: boolean) => void; onmanagerchange: () => void; onmanagerstate: (paired: boolean) => void;
@@ -179,6 +182,7 @@
         </button>
       </div>
     {/if}
+    <AppBanners />
     {#if failure}<div class="inline-msg error notice" class:wide={showServers} role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" type="button" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if notice}<div class="inline-msg notice" class:wide={showServers} role="status"><p>{notice}</p><button class="btn small quiet" type="button" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
 
@@ -272,6 +276,7 @@
     {/if}
     <span class="sp"></span>
     {#if cloudDamaged}<button class="btn quiet" type="button" disabled={cloudBusy || !native} onclick={cloudSignOut}>Clear unreadable Cloud sign-in</button>{/if}
+    {#if onlibraries}<button class="btn quiet" type="button" disabled={librariesBusy} onclick={onlibraries}>Your libraries…</button>{/if}
     Version {version}
   </footer>
 </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from './AppBanners.svelte';
   import ErrorText from './ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -343,6 +344,7 @@
     {/if}
   </header>
   <div class="body">
+    {#if !embedded}<AppBanners />{/if}
     {#if !native}<p class="foot" style="margin:0">Open the installed desktop app to pair securely with Manager.</p>{/if}
     {#if focus === 'backups'}<MediaCopy />{/if}
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}

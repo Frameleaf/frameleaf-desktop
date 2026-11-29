@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -62,13 +63,14 @@
 
 <section class="page" aria-labelledby="cloud-title">
   <header class="toolbar" data-tauri-drag-region>
-    <h1 id="cloud-title" data-tauri-drag-region>Frameleaf Cloud</h1>
+    <h1 id="cloud-title" data-tauri-drag-region>Account &amp; plan</h1>
     <span class="pill {linkPill.tone}"><i aria-hidden="true"></i>{linkPill.label}</span>
     <span class="sp" data-tauri-drag-region></span>
     <button class="btn quiet" disabled={busy || !native} onclick={load}>Refresh</button>
     <button class="btn" disabled={!cloud?.manageUrl || !native} onclick={() => open(cloud?.manageUrl)}><Icon name="open" />Manage on frameleaf.cloud</button>
   </header>
   <div class="body">
+    <AppBanners />
     {#if !native}<p class="foot" style="margin:0">Open the installed desktop app to see this server’s Frameleaf Cloud account and plan.</p>{/if}
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={() => { stepUp = null; }} />{/key}{/if}

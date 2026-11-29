@@ -52,13 +52,13 @@ await withBrowser(async ({ browser, origin }) => {
   const sidebar = page.getByRole('navigation', { name: 'Sidebar' });
   const account = sidebar.getByRole('button', { name: /Pat/ });
   const heading = name => page.getByRole('heading', { name, exact: true });
-  await heading('My computer').waitFor();
+  await heading('Overview').waitFor();
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Skip to main content');
   assert.ok(await page.getByRole('link', { name: 'Skip to main content' }).evaluate(element =>
     element.getBoundingClientRect().top >= 40));
   await page.keyboard.press('Enter');
-  assert.equal(await heading('My computer').evaluate(element => element === document.activeElement), true);
+  assert.equal(await heading('Overview').evaluate(element => element === document.activeElement), true);
 
   await page.keyboard.press('Meta+2');
   await heading('Photo sources').waitFor();
@@ -77,9 +77,9 @@ await withBrowser(async ({ browser, origin }) => {
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
-  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Offline Albums');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Offline albums');
   await page.keyboard.press('Tab');
-  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Switch library…');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Your libraries…');
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Sign out…');
   await page.keyboard.press('Enter');
@@ -87,7 +87,7 @@ await withBrowser(async ({ browser, origin }) => {
   await dialog.waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Cancel');
   await page.keyboard.press('Shift+Tab');
-  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Sign Out');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Sign out');
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Cancel');
   await page.keyboard.press('Meta+1');
@@ -99,7 +99,7 @@ await withBrowser(async ({ browser, origin }) => {
 
   scope = 'server-account-b';
   await page.reload();
-  await heading('My computer').waitFor();
+  await heading('Overview').waitFor();
   await sidebar.getByRole('button', { name: 'AI credit' }).waitFor();
   await page.keyboard.press('Meta+8');
   await heading('AI credit').waitFor();
@@ -116,7 +116,7 @@ await withBrowser(async ({ browser, origin }) => {
   summaryUnavailable = false;
   admin = false;
   await page.reload();
-  await heading('My computer').waitFor();
+  await heading('Overview').waitFor();
   assert.equal(await sidebar.getByRole('button', { name: 'AI credit' }).count(), 0);
   await page.keyboard.press('Meta+5');
   await heading('Test library').waitFor();
@@ -135,7 +135,7 @@ await withBrowser(async ({ browser, origin }) => {
   await account.focus();
   await page.keyboard.press('Enter');
   await sidebar.getByRole('button', { name: 'Sign out…' }).click();
-  await dialog.getByRole('button', { name: 'Sign Out' }).click();
+  await dialog.getByRole('button', { name: 'Sign out' }).click();
   await dialog.getByRole('button', { name: 'Signing out…' }).waitFor();
   await page.keyboard.press('Escape');
   assert.equal(await dialog.isVisible(), true);

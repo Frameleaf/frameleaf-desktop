@@ -1,7 +1,8 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { getContext, onMount, type Snippet } from 'svelte';
+  import AppBanners from './AppBanners.svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Icon from './Icon.svelte';
   import CameraSources from './CameraSources.svelte';
@@ -32,6 +33,7 @@
   let revokeSheet = $state(false);
   let detailsOpen = $state(false);
   const native = isTauri();
+  const dropHint = getContext<{ content: Snippet | null } | undefined>('photo-drop-hint');
   // Wording for codes that mean something narrower on this page (a folder copy, a saved folder permission)
   // than their shared copy in errors.ts says. Every other code takes the shared copy.
   const errors: Record<string, string> = {
@@ -152,6 +154,7 @@
     <button class="btn" disabled={busy || !native || !!consent || blockedConsent} onclick={() => choose()}><Icon name="plus" />Add Folder…</button>
   </header>
   <div class="body">
+    <AppBanners />
     {#if busy}<div class="inline-msg" role="status"><span class="spin" aria-hidden="true"></span><p>Waiting for the folder or server operation to finish…</p></div>{/if}
     {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
     {#if native && !consent && !blockedConsent && !folder}
@@ -236,6 +239,7 @@
       </div>
       <p class="foot">Originals stay in their folders. A copy counts only after your server verifies its stored bytes. Copy jobs require explicit folder approval and an unmetered connection. Cloud-only files may download while staging an approved original. Selecting a OneDrive folder does not sign in to or inventory your entire cloud account.</p>
     </div>
+    {#if dropHint?.content}{@render dropHint.content()}{/if}
     <ImportHistory />
   </div>
 </section>
@@ -245,7 +249,7 @@
     <p>Existing server copies are kept. Any copy in progress stops, and the folder has to be approved again before another copy.</p>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { revokeSheet = false; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy}>Remove Permission</button>
+      <button class="btn danger" type="submit" disabled={busy}>Remove permission</button>
     {/snippet}
   </Sheet>
 {/if}
