@@ -25,7 +25,7 @@ pub use maintenance::{
 };
 pub use recovery::{parse_recovery_code, recovery_code, server_backup_vault_id};
 pub use repository::{Location, Repository, RepositoryConfig, Snapshot, Stats, PACK_TARGET};
-pub use restore::{find, list_folder, read_file, restore, RestoreResult};
+pub use restore::{find, list_folder, read_file, restore, restore_again, RestoreResult, RESTORING};
 pub use store::{ByteRange, DirStore, MemoryStore, Store, StoredObject};
 pub use tree::{
     filter_source, fs_source, measure_source, mount_source, Entry, EntryType, Source, SourceEntry,
@@ -78,6 +78,20 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Error {
+    /// Whether a restore can't go on past this: storage doesn't answer, or there is no room here. Anything else
+    /// is one file's trouble.
+    pub fn ends_restore(&self) -> bool {
+        match self {
+            Error::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ),
+            Error::S3 { .. } => !self.is_damage(),
+            Error::Stopped => true,
+            _ => false,
+        }
+    }
+
     /// Storage answered, and what was asked for is damaged or not there. Anything else (no answer, a refusal,
     /// credentials that ran out) says nothing about what storage holds.
     pub fn is_damage(&self) -> bool {

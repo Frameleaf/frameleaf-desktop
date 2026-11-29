@@ -6,10 +6,11 @@
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
   import ErrorText from '../ErrorText.svelte';
+  import ComputerBackupTakeover from './ComputerBackupTakeover.svelte';
   import { explainError } from '../errors';
   import {
-    clock, credentialStore, formatBytes, health, nextBackup, ownerCheck, partialFolders, partialLine, pills, progress, protectedTotals, retryLine, runRow, shownPath, when,
-    type BackupDate, type ComputerBackupView, type Item, type Schedule,
+    clock, credentialStore, formatBytes, health, nextBackup, ownerCheck, partialFolders, partialLine, pills, progress, protectedTotals, restoredLine, retryLine, runRow, shownPath, when,
+    type BackupDate, type ComputerBackupView, type Item, type Restored, type Schedule,
   } from '../computer-backup';
 
   let { native = true }: { native?: boolean } = $props();
@@ -20,6 +21,11 @@
   let view = $state<ComputerBackupView | null>(null);
   let tab = $state<Tab>('overview');
   let step = $state(0);
+  // Bringing another computer's backups here, and choosing single files of them.
+  let takeover = $state(false);
+  let byFile = $state(false);
+  let brought = $state(false);
+  let broughtLine = $state('');
   let sheet = $state<'restore' | 'delete' | 'disconnect' | 'passphrase' | null>(null);
   let busy = $state(false);
   let failure = $state('');
@@ -45,14 +51,15 @@
 
   const status = $derived(view ? health(view) : 'off');
   const off = $derived(status === 'off' || status === 'noplan');
-  const pill = $derived(pills[status]);
+  const pill = $derived<[string, string]>(takeover && view?.restoring?.asked ? ['wait', 'Waiting'] : takeover && brought && broughtLine ? ['ok', 'Restored'] : pills[status]);
   const totals = $derived(view ? protectedTotals(view.folders) : { bytes: 0, files: 0, count: 0 });
 
+  let acting = 0;
   async function act(work: () => Promise<unknown>) {
-    busy = true; failure = '';
+    acting += 1; busy = true; failure = '';
     try { await work(); await load(); }
     catch (error) { fail(error); }
-    finally { busy = false; }
+    finally { acting -= 1; busy = acting > 0; }
   }
 
   // ---- set-up
@@ -60,15 +67,28 @@
   let key = $state('');
   let saved = $state(false);
   let draft = $state<Schedule | null>(null);
-  function begin() {
+  async function bring() {
+    await act(async () => {
+      if (view?.connecting && !view.connectingRestore) await invoke('computer_backup_cancel_connect');
+      await invoke('computer_backup_takeover_begin');
+    });
+    if (!failure) { takeover = true; brought = false; }
+  }
+  async function begin() {
+    if (view?.restoring?.taken || view?.restoring?.asked) return bring();
+    if (view?.restoring || view?.connectingRestore) {
+      await act(async () => { await invoke('computer_backup_cancel_connect'); await invoke('computer_backup_takeover_leave'); });
+      if (failure) return;
+    }
     step = view?.connected ? 2 : 1;
     on = Object.fromEntries((view?.folders ?? []).map(folder => [folder.id, folder.on]));
     draft = view ? { ...view.schedule } : null;
   }
   async function poll() {
+    const restoring = view?.connectingRestore;
     try {
       const answer = await invoke<string>('computer_backup_connect_poll');
-      if (answer === 'linked') { step = 2; await load(); }
+      if (answer === 'linked') { if (restoring) takeover = true; else step = 2; await load(); }
       if (answer === 'noplan') { step = 0; await load(); }
     } catch (error) { fail(error); await load(); }
   }
@@ -77,9 +97,10 @@
     if (step === 2) { await act(saveFolders); if (!failure) { step = 3; key = await invoke<string>('computer_backup_setup_key').catch(error => { fail(error); return ''; }); } return; }
     if (step === 3) { await act(() => invoke('computer_backup_key_saved')); if (!failure) step = 4; return; }
     await act(async () => { await invoke('computer_backup_set_schedule', { schedule: draft }); await invoke('computer_backup_finish'); });
-    if (!failure) { step = 0; tab = 'overview'; }
+    if (!failure) { step = 0; takeover = false; tab = 'overview'; }
   }
   function back() {
+    if (step === 4 && view?.restoring) { step = 0; takeover = true; return; }
     if (step === 1) { void invoke('computer_backup_cancel_connect').then(load); step = 0; }
     else step -= 1;
   }
@@ -125,9 +146,9 @@
         target = await invoke<string | null>('computer_backup_choose_target');
         if (!target) return;
       }
-      const result = await invoke<{ files: number; renamed: number; links: number }>('computer_backup_restore', { backup: chosen, items: Object.values(ticked), target });
+      const result = await invoke<Restored>('computer_backup_restore', { backup: chosen, items: Object.values(ticked), target });
       sheet = null; ticked = {};
-      notice = `Restored ${result.files.toLocaleString()} file${result.files === 1 ? '' : 's'}${result.renamed ? `. ${result.renamed} already there ${result.renamed === 1 ? 'was' : 'were'} kept and renamed with today’s date` : ''}.${result.links ? ` ${result.links.toLocaleString()} link${result.links === 1 ? '' : 's'} couldn’t be made on this computer.` : ''}`;
+      notice = restoredLine(result);
     });
   }
 
@@ -143,7 +164,7 @@
     if (sheet === 'restore') return restore();
     if (sheet === 'passphrase') return act(async () => { await invoke('computer_backup_locked_copy', { passphrase }); sheet = null; });
     if (sheet === 'delete') return act(async () => { await invoke('computer_backup_delete'); sheet = null; });
-    if (sheet === 'disconnect') return act(async () => { await invoke('computer_backup_disconnect'); sheet = null; tab = 'overview'; });
+    if (sheet === 'disconnect') return act(async () => { await invoke('computer_backup_disconnect'); sheet = null; takeover = false; tab = 'overview'; });
   }
   const sheetTitle = $derived(sheet === 'restore' ? 'Where should they go?' : sheet === 'delete' ? `Delete “${view?.computer}” backups?` : sheet === 'passphrase' ? 'Lock the copy with a passphrase' : `Disconnect “${view?.computer}”?`);
   const until = (iso: string) => new Date(iso).toLocaleDateString([], { day: 'numeric', month: 'long' });
@@ -247,12 +268,59 @@
   {/if}
 {/snippet}
 
+{#snippet restoreFiles()}
+  <div>
+    <div class="group">
+      <div class="row">
+        {@render row('restart', 'As it was on', 'Every backup is a date you can open. Folders show what they held then.')}
+        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { ticked = {}; void act(() => browse(path)).catch(() => browse([])); }}>
+          {#each dates as date (date.key)}<option value={date.key}>{when(date.time)}</option>{/each}
+          {#if !dates.length}<option value="">No backups yet</option>{/if}
+        </select>
+      </div>
+    </div>
+  </div>
+  <div class="path" aria-label="Folder">
+    <span onclick={() => act(() => browse([]))} onkeydown={event => { if (event.key === 'Enter') void act(() => browse([])); }} role="button" tabindex="0">{view?.restoring?.taken ?? view?.computer}</span>
+    {#each path as name, index (index)}
+      <span class:on={index === path.length - 1} onclick={() => act(() => browse(path.slice(0, index + 1)))} onkeydown={event => { if (event.key === 'Enter') void act(() => browse(path.slice(0, index + 1))); }} role="button" tabindex="0">{name}</span>
+    {/each}
+  </div>
+  <div class="group">
+    {#each items as item (item.name)}
+      {@const at = [...path, item.name]}
+      {@const id = at.join('/')}
+      <div class="row">
+        <input type="checkbox" checked={id in ticked} aria-label={`Select ${item.name}`} onchange={event => {
+          const next = { ...ticked };
+          if ((event.currentTarget as HTMLInputElement).checked) next[id] = at; else delete next[id];
+          ticked = next;
+        }} />
+        <span class="ic" aria-hidden="true"><Icon name={item.folder ? 'folder' : 'copy'} /></span>
+        <span class="l"><b>{item.name}</b>{#if !item.folder}<small>Changed {when(item.changed)}</small>{/if}</span>
+        {#if item.folder}
+          <button class="btn quiet small" aria-label={`Open ${item.name}`} onclick={() => act(() => browse(at))}><Icon name="chevron" /></button>
+        {:else}
+          <span class="muted">{formatBytes(item.size)}</span>
+        {/if}
+      </div>
+    {:else}
+      <div class="row"><span class="l"><small>{dates.length ? 'This folder was empty.' : 'Nothing is backed up yet.'}</small></span></div>
+    {/each}
+  </div>
+  <div class="actions end">
+    <span class="muted">{count ? `${count} selected` : 'Nothing selected'}</span>
+    <span class="sp"></span>
+    <button class="btn primary" disabled={!count || busy} onclick={() => { where = 'original'; sheet = 'restore'; }}>Restore…</button>
+  </div>
+{/snippet}
+
 <section class="page" aria-labelledby="cb-title">
   <header class="toolbar" data-tauri-drag-region>
     <h1 id="cb-title" data-tauri-drag-region>Computer backup</h1>
     <span class="pill {pill[0]}"><i aria-hidden="true"></i>{pill[1]}</span>
     <span class="sp" data-tauri-drag-region></span>
-    {#if !off && !step}
+    {#if !off && !step && !takeover}
       <div class="seg" role="tablist" aria-label="Computer backup">
         {#each TABS as [id, label] (id)}
           <button role="tab" aria-selected={tab === id} class:on={tab === id} onclick={() => {
@@ -312,6 +380,14 @@
         <button class="btn quiet" disabled={busy} onclick={back}>{step === 1 ? 'Cancel' : 'Back'}</button>
         <button class="btn primary" disabled={busy || (step === 1 && !!view.connecting) || (step === 3 && (!saved || !key))} onclick={next}>{step === 4 ? 'Start First Backup' : 'Continue'}</button>
       </div>
+    {:else if takeover && byFile}
+      {@render restoreFiles()}
+      <div class="actions end"><button class="btn quiet" disabled={busy} onclick={() => { byFile = false; notice = ''; }}>Back</button></div>
+    {:else if takeover}
+      <ComputerBackupTakeover {view} {native} {busy} bind:done={brought} bind:line={broughtLine} {act} {load}
+        onclose={() => { takeover = false; }} ondisconnect={() => { sheet = 'disconnect'; }}
+        onfiles={async () => { await openRestore(); if (!failure) byFile = true; }}
+        onschedule={() => { draft = { ...view!.schedule }; step = 4; }} />
     {:else if off}
       <div>
         <div class="group">
@@ -320,9 +396,10 @@
             {#if status === 'noplan'}
               <button class="btn primary" disabled={!native} onclick={() => act(() => invoke('computer_backup_open_plans'))}>See Cloud plans…</button>
             {:else}
-              <button class="btn primary" disabled={!native} onclick={begin}>Set Up Computer Backup…</button>
+              <button class="btn primary" disabled={!native || busy} onclick={begin}>Set Up Computer Backup…</button>
             {/if}
           </div>
+          <div class="row">{@render row('restart', 'Restore from a backup you already have', 'Bring another computer’s folders here, then carry on its backups.')}<button class="btn" disabled={!native || busy} onclick={bring}>Restore…</button></div>
         </div>
         <p class="foot">Encrypted on this computer before it leaves. File names and contents open only with your recovery key; Frameleaf never receives it.</p>
       </div>
@@ -343,50 +420,7 @@
       {@render scheduleRows()}
       <div class="actions end"><button class="btn primary" disabled={busy} onclick={() => act(async () => { await invoke('computer_backup_set_schedule', { schedule: draft }); notice = 'Saved.'; })}>Save</button></div>
     {:else if tab === 'restore'}
-      <div>
-        <div class="group">
-          <div class="row">
-            {@render row('restart', 'As it was on', 'Every backup is a date you can open. Folders show what they held then.')}
-            <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { ticked = {}; void act(() => browse(path)).catch(() => browse([])); }}>
-              {#each dates as date (date.key)}<option value={date.key}>{when(date.time)}</option>{/each}
-              {#if !dates.length}<option value="">No backups yet</option>{/if}
-            </select>
-          </div>
-        </div>
-      </div>
-      <div class="path" aria-label="Folder">
-        <span onclick={() => act(() => browse([]))} onkeydown={event => { if (event.key === 'Enter') void act(() => browse([])); }} role="button" tabindex="0">{view.computer}</span>
-        {#each path as name, index (index)}
-          <span class:on={index === path.length - 1} onclick={() => act(() => browse(path.slice(0, index + 1)))} onkeydown={event => { if (event.key === 'Enter') void act(() => browse(path.slice(0, index + 1))); }} role="button" tabindex="0">{name}</span>
-        {/each}
-      </div>
-      <div class="group">
-        {#each items as item (item.name)}
-          {@const at = [...path, item.name]}
-          {@const id = at.join('/')}
-          <div class="row">
-            <input type="checkbox" checked={id in ticked} aria-label={`Select ${item.name}`} onchange={event => {
-              const next = { ...ticked };
-              if ((event.currentTarget as HTMLInputElement).checked) next[id] = at; else delete next[id];
-              ticked = next;
-            }} />
-            <span class="ic" aria-hidden="true"><Icon name={item.folder ? 'folder' : 'copy'} /></span>
-            <span class="l"><b>{item.name}</b>{#if !item.folder}<small>Changed {when(item.changed)}</small>{/if}</span>
-            {#if item.folder}
-              <button class="btn quiet small" aria-label={`Open ${item.name}`} onclick={() => act(() => browse(at))}><Icon name="chevron" /></button>
-            {:else}
-              <span class="muted">{formatBytes(item.size)}</span>
-            {/if}
-          </div>
-        {:else}
-          <div class="row"><span class="l"><small>{dates.length ? 'This folder was empty.' : 'Nothing is backed up yet.'}</small></span></div>
-        {/each}
-      </div>
-      <div class="actions end">
-        <span class="muted">{count ? `${count} selected` : 'Nothing selected'}</span>
-        <span class="sp"></span>
-        <button class="btn primary" disabled={!count || busy} onclick={() => { where = 'original'; sheet = 'restore'; }}>Restore…</button>
-      </div>
+      {@render restoreFiles()}
     {:else if tab === 'key'}
       <div>
         <div class="group-head"><h2 class="group-title">Recovery key</h2></div>
@@ -419,13 +453,6 @@
           <div class="row">{@render row(null, 'Disconnect', 'Stops backups and removes this computer from your account. What’s stored is kept, read-only, for 30 days.')}<button class="btn" disabled={busy} onclick={() => { sheet = 'disconnect'; }}>Disconnect…</button></div>
           <div class="row">{@render row(null, 'Delete this computer’s backups', 'Backups stop. What’s stored stays restorable for 30 days, then is deleted for good. Your photos’ Cloud Backup isn’t affected.')}<button class="btn danger" disabled={busy || !!view.purge} onclick={() => { sheet = 'delete'; }}>Delete Backups…</button></div>
         </div>
-      </div>
-      <div>
-        <div class="group-head"><h2 class="group-title">Restore on a new computer</h2></div>
-        <div class="group">
-          <div class="row">{@render row('restart', 'Restore from a backup you already have', 'Bring another computer’s folders here, then carry on its backups.')}<button class="btn" onclick={openRestore}>Restore…</button></div>
-        </div>
-        <p class="foot">Install Frameleaf, choose Computer backup › Restore from a backup you already have, sign in and enter your recovery key.</p>
       </div>
     {:else}
       {#if status === 'warning'}

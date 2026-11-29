@@ -140,8 +140,12 @@ impl Refusal {
 }
 
 fn refusal(status: u16, body: &Value) -> Refusal {
-    let code = body
-        .get("code")
+    // Why a takeover can't be asked for is named in `detail`.
+    let detail = body
+        .get("detail")
+        .filter(|detail| *detail == "machine-has-backups" || *detail == "takeover-pending");
+    let code = detail
+        .or_else(|| body.get("code"))
         .or_else(|| body.get("error"))
         .and_then(Value::as_str)
         .filter(|code| {
@@ -475,6 +479,98 @@ impl Cloud {
     pub(crate) fn post(&self, path: &str, body: Value) -> Answer<Value> {
         self.call(Method::POST, path, Some(body))
             .map(|(_, body)| body)
+    }
+}
+
+/// Another computer of the account whose backups this one may ask for: all it may learn before the
+/// owner approves.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Machine {
+    pub instance_id: String,
+    pub name: String,
+    pub last_backup_at: Option<String>,
+}
+
+/// A request to carry on another computer's backups (FC-287).
+#[derive(Clone, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Takeover {
+    pub takeover_id: Option<String>,
+    pub from_instance_id: String,
+    /// `pending`, `approved`, `denied`, `expired` or `cancelled`.
+    pub status: String,
+    /// Once approved: this computer's instance id from now on.
+    pub instance_id: Option<String>,
+    /// When it may first back up.
+    pub writes_from: Option<String>,
+}
+
+const TAKEOVER: &str = "/v1/backup-machine/takeover";
+
+fn takeover_of(body: Value) -> Answer<Takeover> {
+    serde_json::from_value(body).map_err(|_| unreachable())
+}
+
+impl Cloud {
+    /// Whether this computer has storage of its own, asked without making any.
+    pub(crate) fn storage(&self) -> Answer<bool> {
+        match self.get(&format!(
+            "/v4/backup/grant?objectFormat={}",
+            OBJECT_FORMAT.replace('/', "%2F")
+        )) {
+            Ok(_) => Ok(true),
+            Err(refusal) if refusal.status == 404 => Ok(false),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    pub(crate) fn machines(&self) -> Answer<Vec<Machine>> {
+        let mut body = self.get(&format!("{TAKEOVER}/candidates"))?;
+        serde_json::from_value(body["machines"].take()).map_err(|_| unreachable())
+    }
+
+    /// Asking again answers the same request. Nothing changes until the owner approves.
+    pub(crate) fn ask_takeover(&self, from: &str) -> Answer<Takeover> {
+        takeover_of(self.post(TAKEOVER, json!({"fromInstanceId": from}))?)
+    }
+
+    /// This computer's latest request, or None.
+    pub(crate) fn latest_takeover(&self) -> Answer<Option<Takeover>> {
+        match self.get(TAKEOVER) {
+            Ok(body) => takeover_of(body).map(Some),
+            Err(refusal) if refusal.status == 404 => Ok(None),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    /// Whether the owner answered a request for `from`. Approval also ends the instance this computer
+    /// linked as, so when that no longer signs in, signing in as the older computer with this key does,
+    /// and only an approval makes it.
+    pub(crate) fn takeover(&self, from: &str) -> Answer<Option<Takeover>> {
+        let approved = || Takeover {
+            takeover_id: None,
+            from_instance_id: from.into(),
+            status: "approved".into(),
+            instance_id: Some(from.into()),
+            writes_from: None,
+        };
+        if self.link.instance_id == from {
+            return Ok(Some(approved()));
+        }
+        match self.latest_takeover() {
+            Err(refusal) if matches!(refusal.status, 400 | 401) => {
+                let older = Cloud::new(Link {
+                    instance_id: from.into(),
+                    ..self.link.clone()
+                });
+                match older.token() {
+                    Ok(_) => Ok(Some(approved())),
+                    Err(_) => Err(refusal),
+                }
+            }
+            latest => latest,
+        }
     }
 }
 

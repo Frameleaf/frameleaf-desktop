@@ -100,6 +100,19 @@ pub struct RestoreResult {
     /// Links that could not be made here (Windows asks for a permission most people don't have). What
     /// was in their place is untouched, and everything else is restored.
     pub links: Vec<PathBuf>,
+    /// What else could not be put back, and where it would be: a name this system can't have, a file in use, a
+    /// damaged one. What was in its place is untouched, and everything else is restored.
+    pub failed: Vec<PathBuf>,
+}
+
+impl RestoreResult {
+    pub fn add(&mut self, more: RestoreResult) {
+        self.files += more.files;
+        self.bytes += more.bytes;
+        self.moved_aside.extend(more.moved_aside);
+        self.links.extend(more.links);
+        self.failed.extend(more.failed);
+    }
 }
 
 #[cfg(unix)]
@@ -129,10 +142,32 @@ fn set_times(file: &File, mtime: i64) -> std::io::Result<()> {
     file.set_times(FileTimes::new().set_accessed(at).set_modified(at))
 }
 
+/// What is being put back has this name, and a number, until it is whole.
+pub const RESTORING: &str = ".frameleaf-restore-";
+
+/// A name this system keeps as it is written. Windows drops a dot or space at the end, and reads a colon as
+/// something else.
+fn fits(name: &str) -> bool {
+    !cfg!(windows)
+        || !(name.ends_with(['.', ' ']) || name.contains([':', '<', '>', '"', '|', '?', '*']))
+}
+
+/// Removes what an earlier try that was cut short left in `folder`.
+fn tidy(folder: &Path) {
+    for item in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = item.file_name();
+        let left = name.to_string_lossy();
+        let left = left.strip_prefix(RESTORING);
+        if left.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = fs::remove_file(item.path());
+        }
+    }
+}
+
 /// A free name in the same folder.
 fn beside(place: &Path) -> PathBuf {
     (1..)
-        .map(|n| place.with_file_name(format!(".frameleaf-link-{n}")))
+        .map(|n| place.with_file_name(format!("{RESTORING}{n}")))
         .find(|name| fs::symlink_metadata(name).is_err())
         .expect("a free name")
 }
@@ -161,7 +196,18 @@ fn link(target: &Path, place: &Path, made: &Path, entry: &Entry) -> std::io::Res
 struct Restorer<'a> {
     repository: &'a Repository,
     aside: &'a dyn Fn(&Path) -> PathBuf,
+    /// A file that is already here as it was then is left.
+    again: bool,
     result: RestoreResult,
+}
+
+/// Whether the file at `place` is as `entry` was: what a backup itself takes for unchanged.
+fn same_file(entry: &Entry, place: &Path) -> bool {
+    fs::symlink_metadata(place).is_ok_and(|info| {
+        info.is_file()
+            && info.len() == entry.size
+            && info.modified().is_ok_and(|at| at == stamp(entry.mtime))
+    })
 }
 
 impl Restorer<'_> {
@@ -181,6 +227,22 @@ impl Restorer<'_> {
         Ok(())
     }
 
+    /// Puts what was made beside its place there. Should that fail, what was there goes back.
+    fn swap(&mut self, made: &Path, place: &Path) -> Result<()> {
+        let aside = self.result.moved_aside.len();
+        self.clear(place)?;
+        fs::rename(made, place).inspect_err(|_| {
+            if self.result.moved_aside.len() > aside {
+                if let Some((from, to)) = self.result.moved_aside.pop() {
+                    if fs::rename(&to, &from).is_err() {
+                        self.result.moved_aside.push((from, to));
+                    }
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     fn put(&mut self, entry: &Entry, place: &Path) -> Result<()> {
         match entry.kind {
             EntryType::Dir => {
@@ -195,14 +257,29 @@ impl Restorer<'_> {
                     fs::create_dir(place)?;
                     chmod(place, 0o700)?;
                 }
+                if self.again {
+                    tidy(place);
+                }
                 if let Some(tree) = &entry.tree {
                     for child in read_tree(self.repository, tree)? {
                         if !safe_name(&child.name) {
-                            return Err(invalid(
-                                "This backup holds a name that cannot be restored safely",
-                            ));
+                            self.result.failed.push(place.to_path_buf());
+                            continue;
                         }
-                        self.put(&child, &place.join(&child.name))?;
+                        let at = place.join(&child.name);
+                        if !fits(&child.name) {
+                            self.result.failed.push(at);
+                            continue;
+                        }
+                        if let Err(error) = self.put(&child, &at) {
+                            if error.ends_restore() {
+                                if made {
+                                    let _ = chmod(place, entry.mode);
+                                }
+                                return Err(error);
+                            }
+                            self.result.failed.push(at);
+                        }
                     }
                 }
                 own(place, entry);
@@ -225,28 +302,39 @@ impl Restorer<'_> {
                     self.result.links.push(place.to_path_buf());
                     return Ok(());
                 }
-                let put = self.clear(place);
-                put.and_then(|()| Ok(fs::rename(&made, place)?))
-                    .inspect_err(|_| {
-                        // Windows removes a folder's link as a folder.
-                        drop(fs::remove_file(&made).or_else(|_| fs::remove_dir(&made)))
-                    })?;
+                self.swap(&made, place).inspect_err(|_| {
+                    // Windows removes a folder's link as a folder.
+                    drop(fs::remove_file(&made).or_else(|_| fs::remove_dir(&made)))
+                })?;
             }
             EntryType::File => {
-                self.clear(place)?;
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                let mut file = options.open(place)?;
-                for chunk in read_file(self.repository, entry)? {
-                    let chunk = chunk?;
-                    file.write_all(&chunk)?;
-                    self.result.bytes += chunk.len() as u64;
+                if self.again && same_file(entry, place) {
+                    return Ok(());
                 }
-                own(place, entry);
-                set_times(&file, entry.mtime)?;
-                drop(file);
+                // Written beside its place first: only a whole file moves anything aside.
+                let made = beside(place);
+                let write = || -> Result<u64> {
+                    let mut options = OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                    let mut file = options.open(&made)?;
+                    let mut bytes = 0;
+                    for chunk in read_file(self.repository, entry)? {
+                        let chunk = chunk?;
+                        file.write_all(&chunk)?;
+                        bytes += chunk.len() as u64;
+                    }
+                    own(&made, entry);
+                    set_times(&file, entry.mtime)?;
+                    Ok(bytes)
+                };
+                let wrote = write();
+                let put = wrote.and_then(|bytes| {
+                    self.swap(&made, place)?;
+                    Ok(bytes)
+                });
+                self.result.bytes += put.inspect_err(|_| drop(fs::remove_file(&made)))?;
                 // Set outright, after ownership and times: the mode a file is made with is cut down by the umask,
                 // and a read-only file could not have its times set on every system afterwards.
                 chmod(place, entry.mode)?;
@@ -267,13 +355,35 @@ pub fn restore(
     target: &Path,
     aside: Option<&dyn Fn(&Path) -> PathBuf>,
 ) -> Result<RestoreResult> {
+    restore_to(repository, snapshot, path, target, aside, false)
+}
+
+/// As `restore`, and what an earlier try put back is left as it is.
+pub fn restore_again(
+    repository: &Repository,
+    snapshot: &Snapshot,
+    path: &[String],
+    target: &Path,
+    aside: Option<&dyn Fn(&Path) -> PathBuf>,
+) -> Result<RestoreResult> {
+    restore_to(repository, snapshot, path, target, aside, true)
+}
+
+fn restore_to(
+    repository: &Repository,
+    snapshot: &Snapshot,
+    path: &[String],
+    target: &Path,
+    aside: Option<&dyn Fn(&Path) -> PathBuf>,
+    again: bool,
+) -> Result<RestoreResult> {
     let started = crate::iso(time::OffsetDateTime::now_utc()).replace([':', '.'], "-");
     let default_aside = move |existing: &Path| {
         PathBuf::from(format!("{}.before-restore-{started}", existing.display()))
     };
     let start = find(repository, snapshot, path)?
         .ok_or_else(|| invalid("No such file or folder in this backup"))?;
-    if !path.is_empty() && !safe_name(&start.name) {
+    if !path.is_empty() && (!safe_name(&start.name) || !fits(&start.name)) {
         return Err(invalid(
             "This backup holds a name that cannot be restored safely",
         ));
@@ -304,6 +414,7 @@ pub fn restore(
     let mut restorer = Restorer {
         repository,
         aside: aside.unwrap_or(&default_aside),
+        again,
         result: RestoreResult::default(),
     };
     // Everything goes straight into `target`; one file or folder keeps its own name inside it.

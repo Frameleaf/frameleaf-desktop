@@ -8,13 +8,38 @@ export type Run = { at: number; kind: 'backup' | 'restore'; ok: boolean; files: 
 /** A chosen folder the last backup does not hold as it is now. */
 export type PartialFolder = { name: string; why: 'missing' | 'unread' | 'lost' | 'never' };
 export type ComputerBackupView = {
-  os: 'mac' | 'windows' | 'linux'; computer: string; connected: boolean; connecting: string | null; plan: boolean | null; enabled: boolean;
+  os: 'mac' | 'windows' | 'linux'; computer: string; connected: boolean; connecting: string | null; connectingRestore: boolean; plan: boolean | null; enabled: boolean;
   folders: Folder[]; schedule: Schedule; running: Running | null; runs: Run[]; lastSuccess: number | null; problem: string | null;
   partial: PartialFolder[]; lastAttempt: number | null; retryAt: number | null; offline: boolean; skipped: number; usage: [number, number, number] | null; fullDiskAccess: boolean; keySavedAt: string | null;
-  lockedCopy: boolean; purge: string | null;
+  lockedCopy: boolean; purge: string | null; restoring: Restoring | null;
 };
+/** How far bringing another computer's backups here has got. */
+export type Restoring = { asked: { instanceId: string; name: string } | null; ended: string | null; taken: string | null; opened: boolean };
+export type Machine = { instanceId: string; name: string; lastBackupAt: string };
+/** A folder of the older computer, and where it goes on this one. */
+export type Place = { name: string; size: number; files: number; path: string | null };
+export type Restored = { files: number; renamed: number; links: number; failed: number };
 export type Item = { name: string; folder: boolean; size: number; changed: number; files: number | null };
 export type BackupDate = { key: string; time: string; files: number; bytes: number };
+
+/** The step of bringing another computer's backups here. A link made now is shown before the next (`seen`). */
+export function takeoverStage(restoring: Restoring | null, seen: boolean): 'connect' | 'choose' | 'waiting' | 'key' | 'folders' {
+  if (restoring?.taken) return restoring.opened ? 'folders' : 'key';
+  if (restoring?.asked) return 'waiting';
+  return restoring && seen ? 'choose' : 'connect';
+}
+
+/** How a request that was not approved ended. */
+export const takeoverEnded = (how: string): string =>
+  `${how === 'denied' ? 'That request was turned down.' : how === 'expired' ? 'That request was not answered in time.' : 'That request ended.'} Choose a computer to ask again.`;
+
+/** What a restore did. */
+export function restoredLine(result: Restored): string {
+  const one = result.renamed === 1;
+  return `Restored ${result.files.toLocaleString()} file${result.files === 1 ? '' : 's'}${result.renamed ? `. ${result.renamed} already there ${one ? 'was' : 'were'} kept and renamed with today’s date` : ''}.`
+    + (result.links ? ` ${result.links.toLocaleString()} link${result.links === 1 ? '' : 's'} couldn’t be made on this computer.` : '')
+    + (result.failed ? ` ${result.failed.toLocaleString()} item${result.failed === 1 ? '' : 's'} couldn’t be put back.` : '');
+}
 
 export function formatBytes(value: number): string {
   const unit = Math.min(4, Math.max(0, Math.floor(Math.log(Math.max(value, 1)) / Math.log(1024))));
