@@ -241,7 +241,7 @@ export function workerView({ connectionState, connectionCode, workerSupported, c
   }
   const preparing = Object.hasOwn(progress, state);
   if (state === 'unsupported-server' || (!preparing && !workerSupported)) return needs('Your server needs an update before this computer can help','Your server does not accept AI processing from this computer yet. Update the server. Photos remain available.');
-  return view(label, preparing ? progress[state]! : `Processing starts only after the selected models pass qualification on this ${computer}. Pausing finishes the current task first.`, 'none',
+  return view(label, preparing ? progress[state]! : `AI processing starts once this ${computer} has checked its models.`, 'none',
     preparing ? { label: state === 'qualified' ? 'Ready' : 'Setting up', tone: state === 'qualified' ? 'ok' : 'wait' }
       : control === 'paused' ? { label: 'Paused', tone: 'off' } : control === 'stopped' ? { label: 'Stopped', tone: 'off' } : { label: 'Not running', tone: 'off' });
 }
