@@ -12,9 +12,9 @@ use common::{
     manifest, noise, path, sha256, Dying, Folder, Refusing, CHUNKER, PACK_TARGET, ROOT_KEY,
 };
 use frameleaf_backup_core::{
-    backup, find, fs_source, list_folder, prune, read_file, restore, retain, verify, BackupOptions,
-    ByteRange, DirStore, EntryType, Error, MemoryStore, PruneOptions, Repository, RetentionPolicy,
-    Snapshot, Source, SourceEntry, Store, StoredObject,
+    backup, find, fs_source, list_folder, prune, read_file, restore, restore_again, retain, verify,
+    BackupOptions, ByteRange, DirStore, EntryType, Error, MemoryStore, PruneOptions, Repository,
+    RetentionPolicy, Snapshot, Source, SourceEntry, Store, StoredObject,
 };
 
 fn options() -> BackupOptions<'static> {
@@ -227,7 +227,17 @@ fn refuses_the_wrong_key_and_notices_changed_bytes() {
     let report = verify(&mut repository, Some(&|_, _| true)).unwrap();
     assert_eq!(report.damaged_packs, [pack]);
     let snapshot = repository.read_snapshot(&first.key).unwrap();
-    assert!(restore(&repository, &snapshot, &[], &work.path().join("out"), None).is_err());
+    // What is damaged is named and not written; what is whole is put back.
+    let out = work.path().join("out");
+    let result = restore(&repository, &snapshot, &[], &out, None).unwrap();
+    assert!(!result.failed.is_empty());
+    for failed in &result.failed {
+        assert!(!failed.is_file(), "{failed:?}");
+    }
+    let whole = manifest(&library);
+    assert!(manifest(&out)
+        .iter()
+        .all(|(name, held)| whole.get(name) == Some(held)));
 }
 
 #[test]
@@ -1261,5 +1271,50 @@ fn a_link_that_cannot_be_made_is_named_and_everything_else_is_restored() {
     #[cfg(windows)]
     assert!(names(&target)
         .iter()
-        .all(|name| !name.starts_with(".frameleaf-link")));
+        .all(|name| !name.starts_with(".frameleaf-restore")));
+}
+
+#[test]
+fn one_file_that_cannot_be_put_back_stops_nothing_and_trying_again_leaves_what_is_there() {
+    let work = tempfile::tempdir().unwrap();
+    let library = library(work.path());
+    let (_store, mut repository) = dir_repository(work.path());
+    let made = backup(&mut repository, &fs_source(&library), &options()).unwrap();
+    repository.load_index().unwrap();
+    let target = work.path().join("back");
+    // A folder where a file can't be written: its own files fail, the rest is put back.
+    fs::create_dir_all(target.join("Documents")).unwrap();
+    let locked = |readonly: bool| {
+        let mut mode = fs::metadata(target.join("Documents"))
+            .unwrap()
+            .permissions();
+        mode.set_readonly(readonly);
+        fs::set_permissions(target.join("Documents"), mode).unwrap();
+    };
+    if cfg!(unix) {
+        locked(true);
+        let first = restore(&repository, &made.snapshot, &[], &target, None).unwrap();
+        locked(false);
+        assert_eq!(
+            first.failed,
+            [
+                target.join("Documents/Tax"),
+                target.join("Documents/notes.txt")
+            ]
+        );
+        assert_eq!(first.files, 2);
+    }
+    let again = restore_again(&repository, &made.snapshot, &[], &target, None).unwrap();
+    assert!(again.failed.is_empty() && again.moved_aside.is_empty());
+    assert_eq!(again.files, if cfg!(unix) { 2 } else { 4 });
+    assert_eq!(manifest(&target), manifest(&library));
+    // What changed since is moved aside, as ever.
+    fs::write(target.join("big.bin"), "mine").unwrap();
+    fs::write(target.join(".frameleaf-restore-1"), "half").unwrap();
+    fs::write(target.join(".frameleaf-restore-notes"), "kept").unwrap();
+    let third = restore_again(&repository, &made.snapshot, &[], &target, None).unwrap();
+    assert_eq!((third.files, third.moved_aside.len()), (1, 1));
+    assert_eq!(fs::read(&third.moved_aside[0].1).unwrap(), b"mine");
+    assert!(!target.join(".frameleaf-restore-1").exists());
+    assert!(target.join(".frameleaf-restore-notes").exists());
 }

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatBytes, health, nextBackup, partialFolders, partialLine, protectedTotals, retryLine, runRow, type ComputerBackupView, type Run } from '../src/computer-backup.ts';
+import { formatBytes, health, nextBackup, partialFolders, partialLine, protectedTotals, restoredLine, retryLine, runRow, takeoverEnded, takeoverStage, type ComputerBackupView, type Run } from '../src/computer-backup.ts';
 
 const view = (change: Partial<ComputerBackupView>): ComputerBackupView => ({
-  os: 'mac', computer: 'Mac', connected: true, connecting: null, plan: true, enabled: true, folders: [], schedule: { every: 'day', at: 120, stopBy: 420, limitMbps: null, waitOnBattery: true, keep: 'recommended' },
-  running: null, runs: [], lastSuccess: null, problem: null, partial: [], lastAttempt: null, retryAt: null, offline: false, skipped: 0, usage: null, fullDiskAccess: true, keySavedAt: null, lockedCopy: false, purge: null, ...change,
+  os: 'mac', computer: 'Mac', connected: true, connecting: null, connectingRestore: false, plan: true, enabled: true, folders: [], schedule: { every: 'day', at: 120, stopBy: 420, limitMbps: null, waitOnBattery: true, keep: 'recommended' },
+  running: null, runs: [], lastSuccess: null, problem: null, partial: [], lastAttempt: null, retryAt: null, offline: false, skipped: 0, usage: null, fullDiskAccess: true, keySavedAt: null, lockedCopy: false, purge: null, restoring: null, ...change,
 });
 
 test('the page state follows the plan, set-up, the running backup and the last problem', () => {
@@ -74,4 +74,18 @@ test('a backup with problems names each folder and what to do', () => {
   const run: Run = { at: Date.now(), kind: 'backup', ok: false, files: 10, bytes: 1024, tookMs: 60_000, problem: 'computer_backup_partial', from: null, original: null };
   assert.equal(runRow(run, () => '').title, 'Backed up, with problems');
   assert.match(runRow(run, () => '').detail, /10 files/);
+});
+
+test('bringing another computer’s backups here carries on at the step it had reached', () => {
+  const none = { asked: null, ended: null, taken: null, opened: false };
+  assert.equal(takeoverStage(null, true), 'connect');
+  assert.equal(takeoverStage(none, false), 'connect', 'a link made now is shown first');
+  assert.equal(takeoverStage(none, true), 'choose');
+  assert.equal(takeoverStage({ ...none, asked: { instanceId: 'a', name: 'Old' } }, false), 'waiting');
+  assert.equal(takeoverStage({ ...none, taken: 'Old' }, false), 'key');
+  assert.equal(takeoverStage({ ...none, taken: 'Old', opened: true }, false), 'folders');
+  assert.equal(takeoverEnded('denied'), 'That request was turned down. Choose a computer to ask again.');
+  assert.equal(takeoverEnded('expired'), 'That request was not answered in time. Choose a computer to ask again.');
+  assert.equal(restoredLine({ files: 1, renamed: 0, links: 0, failed: 0 }), 'Restored 1 file.');
+  assert.equal(restoredLine({ files: 2, renamed: 1, links: 2, failed: 1 }), 'Restored 2 files. 1 already there was kept and renamed with today’s date. 2 links couldn’t be made on this computer. 1 item couldn’t be put back.');
 });

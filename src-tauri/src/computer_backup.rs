@@ -149,6 +149,58 @@ pub(crate) struct Settings {
     /// Every name a backup ever used, and where it came from, so a restore can put it back.
     #[serde(default)]
     pub places: Vec<(String, String)>,
+    /// Another computer's backups being brought here.
+    #[serde(default)]
+    pub restoring: Option<Restoring>,
+    /// Cloud takes no backup before this (milliseconds): it ends the older computer's access first.
+    #[serde(default)]
+    pub writes_from: Option<i64>,
+    /// These backups were begun on another computer.
+    #[serde(default)]
+    pub took_over: bool,
+}
+
+impl Settings {
+    /// Where restored folders go back to. What another computer's backups call a photo library is never
+    /// this one's.
+    pub(crate) fn homes(&self) -> (Vec<Folder>, Vec<(String, String)>) {
+        let (mut folders, mut places) = (self.folders.clone(), self.places.clone());
+        if self.took_over {
+            let photos = |path: &str| folders.iter().any(|f| f.photos && f.path == path);
+            places.retain(|(_, path)| !photos(path));
+            folders.retain(|folder| !folder.photos);
+        }
+        (folders, places)
+    }
+}
+
+/// How far bringing another computer's backups here has got (`computer_backup_takeover`).
+#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Restoring {
+    /// The computer asked for, until the owner answers.
+    pub asked: Option<Asked>,
+    /// How the last request ended, if not with an approval: `denied`, `expired` or `cancelled`.
+    pub ended: Option<String>,
+    /// The older computer's name, once its backups are this computer's.
+    pub taken: Option<String>,
+    /// Its recovery key opened them.
+    pub opened: bool,
+}
+
+impl Restoring {
+    /// The backups are here and locked: only the older computer's key belongs to them.
+    pub(crate) fn locked(&self) -> bool {
+        self.taken.is_some() && !self.opened
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Asked {
+    pub instance_id: String,
+    pub name: String,
+    pub takeover_id: Option<String>,
 }
 
 pub(crate) fn settings_path() -> PathBuf {
@@ -497,6 +549,9 @@ pub(crate) fn recovery_key() -> Result<Option<[u8; 32]>, String> {
 
 /// The recovery key, made the first time it is asked for.
 pub(crate) fn ensure_recovery_key() -> Result<String, String> {
+    if load_settings().restoring.is_some_and(|r| r.locked()) {
+        return Err("computer_backup_key_missing".into());
+    }
     if let Some(saved) = crate::credentials::load::<SavedKey>(KEY_CREDENTIAL)? {
         return Ok(saved.code);
     }
@@ -737,6 +792,10 @@ const SKIPPED_FOLDERS: [&str; 3] = ["Caches", "node_modules", ".cache"];
 /// Names never worth keeping: caches, the trash and system clutter.
 fn skipped(path: &[String], entry: &engine::SourceEntry) -> bool {
     let name = entry.name.as_str();
+    // What a restore that was cut short left beside a file.
+    if name.starts_with(engine::RESTORING) {
+        return true;
+    }
     matches!(
         name,
         ".DS_Store"
@@ -907,10 +966,18 @@ pub(crate) struct RunOptions {
     pub offset_ms: i64,
 }
 
+/// Whether Cloud still keeps backups waiting after a takeover. A time further off than it ever waits is
+/// from a clock that was wrong.
+fn held_back(settings: &Settings, now_ms: i64) -> bool {
+    settings
+        .writes_from
+        .is_some_and(|from| now_ms < from && from - now_ms <= 3_600_000)
+}
+
 /// Runs one backup if one is due. Returns false when nothing was due.
 pub(crate) fn run(options: &RunOptions) -> Result<bool, String> {
     let settings = load_settings();
-    if !settings.enabled {
+    if !settings.enabled || held_back(&settings, now_ms()) {
         return Ok(false);
     }
     let state = load_state();
@@ -1435,9 +1502,13 @@ pub(crate) struct Browser {
 pub(crate) fn open_browser() -> Result<Browser, String> {
     let link = link()?.ok_or("computer_backup_not_connected")?;
     let key = recovery_key()?.ok_or("computer_backup_key_missing")?;
+    open_browser_with(link, &key)
+}
+
+pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, String> {
     let cloud = Arc::new(Cloud::new(link));
     let (store, _) = store(cloud, "restore", None, None).map_err(|r| r.code())?;
-    let mut repository = open_repository(store, &key, false)?;
+    let mut repository = open_repository(store, key, false)?;
     repository.load_index().map_err(|e| engine_code(&e))?;
     let mut snapshots = Vec::new();
     for (key, _) in repository
@@ -1508,7 +1579,9 @@ impl Browser {
         target: Option<&Path>,
         places: &[(String, String)],
         folders: &[Folder],
+        again: bool,
     ) -> Result<engine::RestoreResult, String> {
+        let restore = restorer(again);
         let snapshot = self.snapshot(key)?;
         let mut total = engine::RestoreResult::default();
         let origin = |top: &String| -> Result<PathBuf, String> {
@@ -1553,10 +1626,8 @@ impl Browser {
             let Some(top) = item.first() else { continue };
             // `restore` puts an item inside the folder it is given, under its own name.
             let result = match target {
-                Some(target) => {
-                    engine::restore(&self.repository, snapshot, item, target, Some(&aside))
-                        .map_err(|e| engine_code(&e))?
-                }
+                Some(target) => restore(&self.repository, snapshot, item, target, Some(&aside))
+                    .map_err(|e| engine_code(&e))?,
                 // A whole top folder goes back into its own place, whatever that folder is called on disk.
                 None if item.len() == 1 => restore_folder_contents(
                     &self.repository,
@@ -1564,21 +1635,35 @@ impl Browser {
                     item,
                     &origin(top)?,
                     &aside,
+                    again,
                 )?,
                 None => {
                     let parent = item[1..item.len() - 1]
                         .iter()
                         .fold(origin(top)?, |at, name| at.join(name));
-                    engine::restore(&self.repository, snapshot, item, &parent, Some(&aside))
+                    restore(&self.repository, snapshot, item, &parent, Some(&aside))
                         .map_err(|e| engine_code(&e))?
                 }
             };
-            total.files += result.files;
-            total.bytes += result.bytes;
-            total.moved_aside.extend(result.moved_aside);
-            total.links.extend(result.links);
+            total.add(result);
         }
         Ok(total)
+    }
+}
+
+type Restorer = fn(
+    &Repository,
+    &engine::Snapshot,
+    &[String],
+    &Path,
+    Option<&dyn Fn(&Path) -> PathBuf>,
+) -> engine::Result<engine::RestoreResult>;
+
+fn restorer(again: bool) -> Restorer {
+    if again {
+        engine::restore_again
+    } else {
+        engine::restore
     }
 }
 
@@ -1589,18 +1674,20 @@ fn restore_folder_contents(
     path: &[String],
     place: &Path,
     aside: &dyn Fn(&Path) -> PathBuf,
+    again: bool,
 ) -> Result<engine::RestoreResult, String> {
+    let restore = restorer(again);
     fs::create_dir_all(place).map_err(|_| "computer_backup_restore_failed")?;
     let mut total = engine::RestoreResult::default();
     for entry in engine::list_folder(repository, snapshot, path).map_err(|e| engine_code(&e))? {
         let mut child = path.to_vec();
+        let at = place.join(&entry.name);
         child.push(entry.name);
-        let result = engine::restore(repository, snapshot, &child, place, Some(aside))
-            .map_err(|e| engine_code(&e))?;
-        total.files += result.files;
-        total.bytes += result.bytes;
-        total.moved_aside.extend(result.moved_aside);
-        total.links.extend(result.links);
+        match restore(repository, snapshot, &child, place, Some(aside)) {
+            Ok(result) => total.add(result),
+            Err(error) if error.ends_restore() => return Err(engine_code(&error)),
+            Err(_) => total.failed.push(at),
+        }
     }
     Ok(total)
 }
@@ -2129,6 +2216,18 @@ mod tests {
     }
 
     #[test]
+    fn backups_wait_for_cloud_after_a_takeover_unless_the_clock_was_wrong() {
+        let settings = Settings {
+            writes_from: Some(1_000_000),
+            ..Default::default()
+        };
+        assert!(held_back(&settings, 999_999));
+        assert!(!held_back(&settings, 1_000_000));
+        assert!(!held_back(&settings, 1_000_000 - 3_600_001));
+        assert!(!held_back(&Settings::default(), 0));
+    }
+
+    #[test]
     fn a_partial_backup_names_its_folders_and_why() {
         let unread = BTreeSet::from(["Drive", "Documents", "Never", "New"]);
         let lost = Lost::from([
@@ -2329,6 +2428,7 @@ mod tests {
                 None,
                 &settings.places,
                 &settings.folders,
+                false,
             )
             .unwrap();
         assert_eq!(result.files, 2);
@@ -2358,6 +2458,7 @@ mod tests {
                 Some(&other),
                 &settings.places,
                 &settings.folders,
+                false,
             )
             .unwrap();
         assert_eq!(fs::read(other.join("Downloads/big.bin")).unwrap(), big);
@@ -2369,6 +2470,7 @@ mod tests {
                 None,
                 &settings.places,
                 &settings.folders,
+                false,
             )
             .unwrap();
         assert_eq!(fs::read(home.join("Downloads/big.bin")).unwrap(), big);

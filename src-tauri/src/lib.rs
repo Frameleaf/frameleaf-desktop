@@ -6,6 +6,7 @@ pub mod computer_backup;
 mod computer_backup_cloud;
 mod computer_backup_commands;
 mod computer_backup_platform;
+mod computer_backup_takeover;
 pub mod connection;
 pub mod copy_source;
 pub mod copy_upload;
@@ -1064,6 +1065,17 @@ pub fn run() {
             computer_backup_commands::computer_backup_disconnect,
             computer_backup_commands::computer_backup_delete,
             computer_backup_commands::computer_backup_keep,
+            computer_backup_takeover::computer_backup_takeover_begin,
+            computer_backup_takeover::computer_backup_takeover_machines,
+            computer_backup_takeover::computer_backup_takeover_ask,
+            computer_backup_takeover::computer_backup_takeover_check,
+            computer_backup_takeover::computer_backup_takeover_open,
+            computer_backup_takeover::computer_backup_takeover_leave,
+            computer_backup_takeover::computer_backup_takeover_key,
+            computer_backup_takeover::computer_backup_takeover_copy,
+            computer_backup_takeover::computer_backup_takeover_folders,
+            computer_backup_takeover::computer_backup_takeover_pick,
+            computer_backup_takeover::computer_backup_takeover_restore,
             updates::check_desktop_update,
             updates::install_desktop_update,
             host_commands::open_local_photos,
@@ -1217,12 +1229,19 @@ pub fn run() {
             }
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 app.state::<window_placement::WindowPlacement>().save(app);
-                if app.state::<media_copy::MediaCopy>().is_active() {
+                let blocked = if app.state::<media_copy::MediaCopy>().is_active() {
+                    Some("media_copy_exit_blocked")
+                } else if computer_backup_commands::restore_running() {
+                    Some("computer_backup_restore_exit_blocked")
+                } else {
+                    None
+                };
+                if let Some(blocked) = blocked {
                     api.prevent_exit();
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.show();
                         let _ = window.set_focus();
-                        let _ = window.emit("tray-action-failed", "media_copy_exit_blocked");
+                        let _ = window.emit("tray-action-failed", blocked);
                     }
                 } else if app.state::<host_setup::HostSetup>().background_active() {
                     api.prevent_exit();
