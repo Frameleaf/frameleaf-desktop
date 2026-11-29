@@ -22,7 +22,7 @@ const publicHttp = 'http://manager.example.com:2282';
 const wire = JSON.parse(await readFile(join(root, 'src-tauri/src/manager_wire.json'), 'utf8'));
 const makeOperation = (action, state = 'running') => ({ id: operationId, kind: action, state, step: action === 'backup' ? 'database-backup' : action, completed: state === 'complete' ? [action] : [], error: null, createdAt: Date.now(), updatedAt: Date.now() });
 const allowControl = 'Allow this computer to start, stop and restart this server, and create database backups.';
-const allowRecovery = 'Also allow backup recovery reviews and restore operations.';
+const allowRecovery = 'Also allow it to review and restore database backups.';
 const understandRestore = 'I understand and want to restore this database backup.';
 // The hint under an http:// address: allowed at home, HTTPS for a Manager reached over the internet.
 const httpHint = /^HTTP is for a Manager on this computer or your home network\..*HTTPS/;
@@ -232,9 +232,9 @@ await withBrowser(async ({ browser, origin }) => {
     assert.ok(!(await stored()).includes(original));
     loseNext();
     await button(ui, 'Stop').click();
-    await button(dialog, 'Stop Server').click();
+    await button(dialog, 'Stop server').click();
     await button(operation, 'Retry').waitFor();
-    await operation.getByText('Request outcome has not been confirmed', { exact: true }).waitFor();
+    await operation.getByText('Frameleaf has not heard back yet', { exact: true }).waitFor();
     assert.equal(await operation.getByText('Completed', { exact: true }).count(), 0);
   });
 
@@ -246,7 +246,7 @@ await withBrowser(async ({ browser, origin }) => {
     await button(dialog, 'Cancel').click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(controls(calls).length, 0);
-    await button(ui, 'Stop').click(); await button(dialog, 'Stop Server').click();
+    await button(ui, 'Stop').click(); await button(dialog, 'Stop server').click();
     await dialog.getByRole('heading', { name: 'Authorize Manager actions' }).waitFor();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
     await button(dialog, 'Authorize and Continue').click();

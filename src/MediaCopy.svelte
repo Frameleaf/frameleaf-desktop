@@ -40,12 +40,12 @@
 
 <section aria-labelledby="media-copy-heading" aria-busy={loading || copying}>
   <div class="group-head">
-    <h2 class="group-title" id="media-copy-heading">External media copy</h2>
+    <h2 class="group-title" id="media-copy-heading">Copy originals to an external drive</h2>
     <button class="btn quiet" disabled={!native || copying || loading} onclick={openPhotos}>Open Photos</button>
-    <button class="btn quiet" disabled={!native || copying || loading} onclick={load}>{packages ? 'Refresh packages' : 'Load verified packages'}</button>
+    <button class="btn quiet" disabled={!native || copying || loading} onclick={load}>{packages ? 'Refresh packages' : 'Load packages'}</button>
   </div>
   <div class="group">
-    <div class="row top"><span class="l"><b>Save originals and their package metadata</b><small>In Photos, preview, create and verify a preservation package. Then load the verified package here and choose a folder on your external drive. Keep a separate database backup for library recovery.</small></span></div>
+    <div class="row top"><span class="l"><b>Keep a copy of your originals on a drive you own</b><small>In Photos, create and check a package of originals. Then load it here and choose a folder on your external drive. Keep a database backup as well: this copy holds photos and videos only.</small></span></div>
     {#if packages?.length}
       {#each packages as item (item.id)}
         <div class="row top">
