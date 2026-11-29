@@ -52,7 +52,7 @@ test('a refused proof is announced, tied to its field, and the field takes focus
 
 test('the Two-Step Verification prompt is announced and its sheet returns focus', () => {
   const prompt = read('StepUp.svelte');
-  assert.match(prompt, /<div class="inline-msg" role="alert">\s*<p>This needs Two-Step Verification\./);
+  assert.match(prompt, /<div class="inline-msg" role="alert">\s*<p>Your server asks for Two-Step Verification before it can do this\./);
   // The sheet is the shared modal: it moves focus to its first field and gives it back to the opener.
   assert.match(prompt, /<Sheet title="Two-Step Verification"/);
   const sheet = read('Sheet.svelte');

@@ -166,6 +166,11 @@ main.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min
 details.more { margin-top: 6px; font-size: 12px; color: var(--muted); }
 details.more summary { cursor: pointer; color: var(--accent-ink); width: fit-content; padding: 2px 0; }
 details.more p { margin: 4px 0 0; font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+/* A list row that is one button: the whole of it opens the item. */
+.row-open { display: flex; align-items: center; gap: 12px; flex: 1 1 220px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; }
+.row-open > svg { stroke: var(--muted); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+.row-open:hover:not(:disabled) b { color: var(--accent-ink); }
+.keycode { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; letter-spacing: 0.03em; -webkit-user-select: all; user-select: all; }
 .foot { font-size: 12px; color: var(--muted); margin: 6px 10px 0; line-height: 1.5; }
 .kv { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--border); }
 .kv.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -192,7 +197,7 @@ details.more p { margin: 4px 0 0; font-size: 12px; line-height: 1.45; color: var
 .form-row .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.45; }
 
 /* ---------- controls ---------- */
-input[type="text"], input[type="url"], input[type="email"], input[type="password"], input[type="number"], input[type="search"], input:not([type]), select, textarea {
+input[type="text"], input[type="url"], input[type="email"], input[type="password"], input[type="number"], input[type="search"], input[type="time"], input:not([type]), select, textarea {
   font-size: 13px; height: var(--control); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 0 9px; background: var(--input-bg); color: var(--text); width: 100%; min-width: 0; box-shadow: none;
 }
 textarea { height: auto; padding: 6px 9px; resize: vertical; }
@@ -237,10 +242,12 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 75%, transparent); }
 .chip svg { width: 12px; height: 12px; stroke: var(--muted); fill: none; stroke-width: 2; stroke-linecap: round; }
 .chip.faint { opacity: 0.55; }
 .path { display: inline-flex; align-items: center; gap: 0; flex-shrink: 0; }
-.path span { padding: 4px 10px; font-size: 12px; font-weight: 500; background: var(--raised); color: var(--muted); border: 1px solid var(--border); margin-left: -1px; }
-.path span:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
-.path span:last-child { border-radius: 0 6px 6px 0; }
-.path span.on { background: var(--accent-soft); color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); position: relative; }
+.path span, .path button { padding: 4px 10px; font-size: 12px; font-weight: 500; background: var(--raised); color: var(--muted); border: 1px solid var(--border); margin-left: -1px; }
+.path button:hover { color: var(--text); }
+.path span:first-child, .path button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.path span:last-child, .path button:last-child { border-radius: 0 6px 6px 0; }
+.path button:only-child { border-radius: 6px; }
+.path span.on, .path button.on { background: var(--accent-soft); color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); position: relative; }
 .progress { height: 6px; border-radius: 3px; background: var(--raised-strong); overflow: hidden; width: 100%; display: block; }
 .progress span { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 0.3s; }
 .progress.warn span { background: var(--warning-dot); }
@@ -284,8 +291,9 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 75%, transparent); }
 .sheet h2 { font-size: 15px; font-weight: 700; margin: 0 0 8px; }
 .sheet p { margin: 0 0 12px; font-size: 13px; line-height: 1.5; color: var(--text-soft); }
 .sheet label:not(.check) { display: block; font-size: 12px; font-weight: 500; margin: 0 0 5px; color: var(--text); }
-.sheet input:not([type="checkbox"]), .sheet select, .sheet textarea { margin-bottom: 16px; }
+.sheet input:not([type="checkbox"]):not([type="radio"]), .sheet select, .sheet textarea { margin-bottom: 16px; }
 .sheet .check { margin: 0 0 16px; }
+.sheet .check:has(+ .check) { margin-bottom: 8px; }
 .sheet .acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .sheet .error-text { color: var(--danger); margin-bottom: 12px; }
 .sheet .list { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 16px; }
@@ -297,8 +305,8 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 75%, transparent); }
 .welcome .tbar h1 { flex: 1; text-align: center; font-size: 13px; font-weight: 600; margin: 0; color: var(--text-soft); }
 .welcome .wrap { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 8px 40px 20px; overflow: auto; min-height: 0; }
 .welcome .wrap > * { flex-shrink: 0; }
-.welcome .logo { display: flex; align-items: center; gap: 12px; margin: 6px 0 14px; font-size: 30px; font-weight: 700; letter-spacing: -0.6px; }
-.welcome .logo img { width: 56px; height: 56px; display: block; }
+.welcome .logo { display: flex; align-items: center; gap: 10px; margin: 6px 0 14px; font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+.welcome .logo img { width: 36px; height: 36px; display: block; }
 .welcome .wrap > h2 { font-size: 24px; font-weight: 700; letter-spacing: -0.3px; margin: 0 0 6px; }
 .welcome .sub { color: var(--muted); margin: 0 0 24px; font-size: 14px; display: flex; align-items: center; gap: 8px; text-align: center; flex-wrap: wrap; justify-content: center; }
 .welcome .sub .av { width: 22px; height: 22px; font-size: 10px; }
@@ -320,8 +328,10 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 75%, transparent); }
 .welcome .srv small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .welcome .wfoot { width: 560px; max-width: 100%; display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
 .welcome .wfoot.wide { width: 620px; }
-.welcome .wfoot p { flex: 1 1 240px; margin: 0; font-size: 11px; color: var(--muted); line-height: 1.45; }
+.welcome .wfoot p { flex: 1 1 240px; margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
 .welcome .wide-block { width: 620px; max-width: 100%; }
+.welcome .other-ways { width: 560px; max-width: 100%; margin-top: 10px; text-align: left; }
+.welcome .other-ways p { margin: 6px 0 10px; }
 .welcome .bar { height: 46px; border-top: 1px solid var(--toolbar-border); background: var(--panel); display: flex; align-items: center; padding: 0 16px; gap: 10px; font-size: 12px; color: var(--muted); flex-shrink: 0; }
 .welcome .bar svg { width: 12px; height: 12px; stroke: var(--muted); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .welcome .notice, .welcome .banners { width: 560px; max-width: 100%; margin-bottom: 14px; }
@@ -358,6 +368,11 @@ button.link:disabled { color: var(--muted); cursor: default; }
 .platform-mac .welcome .tbar { -webkit-app-region: drag; }
 .platform-mac .welcome .tbar h1 { margin-right: 60px; margin-left: 60px; }
 .platform-mac .sidebar { padding-top: 12px; }
+
+/* Windows and Linux draw their own title bar: the page's bar would be a second one. Its title stays for
+   screen readers and keyboard focus. */
+.platform-windows .welcome .tbar, .platform-linux .welcome .tbar { height: 12px; overflow: hidden; }
+.platform-windows .welcome .tbar h1, .platform-linux .welcome .tbar h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* ---------- platform: Windows 11 ---------- */
 .platform-windows { --radius: 4px; --radius-group: 4px; --control: 32px; --sidebar-width: 240px; font-size: 14px; }

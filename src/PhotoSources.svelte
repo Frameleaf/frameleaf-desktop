@@ -149,13 +149,14 @@
   <header class="toolbar" data-tauri-drag-region>
     <h1 id="photo-sources-heading" data-tauri-drag-region>Photo sources</h1>
     {#if consent}<span class="pill {job ? jobTone : consent.registered ? 'ok' : 'wait'}"><i aria-hidden="true"></i>{job ? jobLabel : consent.registered ? 'Folder registered' : 'Registration pending'}</span>{/if}
+    <!-- In the title bar, so the page does not jump each time something is asked of the folder or server. -->
+    {#if busy}<span class="spin" role="status" aria-label="Working…"></span>{/if}
     <span class="sp" data-tauri-drag-region></span>
     {#if findOneDrive}<button class="btn quiet" disabled={busy || !native || !!consent || blockedConsent} onclick={discover}>Find OneDrive folders</button>{/if}
     <button class="btn" disabled={busy || !native || !!consent || blockedConsent} onclick={() => choose()}><Icon name="plus" />Add folder…</button>
   </header>
   <div class="body">
     <AppBanners />
-    {#if busy}<div class="inline-msg" role="status"><span class="spin" aria-hidden="true"></span><p>Waiting for the folder or server operation to finish…</p></div>{/if}
     {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
     {#if native && !consent && !blockedConsent && !folder}
       <CameraSources {busy} onchoose={(path) => choose(null, path)} />
@@ -224,7 +225,7 @@
             <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
             <span class="l">
               <b>{folder.path}</b>
-              <small>{folder.photos.toLocaleString()} photo or video filenames found{folder.truncated ? ' in a partial preview' : ''}. {folder.skipped ? `${folder.skipped} unavailable, linked or excluded entries skipped. ` : ''}Counts use filenames and metadata. Original contents have not been read, downloaded or imported. Availability can change; this folder does not inventory your entire cloud account.</small>
+              <small>{folder.photos.toLocaleString()} photo or video filenames found{folder.truncated ? ' in a partial preview' : ''}. {folder.skipped ? `${folder.skipped} unavailable, linked or excluded entries skipped. ` : ''}Nothing has been opened, downloaded or copied yet.</small>
               {#if folder.availability && availabilityText(folder.availability)}<small aria-label="Where these files are">{availabilityText(folder.availability)}</small>{/if}
               <PhotoImportDestination bind:albumMode bind:destination disabled={busy} onchange={() => { allowReads = false; }} />
               {#if watchAvailable && !folder.truncated}

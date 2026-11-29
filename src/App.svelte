@@ -203,13 +203,13 @@
         updateVersion = await invoke<string | null>('check_desktop_update').catch(() => null);
       }
       updateError = error === 'update_host_active'
-        ? 'Stop the local server before installing the update.'
+        ? 'Your library is running on this computer. Stop it first, then install the update.'
         : error === 'update_library_not_idle'
           ? errorCopy('update_library_not_idle') ?? 'Frameleaf couldn’t install the update. Try again.'
         : typeof error === 'string' && error.startsWith('update_library_stop_')
           ? errorCopy(error) ?? 'Frameleaf couldn’t install the update. Try again.'
         : error === 'update_media_copy_active'
-          ? 'Finish or cancel the media copy before installing the update.'
+          ? 'A copy to an external drive is still running. Let it finish or cancel it, then install the update.'
           : error === 'update_changed'
             ? updateVersion
               ? `The latest release changed to Frameleaf ${updateVersion}.`
@@ -236,7 +236,7 @@
       libraryRevision += 1;
       keptSignIn = null;
       summaryRequest += 1; connection = null; setup = null; summary = null; summaryStepUp = noStepUp; signOutSheet = false; accountMenu = false; page = 'overview'; staleSignIn = !result.localCleared;
-      notice = !result.localCleared ? 'Frameleaf could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock your computer’s secure credential store and try again; Frameleaf clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'Sign-in stopped, but the Photos window could not be cleared. Close it and clear this server’s browsing data.' : result.remoteRevoked ? 'Signed out. Local credentials were removed.' : 'Signed out on this computer. The server was unreachable; revoke this computer from your server when it is available.';
+      notice = !result.localCleared ? 'Frameleaf could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock your computer’s secure credential store and try again; Frameleaf clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'You are signed out, but the Photos window could not be cleared. Close the Photos window to finish.' : result.remoteRevoked ? 'Signed out. The saved sign-in was removed from this computer.' : 'Signed out on this computer. Your server could not be reached, so it still lists this computer: remove it from your devices on the server when it is back.';
       void invoke('tray_refresh').catch(() => {});
       void tick().then(focusContent);
     } catch (error) { failure = explain(error); }
@@ -262,6 +262,20 @@
       catch { /* Navigation works without storage. */ }
     }
     if (focus) void tick().then(focusContent);
+  }
+  // The account menu: arrow keys, Home and End move between its items; Tab still works.
+  function moveInMenu(to: 'first' | 'last' | 1 | -1) {
+    const items = [...document.querySelectorAll<HTMLButtonElement>('#account-actions [role="menuitem"]:not(:disabled)')];
+    if (!items.length) return;
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = to === 'first' ? 0 : to === 'last' ? items.length - 1 : (at + to + items.length) % items.length;
+    items[next]?.focus();
+  }
+  function menuKey(event: KeyboardEvent) {
+    const to = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : event.key === 'Home' ? 'first' : event.key === 'End' ? 'last' : null;
+    if (to === null) return;
+    event.preventDefault();
+    moveInMenu(to);
   }
   function keydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || document.querySelector('dialog:modal')) return;
@@ -290,6 +304,7 @@
     <div class="inline-msg">
       <p role="status">{updateError || (installingUpdate ? 'Installing the update…' : `Frameleaf ${updateVersion} is available.`)}</p>
       {#if updateVersion}<button class="btn" disabled={installingUpdate} onclick={installUpdate}>Install and restart</button>{/if}
+      {#if updateVersion}<button class="btn quiet" disabled={!native} onclick={() => { void invoke('open_external', { url: 'https://github.com/Frameleaf/frameleaf-desktop/releases' }).catch(() => {}); }}>What’s new</button>{/if}
       <button class="btn quiet" disabled={installingUpdate} onclick={() => { updateVersion = null; updateError = ''; }}>Later</button>
     </div>
   {/if}
@@ -330,16 +345,16 @@
           {/if}
         {/each}
         <div class="acct-wrap" style="margin-top:auto;position:relative">
-          <button class="acct" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; }}>
+          <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
             <span class="av" aria-hidden="true">{initials(connection.name)}</span>
             <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
           </button>
-          <div id="account-actions" class="acct-menu" hidden={!accountMenu}>
+          <div id="account-actions" class="acct-menu" role="menu" aria-label="Account" tabindex="-1" hidden={!accountMenu} onkeydown={menuKey}>
             <div class="acct-info">{connection.name}{summary?.me?.email ? ` · ${summary.me.email}` : ''}<br />{connection.server}{isAdmin ? ' · Administrator' : ''}</div>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
           </div>
         </div>
       </div>

@@ -75,7 +75,7 @@ const messages: Record<string, string> = {
   server_unreachable_or_certificate_invalid: 'Could not securely connect. Check the server address, network and certificate.',
   server_http_401: 'Your server did not accept this sign-in. Check your email and Password, or sign in again if your session ended.',
   server_http_403: 'Your server did not permit this sign-in.',
-  verification_required: 'This needs Two-Step Verification.',
+  verification_required: 'Your server asks for Two-Step Verification before it can do this.',
   credential_confirmation_unavailable: 'Your Mac could not confirm the saved sign-in. Restore it when the credential store is available.',
   credential_confirmation_changed: 'The stored sign-in changed. Restore the sign-in currently saved on this Mac.',
   credential_record_invalid: 'The saved sign-in could not be read. Clear it and sign in again.',
@@ -141,7 +141,7 @@ const messages: Record<string, string> = {
   frameleaf_step_expired: 'This sign-in expired. Start again with Sign in with Frameleaf.',
   sign_in_too_many_attempts: 'Too many attempts. Wait a few minutes, then try again.',
   sign_in_two_step_unsupported: 'This account uses Two-Step Verification, and this server can’t finish that in this app yet. Update the server, or sign in another way.',
-  server_refused_verification_required: 'This needs Two-Step Verification.',
+  server_refused_verification_required: 'Your server asks for Two-Step Verification before it can do this.',
   server_refused_two_factor_setup_required: 'This server needs Two-Step Verification on every sign-in. Set it up on the server’s web page, then try again.',
   server_refused_frameleaf_sign_in_required: 'Away from home, sign in with your Frameleaf account to use this server.',
   // ---- external media copy (Backups) ----

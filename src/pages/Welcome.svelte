@@ -261,10 +261,14 @@
         </div>
       </div>
       <div class="wfoot">
-        <p>Signing in lets this {computer} help your server process photos when compatible workers are available. Local photo folders are connected separately.</p>
+        <p>Signing in lets this {computer} help your server with AI processing. Photo folders are connected afterwards.</p>
         <button class="btn quiet" type="button" disabled={looking} onclick={lookNearby}>Look again</button>
-        <button class="btn quiet" type="button" disabled={busy} onclick={() => { managerOnly = true; }}>Pair a Manager instead…</button>
       </div>
+      <details class="more other-ways">
+        <summary>Other ways to connect</summary>
+        <p>Only want to start, stop and back up a server? Pair with its Frameleaf Manager without signing in to Photos.</p>
+        <button class="btn" type="button" disabled={busy} onclick={() => { managerOnly = true; }}>Pair a Manager instead…</button>
+      </details>
     {/if}
   </div>
   <footer class="bar">

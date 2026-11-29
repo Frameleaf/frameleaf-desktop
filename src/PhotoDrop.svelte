@@ -215,7 +215,7 @@
         <p>Finish connecting this import to your library before starting the copy.</p>
       {:else if job}
         <p role="status">{job.completed.toLocaleString()} of {job.total.toLocaleString()} copies verified{job.state === 'cancelled' ? ' · Cancelled' : job.state === 'copying' ? ' · Copying' : job.state === 'queued' ? ' · Waiting for another import' : ''}.</p>
-        {#if job.total > 0}<progress max="100" value={percent(job.completed, job.total)} aria-label="Copies verified"></progress>{/if}
+        {#if job.total > 0}<span class="progress" role="progressbar" aria-valuenow={percent(job.completed, job.total)} aria-valuemin="0" aria-valuemax="100" aria-label="Copies verified" style="margin-bottom:12px"><span style="width:{percent(job.completed, job.total)}%"></span></span>{/if}
         {#if job.code}<p role="status">{explain(job.code)}</p>{/if}
       {/if}
     {:else if !message}
@@ -247,5 +247,5 @@
 {/if}
 
 <style>
-  .drop-list { max-height: 10rem; overflow: auto; margin: 8px 0; padding-left: 24px; overflow-wrap: anywhere; }
+  .drop-list { list-style: none; max-height: 10rem; overflow: auto; margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); font-size: 12px; color: var(--text-soft); overflow-wrap: anywhere; display: grid; gap: 4px; }
 </style>

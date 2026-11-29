@@ -143,7 +143,8 @@
     {#if passwordShown}
       {#if methods.frameleaf || methods.oauth}<div class="or" role="separator">{methods.oauth ? 'or with email and Password' : 'or use this server’s sign-in'}</div>{:else}<h3>This server’s sign-in</h3>{/if}
       <form id="server-login" aria-label="This server’s sign-in" onsubmit={withPassword}>
-        <div class="form-row"><label for="sl-em">Account</label><span class="two"><input id="sl-em" type="email" placeholder="Email" bind:this={emailField} bind:value={email} required disabled={busy} autocomplete="username" /><input id="sl-pw" type="password" placeholder="Password" aria-label="Password" bind:this={passwordField} bind:value={password} required disabled={busy} autocomplete="current-password" /></span></div>
+        <div class="form-row"><label for="sl-em">Email</label><input id="sl-em" type="email" bind:this={emailField} bind:value={email} required disabled={busy} autocomplete="username" /></div>
+        <div class="form-row"><label for="sl-pw">Password</label><input id="sl-pw" type="password" bind:this={passwordField} bind:value={password} required disabled={busy} autocomplete="current-password" /></div>
       </form>
     {/if}
     {#if !options.linked}
