@@ -191,7 +191,7 @@ await withBrowser(async ({ browser, origin }) => {
     await ui.getByLabel(allowControl).check();
     assert.ok(await pair.isEnabled(), `${address} must be allowed to pair over HTTP`);
     await pair.click();
-    await page.getByRole('region', { name: 'Example NAS' }).getByText('HTTP · unencrypted', { exact: true }).waitFor();
+    await page.getByRole('region', { name: 'Example NAS' }).getByText('Not encrypted (home network)', { exact: true }).waitFor();
     const request = calls.find(value => value.command === 'pair_manager');
     assert.equal(request.args.origin, address);
     assert.equal(request.args.certificate, null);

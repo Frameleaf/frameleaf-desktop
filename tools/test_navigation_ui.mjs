@@ -134,7 +134,7 @@ await withBrowser(async ({ browser, origin }) => {
 
   await account.focus();
   await page.keyboard.press('Enter');
-  await sidebar.getByRole('button', { name: 'Sign out…' }).click();
+  await sidebar.getByRole('menuitem', { name: 'Sign out…' }).click();
   await dialog.getByRole('button', { name: 'Sign out' }).click();
   await dialog.getByRole('button', { name: 'Signing out…' }).waitFor();
   await page.keyboard.press('Escape');
