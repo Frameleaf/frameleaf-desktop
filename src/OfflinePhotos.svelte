@@ -2,7 +2,9 @@
   import ErrorText from './ErrorText.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
-  import { formatBytes } from './ui-state';
+  import Icon from './Icon.svelte';
+  import Sheet from './Sheet.svelte';
+  import { formatBytes, offlineExpiry } from './ui-state';
   import { explainError } from './errors';
 
   type Media = { id: string; name: string; mime: string };
@@ -19,6 +21,9 @@
   let busy = $state(false);
   let message = $state('');
   let generation = 0;
+  // Removing copies is confirmed first: one album, or (`'all'`) everything kept offline for this Library.
+  let confirming = $state<Album | 'all' | null>(null);
+  let now = $state(Date.now());
   const album = $derived(albums.find(({ id }) => id === albumId));
   // The other offline album codes take the shared copy in errors.ts; this window names what signing in is for.
   const errorMessages: Record<string, string> = {
@@ -64,6 +69,7 @@
     let ticks = 0;
     const timer = setInterval(() => {
       ticks += 1;
+      if (ticks % 30 === 0) now = Date.now();
       const live = albums.filter(({ expiresAt }) => expiresAt * 1000 > Date.now());
       if (live.length !== albums.length) albums = live;
       if (albumId && !live.some(({ id }) => id === albumId)) {
@@ -117,6 +123,7 @@
 
   async function remove(id: string | null) {
     if (busy) return;
+    confirming = null;
     closeMedia();
     busy = true;
     try {
@@ -141,92 +148,122 @@
     try { await invoke('offline_album_browse_library'); }
     catch (error) { message = explain(error); }
   }
+  const originals = (count: number) => `${count.toLocaleString()} ${count === 1 ? 'original' : 'originals'}`;
 </script>
 
-<main class="offline">
-  <header class="top">
-    <div>
-      <h1>Offline albums</h1>
-      <p>Open originals for up to 24 hours after Frameleaf last verified access with your Library.</p>
-    </div>
+<main class="page offline" aria-labelledby="offline-title">
+  <header class="toolbar">
+    {#if album}<button class="btn quiet" onclick={() => { albumId = ''; closeMedia(); }}><Icon name="back" />All offline albums</button>{/if}
+    <h1 id="offline-title">{album ? album.name || 'Untitled album' : 'Offline albums'}</h1>
+    <span class="sp"></span>
     <button class="btn" onclick={browse}>Back to Photos</button>
   </header>
-
-  {#if !album && !albums.length && (!progress || progress.error) && !loading}
-    <button class="btn quiet" disabled={busy} onclick={() => remove(null)}>Clear Offline Storage</button>
-  {/if}
-  {#if progress && !progress.error}
-    <section class="download" aria-label="Offline album download">
-      <div><strong>Keeping album offline</strong><p role="status">{progress.done} of {progress.total} originals saved</p></div>
-      <progress aria-label="Originals saved" value={progress.done} max={Math.max(1, progress.total)}></progress>
-      <button class="btn" onclick={cancel}>Cancel Download</button>
-    </section>
-  {/if}
-  {#if message}<p role="status" class="notice"><ErrorText text={message} /></p>{/if}
-  {#if album}
-    <div class="album-heading">
-      <button class="btn quiet" onclick={() => { albumId = ''; closeMedia(); }}>All Offline Albums</button>
-      <div>
-        <h2>{album.name || 'Untitled album'}</h2>
-        <p>{album.items.length.toLocaleString()} originals · {formatBytes(album.bytes)}</p>
-        <p>Offline access expires {new Date(album.expiresAt * 1000).toLocaleString()} unless reverified.</p>
-      </div>
-      <button class="btn" disabled={busy} onclick={() => remove(album!.id)}>Remove from This Computer</button>
-    </div>
-    {#if selected}
-      <section class="viewer" aria-label="Original preview">
-        <div class="viewer-heading">
-          <strong>{selected.name || 'Original'}</strong>
-          <button class="btn" disabled={busy} onclick={saveOriginal}>Save Original</button>
-          <button class="btn quiet" onclick={closeMedia}>Close Preview</button>
+  <div class="body">
+    {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p></div>{/if}
+    {#if progress && !progress.error}
+      <section class="group" aria-label="Offline album download">
+        <div class="row top">
+          <span class="ic" aria-hidden="true"><Icon name="cloud" /></span>
+          <span class="l">
+            <b>Keeping album offline</b>
+            <small role="status" style="margin-bottom:8px">{progress.done.toLocaleString()} of {originals(progress.total)} saved</small>
+            <span class="progress" role="progressbar" aria-label="Originals saved" aria-valuemin="0" aria-valuemax={Math.max(1, progress.total)} aria-valuenow={progress.done}><span style="width:{Math.round((progress.done / Math.max(1, progress.total)) * 100)}%"></span></span>
+          </span>
+          <button class="btn" onclick={cancel}>Cancel download</button>
         </div>
-        {#if !mediaUrl}
-          <p role="status">Checking access and opening the original…</p>
-        {:else if selected.mime.startsWith('image/')}
-          <img src={mediaUrl} alt={selected.name || 'Album original'} onerror={cannotPreview} />
-        {:else if selected.mime.startsWith('video/')}
-          <video src={mediaUrl} controls aria-label={selected.name || 'Album original'} onerror={cannotPreview}>
-            <track kind="captions" />
-          </video>
-        {:else}
-          <p>Save this original to open it with an app that supports its format.</p>
-        {/if}
       </section>
     {/if}
-    <ul class="items">
-      {#each album.items as item (item.id)}
-        <li><button class="btn" disabled={busy} onclick={() => open(item)}>{item.name || 'Original'}</button></li>
-      {/each}
-    </ul>
-  {:else if albums.length}
-    <ul class="albums">
-      {#each albums as item (item.id)}
-        <li><button class="btn album" onclick={() => { albumId = item.id; }}>
-          <strong>{item.name || 'Untitled album'}</strong><span>{item.items.length.toLocaleString()} originals · {formatBytes(item.bytes)}</span>
-        </button></li>
-      {/each}
-    </ul>
-  {:else if !progress && !message}
-    <p>{loading ? 'Checking album access…' : 'No offline albums are available. Open an album in Photos and choose Keep Offline.'}</p>
-  {/if}
+    {#if album}
+      <div class="group">
+        <div class="row">
+          <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
+          <span class="l"><b>{originals(album.items.length)} · {formatBytes(album.bytes)}</b><small>{offlineExpiry(album.expiresAt * 1000, now)}</small></span>
+          <button class="btn" disabled={busy} onclick={() => { confirming = album!; }}>Remove from this computer…</button>
+        </div>
+      </div>
+      {#if selected}
+        <section class="group viewer" aria-label="Original preview">
+          <div class="row">
+            <span class="l"><b>{selected.name || 'Original'}</b></span>
+            <button class="btn" disabled={busy} onclick={saveOriginal}>Save original…</button>
+            <button class="btn quiet" onclick={closeMedia}>Close preview</button>
+          </div>
+          <div class="stage">
+            {#if !mediaUrl}
+              <p class="muted" role="status"><span class="spin" aria-hidden="true"></span> Checking access and opening the original…</p>
+            {:else if selected.mime.startsWith('image/')}
+              <img src={mediaUrl} alt={selected.name || 'Album original'} onerror={cannotPreview} />
+            {:else if selected.mime.startsWith('video/')}
+              <video src={mediaUrl} controls aria-label={selected.name || 'Album original'} onerror={cannotPreview}>
+                <track kind="captions" />
+              </video>
+            {:else}
+              <p class="muted">Save this original to open it with an app that supports its format.</p>
+            {/if}
+          </div>
+        </section>
+      {/if}
+      <div>
+        <div class="group-head"><h2 class="group-title">Originals</h2></div>
+        <ul class="group items">
+          {#each album.items as item (item.id)}
+            <li class="row">
+              <span class="ic" class:dim={selected?.id !== item.id} aria-hidden="true"><Icon name={item.mime.startsWith('video/') ? 'video' : 'photo'} /></span>
+              <span class="l"><b>{item.name || 'Original'}</b><small>{item.mime.startsWith('video/') ? 'Video' : item.mime.startsWith('image/') ? 'Photo' : 'File'}</small></span>
+              <button class="btn" disabled={busy} aria-label={`Open ${item.name || 'original'}`} aria-pressed={selected?.id === item.id} onclick={() => open(item)}>Open</button>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {:else if albums.length}
+      <div>
+        <ul class="group items" aria-label="Offline albums">
+          {#each albums as item (item.id)}
+            <li class="row">
+              <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
+              <span class="l"><b>{item.name || 'Untitled album'}</b><small>{originals(item.items.length)} · {formatBytes(item.bytes)} · {offlineExpiry(item.expiresAt * 1000, now)}</small></span>
+              <button class="btn" aria-label={`Open ${item.name || 'untitled album'}`} onclick={() => { albumId = item.id; }}>Open</button>
+            </li>
+          {/each}
+        </ul>
+        <p class="foot">Originals open for up to 24 hours after Frameleaf last checked your access with your library. Opening Photos while connected checks again.</p>
+      </div>
+    {:else if !progress || progress.error}
+      <div>
+        <div class="group">
+          {#if loading && !message}
+            <div class="empty" role="status"><span class="spin" aria-hidden="true"></span> Checking album access…</div>
+          {:else}
+            <div class="row">
+              <span class="ic dim" aria-hidden="true"><Icon name="folder" /></span>
+              {#if message}
+                <span class="l"><b>Offline storage</b><small>Clearing it removes every offline copy kept on this computer for this library. You can keep albums offline again from Photos.</small></span>
+              {:else}
+                <span class="l"><b>No offline albums</b><small>Open an album in Photos and choose Keep Offline. Its originals then open here for up to 24 hours without a connection.</small></span>
+              {/if}
+              <button class="btn quiet" disabled={busy} onclick={() => { confirming = 'all'; }}>Clear offline storage…</button>
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/if}
+  </div>
 </main>
 
+{#if confirming}
+  <Sheet title={confirming === 'all' ? 'Clear offline storage?' : `Remove “${confirming.name || 'Untitled album'}” from this computer?`} kind="warning" {busy} onclose={() => { confirming = null; }} onsubmit={() => remove(confirming === 'all' ? null : confirming!.id)}>
+    <p>{confirming === 'all' ? 'Every offline copy kept on this computer for this library is removed.' : 'Its offline copies are removed from this computer.'} Nothing is deleted from your library, and you can keep an album offline again from Photos.</p>
+    {#snippet actions()}
+      <button class="btn" type="button" disabled={busy} onclick={() => { confirming = null; }}>Cancel</button>
+      <button class="btn danger" type="submit" disabled={busy}>{confirming === 'all' ? 'Clear offline storage' : 'Remove'}</button>
+    {/snippet}
+  </Sheet>
+{/if}
+
 <style>
-  .offline { max-width: 1000px; height: 100vh; margin: 0 auto; padding: 42px 36px; overflow: auto; }
-  h1, h2, p { margin: 0; }
-  h1 { margin-bottom: 8px; }
-  p { color: var(--muted); }
-  .top, .album-heading, .viewer-heading, .download { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
-  .top { justify-content: space-between; padding-bottom: 28px; }
-  .album-heading { padding-bottom: 18px; }
-  .album-heading > div, .viewer-heading strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .download, .viewer { border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin: 12px 0 22px; }
-  .notice { margin: 12px 0; }
-  .albums, .items { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-  .albums { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
-  .items { grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); }
-  .items button, .album { width: 100%; overflow-wrap: anywhere; white-space: normal; }
-  .album { display: grid; justify-items: start; gap: 6px; min-height: 66px; padding: 12px; }
-  .viewer img, .viewer video { display: block; margin: 12px auto 0; max-width: 100%; max-height: 60vh; }
-  progress { flex: 1; }
+  .offline { height: 100vh; }
+  .offline .body { width: 100%; max-width: 880px; margin: 0 auto; }
+  .items { list-style: none; margin: 0; padding: 0; }
+  .viewer .stage { border-top: 1px solid var(--border); padding: 14px; text-align: center; }
+  .viewer img, .viewer video { display: block; margin: 0 auto; max-width: 100%; max-height: 60vh; }
 </style>

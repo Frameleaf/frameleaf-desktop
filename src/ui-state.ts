@@ -102,6 +102,15 @@ export function formatDate(value: unknown, locale = 'en-US'): string {
   const ms = toMillis(value);
   return ms === null ? '—' : new Date(ms).toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' });
 }
+/** How much longer an offline album opens without a connection, in words: "Opens offline for about 5 more hours". */
+export function offlineExpiry(expiresAtMs: number, now: number = Date.now()): string {
+  const minutes = Math.floor((expiresAtMs - now) / 60_000);
+  if (minutes < 1) return 'Offline access is about to end';
+  if (minutes < 60) return `Opens offline for ${minutes} more ${minutes === 1 ? 'minute' : 'minutes'}`;
+  const hours = Math.round(minutes / 60);
+  return `Opens offline for about ${hours} more ${hours === 1 ? 'hour' : 'hours'}`;
+}
+
 /** "4:32" for the time left on a five-minute Manager authorization; "0:00" once it has passed. */
 export function countdown(untilMs: number, now: number = Date.now()): string {
   const left = Math.max(0, Math.ceil((untilMs - now) / 1000));
