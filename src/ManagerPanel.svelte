@@ -341,7 +341,7 @@
       {/if}
       <button class="btn" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('backup')} onclick={() => begin('backup')}><Icon name="backup" />Back up</button>
       {#if authorized}
-        <span class="pill wait" style="margin-left:6px" title="Manager actions stay unlocked for five minutes"><Icon name="key" />Unlocked · {countdown(authorizedUntil ?? 0, now)}</span>
+        <span class="pill wait" style="margin-left:6px" title="Manager actions stay authorized for five minutes"><Icon name="key" />Authorized · {countdown(authorizedUntil ?? 0, now)}</span>
       {:else}
         <button class="btn quiet" style="margin-left:6px" disabled={busy || expired || deviceChanged} onclick={() => { password = ''; recoveryAuthorization = false; restoreAuthorization = null; authorization = 'authorize'; }}><Icon name="key" />Authorize…</button>
       {/if}
@@ -436,7 +436,7 @@
             <div class="row top">
               <span class="ic" aria-hidden="true"><Icon name="backup" /></span>
               <span class="l">
-                <b>Review of backup {reviewedWhen ? `from ${reviewedWhen}` : ''}</b>
+                <b>{reviewedWhen ? `Review of backup from ${reviewedWhen}` : 'Review of backup'}</b>
                 <small role="status">{!recovery ? 'Review outcome has not been checked.' : recovery.state === 'preparing' ? 'Backup review is in progress. Check again when ready.' : recovery.state === 'prepared' ? `Database backup verified. Created ${formatWhen(recovery.createdAt, now)}. ${recovery.requiresRuntimeChange ? `This backup was made with ${recovery.release}, and this server runs ${recovery.targetRelease}, so the server would have to change version to use it.` : `It matches this server’s version (${recovery.targetRelease}).`} It covers the database only. Review valid until ${new Date(recovery.expires).toLocaleTimeString()}.` : recovery.state === 'expired' ? 'This review expired. Start a new review.' : recovery.state === 'interrupted' ? 'Manager restarted before the review finished. Start a new review.' : 'The backup could not be verified. Check the backup before starting another review.'}</small>
               </span>
               <button class="btn" disabled={busy || expired || deviceChanged} onclick={() => perform(checkReview, true)}>Check review</button>
@@ -529,7 +529,7 @@
     {#if sheetFailure}<p class="danger-text" role="alert"><ErrorText text={sheetFailure} /></p>{/if}
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={closeAuthorization}>Cancel</button>
-      <button class="btn {authorization === 'disconnect' ? 'danger' : 'primary'}" type="submit" disabled={busy}>{authorization === 'disconnect' ? 'Remove Pairing' : restoreAuthorization ? 'Authorize Restore' : recoveryAuthorization ? 'Authorize and Review' : pending ? 'Authorize and Continue' : 'Authorize'}</button>
+      <button class="btn {authorization === 'disconnect' ? 'danger' : 'primary'}" type="submit" disabled={busy}>{authorization === 'disconnect' ? 'Remove pairing' : restoreAuthorization ? 'Authorize restore' : recoveryAuthorization ? 'Authorize and review' : pending ? 'Authorize and continue' : 'Authorize'}</button>
     {/snippet}
   </Sheet>
 {/if}

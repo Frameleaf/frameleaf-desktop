@@ -318,6 +318,7 @@
         <button class="btn" disabled={busy} onclick={() => restoreSaved(true)}>Restore saved server sign-in</button>
         <button class="btn" disabled={busy} onclick={offlinePhotos}>Offline albums</button>
         {#if staleSignIn}<button class="btn" disabled={busy || !native} onclick={() => { signOutSheet = true; }}>Clear saved sign-in</button>{/if}
+        {#if failure}<button class="btn quiet" onclick={() => { failure = ''; }}>Dismiss</button>{/if}
       </div>
     </div>
   {/if}
@@ -345,7 +346,7 @@
           {/if}
         {/each}
         <div class="acct-wrap" style="margin-top:auto;position:relative">
-          <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
+          <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; if (accountMenu) void tick().then(() => moveInMenu('first')); }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
             <span class="av" aria-hidden="true">{initials(connection.name)}</span>
             <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
           </button>

@@ -146,7 +146,7 @@ await withBrowser(async ({ browser, origin }) => {
     assert.equal(await ui.getByRole('alert').innerText().then(text => text.includes(managerError('manager_device_changed'))), true);
     for (const name of ['Start', 'Stop', 'Restart', 'Back up', 'Authorize…']) assert.ok(await button(ui, name).isDisabled(), name);
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Remove Pairing').click();
+    await button(dialog, 'Remove pairing').click();
     await button(page.getByRole('region', { name: 'Server management' }), 'Pair with Manager').waitFor();
     assert.equal(calls.filter(value => value.command === 'disconnect_manager').length, 1);
     assert.equal(calls.filter(value => value.command === 'reauthenticate_manager').length, 0);
@@ -249,7 +249,7 @@ await withBrowser(async ({ browser, origin }) => {
     await button(ui, 'Stop').click(); await button(dialog, 'Stop server').click();
     await dialog.getByRole('heading', { name: 'Authorize Manager actions' }).waitFor();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Authorize and Continue').click();
+    await button(dialog, 'Authorize and continue').click();
     await operation.getByRole('status').getByText('In progress', { exact: true }).waitFor();
     const sent = controls(calls); assert.equal(sent.length, 2); assert.equal(sent[0].args.command.key, sent[1].args.command.key);
     assert.equal(sent[0].args.command.action, 'stop');
@@ -266,7 +266,7 @@ await withBrowser(async ({ browser, origin }) => {
     await operation.getByRole('status').getByText('Completed', { exact: true }).waitFor();
     await button(ui, 'Disconnect…').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Remove Pairing').click();
+    await button(dialog, 'Remove pairing').click();
     await button(page.getByRole('region', { name: 'Server management' }), 'Pair with Manager').waitFor();
     assert.equal(calls.filter(value => value.command === 'disconnect_manager').length, 1);
   });
@@ -313,7 +313,7 @@ await withBrowser(async ({ browser, origin }) => {
     await operation.getByRole('status').getByText('Interrupted', { exact: true }).waitFor();
     await button(ui, 'Load backups').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Authorize and Review').click();
+    await button(dialog, 'Authorize and review').click();
     await button(reviewsTable(ui), 'Review').waitFor();
     assert.equal(requests(calls, 'resume', 'control').length, 0);
   });
@@ -373,7 +373,7 @@ await withBrowser(async ({ browser, origin }) => {
     await button(restoreProgress, 'Check').waitFor();
     interruptRestore(); await button(restoreProgress, 'Check').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Authorize Restore').click();
+    await button(dialog, 'Authorize restore').click();
     await button(restoreProgress, 'Resume').click();
     await restoreProgress.getByText(running, { exact: false }).waitFor();
     assert.equal(requests(calls, 'restore').length, 1);

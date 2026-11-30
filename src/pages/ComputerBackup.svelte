@@ -158,8 +158,10 @@
     event.preventDefault();
     const ids = TABS.map(([id]) => id);
     const next = ids[(ids.indexOf(tab) + move + ids.length) % ids.length]!;
+    // With unsaved changes the sheet asks first and the tab has not changed: focus stays where it is.
+    const moveFocus = !dirty;
     choose(next);
-    (event.currentTarget as HTMLElement).querySelector<HTMLElement>(`[data-tab="${next}"]`)?.focus();
+    if (moveFocus) (event.currentTarget as HTMLElement).querySelector<HTMLElement>(`[data-tab="${next}"]`)?.focus();
   }
   const timeValue = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
   const timeMinutes = (value: string, fallback: number) => {

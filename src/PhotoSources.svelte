@@ -238,7 +238,7 @@
           </div>
         {/if}
       </div>
-      <p class="foot">Originals stay in their folders, and a copy counts once your server has checked it. Copying waits for an unmetered connection.</p>
+      <p class="foot">Originals stay in their folders, and a copy counts once your server has checked it. Copying waits for an unmetered connection. A file that is kept only in the cloud is downloaded to this computer when it is copied. Choosing a OneDrive folder does not sign in to OneDrive, and Frameleaf looks only at the folder you choose.</p>
     </div>
     {#if dropHint?.content}{@render dropHint.content()}{/if}
     <ImportHistory />

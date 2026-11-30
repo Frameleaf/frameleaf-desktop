@@ -233,7 +233,7 @@
         {:else if job && ['copying', 'queued'].includes(job.state)}
           <button class="btn" type="button" disabled={busy} onclick={() => control('pause')}>Pause copy</button>
         {:else if job && !terminal}
-          <button class="btn primary" type="button" disabled={busy} onclick={() => control('resume')}>{job.state === 'ready' ? 'Start Copy' : job.albumPending ? 'Retry Adding to Album' : 'Resume copy'}</button>
+          <button class="btn primary" type="button" disabled={busy} onclick={() => control('resume')}>{job.state === 'ready' ? 'Start copy' : job.albumPending ? 'Retry adding to album' : 'Resume copy'}</button>
         {/if}
         {#if job && !terminal}
           <button class="btn quiet" type="button" disabled={busy} onclick={() => control('cancel')}>Cancel copy</button>

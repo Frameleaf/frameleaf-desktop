@@ -18,6 +18,7 @@ await withBrowser(async ({ browser, origin }) => {
   let scope = 'server-account-a';
   let admin = true;
   let summaryUnavailable = false;
+  const remoteUpdates = [];
   let releaseSignOut;
   const signOut = new Promise(resolve => { releaseSignOut = resolve; });
   page.on('pageerror', error => errors.push(error.message));
@@ -34,7 +35,8 @@ await withBrowser(async ({ browser, origin }) => {
       if (summaryUnavailable) throw Error('Temporary library outage');
       return { me: { isAdmin: admin } };
     }
-    if (command === 'remote_status') return { remote: { enabled: false } };
+    if (command === 'update_remote') { remoteUpdates.push(args.settings); return null; }
+    if (command === 'remote_status') return { remote: { enabled: remoteUpdates.at(-1)?.enabled === true } };
     if (command === 'manager_view') return manager;
     if (command === 'manager_request') {
       managerRequests.push(args.command.kind);
@@ -67,15 +69,16 @@ await withBrowser(async ({ browser, origin }) => {
   await heading('Photo sources').waitFor();
 
   await account.focus();
+  // Opening the account menu puts focus on its first item.
   await page.keyboard.press('Enter');
-  await page.keyboard.press('Tab');
-  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Open Photos');
+  await page.waitForFunction(() => document.activeElement.textContent === 'Open Photos');
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('role')), 'menuitem');
   await page.keyboard.press('Escape');
   assert.equal(await account.evaluate(element => element === document.activeElement), true);
   assert.equal(await account.getAttribute('aria-expanded'), 'false');
 
   await page.keyboard.press('Enter');
-  await page.keyboard.press('Tab');
+  await page.waitForFunction(() => document.activeElement.textContent === 'Open Photos');
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Offline albums');
   await page.keyboard.press('Tab');
@@ -113,6 +116,21 @@ await withBrowser(async ({ browser, origin }) => {
   await page.waitForFunction(() => !document.querySelector('[role="switch"][aria-label="Remote access"]').disabled);
   assert.equal(calls.filter(command => command === 'server_summary').length, refreshCount + 1);
   assert.equal(await heading('Remote access').isVisible(), true);
+  // Turning remote access off is confirmed first: nothing is sent until the sheet is answered.
+  assert.equal(await remoteToggle.getAttribute('aria-checked'), 'true');
+  await remoteToggle.click();
+  const turnOff = page.getByRole('dialog', { name: 'Turn off remote access?' });
+  await turnOff.waitFor();
+  assert.deepEqual(remoteUpdates, [{ enabled: true }]);
+  await turnOff.getByRole('button', { name: 'Cancel' }).click();
+  await turnOff.waitFor({ state: 'hidden' });
+  assert.equal(await remoteToggle.getAttribute('aria-checked'), 'true');
+  assert.deepEqual(remoteUpdates, [{ enabled: true }]);
+  await remoteToggle.click();
+  await turnOff.getByRole('button', { name: 'Turn off' }).click();
+  await turnOff.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Remote access"]').getAttribute('aria-checked') === 'false');
+  assert.deepEqual(remoteUpdates, [{ enabled: true }, { enabled: false }]);
   summaryUnavailable = false;
   admin = false;
   await page.reload();

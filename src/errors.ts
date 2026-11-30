@@ -85,7 +85,7 @@ const messages: Record<string, string> = {
   credential_store_unavailable: 'The secure credential store is unavailable on this computer.',
   approved_library_limit: 'Remove an inactive library before approving another one.',
   library_already_active: 'This library is already active.',
-  library_already_approved: 'This library is already approved. Open Approved libraries to switch to it or sign in again.',
+  library_already_approved: 'This library is already approved. Open Your libraries to switch to it or sign in again.',
   library_sign_in_expired: 'This library’s saved sign-in expired. Choose Add library to sign in again without removing its approval first.',
   library_reapproval_cleanup_failed: 'Desktop could not clear the previous sign-in’s local copies or permissions. Try Switch or Remove again to finish cleanup.',
   library_cleanup_scope_unavailable: 'Unlock this older saved sign-in so Desktop can identify which offline copies and import permissions belong to it.',
