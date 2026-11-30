@@ -392,8 +392,8 @@ different pack with the same epoch (`runtime_epoch_reused`), so an epoch is
 never used twice for different bytes on one platform, and never goes down.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
-pack was built with for a release or a draft. It is 13 (the packs of the published
-0.1.11 release), so the next epoch to use is **14**. The factory workflow
+pack was built with for a release or a draft. It is 14 (the packs of the published
+1.3.0 release), so the next epoch to use is **15**. The factory workflow
 has no default epoch: `epoch` must be given and must be above the record, and a
 tagged release refuses a pack whose epoch is not above it. Every platform of one
 release uses the same new epoch, in one factory run or several. After the
