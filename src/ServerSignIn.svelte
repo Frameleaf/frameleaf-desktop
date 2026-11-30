@@ -97,7 +97,7 @@
 <div class="srv-head">
   <span class="ic" aria-hidden="true"><Icon name="server" /></span>
   <span class="l"><b>{options.name}</b><small><i class="route" class:local={options.local} aria-hidden="true"></i>{route}</small></span>
-  <button class="btn quiet small" type="button" disabled={busy} onclick={onback}>Use a Different Server</button>
+  <button class="btn quiet small" type="button" disabled={busy} onclick={onback}>Use a different server</button>
 </div>
 {#if failure}<div class="inline-msg error notice" role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" type="button" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
 {#if options.loginMessage}<p class="sub">{options.loginMessage}</p>{/if}
@@ -113,7 +113,7 @@
       <!-- Nothing offered can be entered here (a Passkey needs WebAuthn): the sign-ins that open a browser still work. -->
       {#if methods.frameleaf || methods.oauth}
         <p class="sub">Sign in another way instead.</p>
-        {#if methods.frameleaf}<button class="btn primary" type="button" disabled={busy || !native} onclick={withFrameleaf}><Icon name="cloud" />{busy ? 'Signing in…' : 'Sign In with Frameleaf'}</button>{/if}
+        {#if methods.frameleaf}<button class="btn primary" type="button" disabled={busy || !native} onclick={withFrameleaf}><Icon name="cloud" />{busy ? 'Signing in…' : 'Sign in with Frameleaf'}</button>{/if}
         {#if methods.oauth}<button class="btn" type="button" disabled={busy || !native} onclick={withProvider}>{busy ? 'Signing in…' : methods.oauth}</button>{/if}
       {:else}
         <p class="sub">Ask the person who runs this server to link it to Frameleaf, or turn on Two-Step Verification for your account on the server’s web page.</p>
@@ -122,14 +122,14 @@
   </form>
   <div class="wfoot">
     <p>{step.password ? 'Your Password and Verification Code are used only to sign in and are never saved.' : 'Your Verification Code is used only to sign in and is never saved.'}</p>
-    <button class="btn" type="button" disabled={busy} onclick={startAgain}>Start Again</button>
+    <button class="btn" type="button" disabled={busy} onclick={startAgain}>Start again</button>
     {#if step.method || step.password}<button class="btn primary" type="submit" form="server-step" disabled={busy || !native || !stepReady(step, proof, stepPassword)}>{busy ? 'Signing in…' : 'Continue'}</button>{/if}
   </div>
 {:else}
   <div class="form">
     {#if methods.frameleaf}
       <p class="sub">This server is linked to Frameleaf, so your Frameleaf account works here.</p>
-      <button class="btn primary" type="button" disabled={busy || !native} onclick={withFrameleaf}><Icon name="cloud" />{busy ? 'Signing in…' : 'Sign In with Frameleaf'}</button>
+      <button class="btn primary" type="button" disabled={busy || !native} onclick={withFrameleaf}><Icon name="cloud" />{busy ? 'Signing in…' : 'Sign in with Frameleaf'}</button>
     {/if}
     {#if methods.oauth}
       {#if methods.frameleaf}<div class="or" role="separator">or use this server’s sign-in</div>{/if}
@@ -138,12 +138,13 @@
       {#if !methods.frameleaf && !methods.password}<p class="sub">A sign-in window opens for {methods.oauth}. It stores nothing after you finish.</p>{/if}
     {/if}
     {#if methods.password && !passwordShown}
-      <button class="btn quiet" type="button" aria-expanded="false" disabled={busy} onclick={showPassword}>Sign In with a Server Password Instead</button>
+      <button class="btn quiet" type="button" aria-expanded="false" disabled={busy} onclick={showPassword}>Sign in with a server Password instead</button>
     {/if}
     {#if passwordShown}
       {#if methods.frameleaf || methods.oauth}<div class="or" role="separator">{methods.oauth ? 'or with email and Password' : 'or use this server’s sign-in'}</div>{:else}<h3>This server’s sign-in</h3>{/if}
       <form id="server-login" aria-label="This server’s sign-in" onsubmit={withPassword}>
-        <div class="form-row"><label for="sl-em">Account</label><span class="two"><input id="sl-em" type="email" placeholder="Email" bind:this={emailField} bind:value={email} required disabled={busy} autocomplete="username" /><input id="sl-pw" type="password" placeholder="Password" aria-label="Password" bind:this={passwordField} bind:value={password} required disabled={busy} autocomplete="current-password" /></span></div>
+        <div class="form-row"><label for="sl-em">Email</label><input id="sl-em" type="email" bind:this={emailField} bind:value={email} required disabled={busy} autocomplete="username" /></div>
+        <div class="form-row"><label for="sl-pw">Password</label><input id="sl-pw" type="password" bind:this={passwordField} bind:value={password} required disabled={busy} autocomplete="current-password" /></div>
       </form>
     {/if}
     {#if !options.linked}
@@ -158,6 +159,6 @@
   </div>
   <div class="wfoot">
     <p>No account on this server? The person who runs it adds you on the server’s web page; you can’t make one here.{passwordShown ? ' Your Password is used only to sign in and is never saved.' : ''}</p>
-    {#if passwordShown}<button class="btn" class:primary={!methods.frameleaf} type="submit" form="server-login" disabled={busy || !native || !email || !password}>{busy ? 'Signing in…' : 'Sign In'}</button>{/if}
+    {#if passwordShown}<button class="btn" class:primary={!methods.frameleaf} type="submit" form="server-login" disabled={busy || !native || !email || !password}>{busy ? 'Signing in…' : 'Sign in'}</button>{/if}
   </div>
 {/if}

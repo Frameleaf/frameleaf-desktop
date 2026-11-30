@@ -22,7 +22,7 @@ const publicHttp = 'http://manager.example.com:2282';
 const wire = JSON.parse(await readFile(join(root, 'src-tauri/src/manager_wire.json'), 'utf8'));
 const makeOperation = (action, state = 'running') => ({ id: operationId, kind: action, state, step: action === 'backup' ? 'database-backup' : action, completed: state === 'complete' ? [action] : [], error: null, createdAt: Date.now(), updatedAt: Date.now() });
 const allowControl = 'Allow this computer to start, stop and restart this server, and create database backups.';
-const allowRecovery = 'Also allow backup recovery reviews and restore operations.';
+const allowRecovery = 'Also allow it to review and restore database backups.';
 const understandRestore = 'I understand and want to restore this database backup.';
 // The hint under an http:// address: allowed at home, HTTPS for a Manager reached over the internet.
 const httpHint = /^HTTP is for a Manager on this computer or your home network\..*HTTPS/;
@@ -146,7 +146,7 @@ await withBrowser(async ({ browser, origin }) => {
     assert.equal(await ui.getByRole('alert').innerText().then(text => text.includes(managerError('manager_device_changed'))), true);
     for (const name of ['Start', 'Stop', 'Restart', 'Back up', 'Authorize…']) assert.ok(await button(ui, name).isDisabled(), name);
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Remove Pairing').click();
+    await button(dialog, 'Remove pairing').click();
     await button(page.getByRole('region', { name: 'Server management' }), 'Pair with Manager').waitFor();
     assert.equal(calls.filter(value => value.command === 'disconnect_manager').length, 1);
     assert.equal(calls.filter(value => value.command === 'reauthenticate_manager').length, 0);
@@ -191,7 +191,7 @@ await withBrowser(async ({ browser, origin }) => {
     await ui.getByLabel(allowControl).check();
     assert.ok(await pair.isEnabled(), `${address} must be allowed to pair over HTTP`);
     await pair.click();
-    await page.getByRole('region', { name: 'Example NAS' }).getByText('HTTP · unencrypted', { exact: true }).waitFor();
+    await page.getByRole('region', { name: 'Example NAS' }).getByText('Not encrypted (home network)', { exact: true }).waitFor();
     const request = calls.find(value => value.command === 'pair_manager');
     assert.equal(request.args.origin, address);
     assert.equal(request.args.certificate, null);
@@ -232,9 +232,9 @@ await withBrowser(async ({ browser, origin }) => {
     assert.ok(!(await stored()).includes(original));
     loseNext();
     await button(ui, 'Stop').click();
-    await button(dialog, 'Stop Server').click();
+    await button(dialog, 'Stop server').click();
     await button(operation, 'Retry').waitFor();
-    await operation.getByText('Request outcome has not been confirmed', { exact: true }).waitFor();
+    await operation.getByText('Frameleaf has not heard back yet', { exact: true }).waitFor();
     assert.equal(await operation.getByText('Completed', { exact: true }).count(), 0);
   });
 
@@ -246,10 +246,10 @@ await withBrowser(async ({ browser, origin }) => {
     await button(dialog, 'Cancel').click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(controls(calls).length, 0);
-    await button(ui, 'Stop').click(); await button(dialog, 'Stop Server').click();
+    await button(ui, 'Stop').click(); await button(dialog, 'Stop server').click();
     await dialog.getByRole('heading', { name: 'Authorize Manager actions' }).waitFor();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Authorize and Continue').click();
+    await button(dialog, 'Authorize and continue').click();
     await operation.getByRole('status').getByText('In progress', { exact: true }).waitFor();
     const sent = controls(calls); assert.equal(sent.length, 2); assert.equal(sent[0].args.command.key, sent[1].args.command.key);
     assert.equal(sent[0].args.command.action, 'stop');
@@ -266,7 +266,7 @@ await withBrowser(async ({ browser, origin }) => {
     await operation.getByRole('status').getByText('Completed', { exact: true }).waitFor();
     await button(ui, 'Disconnect…').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Remove Pairing').click();
+    await button(dialog, 'Remove pairing').click();
     await button(page.getByRole('region', { name: 'Server management' }), 'Pair with Manager').waitFor();
     assert.equal(calls.filter(value => value.command === 'disconnect_manager').length, 1);
   });
@@ -313,7 +313,7 @@ await withBrowser(async ({ browser, origin }) => {
     await operation.getByRole('status').getByText('Interrupted', { exact: true }).waitFor();
     await button(ui, 'Load backups').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Authorize and Review').click();
+    await button(dialog, 'Authorize and review').click();
     await button(reviewsTable(ui), 'Review').waitFor();
     assert.equal(requests(calls, 'resume', 'control').length, 0);
   });
@@ -336,7 +336,7 @@ await withBrowser(async ({ browser, origin }) => {
     finishReview(); await button(table, 'Check review').click();
     await button(table, 'Restore database…').click();
     await dialog.getByRole('heading', { name: 'Restore the database for “Example NAS”?' }).waitFor();
-    assert.equal(await button(dialog, 'Restore Database').isDisabled(), true);
+    assert.equal(await button(dialog, 'Restore database').isDisabled(), true);
   }
   const running = 'Database restore is running. Keep the computer and server connected.';
 
@@ -346,7 +346,7 @@ await withBrowser(async ({ browser, origin }) => {
     await reviewed(state);
     assert.equal(requests(calls, 'restore').length, 0);
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await button(restoreProgress, 'Check').waitFor();
     const first = requests(calls, 'restore')[0].args.command;
     assert.notEqual(first.key, first.reviewId); assert.equal(restores.size, 1);
@@ -369,11 +369,11 @@ await withBrowser(async ({ browser, origin }) => {
     const { dialog, restoreProgress, calls, interruptRestore } = state;
     await reviewed(state);
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await button(restoreProgress, 'Check').waitFor();
     interruptRestore(); await button(restoreProgress, 'Check').click();
     await dialog.getByLabel('Manager password', { exact: true }).fill(password);
-    await button(dialog, 'Authorize Restore').click();
+    await button(dialog, 'Authorize restore').click();
     await button(restoreProgress, 'Resume').click();
     await restoreProgress.getByText(running, { exact: false }).waitFor();
     assert.equal(requests(calls, 'restore').length, 1);
@@ -386,7 +386,7 @@ await withBrowser(async ({ browser, origin }) => {
     await reviewed(state);
     await page.evaluate(() => { Storage.prototype.setItem = function () { throw new DOMException('synthetic storage failure', 'QuotaExceededError'); }; });
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await ui.getByRole('alert').waitFor({ state: 'attached' });
     assert.equal(requests(calls, 'restore').length, 0);
   });
@@ -396,7 +396,7 @@ await withBrowser(async ({ browser, origin }) => {
     const { ui, dialog, calls, stored } = state;
     await reviewed(state);
     await dialog.getByLabel(understandRestore, { exact: true }).check();
-    await button(dialog, 'Restore Database').click();
+    await button(dialog, 'Restore database').click();
     await ui.getByText(managerError('native_restore_review_expired'), { exact: true }).waitFor({ state: 'attached' });
     assert.ok(!(await stored()).includes('frameleaf.manager-restore:'));
     assert.equal(requests(calls, 'restore').length, 1);

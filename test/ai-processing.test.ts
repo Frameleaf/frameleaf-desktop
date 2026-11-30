@@ -29,7 +29,7 @@ test('keeps reported wait reasons and configured places separate from execution'
   assert.equal(queueState({ ...run, isPaused: true }), 'Paused on the Library');
   assert.equal(queueState({ ...run, state: 'unavailable' }), 'No worker available');
   assert.equal(queueState({ ...run, state: 'blocked' }), 'Waiting for a dependency');
-  assert.equal(queueState({ ...run, state: 'future-value' }), 'Wait reason unknown');
+  assert.equal(queueState({ ...run, state: 'future-value' }), 'Waiting');
   assert.equal(processingPlaces(['local', 'desktops', 'cloud']), 'Library server → Your computers → Frameleaf Cloud');
   assert.equal(processingPlaces(['future-value']), 'Unknown');
   assert.equal(processingPlaces([]), 'Off');
@@ -42,7 +42,7 @@ test('each workload shows the provider the backend chose and why the processor s
     { workload: 'face', provider: 'CPUExecutionProvider', fallback: 'runtime_qualification_timeout' },
     { workload: 'ocr', provider: 'CPUExecutionProvider', fallback: null },
   ];
-  assert.equal(workloadProvider(providers, 'clip'), 'Runs on CoreML');
+  assert.equal(workloadProvider(providers, 'clip'), 'Runs on Apple graphics');
   assert.equal(workloadProvider(providers, 'ocr'), 'Runs on CPU');
   assert.equal(workloadProvider(providers, 'face'), 'Runs on CPU (GPU acceleration is not used: its check took too long this time)');
   // Each reason the backend can give has words of its own.
@@ -72,7 +72,7 @@ test('each workload shows the provider the backend chose and why the processor s
     'Runs on CPU (GPU acceleration is not used: the Library did not accept it)');
   assert.equal(workloadProvider([{ workload: 'face', provider: 'CPUExecutionProvider', fallback: 'runtime_signature_invalid' }], 'face'),
     'Runs on CPU (GPU acceleration is not used: it could not be prepared on this computer)');
-  assert.equal(workloadProvider([{ workload: 'clip', provider: 'CUDAExecutionProvider', fallback: null }], 'clip'), 'Runs on NVIDIA CUDA');
+  assert.equal(workloadProvider([{ workload: 'clip', provider: 'CUDAExecutionProvider', fallback: null }], 'clip'), 'Runs on NVIDIA graphics');
   // Nothing chosen yet, an older backend, or a provider this build has no name for: say nothing.
   for (const none of [undefined, null, [], [{ workload: 'clip', provider: 'InventedProvider', fallback: null }]])
     assert.equal(workloadProvider(none, 'clip'), '');

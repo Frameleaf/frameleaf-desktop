@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -62,34 +63,37 @@
 
 <section class="page" aria-labelledby="cloud-title">
   <header class="toolbar" data-tauri-drag-region>
-    <h1 id="cloud-title" data-tauri-drag-region>Frameleaf Cloud</h1>
+    <h1 id="cloud-title" data-tauri-drag-region>Account &amp; plan</h1>
     <span class="pill {linkPill.tone}"><i aria-hidden="true"></i>{linkPill.label}</span>
     <span class="sp" data-tauri-drag-region></span>
     <button class="btn quiet" disabled={busy || !native} onclick={load}>Refresh</button>
-    <button class="btn" disabled={!cloud?.manageUrl || !native} onclick={() => open(cloud?.manageUrl)}><Icon name="open" />Manage on frameleaf.cloud</button>
+    <button class="btn" disabled={!cloud?.manageUrl || !native} onclick={() => open(cloud?.manageUrl)}><Icon name="open" />Manage account</button>
   </header>
   <div class="body">
+    <AppBanners />
     {#if !native}<p class="foot" style="margin:0">Open the installed desktop app to see this server’s Frameleaf Cloud account and plan.</p>{/if}
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={() => { stepUp = null; }} />{/key}{/if}
     {#if cloud?.lastError}<div class="inline-msg" role="status"><p>There was a problem checking this server’s Cloud connection. Try refreshing.</p></div>{/if}
+    {#if busy && !data}
+      <div class="group"><div class="empty" role="status"><span class="spin" aria-hidden="true"></span> Checking your Frameleaf Cloud account…</div></div>
+    {:else}
     <div>
       <div class="group-head"><h2 class="group-title">Account</h2></div>
       <div class="group">
         <div class="row">
           <span class="ic" aria-hidden="true"><Icon name="cloud" /></span>
           <span class="l"><b>{cloud?.account?.label || (cloud?.state === 'linked' ? 'Linked Frameleaf account' : 'No Frameleaf account linked')}</b><small>{[cloud?.state === 'linked' ? 'Owner' : null, regionName ? `Data region ${regionName}` : null].filter(Boolean).join(' · ') || 'Link this server from Settings › Frameleaf Cloud inside Photos.'}</small></span>
-          <button class="btn" disabled={!cloud?.manageUrl || !native} onclick={() => open(cloud?.manageUrl)}>Account Settings…</button>
         </div>
         <div class="row">
           <span class="l"><b>{cloud?.state === 'linked' ? 'This server is linked to this account' : cloud?.state === 'pending' ? 'Waiting for the link to be approved' : cloud?.state === 'revoked' ? 'Frameleaf Cloud ended this link' : 'This server is not linked'}</b><small>{[cloud?.linkedAt ? `Linked ${formatDate(cloud.linkedAt)}` : null, cloud?.lastContactAt ? `Last connected ${relativeTime(cloud.lastContactAt)}` : null].filter(Boolean).join(' · ')}</small></span>
-          {#if cloud?.state === 'linked'}<span class="pill {cloud.heartbeatFailures ? 'wait' : 'ok'}"><i aria-hidden="true"></i>{cloud.heartbeatFailures ? 'Check-in failing' : 'Healthy'}</span>{/if}
+          {#if cloud?.state === 'linked'}<span class="pill {cloud.heartbeatFailures ? 'wait' : 'ok'}"><i aria-hidden="true"></i>{cloud.heartbeatFailures ? 'Not reaching Frameleaf Cloud' : 'Healthy'}</span>{/if}
         </div>
         {#if cloud?.permissions}
           <div class="row"><span class="l"><b>What Frameleaf Cloud may do</b><small>Changed from Settings › Frameleaf Cloud inside Photos.</small></span>
-            <span class="chip" class:faint={!cloud.permissions.allowRemoteEnable}>Remote access</span>
-            <span class="chip" class:faint={!cloud.permissions.allowBackupTrigger}>Start backups</span>
-            <span class="chip" class:faint={!cloud.permissions.allowEntitlementRefresh}>Refresh plan</span>
+            {#each [['Remote access', cloud.permissions.allowRemoteEnable], ['Start backups', cloud.permissions.allowBackupTrigger], ['Refresh plan', cloud.permissions.allowEntitlementRefresh]] as [label, on] (label)}
+              <span class="chip" class:faint={!on}>{#if on}<Icon name="check" />{/if}{label}{on ? '' : ' · not allowed'}</span>
+            {/each}
           </div>
         {/if}
       </div>
@@ -103,10 +107,10 @@
           <div><span>Cloud backup</span><b>{used !== null ? formatBytes(used) : backup?.configured ? 'On' : 'Off'}</b><small>{quota ? `of ${formatBytes(quota)} included` : backup?.configured ? backup.target === 'own' || backup.endpoint ? 'your own storage' : 'Frameleaf-managed storage' : 'not set up'}{backup?.managed?.readOnly ? ' · uploads paused' : ''}</small></div>
         </div>
         <div class="row"><span class="l"><b>Includes</b></span>
-          {#each includes as item (item.label)}<span class="chip" class:faint={!item.on}>{item.label}</span>{/each}
+          {#each includes as item (item.label)}<span class="chip" class:faint={!item.on}>{#if item.on}<Icon name="check" />{/if}{item.label}{item.on ? '' : ' · not included'}</span>{/each}
         </div>
-        <div class="row"><span class="l"><b>Server licence</b><small>{keySlot ? `FL-····-····-${keySlot.keyHint ?? '····'} · activated ${formatDate(keySlot.activatedAt)}${keySlot.expiresAt ? ` · until ${formatDate(keySlot.expiresAt)}` : ' · lifetime'}` : license?.licensed ? 'Covered by your plan' : 'No supporter key on this server'} · required for AI credit and backup</small></span><span class="pill {stateWord(keySlot?.state ?? (license?.licensed ? 'active' : 'none')).tone}"><i aria-hidden="true"></i>{stateWord(keySlot?.state ?? (license?.licensed ? 'active' : 'none')).label}</span></div>
-        <div class="row"><span class="l"><b>Billing</b><small>Change plan, invoices and payment method open on frameleaf.cloud in your browser.</small></span><button class="btn quiet" disabled={!cloud?.manageUrl || !native} onclick={() => open(cloud?.manageUrl)}>Invoices</button><button class="btn" disabled={!cloud?.manageUrl || !native} onclick={() => open(cloud?.manageUrl)}>Change Plan…</button></div>
+        <div class="row"><span class="l"><b>Server licence</b><small>{keySlot ? `FL-····-····-${keySlot.keyHint ?? '····'} · activated ${formatDate(keySlot.activatedAt)}${keySlot.expiresAt ? ` · until ${formatDate(keySlot.expiresAt)}` : ' · lifetime'}` : license?.licensed ? 'Covered by your plan' : 'No licence on this server'} · required for AI credit and backup</small></span><span class="pill {stateWord(keySlot?.state ?? (license?.licensed ? 'active' : 'none')).tone}"><i aria-hidden="true"></i>{stateWord(keySlot?.state ?? (license?.licensed ? 'active' : 'none')).label}</span></div>
+        <div class="row"><span class="l"><b>Billing</b><small>Change your plan, see invoices and update your payment method under Manage account, which opens frameleaf.cloud in your browser.</small></span></div>
       </div>
       <p class="foot">Plan changes and payments use Frameleaf Cloud’s own sign-in. The app never stores your card.</p>
     </div>
@@ -124,5 +128,6 @@
         {/if}
       </div>
     </div>
+    {/if}
   </div>
 </section>

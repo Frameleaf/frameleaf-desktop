@@ -2,7 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatUsd, formatMicroUsd, formatUsdShort, formatBytes, percent, relativeTime, formatWhen, countdown, initials, hostOf, connectionTransport, connectionPath, pathIndicator, mergeServers, platformClass, workloadPill, workerTone, fingerprintShort, signInMethods, nearbySignIn, countryOptions, defaultCountry } from '../src/ui-state.ts';
 import type { CloudServer, DiscoveredServer } from '../src/server-types.ts';
-import { verifiedImportCount } from '../src/ui-state.ts';
+import { offlineExpiry, verifiedImportCount } from '../src/ui-state.ts';
+
+test('an offline album says how much longer it opens, in words', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(offlineExpiry(now + 19 * 3_600_000, now), 'Opens offline for about 19 more hours');
+  assert.equal(offlineExpiry(now + 80 * 60_000, now), 'Opens offline for about 1 more hour');
+  assert.equal(offlineExpiry(now + 39.5 * 60_000, now), 'Opens offline for 39 more minutes');
+  assert.equal(offlineExpiry(now + 90_000, now), 'Opens offline for 1 more minute');
+  assert.equal(offlineExpiry(now + 20_000, now), 'Offline access is about to end');
+  assert.equal(offlineExpiry(now - 5_000, now), 'Offline access is about to end');
+});
 
 test('verified import counts exclude duplicates and runs with originals or album work still pending', () => {
   const complete = { runId: 'first', status: 'complete', verified: 2, albumPending: false };
@@ -157,7 +167,7 @@ test('sign-in methods follow the server: Frameleaf only when linked, OAuth by it
   assert.deepEqual(signInMethods(base), { frameleaf: true, password: true, oauth: '' });
   assert.deepEqual(signInMethods({ ...base, linked: false }), { frameleaf: false, password: true, oauth: '' });
   assert.deepEqual(signInMethods({ ...base, passwordLogin: false, oauth: true, oauthButtonText: ' Authentik ' }), { frameleaf: true, password: false, oauth: 'Authentik' });
-  assert.equal(signInMethods({ ...base, oauth: true }).oauth, 'Sign In with Single Sign-On');
+  assert.equal(signInMethods({ ...base, oauth: true }).oauth, 'Sign in with single sign-on');
   assert.equal(nearbySignIn({ linked: true, setup: 'needed' }), 'Frameleaf or its own sign-in');
   assert.equal(nearbySignIn({ linked: false, setup: 'complete' }), 'Its own sign-in');
   assert.equal(nearbySignIn({ linked: false, setup: 'needed' }), 'New server');

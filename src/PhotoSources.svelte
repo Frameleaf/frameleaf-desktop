@@ -1,7 +1,8 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { getContext, onMount, type Snippet } from 'svelte';
+  import AppBanners from './AppBanners.svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Icon from './Icon.svelte';
   import CameraSources from './CameraSources.svelte';
@@ -32,6 +33,7 @@
   let revokeSheet = $state(false);
   let detailsOpen = $state(false);
   const native = isTauri();
+  const dropHint = getContext<{ content: Snippet | null } | undefined>('photo-drop-hint');
   // Wording for codes that mean something narrower on this page (a folder copy, a saved folder permission)
   // than their shared copy in errors.ts says. Every other code takes the shared copy.
   const errors: Record<string, string> = {
@@ -147,12 +149,14 @@
   <header class="toolbar" data-tauri-drag-region>
     <h1 id="photo-sources-heading" data-tauri-drag-region>Photo sources</h1>
     {#if consent}<span class="pill {job ? jobTone : consent.registered ? 'ok' : 'wait'}"><i aria-hidden="true"></i>{job ? jobLabel : consent.registered ? 'Folder registered' : 'Registration pending'}</span>{/if}
+    <!-- In the title bar, so the page does not jump each time something is asked of the folder or server. -->
+    {#if busy}<span class="spin" role="status" aria-label="Working…"></span>{/if}
     <span class="sp" data-tauri-drag-region></span>
-    {#if findOneDrive}<button class="btn quiet" disabled={busy || !native || !!consent || blockedConsent} onclick={discover}>Find OneDrive Folders</button>{/if}
-    <button class="btn" disabled={busy || !native || !!consent || blockedConsent} onclick={() => choose()}><Icon name="plus" />Add Folder…</button>
+    {#if findOneDrive}<button class="btn quiet" disabled={busy || !native || !!consent || blockedConsent} onclick={discover}>Find OneDrive folders</button>{/if}
+    <button class="btn" disabled={busy || !native || !!consent || blockedConsent} onclick={() => choose()}><Icon name="plus" />Add folder…</button>
   </header>
   <div class="body">
-    {#if busy}<div class="inline-msg" role="status"><span class="spin" aria-hidden="true"></span><p>Waiting for the folder or server operation to finish…</p></div>{/if}
+    <AppBanners />
     {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
     {#if native && !consent && !blockedConsent && !folder}
       <CameraSources {busy} onchoose={(path) => choose(null, path)} />
@@ -162,7 +166,7 @@
         <div class="group-head"><h2 class="group-title">Known OneDrive folders</h2></div>
         <div class="group">
           {#each hints as hint, index (hint.path)}
-            <div class="row"><span class="ic" aria-hidden="true"><Icon name="cloud" /></span><span class="l"><b>{hint.label}</b><small>{hint.path}</small></span><button class="btn" disabled={busy || !!consent || blockedConsent} onclick={() => choose(index)}>Choose Folders…</button></div>
+            <div class="row"><span class="ic" aria-hidden="true"><Icon name="cloud" /></span><span class="l"><b>{hint.label}</b><small>{hint.path}</small></span><button class="btn" disabled={busy || !!consent || blockedConsent} onclick={() => choose(index)}>Choose folders…</button></div>
           {/each}
         </div>
       </div>
@@ -180,20 +184,20 @@
               <b>{consent.name}</b>
               {#if consent.destination}<small>Album: {consent.destination.name}{consent.destination.shared ? ' (shared)' : ''}</small>{/if}
               {#if job?.albumPending}<small>Copy verified. Waiting to add it to the album.</small>{/if}
-              <small style={job && !['complete', 'cancelled'].includes(job.state) ? 'margin-bottom:8px' : ''}>{consent.path} · {consent.watch && (!job || job.total === 0) ? (job ? jobLabel : 'Automatic import to your current library') : job ? `${jobLabel} · ${importProgressText(job)}${job.skipped ? ` · ${job.skipped.toLocaleString()} skipped` : ''}${job.uploadRemaining !== null ? ` · ${size(job.uploadRemaining)} upload allowance left` : ' · no upload allowance approved'}` : consent.registered ? 'Folder permission saved and registered with your server.' : 'Folder permission saved locally. Server registration still needs to finish.'}</small>
+              <small style={job && !['complete', 'cancelled'].includes(job.state) ? 'margin-bottom:8px' : ''}>{consent.path} · {consent.watch && (!job || job.total === 0) ? (job ? jobLabel : 'Automatic import to your current library') : job ? `${jobLabel} · ${importProgressText(job)}${job.skipped ? ` · ${job.skipped.toLocaleString()} skipped` : ''}${job.uploadRemaining !== null ? ` · ${size(job.uploadRemaining)} left of the upload you approved` : ' · no upload approved yet'}` : consent.registered ? 'Folder permission saved and registered with your server.' : 'Folder permission saved locally. Server registration still needs to finish.'}</small>
               {#if job && job.total > 0 && !['complete', 'cancelled'].includes(job.state)}{@const progress = importProgress(job)}<span class="progress" role="progressbar" aria-valuenow={percent(progress.completed, progress.total)} aria-valuemin="0" aria-valuemax="100" aria-label="Copies verified on your server"><span style="width:{percent(progress.completed, progress.total)}%"></span></span>{/if}
             </span>
             {#if job}<span class="pill {jobTone}" role="status"><i aria-hidden="true"></i>{job.state === 'complete' ? 'Up to date' : jobLabel.replace('Copy ', '')}</span>{/if}
-            {#if !consent.registered}<button class="btn" disabled={busy} onclick={() => approve(true)}>Retry Registration</button>{/if}
-            {#if consent.registered && !consent.watch && !job}<button class="btn primary" disabled={busy} onclick={prepareCopy}>Prepare Copy</button>{/if}
+            {#if !consent.registered}<button class="btn" disabled={busy} onclick={() => approve(true)}>Retry registration</button>{/if}
+            {#if consent.registered && !consent.watch && !job}<button class="btn primary" disabled={busy} onclick={prepareCopy}>Prepare copy</button>{/if}
             {#if needsAllowance}<button class="btn" disabled={busy} onclick={() => controlCopy('approve-upload')}>Approve {size(job!.additionalUploadAllowance)} more</button>{/if}
             {#if consent.watch && consent.registered}
-              {#if watchRunning}<button class="btn" disabled={busy} onclick={() => controlCopy('watch-pause')}><Icon name="pause" />Pause Watching</button>
-              {:else if job?.code !== 'source_run_terminal'}<button class="btn primary" disabled={busy || needsAllowance} onclick={() => controlCopy('watch-resume')}>Resume Watching</button>{/if}
+              {#if watchRunning}<button class="btn" disabled={busy} onclick={() => controlCopy('watch-pause')}><Icon name="pause" />Pause watching</button>
+              {:else if job?.code !== 'source_run_terminal'}<button class="btn primary" disabled={busy || needsAllowance} onclick={() => controlCopy('watch-resume')}>Resume watching</button>{/if}
             {:else if canResume}
-              <button class="btn primary" disabled={busy || (!job!.albumPending && (job!.uploadRemaining === null || job!.code === 'source_upload_budget_exhausted'))} onclick={() => controlCopy('resume')}>{job!.state === 'ready' ? `Copy ${job!.total.toLocaleString()} files` : job!.albumPending ? 'Retry Adding to Album' : 'Resume'}</button>
+              <button class="btn primary" disabled={busy || (!job!.albumPending && (job!.uploadRemaining === null || job!.code === 'source_upload_budget_exhausted'))} onclick={() => controlCopy('resume')}>{job!.state === 'ready' ? `Copy ${job!.total.toLocaleString()} files` : job!.albumPending ? 'Retry adding to album' : 'Resume'}</button>
               {#if consent.camera && consent.canReconnect && job!.state !== 'ready' && !job!.albumPending}
-                <button class="btn" disabled={busy || needsAllowance} onclick={reconnectCamera}>Reconnect Camera…</button>
+                <button class="btn" disabled={busy || needsAllowance} onclick={reconnectCamera}>Reconnect camera…</button>
               {/if}
             {/if}
             {#if !consent.watch && job?.state === 'copying'}<button class="btn" disabled={busy} onclick={() => controlCopy('pause')}><Icon name="pause" />Pause</button>{/if}
@@ -201,10 +205,10 @@
             <button class="btn quiet" disabled={busy} onclick={() => { revokeSheet = true; }}>Remove…</button>
           </div>
           {#if consent.registered && !consent.watch && !job}
-            <div class="row"><span class="l"><small>Prepare a bounded copy plan before opening any originals. You can review its file count and data size before starting.</small></span></div>
+            <div class="row"><span class="l"><small>Prepare the copy first: you see how many files and how much data it is before anything is copied.</small></span></div>
           {/if}
           {#if consent.camera && consent.canReconnect && job?.state === 'ready'}
-            <div class="row"><span class="l"><small>If you disconnected the camera before starting, choose the same folder to continue.</small></span><button class="btn quiet" disabled={busy || needsAllowance} onclick={reconnectCamera}>Reconnect Camera…</button></div>
+            <div class="row"><span class="l"><small>If you disconnected the camera before starting, choose the same folder to continue.</small></span><button class="btn quiet" disabled={busy || needsAllowance} onclick={reconnectCamera}>Reconnect camera…</button></div>
           {/if}
           {#if job?.code}<div class="row"><span class="l"><small role="status" class="danger-text">{explain(job.code)}</small></span></div>{/if}
           {#if consent.camera && job?.state === 'complete' && job.completed === job.total && !job.code}
@@ -212,7 +216,7 @@
           {/if}
           {#if job?.state === 'cancelled'}<div class="row"><span class="l"><small>Any unconfirmed staged originals and existing server copies are kept. Remove this folder permission before preparing another copy.</small></span></div>{/if}
         {:else if blockedConsent}
-          <div class="row"><span class="ic dim" aria-hidden="true"><Icon name="warn" /></span><span class="l"><b>A previous folder permission needs removing</b><small>It belongs to an earlier sign-in or no longer matches this connection.</small></span><button class="btn" disabled={busy} onclick={() => { revokeSheet = true; }}>Remove Previous Permission…</button></div>
+          <div class="row"><span class="ic dim" aria-hidden="true"><Icon name="warn" /></span><span class="l"><b>A previous folder permission needs removing</b><small>It belongs to an earlier sign-in or no longer matches this connection.</small></span><button class="btn" disabled={busy} onclick={() => { revokeSheet = true; }}>Remove previous permission…</button></div>
         {:else if !folder}
           <div class="row"><span class="ic dim" aria-hidden="true"><Icon name="folder" /></span><span class="l"><b>No folder approved</b><small>Choose a folder or connect a memory card or a camera that appears as a drive.</small></span></div>
         {/if}
@@ -221,7 +225,7 @@
             <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
             <span class="l">
               <b>{folder.path}</b>
-              <small>{folder.photos.toLocaleString()} photo or video filenames found{folder.truncated ? ' in a partial preview' : ''}. {folder.skipped ? `${folder.skipped} unavailable, linked or excluded entries skipped. ` : ''}Counts use filenames and metadata. Original contents have not been read, downloaded or imported. Availability can change; this folder does not inventory your entire cloud account.</small>
+              <small>{folder.photos.toLocaleString()} photo or video filenames found{folder.truncated ? ' in a partial preview' : ''}. {folder.skipped ? `${folder.skipped} unavailable, linked or excluded entries skipped. ` : ''}Nothing has been opened, downloaded or copied yet.</small>
               {#if folder.availability && availabilityText(folder.availability)}<small aria-label="Where these files are">{availabilityText(folder.availability)}</small>{/if}
               <PhotoImportDestination bind:albumMode bind:destination disabled={busy} onchange={() => { allowReads = false; }} />
               {#if watchAvailable && !folder.truncated}
@@ -230,12 +234,13 @@
               <label class="check muted" style="margin-top:10px"><input type="checkbox" bind:checked={allowReads} disabled={busy} /> {watchFolder ? 'Allow Frameleaf to read this folder in the background, including after I close the window. Existing files are included. Originals stay in place.' : 'Allow this folder to be read for copying. Cloud-only originals may require downloading; approval does not start a copy.'}</label>
             </span>
             <button class="btn quiet" disabled={busy} onclick={() => { folder = null; allowReads = false; watchFolder = false; albumMode = false; destination = null; }}>Clear</button>
-            <button class="btn primary" disabled={busy || !allowReads || (albumMode && !destination)} onclick={() => approve()}>{watchFolder ? 'Approve and Watch' : 'Approve Folder'}</button>
+            <button class="btn primary" disabled={busy || !allowReads || (albumMode && !destination)} onclick={() => approve()}>{watchFolder ? 'Approve and watch' : 'Approve folder'}</button>
           </div>
         {/if}
       </div>
-      <p class="foot">Originals stay in their folders. A copy counts only after your server verifies its stored bytes. Copy jobs require explicit folder approval and an unmetered connection. Cloud-only files may download while staging an approved original. Selecting a OneDrive folder does not sign in to or inventory your entire cloud account.</p>
+      <p class="foot">Originals stay in their folders, and a copy counts once your server has checked it. Copying waits for an unmetered connection. A file that is kept only in the cloud is downloaded to this computer when it is copied. Choosing a OneDrive folder does not sign in to OneDrive, and Frameleaf looks only at the folder you choose.</p>
     </div>
+    {#if dropHint?.content}{@render dropHint.content()}{/if}
     <ImportHistory />
   </div>
 </section>
@@ -245,14 +250,14 @@
     <p>Existing server copies are kept. Any copy in progress stops, and the folder has to be approved again before another copy.</p>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { revokeSheet = false; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy}>Remove Permission</button>
+      <button class="btn danger" type="submit" disabled={busy}>Remove permission</button>
     {/snippet}
   </Sheet>
 {/if}
 {#if detailsOpen && job}
   <Sheet title="Copy details" wide onclose={() => { detailsOpen = false; }}>
     <p>Prepared originals: {size(job.logicalBytes)}. {job.skipped ? `${job.skipped.toLocaleString()} ${job.skipped === 1 ? 'item was' : 'items were'} skipped and not imported${skipSummary(job.skippedReasons) ? ` (${skipSummary(job.skippedReasons)})` : ''}. ` : ''}Original files stay in this folder. A copy is confirmed only after your server verifies its stored bytes.</p>
-    <p>{job.uploadRemaining === null ? 'No upload allowance approved.' : `${size(job.uploadRemaining)} of original upload data remaining, including retries.`} Protocol overhead and downloads from your cloud provider are separate. Interrupted sends count in full; resuming does not reset this allowance.</p>
+    <p>{job.uploadRemaining === null ? 'No upload approved yet.' : `${size(job.uploadRemaining)} of original upload data remaining, including retries.`} Protocol overhead and downloads from your cloud provider are separate. Interrupted sends count in full; resuming does not reset this allowance.</p>
     {#if job.availability && availabilityText(job.availability)}<p aria-label="Where these files are">{availabilityText(job.availability)}</p>{/if}
     {#snippet actions()}<button class="btn" type="button" onclick={() => { detailsOpen = false; }}>Done</button>{/snippet}
   </Sheet>

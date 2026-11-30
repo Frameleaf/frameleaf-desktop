@@ -125,6 +125,19 @@ pub(crate) async fn refused(mut response: Response) -> (u16, String) {
         .unwrap_or_default();
     (status, message)
 }
+/// The server's refusal of one file, by its named reason: that file is left out and the rest go on.
+/// Every other refusal (the sign-in, the run, the server's storage) is about more than one file.
+pub(crate) fn item_refusal(status: u16, message: &str) -> Option<&'static str> {
+    match (status, message) {
+        // The owner deleted it and asked for deleted items not to be uploaded again.
+        (409, "deleted_by_owner") => Some("source_item_deleted_by_owner"),
+        // The server matched these bytes to a photo that cannot stand for this copy.
+        (409, "photo_source_managed_original_unavailable")
+        | (400, "Not found or no asset.read access") => Some(ITEM_HELD),
+        _ => None,
+    }
+}
+pub(crate) const ITEM_HELD: &str = "source_item_held";
 pub async fn json<T: DeserializeOwned>(response: Response) -> Result<T, String> {
     json_limit(response, 65_536).await
 }

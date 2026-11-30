@@ -63,11 +63,11 @@
 </script>
 
 <Sheet
-  title={removing ? 'Remove approved library?' : adding ? 'Approve another library' : 'Approved libraries'}
+  title={removing ? 'Remove approved library?' : adding ? 'Approve another library' : 'Your libraries'}
   {busy} onclose={onclose} onsubmit={submit}
 >
   {#if removing}
-    <p>Remove {removing.name}{removing.server ? ` at ${removing.server}` : ''} from this computer? Desktop removes its saved sign-in, import permissions, and offline copies.</p>
+    <p>Remove {removing.name}{removing.server ? ` at ${removing.server}` : ''} from this computer? Frameleaf removes its saved sign-in, import permissions, and offline copies.</p>
   {:else if adding}
     <p>Sign in to approve this library on this computer. Switching closes Photos and stops imports and AI work for the previous library. A new sign-in for an approved library clears the previous sign-in’s import permissions and offline copies.</p>
     <div class="form">
@@ -79,12 +79,12 @@
   {:else}
     <p>Switching closes Photos and parks imports and AI work for the previous library.</p>
     {#if libraries.length > 0}
-      <ul class="libraries" aria-label="Approved libraries">
+      <ul class="libraries" aria-label="Your libraries">
         {#each libraries as library (library.id)}
           <li>
             <div><strong>{library.name}</strong>{#if library.server}<small>{library.server}</small>{/if}</div>
             {#if library.active}
-              <span>Active</span>
+              <span class="pill ok"><i aria-hidden="true"></i>Active</span>
             {:else}
               <button class="btn small primary" type="button" disabled={busy} onclick={() => activate(library.id)}>Switch</button>
               <button class="btn small quiet" type="button" disabled={busy} onclick={() => { removing = library; failure = ''; }}>Remove</button>

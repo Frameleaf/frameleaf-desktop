@@ -35,7 +35,7 @@ export async function standIn({ plan = true } = {}) {
   const uploads = new Map();
   const state = {
     plan, devices: new Map(), linkTokens: new Map(), instances: new Map(), tokens: new Map(), nonce: { token: null, api: null },
-    seenJti: new Set(), lease: null, snapshots: new Map(), escrow: null, purge: null, runs: [], settings: null, credentials: new Map(), log: [],
+    seenJti: new Set(), lease: null, snapshots: new Map(), escrow: null, purge: null, runs: [], settings: null, takeovers: [], credentials: new Map(), log: [],
   };
   let cloudOrigin = '';
   let s3Origin = '';
@@ -138,6 +138,26 @@ export async function standIn({ plan = true } = {}) {
   }
 
   const routes = {
+    // Not Cloud's: the next receipt is refused, as when a run ends right after its snapshot is stored.
+    'POST /stand-in/refuse-receipt': (q, r) => { state.refuseReceipt = true; send(r, 204); },
+    // Not Cloud's: the owner's answer on the account site. A yes does what Cloud's does (FC-287): the asking
+    // computer's key becomes the older instance's only key, the instance it linked as ends, and nobody gets
+    // a lease for a while (here two seconds).
+    'POST /stand-in/answer-takeover': (q, r, url) => {
+      const asked = state.takeovers.find((t) => t.status === 'pending');
+      if (!asked) return refuse(r, 404, 'not-found');
+      asked.status = url.searchParams.get('answer');
+      if (asked.status === 'approved') {
+        const from = state.instances.get(asked.fromInstanceId);
+        const to = state.instances.get(asked.to);
+        Object.assign(from, { jwk: to.jwk, name: to.name, linked: true });
+        Object.assign(to, { jwk: { x: '', kid: '' }, linked: false });
+        const until = Date.now() + 2000;
+        Object.assign(asked, { instanceId: from.id, writesFrom: new Date(until).toISOString() });
+        state.lease = { leaseId: randomUUID(), operation: 'backup', expires: until };
+      }
+      send(r, 204);
+    },
     'GET /.well-known/frameleaf-services': (q, r) => send(r, 200, { version: 1, issuer: cloudOrigin, api: cloudOrigin }),
     'POST /device/auth': (q, r, url, form) => {
       if (form.get('client_id') !== 'frameleaf-link' || !form.get('jkt')) return send(r, 400, { error: 'invalid_request' });
@@ -208,6 +228,7 @@ export async function standIn({ plan = true } = {}) {
       capability: { version: 1, operation, expiresAt: new Date(Date.now() + 900_000).toISOString(), refreshAfterSec: 600, credentials: { accessKeyId, secretAccessKey: credential.secretAccessKey, sessionToken: credential.sessionToken } },
     };
   };
+  const takeoverView = ({ to, ...view }) => ({ ...view, requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 72 * 3_600_000).toISOString() });
   const leaseRule = (body) => (body.operation === 'restore') === (body.leaseId === undefined);
   const signingInput = (d) => 'frameleaf-backup-snapshot-v2\n' + JSON.stringify({
     version: d.version, instanceId: d.instanceId, vaultId: d.vaultId, snapshotId: d.snapshotId, sequence: d.sequence, previousDigest: d.previousDigest, createdAt: d.createdAt,
@@ -248,7 +269,13 @@ export async function standIn({ plan = true } = {}) {
       if (state.lease?.leaseId === url.searchParams.get('leaseId')) state.lease = null;
       send(r, 204);
     },
-    'POST /v1/backup/runs': (i, r, body) => { state.runs.push(body); send(r, 202, {}); },
+    'POST /v1/backup/runs': (i, r, body) => {
+      // Cloud's BackupRunReport: the snapshot's whole key, and one of its statuses.
+      const key = body.manifestKey === null || /^r\/v1\/[0-9a-f-]{36}\/s\/[0-9]{12}-[0-9a-f]{16,64}$/.test(body.manifestKey);
+      if (!key || !['running', 'succeeded', 'partial', 'failed', 'cancelled'].includes(body.status)) return refuse(r, 422, 'request-invalid');
+      state.runs.push(body);
+      send(r, 202, {});
+    },
     'PUT /v1/backup/settings': (i, r, body) => { state.settings = body; send(r, 200, body); },
     'GET /v1/backup/usage': (i, r) => {
       let bytes = 0;
@@ -263,6 +290,7 @@ export async function standIn({ plan = true } = {}) {
     'GET /v1/backup/escrow': (i, r) => (state.escrow ? send(r, 200, state.escrow) : refuse(r, 404, 'not-found')),
     'DELETE /v1/backup/escrow': (i, r) => { state.escrow = null; send(r, 204); },
     'POST /v2/backup/snapshots': (i, r, body) => {
+      if (state.refuseReceipt) { state.refuseReceipt = false; return refuse(r, 503, 'region-unavailable'); }
       const d = body.descriptor;
       const head = state.snapshots.get(d?.vaultId)?.at(-1);
       const key = `r/v1/${d?.vaultId}/s/${String(d?.sequence).padStart(12, '0')}-`;
@@ -285,6 +313,26 @@ export async function standIn({ plan = true } = {}) {
       const now = Date.now();
       state.purge = { id: randomUUID(), status: 'held', requestedBy: 'instance', requestedAt: new Date(now).toISOString(), holdUntil: new Date(now + 30 * 86_400_000).toISOString(), purgeBy: new Date(now + 90 * 86_400_000).toISOString(), cancellable: true, cancelledAt: null, purgedAt: null };
       send(r, 201, state.purge);
+    },
+    'GET /v1/backup-machine/takeover/candidates': (i, r) => send(r, 200, {
+      machines: [...state.instances.values()].filter((other) => other.id !== i.id && other.granted && other.computer)
+        .map((other) => ({ instanceId: other.id, name: other.name, lastBackupAt: state.snapshots.get(other.id)?.at(-1)?.receivedAt ?? null })),
+    }),
+    'POST /v1/backup-machine/takeover': (i, r, body) => {
+      const detail = (why) => send(r, 409, { code: 'request-invalid', message: why, retryable: false, detail: why, requestId: `req_${randomUUID()}` });
+      const waiting = state.takeovers.find((t) => t.to === i.id && t.status === 'pending');
+      if (waiting) return waiting.fromInstanceId === body.fromInstanceId ? send(r, 200, takeoverView(waiting)) : detail('takeover-pending');
+      if (!state.instances.get(body.fromInstanceId)?.granted) return refuse(r, 404, 'not-found');
+      if (i.granted) return detail('machine-has-backups');
+      // As Cloud: a request outlives the link that made it, until it is answered or runs out.
+      if (state.takeovers.some((t) => t.fromInstanceId === body.fromInstanceId && t.status === 'pending')) return detail('takeover-pending');
+      const asked = { takeoverId: randomUUID(), to: i.id, fromInstanceId: body.fromInstanceId, status: 'pending', instanceId: null, writesFrom: null };
+      state.takeovers.push(asked);
+      send(r, 201, takeoverView(asked));
+    },
+    'GET /v1/backup-machine/takeover': (i, r) => {
+      const latest = state.takeovers.findLast((t) => t.to === i.id);
+      return latest ? send(r, 200, takeoverView(latest)) : refuse(r, 404, 'not-found');
     },
     'GET /v1/backup/purge': (i, r) => (state.purge ? send(r, 200, state.purge) : refuse(r, 404, 'not-found')),
     'DELETE /v1/backup/purge': (i, r) => {

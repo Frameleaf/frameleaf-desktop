@@ -139,9 +139,10 @@ mod tests {
         watch: false,
         local_host: false,
         media_copy: false,
+        restore: false,
     };
 
-    fn each_activity() -> [Activity; 5] {
+    fn each_activity() -> [Activity; 6] {
         [
             Activity {
                 worker: true,
@@ -161,6 +162,10 @@ mod tests {
             },
             Activity {
                 media_copy: true,
+                ..IDLE
+            },
+            Activity {
+                restore: true,
                 ..IDLE
             },
         ]

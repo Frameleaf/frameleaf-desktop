@@ -7,13 +7,16 @@ use crate::computer_backup_platform as platform;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{State, WebviewWindow};
 
 #[derive(Default)]
 pub struct ComputerBackup {
     pending: Mutex<Option<Pending>>,
-    browser: Mutex<Option<Browser>>,
+    pub(crate) browser: Arc<Mutex<Option<Browser>>>,
+    /// Where the person put folders of another computer that have no place on this one.
+    pub(crate) picked: Mutex<HashMap<String, std::path::PathBuf>>,
     measured: Mutex<HashMap<String, Option<Sizes>>>,
 }
 
@@ -25,9 +28,11 @@ struct Pending {
     issuer: url::Url,
     api: url::Url,
     asked: std::time::Instant,
+    /// To bring another computer's backups here.
+    restore: bool,
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work)
@@ -35,7 +40,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| "computer_backup_failed".to_string())?
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
     mutex.lock().map_err(|_| "computer_backup_failed".into())
 }
 
@@ -55,6 +60,8 @@ pub struct View {
     computer: String,
     connected: bool,
     connecting: Option<String>,
+    /// It is being connected to bring another computer's backups here.
+    connecting_restore: bool,
     plan: Option<bool>,
     enabled: bool,
     folders: Vec<FolderView>,
@@ -63,6 +70,9 @@ pub struct View {
     runs: Vec<RunRecord>,
     last_success: Option<i64>,
     problem: Option<String>,
+    partial: Vec<backup::PartialFolder>,
+    last_attempt: Option<i64>,
+    retry_at: Option<i64>,
     offline: bool,
     skipped: u64,
     usage: Option<(u64, u64, u64)>,
@@ -70,6 +80,7 @@ pub struct View {
     key_saved_at: Option<String>,
     locked_copy: bool,
     purge: Option<String>,
+    restoring: Option<backup::Restoring>,
 }
 
 /// Sizes come from the newest backup; before the first one, each folder is measured once in the background.
@@ -114,9 +125,11 @@ fn view(state: &ComputerBackup) -> Result<View, String> {
     let settings = backup::load_settings();
     let current = backup::load_state();
     let connected = backup::link()?.is_some();
-    let connecting = lock(&state.pending)?
+    let (connecting, connecting_restore) = lock(&state.pending)?
         .as_ref()
-        .map(|pending| pending.start.user_code.clone());
+        .map_or((None, false), |pending| {
+            (Some(pending.start.user_code.clone()), pending.restore)
+        });
     let folders = settings
         .folders
         .iter()
@@ -134,6 +147,7 @@ fn view(state: &ComputerBackup) -> Result<View, String> {
         computer: platform::computer_name(),
         connected,
         connecting,
+        connecting_restore,
         plan: settings.plan,
         enabled: settings.enabled,
         folders,
@@ -145,6 +159,9 @@ fn view(state: &ComputerBackup) -> Result<View, String> {
         runs: current.runs,
         last_success: current.last_success,
         problem: current.problem,
+        partial: current.partial,
+        last_attempt: current.last_attempt,
+        retry_at: current.retry_at,
         offline: current.offline,
         skipped: current.skipped,
         usage: current.usage,
@@ -152,6 +169,7 @@ fn view(state: &ComputerBackup) -> Result<View, String> {
         key_saved_at: settings.key_saved_at,
         locked_copy: settings.locked_copy,
         purge: current.purge,
+        restoring: settings.restoring,
     })
 }
 
@@ -177,7 +195,7 @@ pub async fn computer_backup_refresh(window: WebviewWindow) -> Result<(), String
     .await
 }
 
-fn open(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+pub(crate) fn open(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(url, None::<&str>)
@@ -190,9 +208,11 @@ pub async fn computer_backup_connect(
     window: WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, ComputerBackup>,
+    restore: Option<bool>,
 ) -> Result<String, String> {
     crate::require_local(&window)?;
-    let pending = blocking(|| {
+    let restore = restore == Some(true);
+    let pending = blocking(move || {
         let cloud = cloud::cloud_url()?;
         let (issuer, api) = cloud::discover(&cloud);
         let key = cloud::new_key();
@@ -211,6 +231,7 @@ pub async fn computer_backup_connect(
             issuer,
             api,
             asked: std::time::Instant::now(),
+            restore,
         })
     })
     .await?;
@@ -252,7 +273,7 @@ pub async fn computer_backup_connect_poll(
     state: State<'_, ComputerBackup>,
 ) -> Result<String, String> {
     crate::require_local(&window)?;
-    let (issuer, api, cloud_url, code, key, instance_id, expired) = {
+    let (issuer, api, cloud_url, code, key, instance_id, expired, restore) = {
         let pending = lock(&state.pending)?;
         let p = pending.as_ref().ok_or("computer_backup_not_connecting")?;
         (
@@ -263,6 +284,7 @@ pub async fn computer_backup_connect_poll(
             p.key.clone(),
             p.instance_id.clone(),
             p.asked.elapsed().as_secs() > p.start.expires_in,
+            p.restore,
         )
     };
     if expired {
@@ -283,6 +305,10 @@ pub async fn computer_backup_connect_poll(
                     &platform::computer_name(),
                     &platform::platform(),
                 )?;
+                if restore {
+                    crate::computer_backup_takeover::linked(link)?;
+                    return Ok(Some("linked"));
+                }
                 crate::credentials::save(backup::LINK_CREDENTIAL, &link)?;
                 // A restore grant provisions the bucket, and says whether the plan covers backups.
                 let plan = match Cloud::new(link).grant("restore", None) {
@@ -335,7 +361,9 @@ pub async fn computer_backup_set_folders(
             folder.on = choice.on;
         }
     }
-    backup::save_settings(&settings)
+    backup::save_settings(&settings)?;
+    backup::update_state(|state| backup::forget_mounts(state, &settings));
+    Ok(())
 }
 
 /// Another folder, chosen in the system's folder picker.
@@ -477,11 +505,16 @@ pub async fn computer_backup_set_schedule(
 #[tauri::command]
 pub async fn computer_backup_finish(window: WebviewWindow) -> Result<(), String> {
     crate::require_local(&window)?;
+    no_restore()?;
     blocking(|| {
         if backup::link()?.is_none() || backup::recovery_key()?.is_none() {
             return Err("computer_backup_not_connected".into());
         }
         let mut settings = backup::load_settings();
+        if settings.restoring.as_ref().is_some_and(|r| r.locked()) {
+            return Err("computer_backup_key_missing".into());
+        }
+        settings.restoring = None;
         settings.enabled = true;
         backup::save_settings(&settings)?;
         platform::install_agent()?;
@@ -534,8 +567,15 @@ pub async fn computer_backup_backups(
     state: State<'_, ComputerBackup>,
 ) -> Result<Vec<BackupDate>, String> {
     crate::require_local(&window)?;
+    no_restore()?;
     let browser = blocking(backup::open_browser).await?;
-    let dates = browser
+    let dates = dates(&browser);
+    *lock(&state.browser)? = Some(browser);
+    Ok(dates)
+}
+
+pub(crate) fn dates(browser: &Browser) -> Vec<BackupDate> {
+    browser
         .snapshots
         .iter()
         .map(|(key, snapshot)| BackupDate {
@@ -544,9 +584,79 @@ pub async fn computer_backup_backups(
             files: snapshot.stats.files,
             bytes: snapshot.stats.bytes,
         })
-        .collect();
-    *lock(&state.browser)? = Some(browser);
-    Ok(dates)
+        .collect()
+}
+
+static RESTORE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Nothing else may use the opened backups, or end what opened them, while files are put back.
+pub(crate) fn no_restore() -> Result<(), String> {
+    if restore_running() {
+        return Err("computer_backup_restore_running".into());
+    }
+    Ok(())
+}
+
+/// Files are being put back: quitting would end it half way.
+pub(crate) fn restore_running() -> bool {
+    RESTORE_RUNNING.load(Ordering::Acquire)
+}
+
+/// Runs a restore on its own thread, and notes it.
+pub(crate) async fn run_restore(
+    browser: Arc<Mutex<Option<Browser>>>,
+    backup: String,
+    original: bool,
+    work: impl FnOnce(&Browser, &str) -> Result<frameleaf_backup_core::RestoreResult, String>
+        + Send
+        + 'static,
+) -> Result<Restored, String> {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RESTORE_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    if RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
+        return Err("computer_backup_restore_running".into());
+    }
+    let running = Running;
+    blocking(move || {
+        let _running = running;
+        let started = backup::now_ms();
+        let browser = lock(&browser)?;
+        let browser = browser.as_ref().ok_or("computer_backup_not_open")?;
+        let time = browser
+            .snapshots
+            .iter()
+            .find(|(key, _)| key == &backup)
+            .map(|(_, snapshot)| snapshot.time.clone());
+        let result = work(browser, &backup)?;
+        backup::update_state(|current| {
+            backup::record(
+                current,
+                RunRecord {
+                    at: backup::now_ms(),
+                    kind: "restore".into(),
+                    ok: result.failed.is_empty(),
+                    files: result.files,
+                    bytes: result.bytes,
+                    took_ms: backup::now_ms() - started,
+                    problem: None,
+                    from: time,
+                    original: Some(original),
+                },
+            )
+        });
+        Ok(Restored {
+            files: result.files,
+            bytes: result.bytes,
+            renamed: result.moved_aside.len(),
+            links: result.links.len(),
+            failed: result.failed.len(),
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -557,6 +667,7 @@ pub async fn computer_backup_browse(
     path: Vec<String>,
 ) -> Result<Vec<Item>, String> {
     crate::require_local(&window)?;
+    no_restore()?;
     lock(&state.browser)?
         .as_ref()
         .ok_or("computer_backup_not_open")?
@@ -588,6 +699,10 @@ pub struct Restored {
     files: u64,
     bytes: u64,
     renamed: usize,
+    /// Links that could not be made on this computer.
+    links: usize,
+    /// Anything else that could not be put back.
+    failed: usize,
 }
 
 #[tauri::command]
@@ -600,48 +715,18 @@ pub async fn computer_backup_restore(
 ) -> Result<Restored, String> {
     crate::require_local(&window)?;
     let settings = backup::load_settings();
-    let started = backup::now_ms();
-    let (result, time) = {
-        let browser = lock(&state.browser)?;
-        let browser = browser.as_ref().ok_or("computer_backup_not_open")?;
-        let time = browser
-            .snapshots
-            .iter()
-            .find(|(k, _)| k == &backup)
-            .map(|(_, s)| s.time.clone());
-        (
-            browser.restore(
-                &backup,
-                &items,
-                target.as_deref().map(std::path::Path::new),
-                &settings.places,
-                &settings.folders,
-            ),
-            time,
-        )
-    };
-    let result = result?;
-    backup::update_state(|current| {
-        backup::record(
-            current,
-            RunRecord {
-                at: backup::now_ms(),
-                kind: "restore".into(),
-                ok: true,
-                files: result.files,
-                bytes: result.bytes,
-                took_ms: backup::now_ms() - started,
-                problem: None,
-                from: time,
-                original: Some(target.is_none()),
-            },
-        )
-    });
-    Ok(Restored {
-        files: result.files,
-        bytes: result.bytes,
-        renamed: result.moved_aside.len(),
-    })
+    let (folders, places) = settings.homes();
+    let original = target.is_none();
+    run_restore(
+        state.browser.clone(),
+        backup,
+        original,
+        move |browser, backup| {
+            let target = target.as_deref().map(std::path::Path::new);
+            browser.restore(backup, &items, target, &places, &folders, false)
+        },
+    )
+    .await
 }
 
 /// A copy of the recovery key in Cloud, locked with a passphrase first (or removed, with None).
@@ -694,6 +779,8 @@ pub async fn computer_backup_disconnect(
     state: State<'_, ComputerBackup>,
 ) -> Result<(), String> {
     crate::require_local(&window)?;
+    no_restore()?;
+    lock(&state.picked)?.clear();
     blocking(|| {
         if let Some(link) = backup::link()? {
             match Cloud::new(link).call(reqwest::Method::DELETE, "/v1/instance", None) {
@@ -708,8 +795,12 @@ pub async fn computer_backup_disconnect(
         let mut settings = backup::load_settings();
         settings.enabled = false;
         settings.plan = None;
+        settings.restoring = None;
+        settings.writes_from = None;
+        settings.took_over = false;
         backup::save_settings(&settings)?;
         backup::update_state(|current| *current = backup::State::default());
+        backup::forget_lost();
         Ok(())
     })
     .await?;

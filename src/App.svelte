@@ -1,6 +1,6 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
-  import { onMount, tick } from 'svelte';
+  import { onMount, setContext, tick, type Snippet } from 'svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import mark from './mark.svg';
@@ -60,18 +60,28 @@
   const isAdmin = $derived(summary?.me?.isAdmin === true);
   const attentionCount = $derived((summary?.attention?.items ?? []).filter(item => !(summary?.attention?.dismissed ?? []).includes(item.id)).length);
   const explain = connectionError;
+  // A saved sign-in that has to be unlocked or cleared before anyone can sign in: one card says so.
+  const recovery = $derived((connectionLocked || staleSignIn) && !connection);
+  // Update, error and notice banners are shown by each page under its title (AppBanners.svelte).
+  const anyBanner = $derived(!!(updateVersion || updateError || failure || notice || recovery));
+  const dropHint = $state<{ content: Snippet | null }>({ content: null });
+  setContext('photo-drop-hint', dropHint);
+  setContext('app-banners', { get shown() { return anyBanner; }, get content() { return banners; } });
   let summaryRequest = 0; // bumped per request and on every sign-in and sign-out: only the latest reply applies
   // The server can refuse the summary until Two-Step Verification; Overview shows the Verify prompt for it.
   let summaryStepUp = $state<StepUpState>(noStepUp);
+  let summaryLoading = $state(false);
   async function loadSummary() {
     if (!native || !connection) { summary = null; summaryStepUp = noStepUp; return; }
     // A superseded reply (a newer refresh, or a sign-in or sign-out since) is dropped.
     const asked = ++summaryRequest;
+    summaryLoading = !summary;
     let result: ServerSummary | null = null;
     let failed: unknown;
     try { result = await invoke<ServerSummary>('server_summary'); }
     catch (error) { failed = error; }
     if (summaryRequest === asked) {
+      summaryLoading = false;
       summary = result;
       summaryStepUp = summaryStepUpAfter(summaryStepUp, result, failed, () => { summaryStepUp = noStepUp; void loadSummary(); });
       if (result && !availablePage(page, result.me?.isAdmin === true)) page = 'overview';
@@ -193,13 +203,13 @@
         updateVersion = await invoke<string | null>('check_desktop_update').catch(() => null);
       }
       updateError = error === 'update_host_active'
-        ? 'Stop the local server before installing the update.'
+        ? 'Your library is running on this computer. Stop it first, then install the update.'
         : error === 'update_library_not_idle'
           ? errorCopy('update_library_not_idle') ?? 'Frameleaf couldn’t install the update. Try again.'
         : typeof error === 'string' && error.startsWith('update_library_stop_')
           ? errorCopy(error) ?? 'Frameleaf couldn’t install the update. Try again.'
         : error === 'update_media_copy_active'
-          ? 'Finish or cancel the media copy before installing the update.'
+          ? 'A copy to an external drive is still running. Let it finish or cancel it, then install the update.'
           : error === 'update_changed'
             ? updateVersion
               ? `The latest release changed to Frameleaf ${updateVersion}.`
@@ -226,7 +236,7 @@
       libraryRevision += 1;
       keptSignIn = null;
       summaryRequest += 1; connection = null; setup = null; summary = null; summaryStepUp = noStepUp; signOutSheet = false; accountMenu = false; page = 'overview'; staleSignIn = !result.localCleared;
-      notice = !result.localCleared ? 'Desktop could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock the secure credential store and check local storage; Desktop clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'Sign-in stopped, but the Photos window could not be cleared. Close it and clear this server’s browsing data.' : result.remoteRevoked ? 'Signed out. Local credentials were removed.' : 'Signed out on this computer. The server was unreachable; revoke this computer from your server when it is available.';
+      notice = !result.localCleared ? 'Frameleaf could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock your computer’s secure credential store and try again; Frameleaf clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'You are signed out, but the Photos window could not be cleared. Close the Photos window to finish.' : result.remoteRevoked ? 'Signed out. The saved sign-in was removed from this computer.' : 'Signed out on this computer. Your server could not be reached, so it still lists this computer: remove it from your devices on the server when it is back.';
       void invoke('tray_refresh').catch(() => {});
       void tick().then(focusContent);
     } catch (error) { failure = explain(error); }
@@ -253,6 +263,20 @@
     }
     if (focus) void tick().then(focusContent);
   }
+  // The account menu: arrow keys, Home and End move between its items; Tab still works.
+  function moveInMenu(to: 'first' | 'last' | 1 | -1) {
+    const items = [...document.querySelectorAll<HTMLButtonElement>('#account-actions [role="menuitem"]:not(:disabled)')];
+    if (!items.length) return;
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = to === 'first' ? 0 : to === 'last' ? items.length - 1 : (at + to + items.length) % items.length;
+    items[next]?.focus();
+  }
+  function menuKey(event: KeyboardEvent) {
+    const to = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : event.key === 'Home' ? 'first' : event.key === 'End' ? 'last' : null;
+    if (to === null) return;
+    event.preventDefault();
+    moveInMenu(to);
+  }
   function keydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || document.querySelector('dialog:modal')) return;
     if (event.key === 'Escape' && accountMenu) {
@@ -269,11 +293,36 @@
     go(target, true);
   }
   const nav: { section: string; items: { id: Page; label: string; icon: string }[]; admin?: boolean }[] = [
-    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'ai', label: 'AI processing', icon: 'ai' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud' }] },
+    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'ai', label: 'AI processing', icon: 'ai' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
     { section: 'Server', items: [{ id: 'manager', label: 'Manager', icon: 'server' }, { id: 'backups', label: 'Recovery points', icon: 'backup' }] },
     { section: 'Frameleaf Cloud', admin: true, items: [{ id: 'cloud', label: 'Account & plan', icon: 'cloud' }, { id: 'wallet', label: 'AI credit', icon: 'wallet' }, { id: 'remote', label: 'Remote access', icon: 'globe' }] },
   ];
 </script>
+
+{#snippet banners()}
+  {#if updateVersion || updateError}
+    <div class="inline-msg">
+      <p role="status">{updateError || (installingUpdate ? 'Installing the update…' : `Frameleaf ${updateVersion} is available.`)}</p>
+      {#if updateVersion}<button class="btn" disabled={installingUpdate} onclick={installUpdate}>Install and restart</button>{/if}
+      {#if updateVersion}<button class="btn quiet" disabled={!native} onclick={() => { void invoke('open_external', { url: 'https://github.com/Frameleaf/frameleaf-desktop/releases' }).catch(() => {}); }}>What’s new</button>{/if}
+      <button class="btn quiet" disabled={installingUpdate} onclick={() => { updateVersion = null; updateError = ''; }}>Later</button>
+    </div>
+  {/if}
+  {#if failure && !recovery}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p>{#if connection}<button class="btn" disabled={busy || !native} onclick={() => { signOutSheet = true; }}>Clear saved sign-in</button>{/if}<button class="btn quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
+  {#if notice}<div class="inline-msg" role="status"><p><ErrorText text={notice} /></p><button class="btn quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
+  {#if recovery}
+    <!-- One card: what went wrong with the saved sign-in, and every way on from it. -->
+    <div class="inline-msg" class:error={!!failure} role={failure ? 'alert' : 'status'}>
+      <p><b>{staleSignIn ? 'A saved sign-in is still on this computer' : 'Your saved sign-in is locked'}</b><br />{#if failure}<ErrorText text={failure} />{:else}{staleSignIn ? 'Restore it, or clear it before connecting to a server.' : 'Unlock it to carry on where you left off.'}{/if}</p>
+      <div class="actions">
+        <button class="btn" disabled={busy} onclick={() => restoreSaved(true)}>Restore saved server sign-in</button>
+        <button class="btn" disabled={busy} onclick={offlinePhotos}>Offline albums</button>
+        {#if staleSignIn}<button class="btn" disabled={busy || !native} onclick={() => { signOutSheet = true; }}>Clear saved sign-in</button>{/if}
+        {#if failure}<button class="btn quiet" onclick={() => { failure = ''; }}>Dismiss</button>{/if}
+      </div>
+    </div>
+  {/if}
+{/snippet}
 
 <svelte:head><title>Frameleaf</title></svelte:head>
 <svelte:window onkeydown={keydown} ononline={networkBack} onpointerdown={event => { if (accountMenu && !(event.target as Element | null)?.closest?.('.acct-wrap')) accountMenu = false; }} />
@@ -297,44 +346,27 @@
           {/if}
         {/each}
         <div class="acct-wrap" style="margin-top:auto;position:relative">
-          <button class="acct" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; }}>
+          <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; if (accountMenu) void tick().then(() => moveInMenu('first')); }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
             <span class="av" aria-hidden="true">{initials(connection.name)}</span>
             <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
           </button>
-          <div id="account-actions" class="acct-menu" hidden={!accountMenu}>
+          <div id="account-actions" class="acct-menu" role="menu" aria-label="Account" tabindex="-1" hidden={!accountMenu} onkeydown={menuKey}>
             <div class="acct-info">{connection.name}{summary?.me?.email ? ` · ${summary.me.email}` : ''}<br />{connection.server}{isAdmin ? ' · Administrator' : ''}</div>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline Albums</button>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Switch library…</button>
-            <button onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
           </div>
         </div>
       </div>
     </nav>
   {/if}
   <main id="main-content" class="content" tabindex="-1" bind:this={content}>
-    {#if updateVersion || updateError}
-      <div class="inline-msg" style="margin:12px 24px 0">
-        <p role="status">{updateError || (installingUpdate ? 'Installing the update…' : `Frameleaf ${updateVersion} is available.`)}</p>
-        {#if updateVersion}<button class="btn small" disabled={installingUpdate} onclick={installUpdate}>Install and restart</button>{/if}
-        <button class="btn small quiet" disabled={installingUpdate} onclick={() => { updateVersion = null; updateError = ''; }}>Dismiss</button>
-      </div>
-    {/if}
-    {#if (connectionLocked || staleSignIn) && !connection}<button class="btn" disabled={busy} onclick={() => restoreSaved(true)}>Restore saved server sign-in</button>{/if}
-    {#if (connectionLocked || staleSignIn) && !connection}<button class="btn" disabled={busy} onclick={offlinePhotos}>Offline Albums</button>{/if}
     {#if !native}<p class="preview" role="status">Desktop setup preview. Open the installed app to connect securely.</p>{/if}
-    {#if failure}<div class="inline-msg error" role="alert" style="margin:12px 24px 0"><p><ErrorText text={failure} /></p>{#if connection || staleSignIn}<button class="btn small" disabled={busy || !native} onclick={() => { signOutSheet = true; }}>Clear saved sign-in</button>{/if}<button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
-    {#if notice}<div class="inline-msg" role="status" style="margin:12px 24px 0"><p><ErrorText text={notice} /></p>{#if staleSignIn && !connection && !failure}<button class="btn small" disabled={busy || !native} onclick={() => { signOutSheet = true; }}>Clear saved sign-in</button>{/if}<button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
-    {#if staleSignIn && !connection && !failure && !notice}<div class="inline-msg" role="status" style="margin:12px 24px 0"><p>A saved sign-in is still on this computer. Clear it before connecting to a server.</p><button class="btn small" disabled={busy || !native} onclick={() => { signOutSheet = true; }}>Clear saved sign-in</button></div>{/if}
-    {#if !connection && native && !hostActive}
-      <div style="margin:12px 24px 0">
-        <button class="btn" disabled={busy} onclick={() => { librariesOpen = true; }}>Approved libraries…</button>
-      </div>
-    {/if}
     {#key libraryRevision}
     {#if native && importReady}
       {#key !!connection}
-        <PhotoDrop connected={!!connection} visible={!!connection && page === 'sources'} />
+        <PhotoDrop connected={!!connection} />
       {/key}
     {/if}
     {#if kept.panel}
@@ -342,23 +374,25 @@
         <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf</h1></header>
         <div class="wrap" data-saved-sign-in={keptSignIn}>
           <div class="logo"><img src={mark} alt="" /><span>Frameleaf</span></div>
+          {#if anyBanner}<div class="banners">{@render banners()}</div>{/if}
           <h2 tabindex="-1" bind:this={keptTitle}>{kept.panel.title}</h2>
           <p class="sub" role="status">{kept.panel.detail}</p>
           {#if verify?.hint}<p class="sub" role="status">{verify.hint}</p>{/if}
           {#if verify && keptOffer}
             {#key keptOffer.transaction}<StepUp offer={keptOffer} retry={() => { void restoreSaved(true); }} onclose={() => { keptOffer = null; keptOfferAsked = false; }} />{/key}
           {/if}
-          <p>
+          <div class="actions kept-actions">
             <button class="btn" class:primary={!verify?.verifyHere && !verify?.signOutFirst} disabled={busy} onclick={retryKept}>{kept.panel.retry}</button>
-            <button class="btn" disabled={busy} onclick={offlinePhotos}>Offline Albums</button>
+            <button class="btn" disabled={busy} onclick={offlinePhotos}>Offline albums</button>
             <button class="btn" class:quiet={!verify?.signOutFirst} class:primary={verify?.signOutFirst} disabled={busy} onclick={() => { signOutSheet = true; }}>Sign out…</button>
-          </p>
+            {#if native && !hostActive}<button class="btn quiet" disabled={busy} onclick={() => { librariesOpen = true; }}>Your libraries…</button>{/if}
+          </div>
         </div>
       </div>
     {:else if !connection}
-      <Welcome {native} {hostActive} {cloudAccount} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
+      <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} onlibraries={native && !hostActive ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
     {:else if page === 'overview' || page === 'ai'}
-      <Overview {connection} {setup} {summary} {native} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
+      <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
     {:else if page === 'sources'}
       <PhotoSourcesPage />
     {:else if page === 'computer-backup'}
@@ -380,10 +414,10 @@
 {#if librariesOpen}<LibrarySwitcher onclose={() => { librariesOpen = false; }} onactivate={connected} />{/if}
 {#if signOutSheet}
   <Sheet title={connection ? `Sign out of “${hostOf(connection.server)}”?` : 'Clear the saved sign-in?'} kind="warning" {busy} onclose={() => { signOutSheet = false; }} onsubmit={signOut}>
-    <p>Desktop removes the saved sign-in for this library and asks the server to revoke this computer’s session. Photo imports and AI processing for this library stop, and Desktop removes its offline copies.</p>
+    <p>Frameleaf removes the saved sign-in for this library and asks the server to end this computer’s session. Photo imports and AI processing for this library stop, and its offline copies are removed from this computer.</p>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { signOutSheet = false; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy || !native}>{busy ? 'Signing out…' : 'Sign Out'}</button>
+      <button class="btn danger" type="submit" disabled={busy || !native}>{busy ? 'Signing out…' : 'Sign out'}</button>
     {/snippet}
   </Sheet>
 {/if}

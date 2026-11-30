@@ -16,11 +16,17 @@ pub(crate) struct Activity {
     pub watch: bool,
     pub local_host: bool,
     pub media_copy: bool,
+    pub restore: bool,
 }
 
 impl Activity {
     pub(crate) fn any(self) -> bool {
-        self.worker || self.import || self.watch || self.local_host || self.media_copy
+        self.worker
+            || self.import
+            || self.watch
+            || self.local_host
+            || self.media_copy
+            || self.restore
     }
 }
 
@@ -68,6 +74,7 @@ pub(crate) fn activity(app: &AppHandle) -> Activity {
             .state::<crate::host_setup::HostSetup>()
             .background_active(),
         media_copy: app.state::<crate::media_copy::MediaCopy>().is_active(),
+        restore: crate::computer_backup_commands::restore_running(),
     }
 }
 
@@ -219,9 +226,10 @@ mod tests {
         watch: false,
         local_host: false,
         media_copy: false,
+        restore: false,
     };
 
-    fn each_activity() -> [Activity; 5] {
+    fn each_activity() -> [Activity; 6] {
         [
             Activity {
                 worker: true,
@@ -241,6 +249,10 @@ mod tests {
             },
             Activity {
                 media_copy: true,
+                ..IDLE
+            },
+            Activity {
+                restore: true,
                 ..IDLE
             },
         ]

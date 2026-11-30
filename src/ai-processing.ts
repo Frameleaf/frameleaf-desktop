@@ -55,7 +55,7 @@ export function queueState(queue: AiQueue): string {
     case 'delayed': return 'Scheduled for later';
     case 'retrying': return 'Waiting to retry';
     case 'unavailable': return 'No worker available';
-    default: return 'Wait reason unknown';
+    default: return 'Waiting';
   }
 }
 
@@ -70,9 +70,9 @@ export type WorkloadProvider = { workload: string; provider: string; fallback: s
 
 export const providerNames: Readonly<Record<string, string>> = {
   CPUExecutionProvider: 'CPU',
-  CoreMLExecutionProvider: 'CoreML',
-  CUDAExecutionProvider: 'NVIDIA CUDA',
-  OpenVINOExecutionProvider: 'Intel OpenVINO',
+  CoreMLExecutionProvider: 'Apple graphics',
+  CUDAExecutionProvider: 'NVIDIA graphics',
+  OpenVINOExecutionProvider: 'Intel graphics',
 };
 
 /** Why the processor stands in for a GPU provider this app could have used. */

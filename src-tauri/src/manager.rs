@@ -1215,12 +1215,26 @@ struct RuntimePhotoServer {
     #[serde(default)]
     code: Option<String>,
 }
+/// A Manager before 1.3.0 adds its own `detail` to an operation that failed; it is not for this app.
+fn without_detail(value: &mut Value) {
+    let Some(reply) = value.as_object_mut() else {
+        return;
+    };
+    reply.remove("detail");
+    let operations = reply.get_mut("operations").and_then(Value::as_array_mut);
+    for operation in operations.into_iter().flatten() {
+        if let Some(operation) = operation.as_object_mut() {
+            operation.remove("detail");
+        }
+    }
+}
 fn validate_reply(
     saved: &SavedManager,
     command: &Command,
     mut value: Value,
 ) -> Result<Value, String> {
     let invalid = || "manager_response_invalid".to_string();
+    without_detail(&mut value);
     match command {
         Command::RestoreOperation { id } => {
             let operation: Operation<RestoreKind, 64> =

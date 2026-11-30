@@ -44,11 +44,11 @@
     : mode === 'code' ? { title: 'Check your email', sub: 'Enter the Verification Code to finish.' }
     : mode === 'second' ? second
     : mode === 'browser' ? { title: 'Finish in your browser', sub: 'This account signs in with a Passkey, or needs a step this app can’t show.' }
-    : { title: 'Frameleaf account', sub: 'Sign In with Frameleaf opens your browser, with the same sign-in you use on the web.' });
+    : { title: 'Frameleaf account', sub: 'Sign in with Frameleaf opens your browser, with the same sign-in you use on the web.' });
 
   // Only the latest load may set the terms: a slower, older answer must not replace what the person read and accepted.
   let consentRequest = 0;
-  // The terms did not load: nothing loads them again by itself, so the form offers Try Again.
+  // The terms did not load: nothing loads them again by itself, so the form offers Try again.
   let termsLoad = $state<'idle' | 'loading' | 'failed'>('idle');
   async function loadConsents() {
     if (!native || consents) return;
@@ -124,8 +124,8 @@
 {#if failure}
   <div class="inline-msg error notice" role="alert">
     <p id="fa-failure"><ErrorText text={failure} /></p>
-    {#if failureCode === 'cloud_email_no_account'}<button class="btn small" type="button" onclick={() => show('create')}>Create Account</button>{/if}
-    {#if failureCode === 'cloud_email_expired_code'}<button class="btn small" type="button" disabled={busy} onclick={() => send(codeFor)}>Send a New Verification Code</button>{/if}
+    {#if failureCode === 'cloud_email_no_account'}<button class="btn small" type="button" onclick={() => show('create')}>Create account</button>{/if}
+    {#if failureCode === 'cloud_email_expired_code'}<button class="btn small" type="button" disabled={busy} onclick={() => send(codeFor)}>Send a new Verification Code</button>{/if}
     <button class="btn small quiet" type="button" onclick={() => { failure = ''; }}>Dismiss</button>
   </div>
 {/if}
@@ -138,8 +138,8 @@
   </form>
   <div class="wfoot">
     <p>Didn’t get it? Check your spam folder, or send a new Verification Code.</p>
-    <button class="btn quiet" type="button" disabled={busy} onclick={() => send(codeFor)}>Send a New Verification Code</button>
-    <button class="btn quiet" type="button" disabled={busy} onclick={() => show(codeFor)}>Change Email</button>
+    <button class="btn quiet" type="button" disabled={busy} onclick={() => send(codeFor)}>Send a new Verification Code</button>
+    <button class="btn quiet" type="button" disabled={busy} onclick={() => show(codeFor)}>Change email</button>
     <button class="btn primary" type="submit" form="email-code" disabled={busy || !native || !proofReady('email_code', proof)}>{busy ? 'Verifying…' : 'Verify'}</button>
   </div>
 {:else if mode === 'second'}
@@ -159,18 +159,18 @@
     {#each methods.filter(other => other !== method) as other (other)}
       <button class="btn quiet" type="button" disabled={busy} onclick={() => { method = other; show('second'); }}>{secondStepCopy(other).choose}</button>
     {/each}
-    <button class="btn quiet" type="button" disabled={busy || !native} onclick={onbrowser}>Use a Passkey in My Browser</button>
-    {#if recovery}<button class="btn quiet" type="button" disabled={busy || !native} onclick={recover}>Recover My Account</button>{/if}
-    <button class="btn quiet" type="button" disabled={busy} onclick={() => show('sign-in')}>Start Over</button>
+    <button class="btn quiet" type="button" disabled={busy || !native} onclick={onbrowser}>Use a Passkey in my browser</button>
+    {#if recovery}<button class="btn quiet" type="button" disabled={busy || !native} onclick={recover}>Recover my account</button>{/if}
+    <button class="btn quiet" type="button" disabled={busy} onclick={() => show('sign-in')}>Start over</button>
     <button class="btn primary" type="submit" form="second-step" disabled={busy || !native || !proofReady(method, proof)}>{busy ? 'Verifying…' : 'Verify'}</button>
   </div>
 {:else if mode === 'browser'}
   <div class="inline-msg notice" role="status"><p>Your Verification Code was right. Continue in your browser to finish signing in to <b>{email}</b>; Frameleaf comes back here when you’re done.</p></div>
   <div class="wfoot">
     <p>{recovery ? 'No Passkey to hand? Recover your account instead; that opens in your browser.' : 'No Passkey to hand? Your browser’s sign-in page also offers account recovery.'}</p>
-    {#if recovery}<button class="btn quiet" type="button" disabled={busy || !native} onclick={recover}>Recover My Account</button>{/if}
-    <button class="btn quiet" type="button" disabled={busy} onclick={() => show('sign-in')}>Start Over</button>
-    <button class="btn primary" type="button" disabled={busy || !native} onclick={onbrowser}>Continue in My Browser</button>
+    {#if recovery}<button class="btn quiet" type="button" disabled={busy || !native} onclick={recover}>Recover my account</button>{/if}
+    <button class="btn quiet" type="button" disabled={busy} onclick={() => show('sign-in')}>Start over</button>
+    <button class="btn primary" type="button" disabled={busy || !native} onclick={onbrowser}>Continue in my browser</button>
   </div>
 {:else}
   <form class="form" id="frameleaf-account" aria-label={mode === 'create' ? 'Create a Frameleaf account' : 'Frameleaf account'} onsubmit={submitEmail}>
@@ -191,7 +191,7 @@
           <button class="link" type="button" disabled={!consents} onclick={() => { if (consents) reading = { title: 'Privacy Notice', content: consents.privacy.content }; }}>Privacy Notice</button>.</label>
       </div>
       {#if termsLoad === 'failed' && !consents}
-        <div class="inline-msg notice" role="status"><p>The Terms of Service and Privacy Notice did not load, so an account can’t be created yet.</p><button class="btn small" type="button" onclick={retryConsents}>Try Again</button></div>
+        <div class="inline-msg notice" role="status"><p>The Terms of Service and Privacy Notice did not load, so an account can’t be created yet.</p><button class="btn small" type="button" onclick={retryConsents}>Try again</button></div>
       {/if}
       <div class="inline-msg" role="note"><p>Joining someone else’s server? Its owner adds you on the server’s web page. If that server uses Frameleaf accounts, this account works there too.</p></div>
     {/if}
@@ -204,8 +204,8 @@
     {/if}
     <button class="btn quiet" type="button" disabled={busy} onclick={onback}>Back</button>
     <!-- Signing in goes through Sign in with Frameleaf in the browser; an emailed Verification Code is the other way. -->
-    <button class="btn" class:primary={mode === 'create'} type="submit" form="frameleaf-account" disabled={busy || !native || !email || (mode === 'create' && (!agreed || !consents))}>{busy ? 'Sending…' : mode === 'create' ? 'Create Account' : 'Email Me a Verification Code'}</button>
-    {#if mode !== 'create'}<button class="btn primary" type="button" disabled={busy || !native} onclick={onbrowser}>Sign In with Frameleaf</button>{/if}
+    <button class="btn" class:primary={mode === 'create'} type="submit" form="frameleaf-account" disabled={busy || !native || !email || (mode === 'create' && (!agreed || !consents))}>{busy ? 'Sending…' : mode === 'create' ? 'Create account' : 'Email me a Verification Code'}</button>
+    {#if mode !== 'create'}<button class="btn primary" type="button" disabled={busy || !native} onclick={onbrowser}>Sign in with Frameleaf</button>{/if}
   </div>
 {/if}
 

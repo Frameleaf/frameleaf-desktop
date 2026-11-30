@@ -8,15 +8,16 @@
   import ErrorText from './ErrorText.svelte';
   import Sheet from './Sheet.svelte';
   type Compatibility = 'checking' | 'verified' | 'unknown' | 'refused' | 'outdated';
-  const outdatedCompanion = 'This companion package does not match this version of Frameleaf. Install the companion for this version, then choose Check installation. Your library has not been changed.';
+  const outdatedCompanion = 'The server software on this computer was made for another version of Frameleaf. Install the Frameleaf Companion Server for this version, then choose Check installation. Your library has not been changed.';
   const compatibilityCopy = {
-    checking: { label: 'Checking companion package…', detail: 'This can take a moment.' },
-    verified: { label: 'Companion package verified', detail: 'This package passed the checks for this version of Frameleaf.' },
-    unknown: { label: 'Compatibility unknown', detail: 'Frameleaf could not finish checking this package. Choose Check installation to retry.' },
-    refused: { label: 'Companion package refused', detail: 'This package did not pass verification. Choose a different installed package or install a compatible companion.' },
-    outdated: { label: 'Companion update needed', detail: outdatedCompanion },
+    checking: { label: 'Checking the server software…', detail: 'This can take a moment.' },
+    verified: { label: 'Server software is ready', detail: 'It passed the checks for this version of Frameleaf.' },
+    unknown: { label: 'Couldn’t check the server software', detail: 'Frameleaf could not finish checking it. Choose Check installation to try again.' },
+    refused: { label: 'This server software can’t be used', detail: 'It did not pass Frameleaf’s checks. Install the Frameleaf Companion Server for this version of Frameleaf, then choose Check installation.' },
+    outdated: { label: 'Server software needs an update', detail: outdatedCompanion },
   };
   type Installation = { manifestSha256: string; controllerSha256: string; version?: string | null; library?: boolean };
+  // Which download is this computer's: shown under Details, since the page it opens lists every platform.
   const companionInstructions = {
     mac: 'Download and open the Frameleaf Companion Server PKG for Apple silicon.',
     windows: 'Download and run the Frameleaf Companion Server EXE for Windows x64.',
@@ -24,7 +25,7 @@
   };
   // Moving a library to a companion whose database is newer: one copy made by the earlier companion, restored by the new one.
   type Carry = { available: boolean; code: string | null; stage: 'permitted' | 'exported' | 'restored' | 'switched' | 'confirmed' | null; previousPostgres: string | null; nextPostgres: string | null; requiredBytes: number | null; availableBytes: number | null; room: 'enough' | 'short' | 'unknown' | null; previousDatabase: string | null; keepUntil: number | null };
-  const carrySteps = [['export', 'Copying the database with the earlier companion'], ['restore', 'Building the new database'], ['verify', 'Checking the new database against the original'], ['switch', 'Switching your library to the new database']] as const;
+  const carrySteps = [['export', 'Copying your library’s database'], ['restore', 'Building the new database'], ['verify', 'Checking the new database against the original'], ['switch', 'Switching your library to the new database']] as const;
   const gigabytes = (bytes: number | null) => bytes === null ? 'an unknown amount' : `${(bytes / 1e9).toFixed(1)} GB`;
   type View = { carryStep?: string | null; packageChangeAvailable?: boolean | null; companionPlatform?: keyof typeof companionInstructions | null; state: string; code: string | null; backgroundActive: boolean; leaveAvailable?: boolean; certificateExpiresInDays?: number | null; certificateRenewable?: boolean; profileSetupAvailable: boolean; profileRequiresAuthorization: boolean; origin: string | null; installation: Installation | null };
   let { onactive, onmanagerchange }: { onactive: (active: boolean) => void; onmanagerchange: () => void } = $props();
@@ -69,7 +70,7 @@
   // Whether this computer can move an existing library to another package. The backend says so when it
   // knows (`packageChangeAvailable`); one that does not say can only do it on macOS and Linux.
   const canMovePackage = $derived(view?.packageChangeAvailable ?? (view?.companionPlatform === 'mac' || view?.companionPlatform === 'linux'));
-  const packageMoveUnavailable = 'This version of Frameleaf can’t move an existing library to another companion package on this computer. Your library has not been changed. Keep the companion your library last used installed, and choose Use My Library’s Package to go back to it. If that package says Companion update needed, open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
+  const packageMoveUnavailable = 'This version of Frameleaf can’t move an existing library to another companion package on this computer. Your library has not been changed. Keep the companion your library last used installed, and choose Use my library’s package to go back to it. If that package says Server software needs an update, open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
   // The library's own package was built for another version of Frameleaf, and this computer cannot move
   // the library to a newer one: installing the companion for this version would lead nowhere.
   const libraryStranded = $derived(packageCheck === 'outdated' && !canMovePackage && !!libraryPackage && selected === libraryPackage.manifestSha256);
@@ -137,7 +138,7 @@
     const watch = setInterval(() => { void invoke<View>('local_host_status').then(current => { if (carrying) show(current); }).catch(() => {}); }, 1000);
     try {
       show(await invoke<View>('carry_local_host_library', { manifestSha256 }));
-      notice = 'Your library has been moved to the new database. Choose Prepare local Manager to start it.';
+      notice = 'Your library has been moved to the new database. Choose Start local management to carry on.';
     } catch (error) {
       failure = explain(error);
       const current = await invoke<View>('local_host_status').catch(() => null); if (current) show(current);
@@ -209,7 +210,7 @@
     try {
       await invoke('authorize_local_manager', { password, allowManagement, allowRecovery });
       authorized = true; onmanagerchange();
-      notice = 'Local management is authorized. Use the server controls below to start your photo server.';
+      notice = 'This computer can now manage your library. Use the server controls below to start it.';
     } catch (error) {
       failure = explain(error);
       const current = await invoke<View>('local_host_status').catch(() => null); if (current) show(current);
@@ -220,7 +221,7 @@
     busy = true; provisioning = true; onactive(true); failure = ''; notice = '';
     try {
       show(await invoke<View>('provision_local_host_profile', { manifestSha256: selected }));
-      notice = 'Your private server profile is ready. Check installation to continue.';
+      notice = 'Your library’s private folders are ready. Choose Check installation to continue.';
     } catch (error) {
       failure = explain(error);
       const current = await invoke<View>('local_host_status').catch(() => null); if (current) show(current);
@@ -264,14 +265,14 @@
     <h2 class="group-title" tabindex="-1" bind:this={title}>Run Frameleaf here</h2>
     {#if starting}<button class="btn quiet" disabled={!native} onclick={cancel}>Cancel setup</button>{/if}
     {#if canMovePackage && libraryPackage && !view?.backgroundActive}
-      <button class="btn quiet" disabled={busy || !native} onclick={openDownloads}>Find companion updates</button>
+      <button class="btn quiet" disabled={busy || !native} onclick={openDownloads}>Find server updates</button>
     {/if}
     <button class="btn quiet" disabled={busy || checking || !native} onclick={refresh}>Check installation</button>
   </div>
   <div class="group">
     <div class="row">
       <span class="ic" aria-hidden="true"><Icon name="computer" /></span>
-      <span class="l"><b>{headline}</b><small>Keep your photo library on this computer. Frameleaf prepares private storage for your account.</small></span>
+      <span class="l"><b>{headline}</b><small>Keep your photo library on this computer, in private folders for your account.</small></span>
       <span class="pill {pill.tone}"><i aria-hidden="true"></i><span class="visually-hidden">Local management: </span>{pill.label}</span>
       {#if view?.backgroundActive && !profilePending}<button class="btn" aria-describedby={describedBy} disabled={busy || !native} onclick={stop}>Stop local management</button>{/if}
       {#if quitOffered && view?.backgroundActive && !profilePending}<button class="btn" aria-label="Stop local management and quit Frameleaf" aria-describedby={describedBy} bind:this={quitButton} disabled={busy || !native} onclick={() => stopAndQuit()}>Stop and quit</button>{/if}
@@ -292,26 +293,27 @@
         <span class="l" role="status"><b>{libraryStranded ? 'This version of Frameleaf can’t open your library' : check.label}</b><small>{libraryStranded ? libraryStrandedCopy : check.detail}</small></span>
         <!-- A newer companion is no help to a library this computer cannot move to it. -->
         {#if !libraryStranded}
-          {#if (packageCheck === 'refused' || packageCheck === 'outdated') && view?.companionPlatform}<button class="btn quiet" onclick={openDownloads}>Open companion downloads</button>{/if}
+          {#if (packageCheck === 'refused' || packageCheck === 'outdated') && view?.companionPlatform}<button class="btn quiet" onclick={openDownloads}>Open download page</button>{/if}
         {/if}
       </div>
     {/if}
     {#if selectedPackage && needsProfile}
-      <div class="row"><span class="l"><b>Prepare my server profile</b><small>{profileCopy.preparation}</small></span><button class="btn primary" disabled={busy || !native || !packageVerified} onclick={provisionProfile}>Prepare Profile</button></div>
+      <div class="row"><span class="l"><b>Create your library’s private folders</b><small>{profileCopy.preparation}</small></span><button class="btn primary" disabled={busy || !native || !packageVerified} onclick={provisionProfile}>Create folders</button></div>
     {/if}
     {#if native && view && !busy && installations.length === 0}
       <div class="row">
         <span class="ic dim" aria-hidden="true"><Icon name="warn" /></span>
-        <span class="l"><b>Server component not installed</b>
-          <small>{view.companionPlatform ? `${companionInstructions[view.companionPlatform]} When it finishes, return here and choose Check installation.` : 'A companion installer is unavailable for this computer. You can connect to an existing server.'}</small>
+        <span class="l"><b>{view.companionPlatform ? 'One more download is needed' : 'This computer can’t run a library'}</b>
+          <small>{view.companionPlatform ? 'Running your library here needs the Frameleaf Companion Server. Download and install it, then return here and choose Check installation.' : 'The Frameleaf Companion Server is not available for this computer. You can connect to an existing server.'}</small>
+          {#if view.companionPlatform}<details class="more"><summary>Details</summary><p>{companionInstructions[view.companionPlatform]}</p></details>{/if}
         </span>
-        {#if view.companionPlatform}<button class="btn primary" onclick={openDownloads}><Icon name="open" />Open companion downloads</button>{/if}
+        {#if view.companionPlatform}<button class="btn primary" onclick={openDownloads}><Icon name="open" />Open download page</button>{/if}
       </div>
     {/if}
     {#if installations.length > 1 && !view?.backgroundActive}
-      <div class="form-row"><label for="local-package">Installed server package</label>
+      <div class="form-row"><label for="local-package">Server software version</label>
         <select id="local-package" value={selected} onchange={selectPackage} disabled={busy || checking}>
-          <option value="">Choose an installed package</option>
+          <option value="">Choose an installed version</option>
           {#each installations as installation (installation.manifestSha256)}<option value={installation.manifestSha256}>Library {installation.version ?? 'version unknown'}{installation.library ? ' (this library)' : ''}</option>{/each}
         </select>
       </div>
@@ -319,7 +321,8 @@
     <!-- Its own row, outside the chain below: the library still has to be started, with Prepare, before anyone can look. -->
     {#if !carrying && carry?.previousDatabase && carry.stage === 'switched'}
       <div class="row">
-        <span class="l" role="status"><b>Your library now uses a new database</b><small>It was moved from Postgres {carry.previousPostgres} to Postgres {carry.nextPostgres}. The earlier database folder was not changed and is kept at {carry.previousDatabase}{carry.keepUntil ? ` until at least ${new Date(carry.keepUntil * 1000).toLocaleDateString()}` : ''}, together with the earlier companion, so the move can be undone with help from Frameleaf support. Frameleaf does not delete it. Start your library and check that your photos, albums and people are all here, then choose My library is all here.</small></span>
+        <span class="l" role="status"><b>Your library now uses a new database</b><small>The earlier database was not changed and is kept{carry.keepUntil ? ` until at least ${new Date(carry.keepUntil * 1000).toLocaleDateString()}` : ''}, so the move can be undone with help from Frameleaf support. Frameleaf does not delete it. Start your library and check that your photos, albums and people are all here, then choose My library is all here.</small>
+          <details class="more"><summary>Details</summary><p>Moved from Postgres {carry.previousPostgres} to Postgres {carry.nextPostgres}. The earlier database folder is kept at {carry.previousDatabase}, together with the earlier Companion Server.</p></details></span>
         <button class="btn" disabled={busy || !native} onclick={confirmCarry}>My library is all here</button>
       </div>
     {/if}
@@ -332,28 +335,28 @@
       </div>
     {:else if carryOffered && carry && selectedPackage && !needsProfile && (!view?.backgroundActive || view?.state === 'needs-attention')}
       <div class="row">
-        <span class="l"><b>Move your library to this companion</b>
-          <small>{#if carry.available}This companion uses a newer database (Postgres {carry.nextPostgres}) than the one your library last ran with (Postgres {carry.previousPostgres}), so the library has to be moved before it can start. {carry.stage && carry.stage !== 'permitted' ? 'An earlier move was not finished; it continues from where it stopped.' : 'Your photos are not touched.'}{:else}<ErrorText text={explain(carry.code ?? 'host_carry_failed')} />{#if carry.room === 'short'} The move needs {gigabytes(carry.requiredBytes)} free and this computer has {gigabytes(carry.availableBytes)}.{/if}{/if}</small>
+        <span class="l"><b>Move your library to the new version</b>
+          <small>{#if carry.available}This version uses a newer database than the one your library last ran with, so the library has to be moved before it can start. {carry.stage && carry.stage !== 'permitted' ? 'An earlier move was not finished; it continues from where it stopped.' : 'Your photos are not touched.'}{:else}<ErrorText text={explain(carry.code ?? 'host_carry_failed')} />{#if carry.room === 'short'} The move needs {gigabytes(carry.requiredBytes)} free and this computer has {gigabytes(carry.availableBytes)}.{/if}{/if}</small>
         </span>
         <button class="btn primary" disabled={busy || !native || !packageVerified || !carry.available} onclick={() => { carryReview = true; }}>Review the move</button>
       </div>
     {:else if changingPackage && !canMovePackage}
       <div class="row">
         <span class="l" role="status"><b>Your library can’t move to this package yet</b><small>{packageMoveUnavailable}</small></span>
-        <button class="btn" disabled={busy || checking || !native} onclick={useLibraryPackage}>Use My Library’s Package</button>
+        <button class="btn" disabled={busy || checking || !native} onclick={useLibraryPackage}>Use my library’s package</button>
       </div>
     {:else if selectedPackage && !needsProfile && (!view?.backgroundActive || view?.state === 'needs-attention')}
       <div class="row">
-        <span class="l"><b>{changingPackage ? 'Move your library to this package' : 'Set up local management'}</b>
-          <small>{changingPackage ? 'Keep the package your library last used installed until the server starts with the new package.' : 'Prepare Manager so you can start and stop the photo server from this app.'}</small>
+        <span class="l"><b>{changingPackage ? 'Move your library to this version' : 'Start local management'}</b>
+          <small>{changingPackage ? 'Keep the version your library last used installed until your library starts with the new one.' : 'Lets you start and stop your photo library from this app. The library itself is started in a later step.'}</small>
         </span>
-        <button class="btn primary" disabled={busy || !native || !packageVerified} onclick={prepareSelected}>{changingPackage ? 'Review package change' : 'Prepare local Manager'}</button>
+        <button class="btn primary" disabled={busy || !native || !packageVerified} onclick={prepareSelected}>{changingPackage ? 'Review package change' : 'Start local management'}</button>
       </div>
     {/if}
     {#if view?.state === 'manager-ready'}
       <div class="row">
         <span class="ic" aria-hidden="true"><Icon name="server" /></span>
-        <span class="l"><b>{authorized ? 'Start your photo library' : 'Authorize local management'}</b><small role="status">{authorized ? 'Start your server using the controls below, then open Photos. For a new library, Photos guides you through creating your first administrator. Your Photos account is separate from your Manager password.' : 'The photo server has not been started by this setup step.'}</small></span>
+        <span class="l"><b>{authorized ? 'Start your photo library' : 'Enter your Manager password'}</b><small role="status">{authorized ? 'Start your library using the controls below, then open Photos. For a new library, Photos guides you through creating your first administrator. Your Photos account is separate from your Manager password.' : 'It protects starting, stopping and recovering your library on this computer. Your photo library has not been started yet.'}</small></span>
         {#if authorized}<button class="btn primary" disabled={busy || !native} onclick={photos}><Icon name="open" />Open local Photos</button>{/if}
       </div>
       {#if !authorized}
@@ -363,23 +366,23 @@
             <p class="hint">For a new library, choose a Manager password of at least 14 characters. If you have already set one, use that password.</p>
           </span></div>
           <div class="form-row top"><label for="local-allow">Permissions</label><span>
-            <label class="check"><input id="local-allow" type="checkbox" bind:checked={allowManagement} required disabled={busy || !native} />Allow this computer to manage this local server.</label>
-            <label class="check" style="margin-top:8px"><input type="checkbox" bind:checked={allowRecovery} disabled={busy || !native} />Also allow backup recovery reviews and restore operations.</label>
+            <label class="check"><input id="local-allow" type="checkbox" bind:checked={allowManagement} required disabled={busy || !native} />Allow this computer to start and stop this library.</label>
+            <label class="check" style="margin-top:8px"><input type="checkbox" bind:checked={allowRecovery} disabled={busy || !native} />Also allow it to review and restore this library’s backups.</label>
           </span></div>
-          <div class="form-row"><span></span><span class="actions"><button class="btn primary" disabled={busy || !native || !allowManagement || managerPassword.length < 14}>Authorize local management</button></span></div>
+          <div class="form-row"><span></span><span class="actions"><button class="btn primary" disabled={busy || !native || !allowManagement || managerPassword.length < 14}>Continue</button></span></div>
         </form>
       {/if}
     {/if}
   </div>
-  <p class="foot">{profilePending ? profileCopy.quit : 'Closing the window keeps explicitly started local management running. Stopping local management preserves your library and saved credentials.'}{view?.state === 'manager-ready' && !authorized ? ' Keep this password for recovery. The app saves a separate management grant in your secure credential store.' : ''}</p>
+  <p class="foot">{profilePending ? profileCopy.quit : 'Closing this window leaves local management running once you have started it. Stopping it keeps your library and your saved sign-in.'}{view?.state === 'manager-ready' && !authorized ? ' Keep this password: you need it to recover your library. Frameleaf saves its own permission in your computer’s secure credential store, never the password.' : ''}</p>
 </section>
 
 {#if carryReview && carry}
   <Sheet title="Move this library to the new database?" kind="warning" onclose={() => { carryReview = false; }} onsubmit={moveLibrary}>
-    <p>Postgres {carry.previousPostgres} → Postgres {carry.nextPostgres}</p>
-    <p>Frameleaf starts the earlier companion once, only to copy your library’s database. Photos cannot be opened, nobody can sign in, and nothing can connect from other devices while it runs. The new companion then builds a new database folder from that copy and checks it against the original: every table, the people and search indexes, and the database’s own checksums.</p>
-    <p>Only when every check passes does your library switch to the new folder. If anything fails before that, nothing changes and your library still opens with the version of Frameleaf it last ran with. Your photo files are never copied, moved or changed. The earlier database folder and the earlier companion are kept afterwards.</p>
+    <p>Frameleaf starts the earlier version once, only to copy your library’s database. Photos cannot be opened, nobody can sign in, and nothing can connect from other devices while it runs. The new version then builds a new database from that copy and checks it against the original.</p>
+    <p>Only when every check passes does your library switch to the new database. If anything fails before that, nothing changes and your library still opens with the version of Frameleaf it last ran with. Your photo files are never copied, moved or changed. The earlier database and the earlier version are kept afterwards.</p>
     <p>This needs {gigabytes(carry.requiredBytes)} of free space; this computer has {gigabytes(carry.availableBytes)}. It can take a while for a large library, and Frameleaf cannot be updated until it finishes.</p>
+    <details class="more"><summary>Details</summary><p>Postgres {carry.previousPostgres} → Postgres {carry.nextPostgres}. The checks cover every table, the people and search indexes, and the database’s own checksums. The earlier database folder and the earlier Companion Server stay on this computer.</p></details>
     {#snippet actions()}
       <button class="btn" type="button" onclick={() => { carryReview = false; }}>Cancel</button>
       <button class="btn primary" type="submit">Move my library</button>

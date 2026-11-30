@@ -336,6 +336,23 @@ fn a_private_token_in_an_operation_error_never_reaches_the_webview() {
 }
 
 #[test]
+fn a_failed_operation_of_an_earlier_manager_is_shown_without_its_own_detail() {
+    let id = Uuid::new_v4();
+    let mut operation = json!({"id":id,"kind":"start","state":"failed","step":"start","completed":[],"error":"photo_server_unavailable","createdAt":1700000000000u64,"updatedAt":1700000000000u64});
+    for detail in [json!("exit 1: /volume1/private"), json!(null)] {
+        operation["detail"] = detail;
+        let reply =
+            validate_reply(&saved(), &Command::Operation { id }, operation.clone()).unwrap();
+        assert_eq!(reply["error"], "photo_server_unavailable");
+        assert!(reply.get("detail").is_none());
+        let status = json!({"manager":{"id":saved().manager_id,"origin":saved().origin},"installation":{"id":saved().installation_id,"name":"Fixture","release":"frameleaf-v3.0.0-1","port":2283},"operations":[operation]});
+        let reply = validate_reply(&saved(), &Command::Status {}, status).unwrap();
+        assert_eq!(reply["operations"][0]["state"], "failed");
+        assert!(reply["operations"][0].get("detail").is_none());
+    }
+}
+
+#[test]
 fn backup_review_commands_require_explicit_scope_and_bind_request_and_reply() {
     let request_id = Uuid::new_v4();
     let commands = [

@@ -1223,3 +1223,32 @@ fn upload_mime_reads_only_a_real_extension() {
         assert!(media(upload_mime(name)), "{name}");
     }
 }
+
+#[test]
+fn a_file_larger_than_the_server_takes_is_left_out_only_while_the_server_has_room() {
+    let response = |max: u64| {
+        Response::from(
+            http::Response::builder()
+                .header("upload-limit", format!("max-size={max}, max-append-size=4"))
+                .body("")
+                .unwrap(),
+        )
+    };
+    let (append, room) = limits(&response(ROOMY)).unwrap();
+    assert_eq!((append, room), (4, ROOMY));
+    assert!(fits(room, ROOMY, None).is_ok());
+    assert_eq!(
+        fits(room, ROOMY + 1, None).unwrap_err(),
+        "source_item_too_large"
+    );
+    assert_eq!(
+        fits(room - 1, ROOMY, None).unwrap_err(),
+        "source_upload_capacity_exceeded"
+    );
+    // A resumed upload needs less room the more of it has arrived, and never loses what has.
+    assert!(fits(room, ROOMY + 1, Some(2)).is_ok());
+    assert_eq!(
+        fits(room, ROOMY + 1, Some(0)).unwrap_err(),
+        "source_upload_capacity_exceeded"
+    );
+}

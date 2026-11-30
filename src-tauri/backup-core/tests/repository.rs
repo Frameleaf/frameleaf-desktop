@@ -12,9 +12,9 @@ use common::{
     manifest, noise, path, sha256, Dying, Folder, Refusing, CHUNKER, PACK_TARGET, ROOT_KEY,
 };
 use frameleaf_backup_core::{
-    backup, find, fs_source, list_folder, prune, read_file, restore, retain, verify, BackupOptions,
-    DirStore, Error, MemoryStore, PruneOptions, Repository, RetentionPolicy, Snapshot, Source,
-    SourceEntry, Store,
+    backup, find, fs_source, list_folder, prune, read_file, restore, restore_again, retain, verify,
+    BackupOptions, ByteRange, DirStore, EntryType, Error, MemoryStore, PruneOptions, Repository,
+    RetentionPolicy, Snapshot, Source, SourceEntry, Store, StoredObject,
 };
 
 fn options() -> BackupOptions<'static> {
@@ -227,7 +227,17 @@ fn refuses_the_wrong_key_and_notices_changed_bytes() {
     let report = verify(&mut repository, Some(&|_, _| true)).unwrap();
     assert_eq!(report.damaged_packs, [pack]);
     let snapshot = repository.read_snapshot(&first.key).unwrap();
-    assert!(restore(&repository, &snapshot, &[], &work.path().join("out"), None).is_err());
+    // What is damaged is named and not written; what is whole is put back.
+    let out = work.path().join("out");
+    let result = restore(&repository, &snapshot, &[], &out, None).unwrap();
+    assert!(!result.failed.is_empty());
+    for failed in &result.failed {
+        assert!(!failed.is_file(), "{failed:?}");
+    }
+    let whole = manifest(&library);
+    assert!(manifest(&out)
+        .iter()
+        .all(|(name, held)| whole.get(name) == Some(held)));
 }
 
 #[test]
@@ -819,6 +829,327 @@ fn reports_a_file_it_cannot_read_and_an_unsafe_name_and_still_finishes() {
 }
 
 #[test]
+fn a_file_that_cannot_be_read_keeps_what_it_held_if_storage_still_has_it() {
+    /// Files whose content is gone (`None`, half way with time 3), or none of which can be looked at.
+    struct Files(Vec<(&'static str, i64, Option<&'static [u8]>)>, bool);
+    impl Source for Files {
+        fn list(&self, _: &[String]) -> io::Result<Vec<SourceEntry>> {
+            Ok(self
+                .0
+                .iter()
+                .map(|(name, mtime, _)| SourceEntry {
+                    name: name.to_string(),
+                    kind: frameleaf_backup_core::EntryType::File,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    mtime: *mtime,
+                    size: 3,
+                    target: None,
+                    unreadable: self.1.then(|| "cannot be looked at".to_string()),
+                    key: None,
+                })
+                .collect())
+        }
+        fn read<'a>(&'a self, at: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            /// A disk that goes away after the first bytes.
+            struct Gone;
+            impl io::Read for Gone {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("the disk is gone"))
+                }
+            }
+            let (_, mtime, body) = self.0.iter().find(|(name, ..)| *name == at[0]).unwrap();
+            match body {
+                Some(body) => Ok(Box::new(*body)),
+                None if *mtime == 3 => Ok(Box::new(io::Read::chain(&b"v"[..], Gone))),
+                None => Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+            }
+        }
+    }
+    let store = Arc::new(MemoryStore::new());
+    let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, Some(CHUNKER)).unwrap();
+    backup(
+        &mut repository,
+        &Files(vec![("held", 1, Some(b"one"))], false),
+        &options(),
+    )
+    .unwrap();
+
+    // Locked, and then cut off half way: kept both times. A file never backed up has nothing to keep.
+    for mtime in [2, 3] {
+        let result = backup(
+            &mut repository,
+            &Files(vec![("held", mtime, None), ("new", 1, None)], false),
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(result.problems.len(), 2);
+        assert_eq!(content(&repository, &result.snapshot, "held"), b"one");
+        assert!(find(&repository, &result.snapshot, &path(&["new"]))
+            .unwrap()
+            .is_none());
+        assert!(result.lost.is_empty());
+    }
+    // Readable again, it is read again.
+    let result = backup(
+        &mut repository,
+        &Files(vec![("held", 4, Some(b"two"))], false),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(content(&repository, &result.snapshot, "held"), b"two");
+    assert!(result.problems.is_empty() && result.lost.is_empty());
+
+    // One that can't even be looked at: the same.
+    let result = backup(
+        &mut repository,
+        &Files(vec![("held", 5, Some(b"two"))], true),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(content(&repository, &result.snapshot, "held"), b"two");
+    assert!(result.lost.is_empty());
+
+    // What storage no longer has is never pointed at, and the caller is told.
+    let data_pack = {
+        let entry = find(&repository, &result.snapshot, &path(&["held"]))
+            .unwrap()
+            .unwrap();
+        let id = hex::decode(&entry.chunks.unwrap()[0]).unwrap();
+        let id: frameleaf_backup_core::Id = id.try_into().unwrap();
+        repository.index[&id].pack.clone()
+    };
+    store.delete(&data_pack).unwrap();
+    for unreadable in [false, true] {
+        let store: Arc<dyn Store> = Arc::new(store.copy());
+        let mut repository = Repository::open(store, &ROOT_KEY).unwrap();
+        let result = backup(
+            &mut repository,
+            &Files(vec![("held", 5, None)], unreadable),
+            &options(),
+        )
+        .unwrap();
+        assert!(find(&repository, &result.snapshot, &path(&["held"]))
+            .unwrap()
+            .is_none());
+        assert_eq!(result.lost, [path(&["held"])]);
+    }
+}
+
+/// Storage whose reads by range (trees and chunks; the rest is read whole) fail after the first few.
+struct Silent {
+    inner: MemoryStore,
+    /// Reads by range that still answer.
+    left: std::sync::atomic::AtomicUsize,
+    status: Option<u16>,
+    code: Option<&'static str>,
+}
+
+impl Store for Silent {
+    fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>, Error> {
+        self.inner.put(key, body)
+    }
+    // fetch_update was renamed try_update in Rust 1.95; this crate still supports 1.90.
+    #[allow(deprecated)]
+    fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>, Error> {
+        let answers = |left: usize| left.checked_sub(1);
+        if range.is_some()
+            && self
+                .left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, answers)
+                .is_err()
+        {
+            return Err(Error::S3 {
+                message: "no answer".into(),
+                status: self.status,
+                code: self.code.map(Into::into),
+            });
+        }
+        self.inner.get(key, range)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<StoredObject>, Error> {
+        self.inner.list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<(), Error> {
+        self.inner.delete(key)
+    }
+}
+
+fn silent(status: Option<u16>, code: Option<&'static str>) -> (Arc<Silent>, Repository) {
+    let silent = Arc::new(Silent {
+        inner: MemoryStore::new(),
+        left: usize::MAX.into(),
+        status,
+        code,
+    });
+    let store: Arc<dyn Store> = silent.clone();
+    let repository = Repository::init(store, &ROOT_KEY, None, Some(CHUNKER)).unwrap();
+    (silent, repository)
+}
+
+#[test]
+fn ends_the_run_when_storage_does_not_say_what_a_folder_held() {
+    /// A folder with one folder in it, which can't be listed once it is away.
+    struct Away(bool);
+    impl Source for Away {
+        fn list(&self, at: &[String]) -> io::Result<Vec<SourceEntry>> {
+            if !at.is_empty() && self.0 {
+                return Err(io::Error::other("away"));
+            }
+            let kind = if at.is_empty() {
+                frameleaf_backup_core::EntryType::Dir
+            } else {
+                frameleaf_backup_core::EntryType::File
+            };
+            Ok(vec![SourceEntry {
+                name: if at.is_empty() { "Drive" } else { "file" }.into(),
+                kind,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+                size: 3,
+                target: None,
+                unreadable: None,
+                key: None,
+            }])
+        }
+        fn read<'a>(&'a self, _: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            Ok(Box::new(&b"abc"[..]))
+        }
+    }
+    for (status, code) in [
+        (None, None),
+        (Some(0), Some("computer_backup_cloud_unreachable")),
+        (Some(401), Some("invalid_client")),
+        (Some(403), Some("AccessDenied")),
+        (Some(404), Some("not-found")),
+        (Some(404), Some("NoSuchBucket")),
+        (Some(404), None),
+        (Some(408), None),
+        (Some(409), Some("lease-lost")),
+        (Some(429), None),
+        (Some(503), None),
+    ] {
+        // The folder's own tree, and the one above it.
+        for left in [0, 1] {
+            let (silent, mut repository) = silent(status, code);
+            backup(&mut repository, &Away(false), &options()).unwrap();
+            silent.left.store(left, Ordering::SeqCst);
+            let again = backup(&mut repository, &Away(true), &options());
+            assert!(again.is_err(), "{status:?} {code:?}");
+            assert_eq!(repository.list_snapshots().unwrap().len(), 1);
+        }
+    }
+    // Gone from storage: backed up again if it can be read, and named if not.
+    for (left, away, status, code) in [
+        (0, false, 404, Some("NoSuchKey")),
+        (0, true, 404, Some("NoSuchKey")),
+        (1, false, 404, Some("NoSuchKey")),
+        (1, true, 404, Some("NoSuchKey")),
+        (1, true, 416, None),
+    ] {
+        {
+            let (silent, mut repository) = silent(Some(status), code);
+            backup(&mut repository, &Away(false), &options()).unwrap();
+            silent.left.store(left, Ordering::SeqCst);
+            let noted = std::cell::RefCell::new(Vec::new());
+            let result = backup(
+                &mut repository,
+                &Away(away),
+                &BackupOptions {
+                    on_lost: Some(&|lost: &[Vec<String>]| {
+                        noted.borrow_mut().extend(lost.to_vec());
+                        Ok(())
+                    }),
+                    ..options()
+                },
+            )
+            .unwrap();
+            let expected = if away {
+                vec![path(&["Drive"])]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(result.lost, expected);
+            assert_eq!(noted.into_inner(), expected);
+            // Not stored as if it were empty.
+            silent.left.store(usize::MAX, Ordering::SeqCst);
+            assert_eq!(
+                list_folder(&repository, &result.snapshot, &[])
+                    .unwrap()
+                    .len(),
+                usize::from(!away)
+            );
+        }
+    }
+    // What could not be noted is not backed up over.
+    let (silent, mut repository) = silent(Some(404), Some("NoSuchKey"));
+    backup(&mut repository, &Away(false), &options()).unwrap();
+    silent.left.store(0, Ordering::SeqCst);
+    let refuse = |_: &[Vec<String>]| Err(io::Error::other("the disk is full").into());
+    assert!(backup(
+        &mut repository,
+        &Away(true),
+        &BackupOptions {
+            on_lost: Some(&refuse),
+            ..options()
+        },
+    )
+    .is_err());
+    assert_eq!(repository.list_snapshots().unwrap().len(), 1);
+}
+
+#[test]
+fn ends_the_run_when_storage_does_not_say_what_a_big_file_held() {
+    /// More chunks than a folder's tree holds itself.
+    struct Big(Vec<u8>, bool, i64);
+    impl Source for Big {
+        fn list(&self, _: &[String]) -> io::Result<Vec<SourceEntry>> {
+            Ok(vec![SourceEntry {
+                name: "big".into(),
+                kind: frameleaf_backup_core::EntryType::File,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: self.2,
+                size: self.0.len() as u64,
+                target: None,
+                unreadable: None,
+                key: None,
+            }])
+        }
+        fn read<'a>(&'a self, _: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            if self.1 {
+                return Err(io::Error::other("locked"));
+            }
+            Ok(Box::new(&self.0[..]))
+        }
+    }
+    let body = noise(8_000_000, 5);
+    let (silent, mut repository) = silent(Some(403), Some("AccessDenied"));
+    let first = backup(&mut repository, &Big(body.clone(), false, 1), &options()).unwrap();
+    let entry = find(&repository, &first.snapshot, &path(&["big"]))
+        .unwrap()
+        .unwrap();
+    assert!(entry.lists.is_some(), "more chunks than fit");
+    // The tree answers, the file's own list does not.
+    for (locked, mtime) in [(true, 2), (false, 1)] {
+        silent.left.store(1, Ordering::SeqCst);
+        assert!(backup(
+            &mut repository,
+            &Big(body.clone(), locked, mtime),
+            &options()
+        )
+        .is_err());
+    }
+    silent.left.store(usize::MAX, Ordering::SeqCst);
+    let kept = backup(&mut repository, &Big(body, true, 2), &options()).unwrap();
+    assert!(kept.lost.is_empty() && kept.problems[0].unread);
+}
+
+#[test]
 fn keeps_dates_before_1970_and_exact_modes() {
     let work = tempfile::tempdir().unwrap();
     let source = work.path().join("source");
@@ -876,4 +1207,116 @@ fn never_replaces_an_object_and_leaves_no_half_written_file_behind() {
         .list("")
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn a_link_that_cannot_be_made_is_named_and_everything_else_is_restored() {
+    let work = tempfile::tempdir().unwrap();
+    let (_store, mut repository) = dir_repository(work.path());
+    let entry = |name: &str, kind: EntryType, target: Option<&str>| SourceEntry {
+        name: name.into(),
+        kind,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime: 1_700_000_000_000,
+        size: 0,
+        target: target.map(String::from),
+        unreadable: None,
+        key: None,
+    };
+    struct Fixed(Vec<SourceEntry>);
+    impl Source for Fixed {
+        fn list(&self, _path: &[String]) -> std::io::Result<Vec<SourceEntry>> {
+            Ok(self.0.clone())
+        }
+        fn read<'a>(&'a self, _path: &[String]) -> std::io::Result<Box<dyn std::io::Read + 'a>> {
+            Ok(Box::new(&b"kept"[..]))
+        }
+    }
+    let source = Fixed(vec![
+        // No system makes a link to a name with a NUL in it.
+        entry("My Music", EntryType::Symlink, Some("no\0where")),
+        entry("Notes.txt", EntryType::File, None),
+        entry("same", EntryType::Symlink, Some("Notes.txt")),
+    ]);
+    let made = backup(&mut repository, &source, &options()).unwrap();
+    repository.load_index().unwrap();
+    let target = work.path().join("Documents");
+    fs::create_dir_all(target.join("My Music")).unwrap();
+    let result = restore(&repository, &made.snapshot, &[], &target, None).unwrap();
+    assert_eq!(result.links[0], target.join("My Music"));
+    // What was in the link's place is as it was.
+    assert!(target.join("My Music").is_dir());
+    assert!(result.moved_aside.is_empty());
+    assert_eq!(fs::read(target.join("Notes.txt")).unwrap(), b"kept");
+    let names = |at: &Path| {
+        let mut names: Vec<_> = fs::read_dir(at)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    #[cfg(unix)]
+    {
+        assert_eq!(names(&target), ["My Music", "Notes.txt", "same"]);
+        assert_eq!(
+            fs::read_link(target.join("same")).unwrap(),
+            Path::new("Notes.txt")
+        );
+        // A link that already leads to its target stays; only the file in the way is moved aside.
+        let again = restore(&repository, &made.snapshot, &[], &target, None).unwrap();
+        assert_eq!(again.moved_aside.len(), 1);
+        assert_eq!(again.moved_aside[0].0, target.join("Notes.txt"));
+    }
+    #[cfg(windows)]
+    assert!(names(&target)
+        .iter()
+        .all(|name| !name.starts_with(".frameleaf-restore")));
+}
+
+#[test]
+fn one_file_that_cannot_be_put_back_stops_nothing_and_trying_again_leaves_what_is_there() {
+    let work = tempfile::tempdir().unwrap();
+    let library = library(work.path());
+    let (_store, mut repository) = dir_repository(work.path());
+    let made = backup(&mut repository, &fs_source(&library), &options()).unwrap();
+    repository.load_index().unwrap();
+    let target = work.path().join("back");
+    // A folder where a file can't be written: its own files fail, the rest is put back.
+    fs::create_dir_all(target.join("Documents")).unwrap();
+    let locked = |readonly: bool| {
+        let mut mode = fs::metadata(target.join("Documents"))
+            .unwrap()
+            .permissions();
+        mode.set_readonly(readonly);
+        fs::set_permissions(target.join("Documents"), mode).unwrap();
+    };
+    if cfg!(unix) {
+        locked(true);
+        let first = restore(&repository, &made.snapshot, &[], &target, None).unwrap();
+        locked(false);
+        assert_eq!(
+            first.failed,
+            [
+                target.join("Documents/Tax"),
+                target.join("Documents/notes.txt")
+            ]
+        );
+        assert_eq!(first.files, 2);
+    }
+    let again = restore_again(&repository, &made.snapshot, &[], &target, None).unwrap();
+    assert!(again.failed.is_empty() && again.moved_aside.is_empty());
+    assert_eq!(again.files, if cfg!(unix) { 2 } else { 4 });
+    assert_eq!(manifest(&target), manifest(&library));
+    // What changed since is moved aside, as ever.
+    fs::write(target.join("big.bin"), "mine").unwrap();
+    fs::write(target.join(".frameleaf-restore-1"), "half").unwrap();
+    fs::write(target.join(".frameleaf-restore-notes"), "kept").unwrap();
+    let third = restore_again(&repository, &made.snapshot, &[], &target, None).unwrap();
+    assert_eq!((third.files, third.moved_aside.len()), (1, 1));
+    assert_eq!(fs::read(&third.moved_aside[0].1).unwrap(), b"mine");
+    assert!(!target.join(".frameleaf-restore-1").exists());
+    assert!(target.join(".frameleaf-restore-notes").exists());
 }
