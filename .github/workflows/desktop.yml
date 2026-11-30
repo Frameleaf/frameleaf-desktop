@@ -30,7 +30,7 @@ jobs:
         exclude:
           - os: ${{ github.server_url != 'https://github.com' && 'windows-latest' || 'none' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 75
     env:
       # The oldest macOS the app itself runs on: `app` in packaging/macos/minimum-versions.json.
       MACOSX_DEPLOYMENT_TARGET: '11.0'
