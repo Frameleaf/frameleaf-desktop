@@ -127,7 +127,7 @@ one is dropped once no task uses it.
 
 First setup, a new app runtime, changed model files or profile, a changed GPU or driver, a new
 sign-in or device authorization, a withdrawn model, a runtime failure that asks for requalifying,
-**Retry Setup**, and a result older than 30 days.
+**Retry setup**, and a result older than 30 days.
 
 #### Compatibility
 

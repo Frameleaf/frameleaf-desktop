@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -14,8 +15,10 @@
   import type { Connection, SetupStatus, ServerSummary, AttentionItem } from '../server-types';
   import { backupHealth, backupWarning, libraryHeadroom, storageWarning } from '../server-health';
 
-  let { connection, setup, summary, native, section = 'all', stepUp = null, onstepupclose = () => {}, onsetup, onconnection, onrefresh, onsignout, onopen }: {
+  let { connection, setup, summary, native, loading = false, section = 'all', stepUp = null, onstepupclose = () => {}, onsetup, onconnection, onrefresh, onsignout, onopen }: {
     connection: Connection; setup: SetupStatus | null; summary: ServerSummary | null; native: boolean; section?: 'all' | 'ai';
+    /** The server's first answer has not arrived: nothing is called unknown yet. */
+    loading?: boolean;
     /** The server refused this page's summary until Two-Step Verification. */
     stepUp?: StepUpRequest | null; onstepupclose?: () => void;
     onsetup: (value: SetupStatus | null) => void; onconnection: (value: Connection) => void; onrefresh: () => Promise<void> | void; onsignout: () => void; onopen: (page: string) => void;
@@ -144,19 +147,20 @@
 
 <section class="page" aria-labelledby="page-title">
   <header class="toolbar" data-tauri-drag-region>
-    <h1 id="page-title" data-tauri-drag-region>{section === 'ai' ? 'AI processing' : 'My computer'}</h1>
+    <h1 id="page-title" data-tauri-drag-region>{section === 'ai' ? 'AI processing' : 'Overview'}</h1>
     <span class="pill {section === 'ai' ? worker.pill.tone : connectionPill.tone}"><i aria-hidden="true"></i>{section === 'ai' ? worker.headline : connectionPill.label}</span>
     <span class="sp" data-tauri-drag-region></span>
     {#if section === 'ai' && canControl}
-      <div class="seg" role="group" aria-label="Worker control">
-        <button class:on={control === 'running'} aria-pressed={control === 'running'} disabled={busy || !native} onclick={() => controlWorker('running')}>Running</button>
-        <button class:on={control === 'paused'} aria-pressed={control === 'paused'} disabled={busy || !native} onclick={() => controlWorker('paused')}>Pause</button>
-        <button class:on={control === 'stopped'} aria-pressed={control === 'stopped'} disabled={busy || !native} onclick={() => controlWorker('stopped')}>Stop</button>
+      <div class="seg" role="group" aria-label="AI processing on this computer">
+        <button class:on={control === 'running'} aria-pressed={control === 'running'} disabled={busy || !native} onclick={() => controlWorker('running')}>On</button>
+        <button class:on={control === 'paused'} aria-pressed={control === 'paused'} disabled={busy || !native} onclick={() => controlWorker('paused')}>Paused</button>
+        <button class:on={control === 'stopped'} aria-pressed={control === 'stopped'} disabled={busy || !native} onclick={() => controlWorker('stopped')}>Off</button>
       </div>
     {/if}
     <button class="btn primary" disabled={busy || !native || connection.state === 'identity-changed'} onclick={photos}><Icon name="open" />Open Photos</button>
   </header>
   <div class="body">
+    <AppBanners />
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} reference={failureReference} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={onstepupclose} />{/key}{/if}
     {#if section === 'all'}
@@ -182,12 +186,12 @@
           <div class="row">
             <span class="ic" aria-hidden="true"><Icon name="server" /></span>
             <span class="l"><b>{hostOf(connection.server)}</b><small>Signed in as {connection.name} · {connectionTransport(connection.server)}{summary?.me?.isAdmin ? ' · Administrator' : ''}</small></span>
-            <button class="btn" disabled={busy} onclick={onsignout}>Sign Out…</button>
+            <button class="btn" disabled={busy} onclick={onsignout}>Sign out…</button>
           </div>
           {#if summary?.storage || summary?.version}
-            <div class="kv">
-              <div><span>Version check</span><b>{summary?.version?.releaseVersion ? `Newest ${summary.version.releaseVersion}` : 'No newer version seen'}</b><small class="muted" style="display:block;font-size:12px;margin-top:3px">checked {relativeTime(summary?.version?.checkedAt ?? null)}</small></div>
-              <div><span>Connection</span><b>{connection.features.worker ? 'Desktop workers supported' : 'Desktop workers need a server update'}</b><small class="muted" style="display:block;font-size:12px;margin-top:3px">{connection.features.sources ? 'Photo sources available' : 'Photo sources need a server update'}</small></div>
+            <div class="kv two">
+              <div><span>Server version</span><b>{summary?.version?.releaseVersion ? `Update available: ${summary.version.releaseVersion}` : 'Up to date'}</b><small class="muted" style="display:block;font-size:12px;margin-top:3px">{summary?.version?.checkedAt ? `Checked ${relativeTime(summary.version.checkedAt)}` : 'Not checked yet'}</small></div>
+              <div><span>This computer</span><b>{connection.features.worker ? 'Can help with AI processing' : 'AI help needs a server update'}</b><small class="muted" style="display:block;font-size:12px;margin-top:3px">{connection.features.sources ? 'Can copy photo folders to your server' : 'Copying photo folders needs a server update'}</small></div>
             </div>
           {/if}
         </div>
@@ -199,7 +203,7 @@
             <span class="ic" aria-hidden="true"><Icon name="server" /></span>
             <span class="l">
               <b>Library drive</b>
-              <small style={storage.usedPercent !== null ? 'margin-bottom:8px' : ''}>{storage.capacity ?? 'Available space is unknown.'}{storage.usedPercent !== null ? ` · ${storage.usedPercent}% used` : ''}</small>
+              <small style={storage.usedPercent !== null ? 'margin-bottom:8px' : ''}>{storage.capacity ?? (loading ? 'Checking…' : 'Available space is unknown.')}{storage.usedPercent !== null ? ` · ${storage.usedPercent}% used` : ''}</small>
               {#if storage.usedPercent !== null}<span class="progress" role="progressbar" aria-valuenow={storage.usedPercent} aria-valuemin="0" aria-valuemax="100" aria-label="Library drive used"><span style="width:{storage.usedPercent}%"></span></span>{/if}
             </span>
           </div>
@@ -218,22 +222,22 @@
       <div class="group-head">
         <h2 class="group-title">{section === 'ai' ? 'This computer' : 'AI processing'}</h2>
         {#if section === 'all' && canControl}
-          <div class="seg" role="group" aria-label="Worker control">
-            <button class:on={control === 'running'} aria-pressed={control === 'running'} disabled={busy || !native} onclick={() => controlWorker('running')}>Running</button>
-            <button class:on={control === 'paused'} aria-pressed={control === 'paused'} disabled={busy || !native} onclick={() => controlWorker('paused')}>Pause</button>
-            <button class:on={control === 'stopped'} aria-pressed={control === 'stopped'} disabled={busy || !native} onclick={() => controlWorker('stopped')}>Stop</button>
+          <div class="seg" role="group" aria-label="AI processing on this computer">
+            <button class:on={control === 'running'} aria-pressed={control === 'running'} disabled={busy || !native} onclick={() => controlWorker('running')}>On</button>
+            <button class:on={control === 'paused'} aria-pressed={control === 'paused'} disabled={busy || !native} onclick={() => controlWorker('paused')}>Paused</button>
+            <button class:on={control === 'stopped'} aria-pressed={control === 'stopped'} disabled={busy || !native} onclick={() => controlWorker('stopped')}>Off</button>
           </div>
         {/if}
       </div>
       <div class="group" role="group" aria-label="Computer processing status">
         <div class="row">
           <span class="ic" aria-hidden="true"><Icon name="ai" /></span>
-          <span class="l"><b>{worker.headline}</b><small><ErrorText text={worker.detail} reference={worker.reference} /></small>{#if worker.diagnostic}<small class="diagnostic" title="What the AI runtime reported when it stopped">{worker.diagnostic}</small>{/if}</span>
+          <span class="l"><b>{worker.headline}</b><small><ErrorText text={worker.detail} reference={worker.reference} /></small>{#if worker.diagnostic}<details class="more"><summary>Details</summary><p>{worker.diagnostic}</p></details>{/if}</span>
           <span class="pill {worker.pill.tone}"><i aria-hidden="true"></i>{worker.pill.label}</span>
-          {#if worker.action === 'download-models'}<button class="btn" disabled={busy || !native} onclick={() => prepareModels(true)}>Download Models</button>{/if}
-          {#if worker.action === 'check-approval'}<button class="btn" disabled={busy || !native} onclick={checkApproval}>Check Approval</button>{/if}
-          {#if worker.action === 'check-server'}<button class="btn" disabled={busy || !native} onclick={checkApproval}>Check Again</button>{/if}
-          {#if worker.action === 'retry-setup'}<button class="btn" disabled={busy || !native} onclick={() => prepareModels(false)}>Retry Setup</button>{/if}
+          {#if worker.action === 'download-models'}<button class="btn" disabled={busy || !native} onclick={() => prepareModels(true)}>Download models</button>{/if}
+          {#if worker.action === 'check-approval'}<button class="btn" disabled={busy || !native} onclick={checkApproval}>Check approval</button>{/if}
+          {#if worker.action === 'check-server'}<button class="btn" disabled={busy || !native} onclick={checkApproval}>Check again</button>{/if}
+          {#if worker.action === 'retry-setup'}<button class="btn" disabled={busy || !native} onclick={() => prepareModels(false)}>Retry setup</button>{/if}
         </div>
         {#if worker.finished}
           <div class="row"><span class="l"><b>Tasks finished</b><small>{worker.finished}</small></span></div>
@@ -251,7 +255,7 @@
           <div class="row" class:top={!!setup?.models?.download}>
             <span class="l">
               <b>Selected model files</b>
-              <small>{setup?.models ? `${formatBytes(setup.models.verifiedBytes)} verified on this computer · ${formatBytes(setup.models.totalBytes)} needed` : 'Storage unknown'}</small>
+              <small>{setup?.models ? `${formatBytes(setup.models.verifiedBytes)} verified on this computer · ${formatBytes(setup.models.totalBytes)} needed` : setup ? 'Not known yet' : 'Checking…'}</small>
               {#if setup?.models?.download}
                 {@const transfer = setup.models.download}
                 {@const downloaded = Math.min(100, Math.round(transfer.receivedBytes / transfer.totalBytes * 100))}
@@ -271,7 +275,7 @@
               {/if}
             </span>
             {#each packView.actions as action, index (action)}
-              <button class="btn" class:primary={index === 0 && action === 'download' && !pack?.declined} class:quiet={index > 0} disabled={!native || (packBusy && action !== 'cancel')} onclick={() => packAction(action)}>{action === 'download' ? (pack?.state === 'failed' ? 'Try Again' : 'Download') : action === 'decline' ? 'Not Now' : action === 'cancel' ? 'Cancel' : 'Try Again'}</button>
+              <button class="btn" class:primary={index === 0 && action === 'download' && !pack?.declined} class:quiet={index > 0} disabled={!native || (packBusy && action !== 'cancel')} onclick={() => packAction(action)}>{action === 'download' ? (pack?.state === 'failed' ? 'Try again' : 'Download') : action === 'decline' ? 'Not now' : action === 'cancel' ? 'Cancel' : 'Try again'}</button>
             {/each}
           </div>
         {/if}
@@ -285,7 +289,7 @@
         <!-- Read out when AI processing stops and needs the person; routine changes (working, idle) stay quiet. -->
         <span class="visually-hidden" role="status">{worker.attention === 'needs-you' ? `${worker.headline}. ${worker.detail}` : ''}</span>
       </div>
-      <p class="foot">Processing starts only after the selected models pass qualification on this {computer}. Pausing finishes the current task first. When your server’s owner marks this {computer} for the household, it may process other members’ photos (never Locked photos). Server administration uses your existing Frameleaf permissions inside Photos.</p>
+      <p class="foot">Pausing finishes the current task first. If your server’s owner shares this {computer} with the household, it may also process other members’ photos, never Locked ones.</p>
     </div>
 
     {#if section === 'ai'}
@@ -316,11 +320,11 @@
             <div class="row">
               <span class="ic dim" aria-hidden="true"><Icon name="folder" /></span>
               <span class="l"><b>No photo folder connected</b><small>Choose a folder to copy photos to your server. Originals stay where they are.</small></span>
-              <button class="btn" onclick={() => onopen('sources')}>Add Folder…</button>
+              <button class="btn" onclick={() => onopen('sources')}>Add folder…</button>
             </div>
           {/if}
         </div>
-        <p class="foot">Originals stay in their folders. A copy counts only after your server verifies its stored bytes.</p>
+        <p class="foot">Originals stay in their folders. A copy counts once your server has checked it.</p>
       </div>
     {/if}
   </div>

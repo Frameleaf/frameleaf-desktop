@@ -65,7 +65,7 @@ test('a refusal that needs Two-Step Verification carries its methods and transac
     assert.equal(verificationRequired(other), null);
   }
   // A page that only shows a message still names it.
-  assert.equal(connectionError({ code: 'verification_required', methods: [], transaction: 'txn' }), 'This needs Two-Step Verification.');
+  assert.equal(connectionError({ code: 'verification_required', methods: [], transaction: 'txn' }), 'Your server asks for Two-Step Verification before it can do this.');
 });
 
 test('the words on screen are the fixed sign-in vocabulary', () => {

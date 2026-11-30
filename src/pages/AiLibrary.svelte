@@ -76,7 +76,7 @@
           <span class="muted">{progress?.finished ?? 'Progress unknown'}</span>
         </div>
       {/each}
-      <div class="row"><span class="l"><b>Execution location</b><small>Unknown for Library queues.</small></span></div>
+      <div class="row"><span class="l"><b>Where this work runs</b><small>Your library doesn’t report where each of these tasks runs.</small></span></div>
     {/if}
   </div>
   {#if connected && admin}

@@ -232,18 +232,18 @@ async function qualifyInteractive() {
   };
   try {
     process.stderr.write(`Disposable Library: http://127.0.0.1:2283\nAccount: ${credentials.email}\nTemporary password: ${password}\n`);
-    await confirm(`Sign in, open Photo sources, choose ${receipt}, enable Watch this folder and background reads, then approve. Confirm Pause Watching is available.`);
+    await confirm(`Sign in, open Photo sources, choose ${receipt}, enable Watch this folder and background reads, then approve. Confirm Pause watching is available.`);
     await confirm('Close the Desktop window using its close button. Confirm it is no longer visible and Desktop remains in the Dock or tray. Keep the window closed until prompted.');
     await writeFile(hiddenFile, original, { flag: 'wx' });
     const hiddenId = await waitWatched(filename, original);
-    await confirm('Confirm the window stayed closed until the original and thumbnail verified. Reopen the existing Desktop from the Dock or tray and pause watching. Confirm Resume Watching is available.');
+    await confirm('Confirm the window stayed closed until the original and thumbnail verified. Reopen the existing Desktop from the Dock or tray and pause watching. Confirm Resume watching is available.');
     await writeFile(pausedFile, resumed, { flag: 'wx' });
     await observeScans(async () => {
       running();
       assert.equal(await findWatched(resumedName), undefined, 'A paused watcher imported an original');
       assert.equal(await findWatched(filename), hiddenId);
     });
-    await confirm('Select Resume Watching for the same folder without choosing or approving it again. Confirm Pause Watching is available.');
+    await confirm('Select Resume watching for the same folder without choosing or approving it again. Confirm Pause watching is available.');
     const resumedId = await waitWatched(resumedName, resumed);
     assert.notEqual(hiddenId, resumedId);
     await observeScans(async () => {

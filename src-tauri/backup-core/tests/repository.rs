@@ -950,6 +950,8 @@ impl Store for Silent {
     fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>, Error> {
         self.inner.put(key, body)
     }
+    // fetch_update was renamed try_update in Rust 1.95; this crate still supports 1.90.
+    #[allow(deprecated)]
     fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>, Error> {
         let answers = |left: usize| left.checked_sub(1);
         if range.is_some()

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AppBanners from './AppBanners.svelte';
   import ErrorText from './ErrorText.svelte';
   import { onMount } from 'svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -308,13 +309,17 @@
   function openRestore() {
     void perform(async () => { await checkReview(); if (manager && recovery) { createBackupRestoreIntent(manager, recovery, null); restoreApproved = false; restoreConfirmation = true; } }, true);
   }
+  const reviewedWhen = $derived.by(() => {
+    const time = backups.find(backup => backup.id === recoveryIntent?.snapshot)?.time;
+    return time ? formatWhen(time, now) : '';
+  });
   function reviewPill(id: string): { label: string; tone: string } {
     if (operation && operation.kind === 'backup' && operation.state !== 'complete' && backups[0]?.id === id) return { label: 'In progress', tone: 'wait' };
     if (restorePending?.snapshot === id) return databaseReady ? { label: 'Database restored', tone: 'ok' } : { label: restoreOperation && restoreOperation.state !== 'running' ? 'Needs attention' : 'Restoring', tone: 'wait' };
     if (recoveryIntent?.snapshot !== id) return { label: 'Not reviewed', tone: 'off' };
     if (!recovery) return { label: 'Review not checked', tone: 'wait' };
     if (recovery.state === 'preparing') return { label: 'Reviewing', tone: 'wait' };
-    if (recovery.state === 'prepared') return recovery.requiresRuntimeChange ? { label: 'Needs runtime change', tone: 'off' } : { label: `Review ready · ${countdown(recovery.expires, now).replace(/:\d\d$/, '')} min`, tone: 'ok' };
+    if (recovery.state === 'prepared') return recovery.requiresRuntimeChange ? { label: 'Made with another version', tone: 'off' } : { label: `Review ready · ${countdown(recovery.expires, now).replace(/:\d\d$/, '')} min`, tone: 'ok' };
     if (recovery.state === 'expired') return { label: 'Review expired', tone: 'off' };
     if (recovery.state === 'interrupted') return { label: 'Review interrupted', tone: 'off' };
     return { label: 'Review failed', tone: 'bad' };
@@ -330,32 +335,23 @@
     <span class="sp" data-tauri-drag-region></span>
     {#if manager}
       {#if focus === 'manager'}
-        <button class="btn" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('start')} onclick={() => begin('start')}><Icon name="play" />Start</button>
-        <button class="btn" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('stop')} onclick={() => { password = ''; confirmation = 'stop'; }}><Icon name="stop" />Stop</button>
-        <button class="btn" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('restart')} onclick={() => { password = ''; confirmation = 'restart'; }}><Icon name="restart" />Restart</button>
+        <button class="btn" class:primary={serverPill.label === 'Stopped'} disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('start')} onclick={() => begin('start')}><Icon name="play" />Start</button>
+        <button class="btn quiet" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('stop')} onclick={() => { password = ''; confirmation = 'stop'; }}><Icon name="stop" />Stop</button>
+        <button class="btn quiet" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('restart')} onclick={() => { password = ''; confirmation = 'restart'; }}><Icon name="restart" />Restart</button>
       {/if}
       <button class="btn" disabled={busy || active || expired || deviceChanged || !manager.scopes.includes('backup')} onclick={() => begin('backup')}><Icon name="backup" />Back up</button>
       {#if authorized}
-        <span class="pill wait" style="margin-left:6px" title="Manager actions are authorized for five minutes"><Icon name="key" />Authorized · {countdown(authorizedUntil ?? 0, now)}</span>
+        <span class="pill wait" style="margin-left:6px" title="Manager actions stay authorized for five minutes"><Icon name="key" />Authorized · {countdown(authorizedUntil ?? 0, now)}</span>
       {:else}
         <button class="btn quiet" style="margin-left:6px" disabled={busy || expired || deviceChanged} onclick={() => { password = ''; recoveryAuthorization = false; restoreAuthorization = null; authorization = 'authorize'; }}><Icon name="key" />Authorize…</button>
       {/if}
     {/if}
   </header>
   <div class="body">
+    {#if !embedded}<AppBanners />{/if}
     {#if !native}<p class="foot" style="margin:0">Open the installed desktop app to pair securely with Manager.</p>{/if}
-    {#if focus === 'backups'}<MediaCopy />{/if}
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if notice}<div class="inline-msg" role="status"><p>{notice}</p><button class="btn small quiet" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
-    {#if focus === 'backups' || embedded || manager}
-      <div>
-        <div class="group-head"><h2 class="group-title">Library recovery</h2></div>
-        <div class="group">
-          <div class="row top"><span class="l"><b>Recover the database</b><small>Use Manager if your original files are intact and you need an earlier database. {manager ? 'Load backups, choose the date you want, and review that recovery point.' : 'Pair with Manager and allow backup recovery to review available recovery points.'} Manager verifies the backup and prepares a separate database before switching this installation to it.</small></span></div>
-          <div class="row top"><span class="l"><b>Recover missing photos and videos</b><small>Use a separate media backup from the matching recovery point. With your backup tool, restore to an empty folder or drive outside the live library. Compare the recovered files with the backup inventory and checksums where available. Open full-size originals and play recovered videos from that location before moving any files into service.</small></span></div>
-        </div>
-      </div>
-    {/if}
     {#if manager}
       <div>
         <div class="group">
@@ -367,11 +363,11 @@
           </div>
           <div class="kv">
             <div><span>Manager access</span><b class:danger-text={expired}>{expired ? 'Expired' : `Until ${formatDate(manager.expiresAt)}`}</b></div>
-            <div><span>Certificate</span><b>{manager.certificateSha256 ? `Verified · ${fingerprintShort(manager.certificateSha256)}` : manager.origin.startsWith('http:') ? 'HTTP · unencrypted' : 'System trust'}</b></div>
+            <div><span>Connection security</span><b title={manager.certificateSha256 ? `Certificate ${fingerprintShort(manager.certificateSha256)}` : undefined}>{manager.certificateSha256 ? 'Verified' : manager.origin.startsWith('http:') ? 'Not encrypted (home network)' : 'Trusted by this computer'}</b></div>
             <div><span>Permissions</span><b>{[manager.scopes.some(scope => ['start', 'stop', 'restart'].includes(scope)) ? 'Control' : null, manager.scopes.includes('backup') ? 'backup' : null, manager.scopes.includes('restore') ? 'restore' : null].filter(Boolean).join(', ') || 'Status only'}</b></div>
           </div>
         </div>
-        <p class="foot">These controls manage the server only. They do not pause this computer’s AI worker. Database backups do not include photos or videos.</p>
+        <p class="foot">These controls manage the server only. They do not pause AI processing on this computer. Database backups do not include photos or videos.</p>
       </div>
 
       {#if pending || operation}
@@ -382,12 +378,13 @@
               <span class="ic" aria-hidden="true"><Icon name={(pending?.action || operation!.kind) === 'backup' ? 'backup' : (pending?.action || operation!.kind) === 'stop' ? 'stop' : (pending?.action || operation!.kind) === 'restart' ? 'restart' : 'play'} /></span>
               <span class="l">
                 <b>{labels[pending?.action || operation!.kind]}</b>
-                <small style={operationProgress ? 'margin-bottom:8px' : ''}>{operation?.step ? (Object.hasOwn(steps, operation.step) ? steps[operation.step] : 'Manager is processing this operation.') : operation ? operation.state === 'complete' ? operation.error ? 'Finished with a condition that needs review.' : 'Completed' : 'In progress' : pending?.id ? 'Waiting for operation state' : 'Request outcome has not been confirmed'}{operationProgress ? ` · step ${operationProgress.step} of ${operationProgress.total}` : ''}</small>
+                <small style={operationProgress ? 'margin-bottom:8px' : ''}>{operation?.step ? (Object.hasOwn(steps, operation.step) ? steps[operation.step] : 'Manager is processing this operation.') : operation ? operation.state === 'complete' ? operation.error ? 'Finished with a condition that needs review.' : 'Completed' : 'In progress' : pending?.id ? 'Checking how it is going…' : 'Frameleaf has not heard back yet'}{operationProgress ? ` · step ${operationProgress.step} of ${operationProgress.total}` : ''}</small>
                 {#if operationProgress}<span class="progress" role="progressbar" aria-valuenow={operationProgress.percent} aria-valuemin="0" aria-valuemax="100" aria-label="Backup progress"><span style="width:{operationProgress.percent}%"></span></span>{/if}
                 {#if operation?.error}<small class="danger-text" style="margin-top:8px"><ErrorText text={managerError(operation.error)} /></small>{/if}
-                {#if pending?.id || operation?.id}<small style="margin-top:8px">Operation <code>{shortId(pending?.id || operation?.id, 8)}</code>{operation?.createdAt ? ` · started ${formatWhen(operation.createdAt, now)}` : ''}{pending ? ' · an accepted request can still be in progress; retrying keeps its original identity' : ''}</small>{/if}
+                {#if operation?.createdAt || pending}<small style="margin-top:8px">{operation?.createdAt ? `Started ${formatWhen(operation.createdAt, now)}` : ''}{operation?.createdAt && pending ? ' · ' : ''}{pending ? 'It may still be running. Trying again never starts it twice.' : ''}</small>{/if}
+                {#if pending?.id || operation?.id}<details class="more"><summary>Details</summary><p>Reference <code>{shortId(pending?.id || operation?.id, 8)}</code></p></details>{/if}
               </span>
-              <span class="pill {operation ? operation.state === 'complete' ? operation.error ? 'bad' : 'ok' : operation.state === 'failed' ? 'bad' : operation.state === 'interrupted' ? 'off' : 'wait' : 'wait'}" role="status"><i aria-hidden="true"></i>{operation ? operation.state === 'complete' ? operation.error ? 'Needs review' : 'Completed' : operation.state === 'failed' ? 'Needs attention' : operation.state === 'interrupted' ? 'Interrupted' : 'In progress' : pending?.id ? 'Checking' : 'Unconfirmed'}</span>
+              <span class="pill {operation ? operation.state === 'complete' ? operation.error ? 'bad' : 'ok' : operation.state === 'failed' ? 'bad' : operation.state === 'interrupted' ? 'off' : 'wait' : 'wait'}" role="status"><i aria-hidden="true"></i>{operation ? operation.state === 'complete' ? operation.error ? 'Needs review' : 'Completed' : operation.state === 'failed' ? 'Needs attention' : operation.state === 'interrupted' ? 'Interrupted' : 'In progress' : pending?.id ? 'Checking' : 'Not confirmed'}</span>
               {#if pending}
                 <button class="btn" disabled={busy || deviceChanged} onclick={() => perform(pending?.id ? pollOperation : sendPending)}>{pending.id ? 'Check' : 'Retry'}</button>
                 {#if operation?.state === 'failed' || operation?.state === 'interrupted'}<button class="btn" disabled={busy || expired || deviceChanged} onclick={() => perform(resume)}>Resume</button>{/if}
@@ -411,14 +408,13 @@
             <div class="empty">No database backups were found.</div>
           {:else}
             <table class="table">
-              <thead><tr><th scope="col">Created</th><th scope="col">Backup</th><th scope="col">Status</th><th scope="col" class="right"><span class="sr">Actions</span></th></tr></thead>
+              <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col" class="right"><span class="sr">Actions</span></th></tr></thead>
               <tbody>
                 {#each backups as backup (backup.id)}
                   {@const pill = reviewPill(backup.id)}
                   {@const reviewing = recoveryIntent?.snapshot === backup.id}
                   <tr>
-                    <td>{formatWhen(backup.time, now)}</td>
-                    <td><code>{shortId(backup.id)}</code></td>
+                    <td title={`Reference ${shortId(backup.id)}`}>{formatWhen(backup.time, now)}</td>
                     <td><span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span></td>
                     <td class="right">
                       {#if reviewing && recovery?.state === 'prepared' && !recovery.requiresRuntimeChange && !restorePending}
@@ -440,8 +436,8 @@
             <div class="row top">
               <span class="ic" aria-hidden="true"><Icon name="backup" /></span>
               <span class="l">
-                <b>Review of backup <code>{shortId(recoveryIntent.snapshot)}</code></b>
-                <small role="status">{!recovery ? 'Review outcome has not been checked.' : recovery.state === 'preparing' ? 'Backup review is in progress. Check again when ready.' : recovery.state === 'prepared' ? `Database backup verified. Created ${formatWhen(recovery.createdAt, now)}. ${recovery.requiresRuntimeChange ? `This backup requires a runtime change from ${recovery.targetRelease} to ${recovery.release}.` : `Backup metadata matches ${recovery.targetRelease}.`} Coverage is database only. Review valid until ${new Date(recovery.expires).toLocaleTimeString()}.` : recovery.state === 'expired' ? 'This review expired. Start a new review.' : recovery.state === 'interrupted' ? 'Manager restarted before the review finished. Start a new review.' : 'The backup could not be verified. Check the backup before starting another review.'}</small>
+                <b>{reviewedWhen ? `Review of backup from ${reviewedWhen}` : 'Review of backup'}</b>
+                <small role="status">{!recovery ? 'Review outcome has not been checked.' : recovery.state === 'preparing' ? 'Backup review is in progress. Check again when ready.' : recovery.state === 'prepared' ? `Database backup verified. Created ${formatWhen(recovery.createdAt, now)}. ${recovery.requiresRuntimeChange ? `This backup was made with ${recovery.release}, and this server runs ${recovery.targetRelease}, so the server would have to change version to use it.` : `It matches this server’s version (${recovery.targetRelease}).`} It covers the database only. Review valid until ${new Date(recovery.expires).toLocaleTimeString()}.` : recovery.state === 'expired' ? 'This review expired. Start a new review.' : recovery.state === 'interrupted' ? 'Manager restarted before the review finished. Start a new review.' : 'The backup could not be verified. Check the backup before starting another review.'}</small>
               </span>
               <button class="btn" disabled={busy || expired || deviceChanged} onclick={() => perform(checkReview, true)}>Check review</button>
               {#if recovery && recovery.state !== 'preparing'}<button class="btn quiet" disabled={busy || !!restorePending} onclick={() => perform(async () => clearReview())}>Choose another backup</button>{/if}
@@ -451,7 +447,7 @@
             <div class="row top" aria-label="Database restore progress">
               <span class="ic" aria-hidden="true"><Icon name="restart" /></span>
               <span class="l">
-                <b>Database restore from <code>{shortId(restorePending.snapshot)}</code></b>
+                <b>Database restore</b>
                 <small role="status">{!restoreOperation ? 'Restore outcome has not been checked. Keep this request to recover its status.' : databaseReady ? 'Manager verified the database and started the server. Check original photos and videos separately.' : restoreOperation.state === 'running' ? 'Database restore is running. Keep the computer and server connected.' : 'Manager has yet to confirm a successful database restore. Keep this request and check Manager before proceeding.'}{restoreOperation?.state === 'running' && restoreOperation.step ? ` · ${Object.hasOwn(steps, restoreOperation.step) ? steps[restoreOperation.step] : 'Checking database restore progress'}` : ''}</small>
               </span>
               <span class="pill {databaseReady ? 'ok' : restoreOperation && restoreOperation.state !== 'running' ? 'bad' : 'wait'}"><i aria-hidden="true"></i>{databaseReady ? 'Database restored' : restoreOperation?.state === 'running' ? 'Running' : restoreOperation ? 'Needs attention' : 'Unchecked'}</span>
@@ -488,7 +484,7 @@
             {/if}
             <div class="form-row top"><label for="manager-allow">Permissions</label><span>
               <label class="check"><input id="manager-allow" type="checkbox" bind:checked={allowManagement} required />Allow this computer to start, stop and restart this server, and create database backups.</label>
-              <label class="check" style="margin-top:8px"><input type="checkbox" bind:checked={allowRecovery} />Also allow backup recovery reviews and restore operations.</label>
+              <label class="check" style="margin-top:8px"><input type="checkbox" bind:checked={allowRecovery} />Also allow it to review and restore database backups.</label>
             </span></div>
             <div class="form-row"><span></span><span class="actions">
               <button class="btn primary" disabled={!allowManagement || (!http && !!pem.trim() && (!fingerprint || !certificateApproved))}>{busy ? 'Pairing…' : 'Pair with Manager'}</button>
@@ -496,9 +492,19 @@
             </span></div>
           </fieldset>
         </form>
-        <p class="foot">Pair this computer with Frameleaf Manager to control your server, including when Photos is stopped. Your Manager password is used for this sign-in and is not saved. The separate management grant stays in your computer’s secure credential store.</p>
+        <p class="foot">Pair this computer with Frameleaf Manager to control your server, including when Photos is stopped. Your Manager password is used for this sign-in and is not saved. Frameleaf keeps its own permission in your computer’s secure credential store.</p>
       </div>
     {/if}
+    {#if focus === 'backups' || embedded || manager}
+      <div>
+        <div class="group-head"><h2 class="group-title">How recovery works</h2></div>
+        <div class="group">
+          <div class="row top"><span class="l"><b>Recover the database</b><small>Use Manager if your original files are intact and you need an earlier database. {manager ? 'Load backups, choose the date you want, and review that recovery point.' : 'Pair with Manager and allow backup recovery to review available recovery points.'} Manager verifies the backup and prepares a separate database before switching this installation to it.</small></span></div>
+          <div class="row top"><span class="l"><b>Recover missing photos and videos</b><small>Use a separate media backup from the matching recovery point. With your backup tool, restore to an empty folder or drive outside the live library. Compare the recovered files with the backup inventory and checksums where available. Open full-size originals and play recovered videos from that location before moving any files into service.</small></span></div>
+        </div>
+      </div>
+    {/if}
+    {#if focus === 'backups'}<MediaCopy />{/if}
   </div>
 </section>
 
@@ -511,7 +517,7 @@
     {/if}
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { confirmation = null; password = ''; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy || deviceChanged}>{confirmation === 'stop' ? 'Stop Server' : 'Restart Server'}</button>
+      <button class="btn danger" type="submit" disabled={busy || deviceChanged}>{confirmation === 'stop' ? 'Stop server' : 'Restart server'}</button>
     {/snippet}
   </Sheet>
 {/if}
@@ -523,7 +529,7 @@
     {#if sheetFailure}<p class="danger-text" role="alert"><ErrorText text={sheetFailure} /></p>{/if}
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={closeAuthorization}>Cancel</button>
-      <button class="btn {authorization === 'disconnect' ? 'danger' : 'primary'}" type="submit" disabled={busy}>{authorization === 'disconnect' ? 'Remove Pairing' : restoreAuthorization ? 'Authorize Restore' : recoveryAuthorization ? 'Authorize and Review' : pending ? 'Authorize and Continue' : 'Authorize'}</button>
+      <button class="btn {authorization === 'disconnect' ? 'danger' : 'primary'}" type="submit" disabled={busy}>{authorization === 'disconnect' ? 'Remove pairing' : restoreAuthorization ? 'Authorize restore' : recoveryAuthorization ? 'Authorize and review' : pending ? 'Authorize and continue' : 'Authorize'}</button>
     {/snippet}
   </Sheet>
 {/if}
@@ -534,7 +540,7 @@
     <label class="check"><input type="checkbox" bind:checked={restoreApproved} required disabled={busy} />I understand and want to restore this database backup.</label>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { restoreConfirmation = false; restoreApproved = false; }}>Cancel</button>
-      <button class="btn danger" type="submit" disabled={busy || !restoreApproved}>Restore Database</button>
+      <button class="btn danger" type="submit" disabled={busy || !restoreApproved}>Restore database</button>
     {/snippet}
   </Sheet>
 {/if}

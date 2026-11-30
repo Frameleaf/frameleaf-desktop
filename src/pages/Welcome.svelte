@@ -1,5 +1,6 @@
 <script lang="ts">
   import ErrorText from '../ErrorText.svelte';
+  import AppBanners from '../AppBanners.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import mark from '../mark.svg';
@@ -13,7 +14,9 @@
   import { mergeServers, initials, computerWord, platformFromUserAgent, nearbySignIn, type ServerEntry } from '../ui-state';
   import type { Connection, CloudAccount, CloudServer, DiscoveredServer, SignInOptions, SignInOutcome } from '../server-types';
 
-  let { native, hostActive, cloudAccount, managerRevision, onlocked, onconnected, oncloudaccount, onhostactive, onmanagerchange, onmanagerstate }: {
+  let { native, hostActive, cloudAccount, managerRevision, librariesBusy = false, onlibraries = undefined, onlocked, onconnected, oncloudaccount, onhostactive, onmanagerchange, onmanagerstate }: {
+    /** Opens the libraries saved on this computer; left out where switching is not possible. */
+    librariesBusy?: boolean; onlibraries?: (() => void) | undefined;
     native: boolean; hostActive: boolean; cloudAccount: CloudAccount | null; managerRevision: number;
     onlocked: () => void; onconnected: (connection: Connection) => void; oncloudaccount: (account: CloudAccount | null) => void;
     onhostactive: (active: boolean) => void; onmanagerchange: () => void; onmanagerstate: (paired: boolean) => void;
@@ -179,6 +182,7 @@
         </button>
       </div>
     {/if}
+    <AppBanners />
     {#if failure}<div class="inline-msg error notice" class:wide={showServers} role="alert"><p><ErrorText text={failure} /></p><button class="btn small quiet" type="button" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if notice}<div class="inline-msg notice" class:wide={showServers} role="status"><p>{notice}</p><button class="btn small quiet" type="button" onclick={() => { notice = ''; }}>Dismiss</button></div>{/if}
 
@@ -202,7 +206,7 @@
             {#if entry.action === 'connect'}
               <button class="btn" class:primary={entry === entries[0]} type="button" disabled={busy || !entry.online || entry.cloud?.status === 'revoked'} onclick={() => connectCloud(entry)}>{connectingKey === entry.key ? 'Connecting…' : 'Connect'}</button>
             {:else}
-              <button class="btn" type="button" disabled={busy} onclick={() => signInTo(entry)}>{entry.action === 'setup' ? 'Set Up…' : 'Sign In…'}</button>
+              <button class="btn" type="button" disabled={busy} onclick={() => signInTo(entry)}>{entry.action === 'setup' ? 'Set up…' : 'Sign in…'}</button>
             {/if}
           </div>
         {/each}
@@ -234,10 +238,10 @@
       </div>
     {:else}
       <div class="start">
-        <button class="btn primary" type="button" disabled={cloudBusy || !native} onclick={() => cloudLocked ? restoreCloud(true) : cloudSignIn()}><Icon name="cloud" />{cloudLocked ? 'Restore Saved Frameleaf Sign-In' : 'Sign In with Frameleaf'}</button>
-        <button class="btn" type="button" disabled={cloudBusy || !native} onclick={createAccount}>Create a Frameleaf Account</button>
+        <button class="btn primary" type="button" disabled={cloudBusy || !native} onclick={() => cloudLocked ? restoreCloud(true) : cloudSignIn()}><Icon name="cloud" />{cloudLocked ? 'Restore saved Frameleaf sign-in' : 'Sign in with Frameleaf'}</button>
+        <button class="btn" type="button" disabled={cloudBusy || !native} onclick={createAccount}>Create a Frameleaf account</button>
         <p class="sub">One free Frameleaf account signs you in to your servers from home or away. Your photos stay on your own server. Accounts are made at Frameleaf, never on someone’s server.</p>
-        <button class="btn quiet" type="button" onclick={ownSignIn}>Sign In with a Server Password Instead</button>
+        <button class="btn quiet" type="button" onclick={ownSignIn}>Sign in with a server Password instead</button>
       </div>
       <div class="list" role="list" aria-label="Servers on this network" aria-busy={looking}>
         <div class="sec">Servers on this network{looking ? ' · Looking…' : ''}</div>
@@ -245,7 +249,7 @@
           <div class="srv" role="listitem">
             <span class="ic" aria-hidden="true"><Icon name="radar" /></span>
             <span class="l"><b>{entry.name}</b><small>{nearbySignIn(entry)} · {entry.host}</small></span>
-            <button class="btn" type="button" disabled={lookingUp || !native} onclick={() => openServer(entry.url)}>{entry.setup === 'needed' && !entry.linked ? 'Set Up…' : 'Sign In…'}</button>
+            <button class="btn" type="button" disabled={lookingUp || !native} onclick={() => openServer(entry.url)}>{entry.setup === 'needed' && !entry.linked ? 'Set up…' : 'Sign in…'}</button>
           </div>
         {:else}
           <div class="empty" role="listitem">{looking ? 'Looking…' : 'None found yet'}</div>
@@ -253,14 +257,18 @@
         <div class="srv" role="listitem">
           <span class="ic" aria-hidden="true"><Icon name="globe" /></span>
           <span class="l"><b>Another server</b><small>Enter its address</small></span>
-          <button class="btn" type="button" onclick={ownSignIn}>Enter Address…</button>
+          <button class="btn" type="button" onclick={ownSignIn}>Enter address…</button>
         </div>
       </div>
       <div class="wfoot">
-        <p>Signing in lets this {computer} help your server process photos when compatible workers are available. Local photo folders are connected separately.</p>
-        <button class="btn quiet" type="button" disabled={looking} onclick={lookNearby}>Look Again</button>
-        <button class="btn quiet" type="button" disabled={busy} onclick={() => { managerOnly = true; }}>Pair a Manager instead…</button>
+        <p>Signing in lets this {computer} help your server with AI processing. Photo folders are connected afterwards.</p>
+        <button class="btn quiet" type="button" disabled={looking} onclick={lookNearby}>Look again</button>
       </div>
+      <details class="more other-ways">
+        <summary>Other ways to connect</summary>
+        <p>Only want to start, stop and back up a server? Pair with its Frameleaf Manager without signing in to Photos.</p>
+        <button class="btn" type="button" disabled={busy} onclick={() => { managerOnly = true; }}>Pair a Manager instead…</button>
+      </details>
     {/if}
   </div>
   <footer class="bar">
@@ -272,6 +280,7 @@
     {/if}
     <span class="sp"></span>
     {#if cloudDamaged}<button class="btn quiet" type="button" disabled={cloudBusy || !native} onclick={cloudSignOut}>Clear unreadable Cloud sign-in</button>{/if}
+    {#if onlibraries}<button class="btn quiet" type="button" disabled={librariesBusy} onclick={onlibraries}>Your libraries…</button>{/if}
     Version {version}
   </footer>
 </div>

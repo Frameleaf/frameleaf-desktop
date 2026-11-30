@@ -104,7 +104,7 @@ them valid.
 
 ### The desktop follows the server
 
-The desktop never needs a restart or **Retry Setup** because the server changed something.
+The desktop never needs a restart or **Retry setup** because the server changed something.
 
 - **Models.** While it works, the desktop reads `/models` again every 5 minutes, and at once when a
   challenge or report is refused with `desktop_model_profile_unavailable` / `_changed`. It compares
@@ -224,7 +224,7 @@ lease".
       a task that was dropped for a reason of its own, such as its deadline (the third is
       then shown as the process having stopped). The count is kept while the app runs: a
       setup that starts again in between (a lost session, say) does not start it again, and
-      Retry Setup does. When the same failures also ask the desktop
+      Retry setup does. When the same failures also ask the desktop
       to qualify again, the move to the processor comes first, and a restart keeps its wait.
       The tray then says "on the processor (acceleration stopped, retried later)" and the AI
       page says the process stopped three times in a row and is tried again later.
@@ -246,7 +246,7 @@ lease".
       tries the graphics card at once. While the app runs it is tried again by itself after
       30 minutes; if it crashes out again without 50 of its own tasks finished in a row in
       between (one of its tasks dropped starts the 50 again), the wait doubles each time, up
-      to 8 hours. **Retry Setup** tries it at once. Earlier versions remembered such a crash
+      to 8 hours. **Retry setup** tries it at once. Earlier versions remembered such a crash
       on disk as lastingly as a failed check: that record is ignored from now on, so a
       computer moved to the processor by it tries its graphics card again.
     - When the graphics card is resting and nothing else qualifies either (the processor
@@ -254,7 +254,7 @@ lease".
       reason is shown while it waits, and at the end of the rest it sets up again.
     - Unchanged: a provider that fails its check (a different answer on the test picture, a
       signature or runtime the server does not accept, slower than the processor) is
-      remembered for that runtime and device until a newer runtime or Retry Setup. A runtime
+      remembered for that runtime and device until a newer runtime or Retry setup. A runtime
       that starts and does not answer in time moves to the processor for that run, as
       before. The processor's own runtime has nowhere to move to: at one task at a time
       after a step down it is started once more, at once, and otherwise its crashes are
