@@ -170,7 +170,7 @@ together (`tools/test_check_macos_minimum.py` fails when they disagree).
 The app reads `aiRuntime` from the same declaration when it is built. On an
 older macOS, AI setup stops before it prepares anything, with the code
 `runtime_os_unsupported`, and the AI processing card says which macOS is
-needed. It does not retry by itself and offers no Retry Setup. Photos and
+needed. It does not retry by itself and offers no Retry setup. Photos and
 everything else keep working.
 
 ### Linux tray library
@@ -412,7 +412,7 @@ on the processor, without the server: the provider keeps a workload only where
 its warm inference was faster, and that outcome is remembered for the runtime
 (`provider-failures.json`). Slower, failed or not measurable means the processor
 for that workload. What is remembered is for that runtime with that device and
-driver: a driver update, another card or Retry Setup tries the provider again,
+driver: a driver update, another card or Retry setup tries the provider again,
 and a process that was only late to start is not remembered at all.
 `cargo test --lib native_runtime::metal::local_pack -- --ignored` qualifies a
 locally built pack against the catalogue under a throwaway key (see the test for

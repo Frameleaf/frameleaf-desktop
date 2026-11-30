@@ -74,11 +74,11 @@ function Fill([string]$Name, [string]$Value) {
 }
 function Confirm-ServerAction([string]$Action, [string]$Outcome) {
     Press $Action
-    $null = Wait-Control "$Action Server" -Type Button
+    $null = Wait-Control "$Action server" -Type Button
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     $field = $window.FindAll($tree, $all) | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit' -and $_.Current.Name -eq 'Enter your Manager password to continue' } | Select-Object -First 1
     if ($field) { $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($managerPassword) }
-    Press "$Action Server"
+    Press "$Action server"
     $null = Wait-Control $Outcome -PollOperation -Seconds 360
 }
 function Check-Box([string]$Prefix) {
@@ -130,20 +130,20 @@ function Test-WatchedFolder {
     $photoTool = Join-Path $PSScriptRoot 'qualify_installed_photo.mjs'
     & node $photoTool watch-signup
     if ($LASTEXITCODE) { throw 'A fresh disposable Library is required' }
-    Press ('Enter Address' + [char]0x2026)
+    Press ('Enter address' + [char]0x2026)
     Fill 'Server address' 'http://127.0.0.1:2283'
     Press 'Continue'
-    Fill 'Account' 'native-photo@example.invalid'
+    Fill 'Email' 'native-photo@example.invalid'
     Fill 'Password' $env:FRAMELEAF_SYNTHETIC_PHOTO_PASSWORD
-    Press 'Sign In'
+    Press 'Sign in'
     Press 'Photo sources'
-    Press ('Add Folder' + [char]0x2026)
+    Press ('Add folder' + [char]0x2026)
     Pick-WatchedFolder $WatchedFolder
     $null = Wait-Control $WatchedFolder
     Check-Box 'Watch this folder'
     Check-Box 'Allow Frameleaf to read this folder in the background'
-    Press 'Approve and Watch'
-    $null = Wait-Control 'Pause Watching' -Type Button -Seconds 120
+    Press 'Approve and watch'
+    $null = Wait-Control 'Pause watching' -Type Button -Seconds 120
 
     $app.Refresh()
     $handle = $app.MainWindowHandle
@@ -167,13 +167,13 @@ function Test-WatchedFolder {
         throw 'Expected a second launch to reopen the original Desktop process'
     }
     Wait-WindowVisibility $handle $true
-    $null = Wait-Control 'Pause Watching' -Type Button -Seconds 30
+    $null = Wait-Control 'Pause watching' -Type Button -Seconds 30
     Press ('Remove' + [char]0x2026)
-    Press 'Remove Permission'
+    Press 'Remove permission'
     $null = Wait-Control 'No folder approved'
     Press 'Overview'
-    Press ('Sign Out' + [char]0x2026)
-    Press 'Sign Out'
+    Press ('Sign out' + [char]0x2026)
+    Press 'Sign out'
     $null = Wait-Control 'Welcome'
     Write-Output 'Installed Desktop watched a synthetic folder while hidden, verified the copy, and reopened with watching still active'
 }
@@ -296,16 +296,16 @@ try {
     if ($InstalledHost) {
         $managerPassword = 'Synthetic!' + [guid]::NewGuid().ToString('N')
         if (!$InstalledRecovery) { $receipt = Join-Path $env:RUNNER_TEMP ('synthetic-photo-' + [guid]::NewGuid() + '.json') }
-        Press 'Prepare Profile'
-        $null = Wait-Control 'Your private server profile is ready. Check installation to continue.' -Seconds 180
+        Press 'Create folders'
+        $null = Wait-Control ('Your library' + [char]0x2019 + 's private folders are ready. Choose Check installation to continue.') -Seconds 180
         Write-Output 'Installed desktop prepared the Windows user profile'
-        Press 'Prepare local Manager'
+        Press 'Start local management'
         $null = Wait-Control 'Local Manager is ready' -Seconds 360
         Fill 'Local Manager password' $managerPassword
-        $permissions = Wait-Control 'Permissions Allow this computer to manage this local server.' -Type CheckBox
+        $permissions = Wait-Control 'Permissions Allow this computer to start and stop this library.' -Type CheckBox
         $permissions.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
-        if ($InstalledRecovery) { Check-Box 'Also allow backup recovery reviews and restore operations.' }
-        Press 'Authorize local management'
+        if ($InstalledRecovery) { Check-Box 'Also allow it to review and restore this library' }
+        Press 'Continue'
         $null = Wait-Control 'Open local Photos' -Type Button -Seconds 120
         Write-Output 'Installed desktop started and authorized local Manager'
         Press 'Start'
@@ -317,7 +317,7 @@ try {
             [Console]::WriteLine("Temporary synthetic Manager password, if reauthorization is requested: $managerPassword")
             $recoveryReceipt = Test-InstalledRecovery (Join-Path $profile 'state') $recoveryRoot
             Press 'Stop local management'
-            $null = Wait-Control 'Prepare local Manager' -Type Button
+            $null = Wait-Control 'Start local management' -Type Button
             Write-Output $recoveryReceipt
             return
         }
@@ -328,11 +328,11 @@ try {
         if ($LASTEXITCODE) { throw 'Installed photo persistence failed' }
         Confirm-ServerAction 'Stop' 'Server stop completed.'
         Press 'Stop local management'
-        $null = Wait-Control 'Prepare local Manager' -Type Button
+        $null = Wait-Control 'Start local management' -Type Button
         Write-Output 'Installed desktop Server start, restart, media persistence and shutdown passed'
         return
     }
-    $null = Wait-Control 'Server component not installed'
+    $null = Wait-Control 'One more download is needed'
     Select-Radio (Wait-Control 'Connect to my server' -Radio)
     $null = Wait-Control 'Another server'
     Write-Output 'Installed Welcome, native host discovery, and return to connection passed'
