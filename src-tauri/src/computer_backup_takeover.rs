@@ -364,9 +364,11 @@ pub(crate) fn places(
 
 /// The same folder, or one inside the other, however the path is written.
 fn overlaps(one: &Path, other: &Path) -> bool {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (one, other) = (real(one), real(other));
     one.starts_with(&other) || other.starts_with(&one)
+}
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Whether a folder of the older computer may go there: not into, or above, any other folder here that is
@@ -379,7 +381,10 @@ fn may_go(name: &str, path: &Path, folders: &[Folder], picked: &HashMap<String, 
     !library
         && folders
             .iter()
-            .filter(|folder| folder.photos || folder.name != name)
+            // Only the same folder here, at the same place, is the one being put back.
+            .filter(|folder| {
+                folder.photos || folder.name != name || real(path) != real(Path::new(&folder.path))
+            })
             .all(|folder| !overlaps(path, Path::new(&folder.path)))
         && picked
             .iter()
@@ -656,6 +661,9 @@ mod tests {
             assert!(!may("Videos", at(path)), "{path}");
         }
         assert!(!may("Pictures", at("Pictures")));
+        // The folder of that name here stays backed up, so the one put back goes neither in nor above it.
+        assert!(!may("Documents", at("Documents/Restored")));
+        assert!(!may("Documents", at("")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
