@@ -404,10 +404,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           node --input-type=module -e "import { packageConfiguration } from './tools/package_desktop.mjs'; await packageConfiguration('release-runtime');"
           if ($LASTEXITCODE) { throw 'Factory runtime changed during bundling' }
-          $files = @(Get-Item src-tauri/target/release/frameleaf-desktop.exe)
           $installers = @(Get-ChildItem src-tauri/target/release/bundle -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' })
           if ($installers.Count -ne 2 -or @($installers.Extension | Sort-Object -Unique).Count -ne 2) { throw 'Expected NSIS and MSI installers' }
-          foreach ($file in ($files + $installers)) {
+          # The app inside each installer was checked by windows_sign.ps1 as Tauri signed it. The loose
+          # target/release/frameleaf-desktop.exe is changed again after bundling and never ships.
+          foreach ($file in $installers) {
             & ./tools/windows_sign.ps1 -Path $file.FullName -VerifyOnly
           }
       - name: Verify signed runtime inside both Linux installers
