@@ -405,6 +405,10 @@ pub(crate) fn put_back(
         .iter()
         .map(|name| {
             let path = place(name, &folders, picked).ok_or("computer_backup_place_unknown")?;
+            // A place picked earlier is checked again against the folders here now.
+            if picked.contains_key(name) && !may_go(name, &path, &folders, picked) {
+                return Err("computer_backup_folder_invalid".into());
+            }
             Ok(Folder {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: name.clone(),
@@ -431,7 +435,7 @@ fn back_up(folders: &mut Vec<Folder>, folder: Folder) {
         .find(|free| folders.iter().all(|other| &other.name != free))
         .expect("a free name");
     if let Some(other) = folders.iter_mut().find(|other| other.name == folder.name) {
-        if !other.photos && other.path == folder.path {
+        if !other.photos && real(Path::new(&other.path)) == real(Path::new(&folder.path)) {
             other.on = true;
             return;
         }
@@ -704,6 +708,26 @@ mod tests {
                 ("Pictures", "/old pictures", true),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_put_back_through_a_link_to_the_folder_here_is_that_folder() {
+        let root = std::env::temp_dir().join(format!("fl1848-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        std::os::unix::fs::symlink(root.join("Documents"), root.join("Linked")).unwrap();
+        let folder = |path: PathBuf, on| Folder {
+            id: "Documents".into(),
+            name: "Documents".into(),
+            path: path.to_string_lossy().into_owned(),
+            on,
+            photos: false,
+        };
+        let mut folders = vec![folder(root.join("Documents"), false)];
+        back_up(&mut folders, folder(root.join("Linked"), true));
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].on);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
