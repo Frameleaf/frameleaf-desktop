@@ -253,8 +253,8 @@ fn fits(room: u64, bytes: u64, resumed: Option<u64>) -> Result<(), String> {
     if bytes > 0 && u128::from(bytes) * 2 <= u128::from(room) * 2 + u128::from(resumed.unwrap_or(0))
     {
         Ok(())
-    } else if room >= ROOMY && resumed.is_none() {
-        // It is this file that does not fit: the others still do.
+    } else if room >= ROOMY {
+        // It is this file that does not fit, fresh or resumed: the others still do.
         Err("source_item_too_large".into())
     } else {
         Err("source_upload_capacity_exceeded".into())

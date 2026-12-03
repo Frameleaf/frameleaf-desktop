@@ -183,8 +183,13 @@ pub(crate) fn ask(instance_id: String) -> Result<(), String> {
         .into_iter()
         .find(|machine| machine.instance_id == instance_id)
         .ok_or("computer_backup_takeover_gone")?;
-    if restoring()?.asked.is_some() {
-        return Ok(());
+    if let Some(asked) = restoring()?.asked {
+        // One request at a time: a second computer is not asked while the first one's is waiting.
+        return if asked.instance_id == instance_id {
+            Ok(())
+        } else {
+            Err("computer_backup_takeover_asked".into())
+        };
     }
     let asked = cloud()?.ask_takeover(&instance_id).map_err(|refusal| {
         if refusal.status == 404 {
@@ -416,20 +421,18 @@ pub(crate) fn put_back(
 
 /// `folder` is backed up from here on, under the name its earlier backups have.
 fn back_up(folders: &mut Vec<Folder>, folder: Folder) {
+    let free = (2..)
+        .map(|n| format!("{} {n}", folder.name))
+        .find(|free| folders.iter().all(|other| &other.name != free))
+        .expect("a free name");
     if let Some(other) = folders.iter_mut().find(|other| other.name == folder.name) {
-        if !other.photos {
-            (other.path, other.on) = (folder.path, true);
+        if !other.photos && other.path == folder.path {
+            other.on = true;
             return;
         }
-        // This computer's own photo library stays left out, under another name.
-        let name = other.name.clone();
-        let free = (2..)
-            .map(|n| format!("{name} {n}"))
-            .find(|free| folders.iter().all(|folder| &folder.name != free))
-            .expect("a free name");
-        if let Some(other) = folders.iter_mut().find(|other| other.name == name) {
-            other.name = free;
-        }
+        // This computer's own folder of that name elsewhere (or its photo library, still left out) stays as
+        // it was, under another name: putting a folder back never stops backing up one already here.
+        other.name = free;
     }
     folders.push(folder);
 }
@@ -657,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_put_back_keeps_its_name_and_the_photo_library_here_stays_left_out() {
+    fn a_folder_put_back_keeps_its_name_and_the_folders_here_keep_their_place() {
         let folder = |name: &str, path: &str, on, photos| Folder {
             id: name.into(),
             name: name.into(),
@@ -666,10 +669,15 @@ mod tests {
             photos,
         };
         let mut folders = vec![
-            folder("Documents", "/here/Documents", false, false),
+            folder("Documents", "/here/Documents", true, false),
             folder("Pictures", "/here/Pictures", false, true),
+            folder("Desktop", "/here/Desktop", false, false),
         ];
         back_up(&mut folders, folder("Documents", "/there", true, false));
+        back_up(
+            &mut folders,
+            folder("Desktop", "/here/Desktop", true, false),
+        );
         back_up(
             &mut folders,
             folder("Pictures", "/old pictures", true, false),
@@ -681,8 +689,10 @@ mod tests {
         assert_eq!(
             shown,
             [
-                ("Documents", "/there", true),
+                ("Documents 2", "/here/Documents", true),
                 ("Pictures 2", "/here/Pictures", false),
+                ("Desktop", "/here/Desktop", true),
+                ("Documents", "/there", true),
                 ("Pictures", "/old pictures", true),
             ]
         );

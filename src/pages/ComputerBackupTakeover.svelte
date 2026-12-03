@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import Icon from '../Icon.svelte';
+  import { errorCode } from '../errors';
   import Sheet from '../Sheet.svelte';
   import { formatBytes, restoredLine, shownPath, takeoverEnded, takeoverStage, when, type BackupDate, type ComputerBackupView, type Machine, type Place, type Restored } from '../computer-backup';
 
@@ -155,7 +156,11 @@
   </div>
   <div class="actions end">
     <button class="btn quiet" disabled={busy} onclick={leave}>Back</button>
-    <button class="btn primary" disabled={busy || !from} onclick={() => act(() => invoke('computer_backup_takeover_ask', { instanceId: from }))}>Ask to restore from this computer</button>
+    <button class="btn primary" disabled={busy || !from} onclick={() => act(() => invoke('computer_backup_takeover_ask', { instanceId: from }).catch(async error => {
+      // Another computer's request is waiting: show that one, by its name, with why.
+      if (errorCode(error) === 'computer_backup_takeover_asked') await load();
+      throw error;
+    }))}>Ask to restore from this computer</button>
   </div>
 {:else if stage === 'waiting'}
   <div>

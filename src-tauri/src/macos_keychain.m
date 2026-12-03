@@ -146,8 +146,16 @@ OSStatus frameleaf_keychain(FrameleafKeychainOperation operation, const char *na
                 NSData *value = [NSData dataWithBytesNoCopy:(void *)bytes length:size freeWhenDone:NO];
                 status = add(account, value, presence);
                 if (status == errSecDuplicateItem) {
-                    status = SecItemUpdate((__bridge CFDictionaryRef)query(account),
-                        (__bridge CFDictionaryRef)@{KEY(kSecValueData): value});
+                    // An item an earlier version saved, overwritten before any read upgraded it, would
+                    // keep WhenUnlocked and fail on a locked Mac: the update moves its protection too.
+                    NSMutableDictionary *update = [@{KEY(kSecValueData): value} mutableCopy];
+                    NSDictionary *protected = protection(presence);
+                    if (protected) [update addEntriesFromDictionary:protected];
+                    status = SecItemUpdate((__bridge CFDictionaryRef)query(account), (__bridge CFDictionaryRef)update);
+                    // A user-presence item may refuse an access change without a prompt; the data still goes.
+                    if (status && presence)
+                        status = SecItemUpdate((__bridge CFDictionaryRef)query(account),
+                            (__bridge CFDictionaryRef)@{KEY(kSecValueData): value});
                 }
             } else if (operation == FrameleafKeychainDelete) {
                 // Delete legacy first so an interrupted sign-out can never resurrect an old grant.

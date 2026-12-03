@@ -764,6 +764,8 @@ struct SourceApi<'a> {
     cancel: &'a AtomicBool,
     gate: &'a (dyn Fn() -> Result<(), String> + Sync),
 }
+/// The server cannot show this item to this key: one file put away, or the key's own access.
+const UNREADABLE: (u16, &str) = (400, "Not found or no asset.read access");
 fn source_request_timeout(path: &str) -> std::time::Duration {
     std::time::Duration::from_secs(if path.ends_with("/verify") { 610 } else { 30 })
 }
@@ -784,6 +786,9 @@ impl SourceApi<'_> {
         let response = copy_upload::send(request, self.cancel).await?;
         if !response.status().is_success() {
             let (status, message) = transport::refused(response).await;
+            if path.ends_with("/verify") && (status, message.as_str()) == UNREADABLE {
+                return Err("source_item_unreadable".into());
+            }
             return Err(transport::item_refusal(status, &message)
                 .map_or_else(|| format!("server_http_{status}"), String::from));
         }
@@ -1208,7 +1213,16 @@ async fn execute(
                     json!({"uploadResourceId":upload.resource_id()}),
                 )
                 .await
-            {
+                .map_err(|code| match code.as_str() {
+                    // Only once this run has verified a file can the key read; until then the
+                    // refusal may be about every file, and leaving each out would copy nothing.
+                    "source_item_unreadable"
+                        if verified_files(&cursor) > 0 || active.receipt.is_some() =>
+                    {
+                        transport::ITEM_HELD.to_string()
+                    }
+                    _ => code,
+                }) {
                 Err(code) if refusal(&code) => match active.receipt.clone() {
                     // Verified before a restart, and put away on the server since then.
                     Some(receipt) => receipt,
@@ -3313,12 +3327,6 @@ mod tests {
                     transport::ITEM_HELD,
                 ),
                 (
-                    "/verify ",
-                    400,
-                    "Not found or no asset.read access",
-                    transport::ITEM_HELD,
-                ),
-                (
                     "/result ",
                     404,
                     "Upload unavailable",
@@ -3374,6 +3382,19 @@ mod tests {
                     "server_http_409",
                 ),
                 ("/verify ", 400, "Validation failed", "server_http_400"),
+                // Before any file of the run is verified, this may be the key's own access.
+                (
+                    "/verify ",
+                    400,
+                    "Not found or no asset.read access",
+                    "source_item_unreadable",
+                ),
+                (
+                    "POST /api/assets/uploads ",
+                    400,
+                    "Not found or no asset.read access",
+                    "source_upload_http_400",
+                ),
                 (
                     "POST /api/assets/uploads ",
                     400,
@@ -3400,6 +3421,28 @@ mod tests {
                 assert_eq!((cursor.state.as_str(), cursor.position), ("paused", 0));
                 assert!(staged(&f).contains(&cursor.active.unwrap().stage_id));
             }
+        });
+    }
+
+    #[test]
+    fn a_file_without_read_access_is_left_out_once_another_file_of_the_run_is_verified() {
+        tauri::async_runtime::block_on(async {
+            let f = with_a_second_file();
+            let mut cursor = Cursor::new(&f.manifest).unwrap();
+            cursor.position = 1;
+            f.journal
+                .write("cursor.json", &cursor, &f.identity)
+                .unwrap();
+            let body = json!({"message": "Not found or no asset.read access"}).to_string();
+            let server =
+                refusing(move |line| line.contains("/verify ").then(|| protocol(400, "", &body)));
+            f.run(&server, &|| Ok(())).await.unwrap();
+            let cursor: Cursor = f.journal.read("cursor.json", &f.identity).unwrap();
+            assert_eq!((cursor.state.as_str(), cursor.position), ("complete", 2));
+            assert_eq!(
+                cursor.refused,
+                BTreeMap::from([(1, transport::ITEM_HELD.to_string())])
+            );
         });
     }
 
