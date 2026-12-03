@@ -782,6 +782,8 @@ pub async fn computer_backup_disconnect(
     no_restore()?;
     lock(&state.picked)?.clear();
     blocking(|| {
+        // The takeover's steps save the older link and `taken` together under this lock.
+        let _step = crate::computer_backup_takeover::one_at_a_time();
         // Taken over but not yet opened: the link is the older computer's, and removing it would
         // start the clock on the very backups this person came to restore. Only forget it here.
         let locked = backup::load_settings()

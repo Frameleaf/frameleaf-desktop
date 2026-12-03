@@ -28,7 +28,7 @@ fn milliseconds(time: &str) -> Option<i64> {
 }
 
 /// One step at a time: the page looks for the owner's answer on its own.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
+pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     static STEP: Mutex<()> = Mutex::new(());
     STEP.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
