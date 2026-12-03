@@ -264,9 +264,9 @@ on Windows, macOS and Linux. Those omit the ML runtime and are not release build
 repository. The factory commit must be an ancestor of the candidate commit.
 It reuses the approved signed runtimes. The default `linux` selection builds
 Ubuntu 24 x86-64 and ARM64 DEB/AppImage installers, one architecture at a time.
-Choose `windows` for Windows x86-64 NSIS/MSI installers. Windows installers are
-unsigned by design (owner, 2026-11-18): no Authenticode signature is made or
-checked, and the candidate records `osSigned: false`. Runtime signature, inventory,
+Choose `windows` for Windows x86-64 NSIS/MSI installers, signed with Azure
+Artifact Signing ([Azure Artifact Signing setup](#azure-artifact-signing-setup));
+the candidate records `osSigned: true`. Runtime signature, inventory,
 source approval and target checks run before native compilation. Linux packages
 keep the signed runtime under `/usr/share/Frameleaf/native-runtime`, outside the
 AppImage bundler's library rewrite scan. Both finished Linux installers are
@@ -490,9 +490,10 @@ The pipeline safely extracts the tar and reuses `packageConfiguration` to verify
 the complete signed payload, compiled public authority, epoch, source approval
 and native target before bundling. macOS additionally verifies that the embedded
 runtime still passes this contract after app signing, plus strict app signature,
-Gatekeeper and stapled notarization checks. Windows installers are unsigned by
-design and are published as `Frameleaf_<version>_x64-setup-unsigned.exe` and
-`Frameleaf_<version>_x64_en-US-unsigned.msi`. The NSIS installer gets an updater
+Gatekeeper and stapled notarization checks. Windows installers are Authenticode
+signed with Azure Artifact Signing and published as `Frameleaf_<version>_x64-setup.exe`
+and `Frameleaf_<version>_x64_en-US.msi`; the app executable and both installers are
+checked for the expected publisher and a timestamp before upload. The NSIS installer gets an updater
 signature and is offered in `latest.json` as `windows-x86_64-nsis`: Desktop checks
 that signature before installing, and NSIS installs per user, so an update needs no
 administrator prompt. The MSI is Chocolatey's package and gets no updater signature;
@@ -672,9 +673,7 @@ The Library 1.2.4 packages were made before this:
   with `companion_run_ids=none`, as every release so far (owner decision for 0.1.7,
   2026-11-20: "Ship as before"): the Windows installer and its CUDA and OpenVINO
   packs are staged as usual, no Windows companion package is added, and the
-  release notes say so. Azure signing on Forgejo would need a client secret,
-  since Forgejo cannot issue the GitHub OIDC token `windows-compiled-host.yml`
-  uses.
+  release notes say so.
 
 ### Staging: one draft per tag
 
@@ -752,10 +751,10 @@ The subscription was upgraded to pay-as-you-go and the signing account deployed
 successfully on November 2, 2026. GitHub's `desktop-release` environment has the
 tenant, subscription, endpoint, signing account and client ID.
 
-Microsoft lists the public identity validation for Frameleaf Inc. as **Action
-Required**. The named representative must complete Microsoft's verification.
-Once approved, create the Public Trust profile, set `AZURE_SIGNING_PROFILE` and
-`WINDOWS_SIGNING_SUBJECT`, and qualify a signed Windows installer candidate.
+Microsoft approved the public identity validation for Frameleaf Inc. on
+December 3, 2026. Create the Public Trust profile, set `AZURE_SIGNING_PROFILE` and
+`WINDOWS_SIGNING_SUBJECT`, and qualify a signed Windows installer candidate
+(`installer-candidates.yml` with `platforms=windows`).
 
 The dedicated single-tenant Entra application `frameleaf-desktop-windows-signing`
 has one federated credential, `github-desktop-release`. GitHub uses immutable
@@ -805,12 +804,13 @@ final bytes with the factory key. The installer verifies that inventory again.
 
 ## Publishing a release: owner checklist
 
-Steps 1 to 4 can be done ahead of time. Only Windows needs Microsoft's identity
-validation; macOS and Linux ship without it.
+Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
 
-1. **Windows installers need no signing setup**: they ship unsigned by design.
-   (The Library companion's `windows-compiled-host.yml` release package still
-   uses Azure Artifact Signing; see below.)
+1. **Windows signing is configured**: `AZURE_SIGNING_PROFILE` and
+   `WINDOWS_SIGNING_SUBJECT` are set in the `desktop-release` environment
+   ([Azure Artifact Signing setup](#azure-artifact-signing-setup)). A run that
+   selects Windows stops in `signing-preflight`, naming each missing variable,
+   before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
    epoch than the latest `frameleaf-v<version>` server release (today: Desktop
    17, `frameleaf-v1.2.25` 17, so no server release has to come first).
@@ -868,9 +868,6 @@ validation; macOS and Linux ship without it.
      -f companion_run_ids=none   # no signed Windows companion yet (Reusing a companion package)
    ```
 
-   Run `windows` after another platform: its unsigned installers are not in the update feed, so a
-   Windows run adds to a draft that already has one and cannot start the draft by itself.
-
    A run that selects several platforms takes their run ids comma-separated.
    `companion_run_ids=none` stages a platform without its companion package,
    which then has to be added to the draft by hand.
@@ -912,71 +909,3 @@ the submitted bytes and Apple request ID as `notarization-pending-macos-aarch64`
 staples the accepted ticket, and checks Gatekeeper. If Apple outlasts the
 runner, use the recorded request ID with `notarytool info` and staple the
 retained DMG after acceptance.
-
-## Releasing from Forgejo
-
-CI and the release chain run on the self-hosted Forgejo at
-https://code.heroapps.ca/Frameleaf/frameleaf-desktop (owner, 2026-11-19). GitHub Actions is no longer
-used, and the keys in its `desktop-release` environment cannot be read back, so Forgejo holds its
-own copies as repository secrets:
-
-- `TAURI_SIGNING_PRIVATE_KEY`: the original updater key (key id `6FC9088C9E7444A4`, the one
-  pinned in `src-tauri/tauri.conf.json`), so installed apps keep updating in place. It has no
-  password. The owner's copy is the login keychain item `app.frameleaf.desktop.updater-signing`.
-- `DESKTOP_RELEASE_ED25519_PRIVATE_KEY`: the runtime-pack key `desktop-release-2026-11`, made on
-  2026-11-19 because `desktop-release-2026-10` was lost with GitHub. Both stay in
-  `runtime/release-trust.json` and in Library's `server/resources/desktop/release-trust.json`.
-  Library must carry the new key before a pack signed with it ships. An installed app trusts the
-  new key only once it updates to a release that lists it, which the updater key above still
-  delivers. The owner's copy is the keychain item `app.frameleaf.desktop.runtime-signing` (base64
-  of the PKCS8 PEM; decode it before use).
-- Pull requests stay on GitHub, but their checks come from Forgejo. `github-bridge` on Unraid
-  (`/mnt/shaganappi/appdata/forgejo/github-bridge`) runs once a minute: it fast-forwards Forgejo
-  `main` to GitHub's, pushes each open same-repository pull request's branch to Forgejo and opens a
-  mirror pull request there (fork pull requests are never run: the runners are host-mode slots and
-  the owner's machines), and posts each Forgejo job back to GitHub as a commit status named
-  `Forgejo / <workflow> / <job>`. Posting needs a GitHub token in that folder's `github-token` file.
-- The repository variable `DESKTOP_RELEASE_ON_FORGEJO` is `true`. GitHub keeps git tags and the
-  releases the app downloads from, written with `GH_PUBLISH_TOKEN`.
-
-- The release's Linux build runs as root and skips `cargo test`, so a tagged release is refused in
-  `prepare` until `desktop.yml` has a successful `check (ubuntu-24.04)` job on a commit with the
-  release revision's exact git tree (a squash merge has its green PR head's tree).
-- Forgejo has no environment approval, so that variable stands in for the `desktop-release` gate.
-  The draft release on GitHub is written with the organization secret `GH_PUBLISH_TOKEN`.
-- Run ids (`runtime_run_id`, `companion_run_ids`, approvals) are Forgejo's API ids, which a job
-  sees as `GITHUB_RUN_ID`; the number in a run's web address is a different one. `gh` reads those
-  runs and their artifacts from Forgejo through `tools/forgejo_gh.mjs`. If the job token cannot
-  read them, add a repository secret `RUNS_READ_TOKEN` with read access to the repository.
-- A target runs only where Forgejo has a runner it can safely use (`forgejoTargetProblems` in
-  `tools/release_inputs.mjs`). Today that is:
-  - Windows (runtime packs, CUDA and OpenVINO, and the unsigned installers) on `win-rtx3060`
-    (`windows-2022`);
-  - Linux x86_64 on the runners labelled `ubuntu-22.04`: the DigitalOcean CI slots, where that
-    label runs the job in the `ghcr.io/catthehacker/ubuntu:act-22.04` container, and the Unraid
-    slot 5 when it is online;
-  - Linux Arm (`linux-aarch64`) on the owner's Mac slot `mac-arm64`, whose `ubuntu-22.04-arm`
-    label runs the job in an arm64 Ubuntu 22.04 container (owner, 2026-11-21: "Yes, both");
-  - Apple Silicon on the owner's own Mac, by opt-in (below).
-  Linux is built in Ubuntu 22.04 (glibc 2.35) so it also loads on Debian 12, and every Linux
-  release run checks that no packaged binary needs a newer C library (`check_linux_glibc.py
-  --max 2.35`); a run that fails it does not stage. There is no Intel Mac runner: `macos-x86_64`
-  is refused on Forgejo and Intel Macs stay on their installed version.
-
-### Apple Silicon on the owner's own Mac (opt-in)
-
-Forgejo's only Mac runner (`mac`, label `macos-26`) is the owner's own Mac, so Apple Silicon is
-refused there by default. The owner allowed it for 0.1.7 (2026-11-20: "Yes, use my Mac"). The
-opt-in is the repository variable `DESKTOP_RELEASE_MACOS_ON_OWNER_MAC=true`: while it is set, the
-factory and release workflows build `macos-aarch64` on that Mac; unset it afterwards, and every
-other run stays refused. On that Mac a job:
-
-- signs only with a keychain it creates under its own `RUNNER_TEMP` and deletes in its cleanup
-  step, which also removes the certificate and profile files and puts the user's keychain search
-  list back as it was;
-- does not launch the installed app (that check ends every running Frameleaf and uses the
-  signed-in user's app data) and does not run the production Keychain entitlement check (it writes
-  to the signed-in user's keychain). Both are named in the run's warnings and summary, and the
-  release notes say they were not run for that build.
-
-Intel Macs (`macos-x86_64`) have no runner on Forgejo and stay on their installed version.

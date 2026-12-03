@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkCatalogueAgainstServer, checkCompanionArtifact, checkCompanionIdentity, checkCompanionWithoutIdentity, checkFactoryArtifacts,
-  checkFactoryEpoch, checkFactoryPack, checkLinuxTests, checkWindowsSigning, companionNote, companionProducers, companionRunIds, companionSummary,
-  latestServerRelease, linuxTestsJob, planCompanions, recordCompanion, windowsSigningVariables,
+  checkFactoryEpoch, checkFactoryPack, checkWindowsSigning, companionNote, companionProducers, companionRunIds, companionSummary,
+  latestServerRelease, planCompanions, recordCompanion, windowsSigningVariables,
 } from "./release_prerequisites.mjs";
 import { HOST_REQUIRED, HOST_ROLES } from "./sign_host_runtime.mjs";
 import { releaseMatrix, releasePlatformChoices } from "./release_inputs.mjs";
@@ -39,81 +39,43 @@ test("a Windows release names each missing signing variable and where to set it"
   }
 });
 
-test("Windows release installers are unsigned by design; the companion host keeps its signing check", () => {
-  for (const name of [".github/workflows/release.yml", ".github/workflows/installer-candidates.yml"]) {
-    const workflow = read(name);
-    for (const signing of ["signing-preflight", "windows-signing", "windows_sign.ps1", "AZURE_", "WINDOWS_SIGNING_SUBJECT", "id-token: write"])
-      assert.ok(!workflow.includes(signing), `${name} still has ${signing}`);
-  }
+test("the Windows signing check runs before any build and reads every variable the signing action needs", () => {
   const workflow = read(".github/workflows/release.yml");
-  // Published with an -unsigned suffix. The NSIS installer gets an updater signature and enters the
-  // update feed; the MSI (Chocolatey's package) gets neither.
-  assert.match(workflow, /name = f'\{path\.stem\}-unsigned\{path\.suffix\}' if sys\.platform == 'win32' else path\.name/);
-  assert.match(workflow, /\n {14}\*-unsigned\.msi\) ;;\n/);
-  assert.match(workflow, /!\/-unsigned\\\.msi\$\/\.test\(name\)/);
-  assert.match(workflow, /\n  build:\n    needs: prepare\n    if: \$\{\{ !cancelled\(\) && needs\.prepare\.result == 'success' \}\}\n/);
+  const action = read(".github/actions/windows-signing/action.yml");
+  const preflight = /\n  signing-preflight:\n([^]*?)\n  build:\n/.exec(workflow)?.[1];
+  assert.ok(preflight, "release.yml must have the signing preflight job before build");
+  assert.match(preflight, /\n    if: needs\.prepare\.result == 'success' && contains\(needs\.prepare\.outputs\.matrix, '"windows-x86_64"'\)\n/);
+  // The condition reads the matrix text, so it must find Windows exactly when the matrix has it.
+  for (const choice of releasePlatformChoices) {
+    const matrix = JSON.stringify(releaseMatrix(choice));
+    assert.equal(matrix.includes('"windows-x86_64"'), ["all", "windows"].includes(choice), choice);
+  }
+  assert.match(preflight, /\n    environment: desktop-release\n/);
+  assert.match(preflight, /node tools\/release_prerequisites\.mjs windows-signing/);
+  for (const name of windowsSigningVariables) {
+    assert.ok(preflight.includes(`${name}: \${{ vars.${name} }}`), name);
+    assert.ok(action.includes(`'${name}'`), `the signing action no longer requires ${name}`);
+  }
+  // Every platform waits for it, and a failed preflight stops them all.
+  assert.match(workflow, /\n  build:\n    needs: \[prepare, signing-preflight\]\n(?:    #.*\n)*    if: \$\{\{ !cancelled\(\) && needs\.prepare\.result == 'success' && \(needs\.signing-preflight\.result == 'success' \|\| needs\.signing-preflight\.result == 'skipped'\) \}\}\n/);
   assert.match(workflow, /\n  stage:\n(?:    #.*\n)*    if: \$\{\{ !cancelled\(\) && inputs\.tag != '' && needs\.build\.result == 'success' \}\}\n/);
-  assert.match(read(".github/workflows/installer-candidates.yml"), /'osSigned': False,/);
-  // windows-compiled-host.yml still signs the companion host's release package and checks first.
+  // Both Windows installer workflows sign through Azure OIDC and verify the publisher before upload;
+  // nothing is published with an -unsigned suffix any more.
+  for (const name of [".github/workflows/release.yml", ".github/workflows/installer-candidates.yml"]) {
+    const text = read(name);
+    assert.match(text, /uses: \.\/\.github\/actions\/windows-signing\n/, name);
+    assert.match(text, /\n      id-token: write\n/, name);
+    assert.match(text, /& \.\/tools\/windows_sign\.ps1 -Path \$file\.FullName -VerifyOnly/, name);
+    assert.ok(!text.includes("-unsigned"), `${name} still names unsigned installers`);
+  }
+  // The MSI is Chocolatey's package: it never enters the update feed.
+  assert.match(workflow, /\n {14}\*\.msi\) ;;\n/);
+  assert.match(workflow, /!\/\\\.msi\$\/\.test\(name\)/);
+  assert.match(read(".github/workflows/installer-candidates.yml"), /'osSigned': sys\.platform == 'win32',/);
   assert.match(read(".github/workflows/windows-compiled-host.yml"), /node tools\/release_prerequisites\.mjs windows-signing/);
   const missing = call(["windows-signing"], { GITHUB_REPOSITORY: repository, ...Object.fromEntries(windowsSigningVariables.map((name) => [name, name.startsWith("AZURE_SIGNING_P") ? "" : "set"])) });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /^::error::windows_signing_unconfigured: AZURE_SIGNING_PROFILE is not set\./);
-});
-
-test("a tagged Forgejo release needs desktop.yml's Linux tests to have passed on its exact git tree", async () => {
-  const tree = "a".repeat(40), other = "b".repeat(40);
-  const job = (status, attempt = 1, name = linuxTestsJob) => ({ name, status, attempt });
-  const forgejoApi = (runs, trees, jobs) => async (path) => {
-    if (path.startsWith("actions/runs?")) {
-      assert.match(path, /workflow_id=desktop\.yml/);
-      const page = Number(/page=(\d+)/.exec(path)[1]);
-      return { workflow_runs: runs.slice((page - 1) * 50, page * 50) };
-    }
-    // As Forgejo answers: the listing's own `sha` is whatever was asked for, a commit included.
-    const reference = /^git\/trees\/([^?]+)/.exec(path)?.[1];
-    if (reference) {
-      const id = reference in trees ? trees[reference] : Object.values(trees).includes(reference) ? reference : null;
-      if (!id) throw new Error(`forgejo_gh_http_404: ${path}`);
-      return { sha: reference, tree: [{ path: "src", mode: "040000", type: "tree", sha: id }] };
-    }
-    return jobs[/^actions\/runs\/(\d+)\/jobs$/.exec(path)[1]];
-  };
-  const run = (id, commit_sha, workflow_id = "desktop.yml") => ({ id, commit_sha, workflow_id });
-
-  // The squash commit's own run was cancelled; its green PR head has the same tree.
-  const squash = forgejoApi([run(9, "squash"), run(8, "head")], { squash: tree, head: tree }, { 9: [job("cancelled")], 8: [job("success"), job("failure", 1, "check (macos-latest)")] });
-  assert.match(await checkLinuxTests(tree, squash), /passed on tree a{40} in desktop\.yml run 8 \(commit head\)/);
-  // A success beyond the first page is found, past a commit Forgejo no longer has.
-  const old = Array.from({ length: 50 }, (_, i) => run(100 + i, "gone"));
-  assert.match(await checkLinuxTests(tree, forgejoApi([...old, run(7, "head")], { head: tree }, { 7: [job("success")] })), /run 7/);
-
-  for (const [name, api] of [
-    ["another tree", forgejoApi([run(1, "c")], { [tree]: tree, c: other }, { 1: [job("success")] })],
-    ["failed", forgejoApi([run(1, "c")], { c: tree }, { 1: [job("failure")] })],
-    ["skipped by a probe", forgejoApi([run(1, "c")], { c: tree }, { 1: [job("skipped")] })],
-    ["only another job passed", forgejoApi([run(1, "c")], { c: tree }, { 1: [job("success", 1, "check (macos-latest)")] })],
-    ["a re-run failed", forgejoApi([run(1, "c")], { c: tree }, { 1: [job("success", 1), job("failure", 2)] })],
-    ["another workflow", forgejoApi([run(1, "c", "release.yml")], { c: tree }, { 1: [job("success")] })],
-    ["no runs", forgejoApi([], {}, {})],
-  ]) await assert.rejects(checkLinuxTests(tree, api), /^Error: linux_tests_missing: no desktop\.yml run has a successful check \(ubuntu-24\.04\) job/, name);
-
-  // Anything Forgejo cannot answer stops the release.
-  await assert.rejects(checkLinuxTests(tree, async () => { throw new Error("forgejo_gh_http_500: actions/runs"); }), /forgejo_gh_http_500/);
-  await assert.rejects(checkLinuxTests(tree, async () => ({})), /linux_tests_listing_invalid/);
-  let requests = 0;
-  const truncated = async () => { if (requests++) throw new Error("the truncated listing was accepted"); return { tree: [], truncated: true }; };
-  await assert.rejects(checkLinuxTests(tree, truncated), /linux_tests_listing_invalid: Forgejo did not return a whole git tree/);
-  await assert.rejects(checkLinuxTests(tree, forgejoApi([run(1, "c")], { c: tree }, { 1: { message: "no" } })), /linux_tests_listing_invalid/);
-  const commitDown = async (path) => { if (path.startsWith("actions/runs?")) return { workflow_runs: [run(1, "c")] }; throw new Error(`forgejo_gh_http_503: ${path}`); };
-  await assert.rejects(checkLinuxTests(tree, commitDown), /forgejo_gh_http_503/);
-  for (const bad of [undefined, "main", "A".repeat(40)]) await assert.rejects(checkLinuxTests(bad, squash), /linux_tests_tree_invalid/);
-
-  // The check is in `prepare`, before the build, for tagged Forgejo runs, and desktop.yml still has the job.
-  const workflow = read(".github/workflows/release.yml");
-  const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  build:"));
-  assert.match(prepare, /if: github\.server_url != 'https:\/\/github\.com' && inputs\.tag != ''\n {8}shell: bash\n {8}run: \|\n {10}set -euo pipefail\n {10}tree=\$\(git rev-parse --verify "\$GITHUB_SHA\^\{tree\}"\)\n.*release_prerequisites\.mjs linux-tests "\$tree"/);
-  assert.match(read(".github/workflows/desktop.yml"), /\n  check:\n[^]*?os: \[macos-latest, windows-latest, ubuntu-24\.04\]/);
 });
 
 test("a factory epoch at or below one already used is refused, and the message says which to use", () => {
@@ -547,7 +509,7 @@ test("each producing workflow retains its package and identity record, and the r
   const workflow = read(".github/workflows/release.yml");
   assert.match(workflow, /COMPANION_RUN_IDS: \$\{\{ inputs\.companion_run_ids \}\}/);
   // The identity is checked in `prepare`, before the build; `stage` holds the download to it.
-  const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  build:"));
+  const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  signing-preflight:"));
   assert.match(prepare, /node tools\/release_prerequisites\.mjs companion-identity "\$workflow" "\$run" "\$identity"/);
   const stage = workflow.slice(workflow.indexOf("\n  stage:"));
   assert.match(stage, /node tools\/release_prerequisites\.mjs companion-artifact "\$workflow" "\$download" "\$files"/);

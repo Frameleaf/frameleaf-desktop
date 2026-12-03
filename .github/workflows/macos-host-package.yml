@@ -12,9 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   qualify:
-    # Not available on Forgejo: its only Mac runner is the owner's own Mac, where signing and notarizing
-    # would use the owner's own keychain; it needs a disposable Mac runner.
-    if: ${{ github.server_url == 'https://github.com' && (github.repository == 'Frameleaf/frameleaf-desktop' && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' && github.ref == 'refs/heads/main' }}
     environment: desktop-release
     permissions:
       # GitHub draft assets require write access even for download.
@@ -167,21 +165,21 @@ jobs:
             "$runtime/manifest.json" "$runtime/manifest.sig" "$package" "$RUNNER_TEMP/companion-identity"
           mv "$RUNNER_TEMP/installed-receipt.json" "$RUNNER_TEMP/installed-package-retry.json" "$package/"
       - name: Retain the exact notarized installer and verification receipts
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-macos-arm64-companion-installed
           compression-level: 0
           path: ${{ runner.temp }}/companion-package/
           if-no-files-found: error
       - name: Retain the signed manifest the release checks before it builds
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-macos-arm64-companion-installed-identity
           path: ${{ runner.temp }}/companion-identity/
           if-no-files-found: error
       - name: Retain Apple's request on a failed wait
         if: failure()
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-macos-arm64-companion-notary-request
           path: ${{ runner.temp }}/installer-submission.json

@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       platforms:
-        description: 'Release targets; each platform can be released alone and joins the same draft (Windows uses Azure Artifact Signing)'
+        description: 'Release targets; each platform can be released alone and joins the same draft (Windows is signed with Azure Artifact Signing)'
         type: choice
         default: macos-linux
         options: [macos-linux, all, macos, linux, windows, macos-aarch64, macos-x86_64, linux-x86_64, linux-aarch64]
@@ -31,9 +31,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    # On Forgejo this runs only while the repository variable DESKTOP_RELEASE_ON_FORGEJO is true
-    # (docs/releases.md, Releasing from Forgejo).
-    if: ${{ (github.server_url == 'https://github.com' || vars.DESKTOP_RELEASE_ON_FORGEJO == 'true') && (github.ref == 'refs/heads/main') }}
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -42,36 +40,17 @@ jobs:
       revision: ${{ steps.source.outputs.revision }}
       matrix: ${{ steps.source.outputs.matrix }}
       companions: ${{ steps.companions.outputs.plan }}
-      # Read once, here: the build matrix and the build job's guards all follow this one value.
-      owner_mac: ${{ steps.source.outputs.owner_mac }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      # On Forgejo, this repository's runs and artifacts are read from Forgejo (tools/forgejo_gh.mjs).
-      - uses: ./.github/actions/forgejo-gh
-        with:
-          token: ${{ secrets.RUNS_READ_TOKEN || github.token }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 22
-      - name: Refuse targets Forgejo has no runner for
-        if: github.server_url != 'https://github.com'
-        env:
-          RELEASE_PLATFORMS: ${{ inputs.platforms }}
-          OWNER_MAC: ${{ github.server_url != 'https://github.com' && vars.DESKTOP_RELEASE_MACOS_ON_OWNER_MAC == 'true' }}
-        run: |
-          node --input-type=module -e '
-            import { forgejoTargetProblems } from "./tools/release_inputs.mjs";
-            const problems = forgejoTargetProblems(process.env.RELEASE_PLATFORMS, "installer", { ownerMac: process.env.OWNER_MAC === "true" });
-            for (const problem of problems) console.log(`::error::${problem}`);
-            process.exitCode = problems.length ? 1 : 0;
-          '
       - name: Validate immutable release source and runtime run
         id: source
         env:
-          OWNER_MAC: ${{ github.server_url != 'https://github.com' && vars.DESKTOP_RELEASE_MACOS_ON_OWNER_MAC == 'true' }}
           RELEASE_TAG: ${{ inputs.tag }}
           RUNTIME_RUN_ID: ${{ inputs.runtime_run_id }}
           RELEASE_PLATFORMS: ${{ inputs.platforms }}
@@ -91,8 +70,7 @@ jobs:
           node --input-type=module -e '
             import { appendFileSync } from "node:fs";
             import { releaseMatrix } from "./tools/release_inputs.mjs";
-            const ownerMac = process.env.OWNER_MAC === "true";
-            appendFileSync(process.env.GITHUB_OUTPUT, "matrix=" + JSON.stringify(releaseMatrix(process.env.RELEASE_PLATFORMS, { ownerMac })) + "\n" + "owner_mac=" + ownerMac + "\n");
+            appendFileSync(process.env.GITHUB_OUTPUT, "matrix=" + JSON.stringify(releaseMatrix(process.env.RELEASE_PLATFORMS)) + "\n");
           '
           [[ "$RUNTIME_RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "runtime_run_id must be the numeric id of a factory-runtime.yml run."
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUNTIME_RUN_ID" > "$RUNNER_TEMP/runtime-run.json"
@@ -107,14 +85,6 @@ jobs:
             --jq '.artifacts[] | {name, expired}' > "$RUNNER_TEMP/runtime-artifacts.jsonl"
           node tools/release_prerequisites.mjs factory-artifacts "$RUNNER_TEMP/runtime-artifacts.jsonl" "$RELEASE_PLATFORMS" "$RUNTIME_RUN_ID"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      # The Linux build below skips `cargo test` on Forgejo, so a release needs desktop.yml's result.
-      - name: Require desktop.yml's Linux tests on this exact tree
-        if: github.server_url != 'https://github.com' && inputs.tag != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          tree=$(git rev-parse --verify "$GITHUB_SHA^{tree}")
-          { echo '### Linux tests'; node tools/release_prerequisites.mjs linux-tests "$tree"; } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check every selected pack's source, profile and epoch before anything is built
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -200,9 +170,37 @@ jobs:
           printf '%s' "$plan" > "$RUNNER_TEMP/companions.json"
           node tools/release_prerequisites.mjs companion-summary "$RUNNER_TEMP/companions.json" >> "$GITHUB_STEP_SUMMARY"
           echo "plan=$plan" >> "$GITHUB_OUTPUT"
-  build:
+  signing-preflight:
+    # Environment variables are only readable inside the environment, so this small job reads them
+    # before any platform starts its build.
     needs: prepare
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    if: needs.prepare.result == 'success' && contains(needs.prepare.outputs.matrix, '"windows-x86_64"')
+    environment: desktop-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22
+      - name: Require the Windows signing configuration before any platform builds
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGNING_SUBJECT: ${{ vars.WINDOWS_SIGNING_SUBJECT }}
+        run: node tools/release_prerequisites.mjs windows-signing
+  build:
+    needs: [prepare, signing-preflight]
+    # The preflight is skipped when Windows is not selected; a failed one stops every platform.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.signing-preflight.result == 'success' || needs.signing-preflight.result == 'skipped') }}
     environment: desktop-release
     strategy:
       fail-fast: false
@@ -215,60 +213,23 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.prepare.outputs.revision }}
           persist-credentials: false
-      # On Forgejo, this repository's runs and artifacts are read from Forgejo (tools/forgejo_gh.mjs).
-      - uses: ./.github/actions/forgejo-gh
-        with:
-          token: ${{ secrets.RUNS_READ_TOKEN || github.token }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 22
-          # Forgejo's Mac and Windows runners are the owner's own machines: there the npm cache is the
-          # user's own folder, and caching it copies all of it out and back over it on every run.
-          cache: ${{ (github.server_url == 'https://github.com' || runner.os == 'Linux') && 'npm' || '' }}
-      # On Forgejo's Mac host setup-python would install under /Users/runner: a runner-owned Python.
-      - uses: ./.github/actions/python
+          cache: npm
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libdbus-1-dev squashfs-tools
-      # Forgejo's macOS runner is a shared Mac host without rustup: use a runner-owned toolchain,
-      # and a temporary folder of the job's own (tests check that nothing lands beside theirs).
-      - name: Runner-owned rustup and temporary folder on the Forgejo Mac host
-        if: github.server_url != 'https://github.com' && runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          CARGO_HOME="$HOME/Library/Caches/forgejo-runner/cargo"
-          RUSTUP_HOME="$HOME/Library/Caches/forgejo-runner/rustup"
-          export CARGO_HOME RUSTUP_HOME
-          [ -x "$CARGO_HOME/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
-          { echo "CARGO_HOME=$CARGO_HOME"; echo "RUSTUP_HOME=$RUSTUP_HOME"; } >> "$GITHUB_ENV"
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      # Forgejo's Ubuntu runner has no rustup either: the same runner-owned toolchain.
-      - name: Runner-owned rustup on the Forgejo Linux host
-        if: github.server_url != 'https://github.com' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          CARGO_HOME="$HOME/.cache/forgejo-runner/cargo"
-          RUSTUP_HOME="$HOME/.cache/forgejo-runner/rustup"
-          export CARGO_HOME RUSTUP_HOME
-          # Jobs of other branches can run on the same host at once: one changes the shared
-          # toolchain at a time, here, and the step after this one leaves it alone.
-          mkdir -p "$(dirname "$RUSTUP_HOME")"
-          flock "$RUSTUP_HOME.lock" sh -eu -c '
-            [ -x "$CARGO_HOME/bin/rustup" ] || curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
-            "$CARGO_HOME/bin/rustup" update stable
-            "$CARGO_HOME/bin/rustup" default stable
-            "$CARGO_HOME/bin/rustup" component add rustfmt clippy'
-          { echo "CARGO_HOME=$CARGO_HOME"; echo "RUSTUP_HOME=$RUSTUP_HOME"; } >> "$GITHUB_ENV"
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Rust stable
-        if: github.server_url == 'https://github.com' || runner.os != 'Linux'
         run: rustup update stable && rustup default stable
       - run: npm ci
       - run: npm test
@@ -279,27 +240,13 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '26.11.1'
-      # On Forgejo the Linux build runs as root in an Ubuntu 22.04 container on the container's own
-      # filesystem, where tests of unreadable files and of the disks the app accepts cannot hold. The
-      # same tests run in desktop.yml's `check` (as an ordinary user, on disk), and `prepare` refuses
-      # a tagged release until that job has passed on this commit's git tree.
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-        if: github.server_url == 'https://github.com' || runner.os != 'Linux'
-      - uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
-        if: github.server_url == 'https://github.com'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.runtime_run_id }}
           name: factory-runtime-${{ matrix.target }}
           path: runtime-download
-      - name: Download the factory runtime from its Forgejo run
-        if: github.server_url != 'https://github.com'
-        env:
-          GH_TOKEN: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
-          RUNTIME_RUN_ID: ${{ inputs.runtime_run_id }}
-          RUNTIME_TARGET: ${{ matrix.target }}
-        shell: bash
-        run: gh run download "$RUNTIME_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "factory-runtime-$RUNTIME_TARGET" --dir runtime-download
       - name: Extract factory runtime without allowing archive path escapes
         shell: python
         run: |
@@ -334,12 +281,23 @@ jobs:
           set -euo pipefail
           : "${APPLE_ID:?Missing Apple ID}" "${APPLE_PASSWORD:?Missing app-specific password}" "${APPLE_TEAM_ID:?Missing Apple team}"
           bash tools/import_apple_certificate.sh
+      - name: Configure Azure Artifact Signing
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-signing
+        with:
+          config: release-config.json
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          account: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          profile: ${{ vars.AZURE_SIGNING_PROFILE }}
+          subject: ${{ vars.WINDOWS_SIGNING_SUBJECT }}
       - name: Build signed installers (macOS app bundle)
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         shell: bash
-        # umask 022: Forgejo's Ubuntu 22.04 container runs jobs with umask 000, and the AppImage keeps
-        # the modes its folders are created with; installed files are never group- or world-writable.
+        # umask 022: the AppImage keeps the modes its folders are created with; installed files are
+        # never group- or world-writable.
         run: umask 022 && npm run tauri -- build --config "$GITHUB_WORKSPACE/release-config.json" -- --locked
       - name: Check the app and its AI runtime need no newer macOS than each declares
         if: runner.os == 'macOS'
@@ -355,7 +313,6 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_PROVISION_PROFILE }}
-          OWNER_MAC: ${{ needs.prepare.outputs.owner_mac }}
         shell: bash
         run: |
           set -euo pipefail
@@ -375,28 +332,14 @@ jobs:
           install=$(mktemp -d "$RUNNER_TEMP/installed-desktop.XXXXXX")
           ditto "$mount/Frameleaf.app" "$install/Frameleaf.app"
           codesign --verify --deep --strict "$install/Frameleaf.app"
-          if [[ "$OWNER_MAC" == true ]]; then
-            # The launch check ends every running Frameleaf and uses the signed-in user's app data:
-            # on the owner's own Mac it is not run (docs/releases.md, Releasing from Forgejo).
-            echo '::warning::Not run on the owner'"'"'s Mac: launching the installed app (it would end their running Frameleaf and use their app data).'
-            echo '- Not run on the owner'"'"'s Mac: launching the installed app.' >> "$GITHUB_STEP_SUMMARY"
-          else
-            open -n -g -a "$install/Frameleaf.app"
-            xcrun swift tools/qualify_macos_app_launch.swift "$install/Frameleaf.app"
-          fi
+          open -n -g -a "$install/Frameleaf.app"
+          xcrun swift tools/qualify_macos_app_launch.swift "$install/Frameleaf.app"
       - name: Exercise the production Keychain entitlements on a disposable macOS user
-        # It writes to the signed-in user's keychain: never on the owner's own Mac.
-        if: runner.os == 'macOS' && needs.prepare.outputs.owner_mac != 'true'
+        if: runner.os == 'macOS'
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         shell: bash
         run: bash tools/qualify_signed_macos_keychain.sh
-      - name: Say which checks the owner's Mac did not run
-        if: runner.os == 'macOS' && needs.prepare.outputs.owner_mac == 'true'
-        shell: bash
-        run: |
-          echo '::warning::Not run on the owner'"'"'s Mac: the production Keychain entitlement check (it writes to the signed-in user'"'"'s keychain).'
-          echo '- Not run on the owner'"'"'s Mac: the production Keychain entitlement check.' >> "$GITHUB_STEP_SUMMARY"
       - name: Submit the distribution disk image to Apple
         if: runner.os == 'macOS'
         shell: bash
@@ -414,7 +357,7 @@ jobs:
           jq -er '.id' src-tauri/target/release/bundle/dmg/dmg-submission.json
       - name: Retain the exact submitted image and request ID before waiting for Apple
         if: runner.os == 'macOS'
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: notarization-pending-${{ matrix.target }}
           path: |
@@ -440,17 +383,19 @@ jobs:
           xcrun stapler staple "${images[0]}"
           xcrun stapler validate "${images[0]}"
           spctl --assess --type open --context context:primary-signature --verbose=2 "${images[0]}"
-      # Windows installers ship unsigned by design (owner, 2026-11-18): no Authenticode signature is
-      # made or checked, and they are published with an -unsigned suffix.
-      - name: Check the Windows installers and that the factory runtime survived bundling
+      - name: Verify Windows executable and installer signatures
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           node --input-type=module -e "import { packageConfiguration } from './tools/package_desktop.mjs'; await packageConfiguration('release-runtime');"
           if ($LASTEXITCODE) { throw 'Factory runtime changed during bundling' }
+          $files = @(Get-Item src-tauri/target/release/frameleaf-desktop.exe)
           $installers = @(Get-ChildItem src-tauri/target/release/bundle -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' })
           if ($installers.Count -ne 2 -or @($installers.Extension | Sort-Object -Unique).Count -ne 2) { throw 'Expected NSIS and MSI installers' }
+          foreach ($file in ($files + $installers)) {
+            & ./tools/windows_sign.ps1 -Path $file.FullName -VerifyOnly
+          }
       - name: Verify signed runtime inside both Linux installers
         if: runner.os == 'Linux'
         run: bash tools/verify_linux_installers.sh
@@ -484,9 +429,7 @@ jobs:
               raise SystemExit('Missing or ambiguous release installers')
           Path('release-assets').mkdir()
           for path in files:
-              # Unsigned Windows installers say so in their names, as every release has published them.
-              name = f'{path.stem}-unsigned{path.suffix}' if sys.platform == 'win32' else path.name
-              shutil.copy2(path, Path('release-assets') / name)
+              shutil.copy2(path, Path('release-assets') / path.name)
       - name: Sign verified updater packages
         if: inputs.tag != ''
         env:
@@ -514,13 +457,13 @@ jobs:
             case "$file" in
               # The Windows MSI is Chocolatey's package and stays out of the update feed. The NSIS
               # installer gets an updater signature: Desktop checks it before installing, Authenticode or not.
-              *-unsigned.msi) ;;
+              *.msi) ;;
               *.app.tar.gz|*.AppImage|*.deb|*.msi|*.exe)
                 npm run tauri -- signer sign --app-version "$version" "$file"
                 ;;
             esac
           done
-      - uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: signed-installers-${{ matrix.target }}
           path: release-assets/
@@ -552,14 +495,10 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.revision }}
           persist-credentials: false
-      # On Forgejo, this repository's runs and artifacts are read from Forgejo (tools/forgejo_gh.mjs).
-      - uses: ./.github/actions/forgejo-gh
-        with:
-          token: ${{ secrets.RUNS_READ_TOKEN || github.token }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 22
-      - uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: signed-installers-*
           merge-multiple: true
@@ -578,7 +517,7 @@ jobs:
           import { readFileSync, readdirSync, writeFileSync } from "node:fs";
           import { updateManifest, verifyUpdaterAsset } from "./tools/release_inputs.mjs";
           const dir = "release-assets";
-          const packages = readdirSync(dir).filter(name => /\.(app\.tar\.gz|AppImage|deb|exe|msi)$/.test(name) && !/-unsigned\.msi$/.test(name));
+          const packages = readdirSync(dir).filter(name => /\.(app\.tar\.gz|AppImage|deb|exe|msi)$/.test(name) && !/\.msi$/.test(name));
           const signatures = Object.fromEntries(packages.map(name => [name, readFileSync(`${dir}/${name}.sig`, "utf8")]));
           const manifest = updateManifest(process.env.RELEASE_TAG, process.env.GITHUB_REPOSITORY, signatures);
           const { plugins: { updater } } = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
@@ -603,30 +542,12 @@ jobs:
       # FD-60: the CUDA and OpenVINO packs the app downloads on demand. Each is verified against
       # its signed delivery manifest (the one the installers carry) before its parts join this
       # run's assets; the draft merge below uploads them like any other asset.
-      - uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
-        if: github.server_url == 'https://github.com'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.runtime_run_id }}
           pattern: factory-accelerated-*
           path: accelerated-packs
-      - name: Download the downloadable GPU packs from the factory's Forgejo run
-        if: github.server_url != 'https://github.com'
-        env:
-          GH_TOKEN: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
-          RUNTIME_RUN_ID: ${{ inputs.runtime_run_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # A factory run without downloadable packs (macOS) has no such artifacts, and gh refuses
-          # a pattern that matches nothing; the step below accepts a release without packs.
-          # The listing is read on its own line: if it fails, the step fails, and is not read as "no packs".
-          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUNTIME_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.expired == false) | .name')
-          packs=$(grep -c '^factory-accelerated-' <<< "$names" || true)
-          if [[ "$packs" != 0 ]]; then
-            gh run download "$RUNTIME_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'factory-accelerated-*' --dir accelerated-packs
-          fi
       - name: Verify the downloadable GPU runtime parts and stage them as release files
         shell: bash
         run: |
@@ -666,7 +587,7 @@ jobs:
         run: |
           set -euo pipefail
           node tools/release_packaging.mjs "$RUNNER_TEMP/draft/SHA256SUMS" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !contains(inputs.tag, '-') }}
         with:
           name: package-manager-files

@@ -56,7 +56,7 @@ test("the release tag is checked against the lock files too", () => {
   assert.match(versions["package.json"], /^\d+\.\d+\.\d+/);
 });
 
-// Windows joins a release only when someone selects it (its installers are unsigned; docs/releases.md).
+// Windows joins a release only when someone selects it (docs/releases.md).
 test("the release workflow defaults to the platforms that can be signed today", () => {
   const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   const input = /\n      platforms:\n(?: {8}.*\n)*? {8}default: (\S+)\n {8}options: \[([^\]]+)\]\n/.exec(workflow);
@@ -195,25 +195,4 @@ test("updater verification requires the embedded key, exact bytes and release ve
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("on Forgejo every target but Intel Mac has a runner to build on, Apple Silicon by opt-in", async () => {
-  const { forgejoTargetProblems } = await import("./release_inputs.mjs");
-  assert.deepEqual(forgejoTargetProblems("windows", "runtime"), []);
-  assert.deepEqual(forgejoTargetProblems("windows", "installer"), []);
-  assert.deepEqual(forgejoTargetProblems("linux-x86_64", "installer"), []);
-  const all = forgejoTargetProblems("all", "runtime");
-  assert.deepEqual(all.map((problem) => problem.split(":")[0]), ["macos-aarch64", "macos-x86_64"]);
-  assert.deepEqual(forgejoTargetProblems("linux", "installer"), []);
-  assert.deepEqual(forgejoTargetProblems("linux-aarch64", "runtime"), []);
-  // The owner's own Mac builds Apple Silicon only with the owner's opt-in; Intel stays refused.
-  assert.deepEqual(forgejoTargetProblems("macos-aarch64", "installer", { ownerMac: true }), []);
-  assert.match(forgejoTargetProblems("macos-aarch64", "installer")[0], /^macos-aarch64: /);
-  assert.deepEqual(forgejoTargetProblems("macos", "runtime", { ownerMac: true }).map((problem) => problem.split(":")[0]), ["macos-x86_64"]);
-  const { releaseMatrix, OWNER_MAC_LABEL } = await import("./release_inputs.mjs");
-  assert.equal(releaseMatrix("macos-aarch64", { ownerMac: true }).include[0].os, OWNER_MAC_LABEL);
-  assert.equal(releaseMatrix("macos-aarch64").include[0].os, "macos-15");
-  assert.equal(releaseMatrix("windows", { ownerMac: true }).include[0].os, "windows-2022");
-  assert.throws(() => forgejoTargetProblems("all", "publish"), /forgejo_stage_invalid/);
-  assert.throws(() => forgejoTargetProblems("everything", "runtime"), /release_platforms_invalid/);
 });

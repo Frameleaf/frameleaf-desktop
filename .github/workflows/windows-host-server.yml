@@ -18,8 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   server:
-    # On Forgejo only when dispatched: its Windows runner is the owner's PC, so pull requests never run there.
-    if: ${{ (github.server_url == 'https://github.com' || github.event_name == 'workflow_dispatch') && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
+    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -92,7 +91,7 @@ jobs:
           with tarfile.open(temporary / 'windows-server-candidate.tar.gz', 'w:gz') as archive:
               archive.add(metadata, arcname='server-candidate')
       - name: Retain qualified component
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-windows-server-candidate
           path: ${{ runner.temp }}/windows-server-candidate.tar.gz
@@ -100,7 +99,7 @@ jobs:
           if-no-files-found: error
       - name: Retain bounded qualification diagnostics
         if: always()
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-windows-server-diagnostics
           path: |

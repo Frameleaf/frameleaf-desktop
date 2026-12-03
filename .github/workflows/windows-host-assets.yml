@@ -25,8 +25,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   assets:
-    # On Forgejo only when dispatched: its Windows runner is the owner's PC, so pull requests never run there.
-    if: ${{ (github.server_url == 'https://github.com' || github.event_name == 'workflow_dispatch') && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
+    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
     runs-on: windows-2022
     timeout-minutes: 90
     env:
@@ -157,7 +156,7 @@ jobs:
                   archive.add(root / name / directory, arcname=name + '/' + directory)
                   archive.add(root / name / 'qualification.json', arcname=name + '/qualification.json')
       - name: Retain the qualified asset components
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-windows-host-assets
           path: ${{ runner.temp }}/fl-windows-assets/host-assets.tar.gz
@@ -165,7 +164,7 @@ jobs:
           if-no-files-found: error
       - name: Retain bounded asset diagnostics
         if: always()
-        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: frameleaf-windows-host-assets-diagnostics
           path: |
