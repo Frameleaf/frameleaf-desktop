@@ -566,6 +566,8 @@ impl Cloud {
                 });
                 match older.token() {
                     Ok(_) => Ok(Some(approved())),
+                    // Not a "no": the 401 above would read as this link having ended and lose the approval.
+                    Err(e) if e.status == 0 || e.status >= 500 => Err(unreachable()),
                     Err(_) => Err(refusal),
                 }
             }

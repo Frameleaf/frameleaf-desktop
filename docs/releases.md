@@ -403,7 +403,7 @@ with the same epoch reached a draft or a tester needs the next epoch: raise the
 record first.
 
 ```sh
-gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=14 -f accelerated=default
+gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=15 -f accelerated=default
 ```
 
 The app installs the accelerated manifest in its own store and qualifies each
@@ -818,7 +818,7 @@ validation; macOS and Linux ship without it.
    The commit to release is `<commit>`; `node tools/release_inputs.mjs v<version>`
    on it prints the tag.
 4. **Build the runtime packs** on `main`, at or before `<commit>`, with the next
-   epoch ([Runtime epoch](#runtime-epoch): 14), for every platform being
+   epoch ([Runtime epoch](#runtime-epoch): 15), for every platform being
    released. Separate runs per platform are fine; note each run id. A run is
    only accepted by the release when every platform in it succeeded, so build
    Intel by itself until it has succeeded once.
@@ -829,7 +829,7 @@ validation; macOS and Linux ship without it.
 
    ```sh
    gh workflow run factory-runtime.yml --repo Frameleaf/frameleaf-desktop --ref main \
-     -f platforms=<platforms> -f epoch=14 -f accelerated=default
+     -f platforms=<platforms> -f epoch=15 -f accelerated=default
    ```
 
    With `accelerated=default` a `windows` or `linux` run also builds the CUDA and

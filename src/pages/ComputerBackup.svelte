@@ -602,6 +602,8 @@
       <p class="muted" role="status">{passphrase.length < 12 ? 'At least 12 characters.' : passphrase !== passphraseAgain ? 'Both must match.' : 'They match.'}</p>
     {:else if sheet === 'unsaved'}
       <p>{tab === 'folders' ? 'You changed which folders are backed up.' : 'You changed the schedule.'} Save the changes, or discard them.</p>
+    {:else if view?.restoring?.taken && !view.restoring.opened}
+      <p>Frameleaf forgets “{view.restoring.taken}” on this computer. Its backups stay in your Frameleaf account, untouched.</p>
     {:else}
       <p>Backups stop and this computer is removed from your Frameleaf account. What’s stored is kept, read-only, for 30 days, and Frameleaf emails you before deleting it.</p>
     {/if}

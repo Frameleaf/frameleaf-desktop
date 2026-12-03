@@ -782,7 +782,12 @@ pub async fn computer_backup_disconnect(
     no_restore()?;
     lock(&state.picked)?.clear();
     blocking(|| {
-        if let Some(link) = backup::link()? {
+        // Taken over but not yet opened: the link is the older computer's, and removing it would
+        // start the clock on the very backups this person came to restore. Only forget it here.
+        let locked = backup::load_settings()
+            .restoring
+            .is_some_and(|restoring| restoring.locked());
+        if let Some(link) = backup::link()?.filter(|_| !locked) {
             match Cloud::new(link).call(reqwest::Method::DELETE, "/v1/instance", None) {
                 Ok(_) => {}
                 Err(refusal) if refusal.status == 401 || refusal.status == 404 => {}
