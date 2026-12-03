@@ -51,6 +51,16 @@ runs:
         client-id: ${{ inputs.client-id }}
         tenant-id: ${{ inputs.tenant-id }}
         allow-no-subscriptions: true
+    # The GitHub OIDC assertion behind that login is valid for 5 minutes, and signing starts only
+    # after the build. Fetch the signing-service token now: the Azure CLI caches it, and the signer
+    # reuses it instead of presenting the expired assertion again (AADSTS700024).
+    # ponytail: covers builds that finish within the token's lifetime (~60 min); log in again just
+    # before signing if a build ever outlasts it.
+    - name: Fetch the Artifact Signing token while the login assertion is valid
+      shell: pwsh
+      run: |
+        az account get-access-token --resource https://codesigning.azure.net --query expiresOn --output tsv
+        if ($LASTEXITCODE) { throw 'Could not get an Artifact Signing token from the Azure login' }
     - name: Install the signer and configure Tauri when requested
       shell: pwsh
       env:
