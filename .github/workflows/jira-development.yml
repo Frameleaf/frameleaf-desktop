@@ -9,8 +9,6 @@ permissions: {}
 
 jobs:
   issue-key:
-    # On Forgejo this runs on the mirror of each GitHub pull request, which carries its title and body
-    # (github-bridge on Unraid, FL-1699); the result is posted back to the GitHub pull request.
     name: Jira Issue Key
     if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' }}
     runs-on: ubuntu-24.04
