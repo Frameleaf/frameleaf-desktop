@@ -54,7 +54,9 @@ const STATES = [
   ['08-setup-3-key', { ...off, connected: true }, 'setup3'], ['09-setup-4-schedule', { ...off, connected: true }, 'setup4'],
   ['10-overview', {}], ['11-overview-running', { running: { startedAt: Date.now() - 4 * 60_000, files: 9000, bytes: 1.2 * GB, totalFiles: 26_556, totalBytes: 2.9 * GB, storedBytes: 0.4 * GB } }],
   ['12-overview-warning', { problem: 'computer_backup_cloud_unreachable' }], ['13-overview-offline', { offline: true, problem: 'computer_backup_cloud_unreachable' }],
-  ['22-overview-failed-retry', { problem: 'computer_backup_storage_failed', retryAt: Date.now() + 58 * 60_000 }],
+  // The run failed just now and the schedule is hours away, so the retry comes first at any time of day.
+  ['22-overview-failed-retry', { problem: 'computer_backup_storage_failed', retryAt: Date.now() + 58 * 60_000, lastAttempt: Date.now() - 60_000,
+    schedule: { every: 'day', at: (new Date().getHours() * 60 + new Date().getMinutes() + 240) % 1440, stopBy: 420, limitMbps: null, waitOnBattery: true, keep: 'recommended' } }],
   ['23-overview-partial', { problem: 'computer_backup_partial', folders: [['archive', 'Archive', 412 * GB, 9_120], ['documents', 'Documents', 38.2 * GB, 21_840], ['desktop', 'Desktop', 6.1 * GB, 1_204], ['downloads', 'Downloads', null, null]].map(([id, name, size, files]) => ({ id, name, path: `/Users/taylor/${name}`, size, files, on: true, photos: false })), partial: [{ name: 'Archive', why: 'missing' }, { name: 'Documents', why: 'lost' }, { name: 'Desktop', why: 'unread' }, { name: 'Downloads', why: 'never' }], runs: [{ at: at(0, 2, 14), kind: 'backup', ok: false, files: 26_556, bytes: 1.1 * GB, tookMs: 9 * 60_000, problem: 'computer_backup_partial', from: null, original: null }] }],
   ['14-folders', {}, 'Folders'], ['15-schedule', {}, 'Schedule'], ['16-restore', {}, 'Restore'], ['17-restore-where', {}, 'Restore+'],
   ['18-recovery-key', {}, 'Recovery key'], ['19-settings', {}, 'Settings'], ['20-settings-delete', {}, 'Settings+'],
