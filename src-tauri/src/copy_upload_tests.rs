@@ -1247,8 +1247,13 @@ fn a_file_larger_than_the_server_takes_is_left_out_only_while_the_server_has_roo
     );
     // A resumed upload needs less room the more of it has arrived, and never loses what has.
     assert!(fits(room, ROOMY + 1, Some(2)).is_ok());
+    // A resumed file that no longer fits a roomy server is left out, as a fresh one would be.
     assert_eq!(
         fits(room, ROOMY + 1, Some(0)).unwrap_err(),
+        "source_item_too_large"
+    );
+    assert_eq!(
+        fits(room - 1, ROOMY, Some(0)).unwrap_err(),
         "source_upload_capacity_exceeded"
     );
 }

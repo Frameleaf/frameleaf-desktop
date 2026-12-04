@@ -132,8 +132,7 @@ pub(crate) fn item_refusal(status: u16, message: &str) -> Option<&'static str> {
         // The owner deleted it and asked for deleted items not to be uploaded again.
         (409, "deleted_by_owner") => Some("source_item_deleted_by_owner"),
         // The server matched these bytes to a photo that cannot stand for this copy.
-        (409, "photo_source_managed_original_unavailable")
-        | (400, "Not found or no asset.read access") => Some(ITEM_HELD),
+        (409, "photo_source_managed_original_unavailable") => Some(ITEM_HELD),
         _ => None,
     }
 }

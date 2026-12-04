@@ -183,8 +183,13 @@ pub(crate) fn ask(instance_id: String) -> Result<(), String> {
         .into_iter()
         .find(|machine| machine.instance_id == instance_id)
         .ok_or("computer_backup_takeover_gone")?;
-    if restoring()?.asked.is_some() {
-        return Ok(());
+    if let Some(asked) = restoring()?.asked {
+        // One request at a time: a second computer is not asked while the first one's is waiting.
+        return if asked.instance_id == instance_id {
+            Ok(())
+        } else {
+            Err("computer_backup_takeover_asked".into())
+        };
     }
     let asked = cloud()?.ask_takeover(&instance_id).map_err(|refusal| {
         if refusal.status == 404 {
@@ -359,9 +364,11 @@ pub(crate) fn places(
 
 /// The same folder, or one inside the other, however the path is written.
 fn overlaps(one: &Path, other: &Path) -> bool {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (one, other) = (real(one), real(other));
     one.starts_with(&other) || other.starts_with(&one)
+}
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Whether a folder of the older computer may go there: not into, or above, any other folder here that is
@@ -374,7 +381,10 @@ fn may_go(name: &str, path: &Path, folders: &[Folder], picked: &HashMap<String, 
     !library
         && folders
             .iter()
-            .filter(|folder| folder.photos || folder.name != name)
+            // Only the same folder here, at the same place, is the one being put back.
+            .filter(|folder| {
+                folder.photos || folder.name != name || real(path) != real(Path::new(&folder.path))
+            })
             .all(|folder| !overlaps(path, Path::new(&folder.path)))
         && picked
             .iter()
@@ -395,6 +405,10 @@ pub(crate) fn put_back(
         .iter()
         .map(|name| {
             let path = place(name, &folders, picked).ok_or("computer_backup_place_unknown")?;
+            // A place picked earlier is checked again against the folders here now.
+            if picked.contains_key(name) && !may_go(name, &path, &folders, picked) {
+                return Err("computer_backup_folder_invalid".into());
+            }
             Ok(Folder {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: name.clone(),
@@ -416,20 +430,18 @@ pub(crate) fn put_back(
 
 /// `folder` is backed up from here on, under the name its earlier backups have.
 fn back_up(folders: &mut Vec<Folder>, folder: Folder) {
+    let free = (2..)
+        .map(|n| format!("{} {n}", folder.name))
+        .find(|free| folders.iter().all(|other| &other.name != free))
+        .expect("a free name");
     if let Some(other) = folders.iter_mut().find(|other| other.name == folder.name) {
-        if !other.photos {
-            (other.path, other.on) = (folder.path, true);
+        if !other.photos && real(Path::new(&other.path)) == real(Path::new(&folder.path)) {
+            other.on = true;
             return;
         }
-        // This computer's own photo library stays left out, under another name.
-        let name = other.name.clone();
-        let free = (2..)
-            .map(|n| format!("{name} {n}"))
-            .find(|free| folders.iter().all(|folder| &folder.name != free))
-            .expect("a free name");
-        if let Some(other) = folders.iter_mut().find(|other| other.name == name) {
-            other.name = free;
-        }
+        // This computer's own folder of that name elsewhere (or its photo library, still left out) stays as
+        // it was, under another name: putting a folder back never stops backing up one already here.
+        other.name = free;
     }
     folders.push(folder);
 }
@@ -653,11 +665,14 @@ mod tests {
             assert!(!may("Videos", at(path)), "{path}");
         }
         assert!(!may("Pictures", at("Pictures")));
+        // The folder of that name here stays backed up, so the one put back goes neither in nor above it.
+        assert!(!may("Documents", at("Documents/Restored")));
+        assert!(!may("Documents", at("")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn a_folder_put_back_keeps_its_name_and_the_photo_library_here_stays_left_out() {
+    fn a_folder_put_back_keeps_its_name_and_the_folders_here_keep_their_place() {
         let folder = |name: &str, path: &str, on, photos| Folder {
             id: name.into(),
             name: name.into(),
@@ -666,10 +681,15 @@ mod tests {
             photos,
         };
         let mut folders = vec![
-            folder("Documents", "/here/Documents", false, false),
+            folder("Documents", "/here/Documents", true, false),
             folder("Pictures", "/here/Pictures", false, true),
+            folder("Desktop", "/here/Desktop", false, false),
         ];
         back_up(&mut folders, folder("Documents", "/there", true, false));
+        back_up(
+            &mut folders,
+            folder("Desktop", "/here/Desktop", true, false),
+        );
         back_up(
             &mut folders,
             folder("Pictures", "/old pictures", true, false),
@@ -681,11 +701,33 @@ mod tests {
         assert_eq!(
             shown,
             [
-                ("Documents", "/there", true),
+                ("Documents 2", "/here/Documents", true),
                 ("Pictures 2", "/here/Pictures", false),
+                ("Desktop", "/here/Desktop", true),
+                ("Documents", "/there", true),
                 ("Pictures", "/old pictures", true),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_put_back_through_a_link_to_the_folder_here_is_that_folder() {
+        let root = std::env::temp_dir().join(format!("fl1848-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        std::os::unix::fs::symlink(root.join("Documents"), root.join("Linked")).unwrap();
+        let folder = |path: PathBuf, on| Folder {
+            id: "Documents".into(),
+            name: "Documents".into(),
+            path: path.to_string_lossy().into_owned(),
+            on,
+            photos: false,
+        };
+        let mut folders = vec![folder(root.join("Documents"), false)];
+        back_up(&mut folders, folder(root.join("Linked"), true));
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].on);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
