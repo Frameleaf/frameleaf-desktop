@@ -393,8 +393,8 @@ replaces a newer active runtime. Epochs still go up with each release and are
 never reused for different bytes, so packs stay easy to tell apart.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
-pack was built with for a release or a draft. It is 14 (the packs of the published
-1.3.0 release), so the next epoch to use is **15**. The factory workflow
+pack was built with for a release or a draft. It is 15 (the packs of the published
+1.3.3 release), so the next epoch to use is **16**. The factory workflow
 has no default epoch: `epoch` must be given and must be above the record, and a
 tagged release refuses a pack whose epoch is not above it. Every platform of one
 release uses the same new epoch, in one factory run or several. After the
@@ -404,7 +404,7 @@ with the same epoch reached a draft or a tester needs the next epoch: raise the
 record first.
 
 ```sh
-gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=15 -f accelerated=default
+gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=16 -f accelerated=default
 ```
 
 The app installs the accelerated manifest in its own store and qualifies each
@@ -819,7 +819,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    The commit to release is `<commit>`; `node tools/release_inputs.mjs v<version>`
    on it prints the tag.
 4. **Build the runtime packs** on `main`, at or before `<commit>`, with the next
-   epoch ([Runtime epoch](#runtime-epoch): 15), for every platform being
+   epoch ([Runtime epoch](#runtime-epoch): 16), for every platform being
    released. Separate runs per platform are fine; note each run id. A run is
    only accepted by the release when every platform in it succeeded, so build
    Intel by itself until it has succeeded once.
@@ -830,7 +830,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
 
    ```sh
    gh workflow run factory-runtime.yml --repo Frameleaf/frameleaf-desktop --ref main \
-     -f platforms=<platforms> -f epoch=15 -f accelerated=default
+     -f platforms=<platforms> -f epoch=16 -f accelerated=default
    ```
 
    With `accelerated=default` a `windows` or `linux` run also builds the CUDA and
