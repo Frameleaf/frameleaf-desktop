@@ -366,8 +366,6 @@ pub(crate) fn install_failure_is_final(code: &str) -> bool {
             | "runtime_link_forbidden"
             | "runtime_special_file_forbidden"
             | "runtime_size_invalid"
-            | "runtime_epoch_rollback"
-            | "runtime_epoch_reused"
     )
 }
 /// The downloaded pack could not be installed: discard it and keep the reason, so the person

@@ -488,8 +488,6 @@ fn a_downloaded_pack_is_admitted_only_at_the_processor_runtimes_epoch() {
     }
     for code in [
         "accelerated_pack_epoch_mismatch",
-        "runtime_epoch_rollback",
-        "runtime_epoch_reused",
         "runtime_signature_invalid",
         "runtime_artifact_changed",
         "accelerated_pack_missing",
@@ -500,7 +498,6 @@ fn a_downloaded_pack_is_admitted_only_at_the_processor_runtimes_epoch() {
     for code in [
         "runtime_store_busy",
         "runtime_store_lock_failed",
-        "runtime_epoch_credential_missing",
         "provider_device_ineligible",
         "runtime_store_read_failed",
     ] {
@@ -516,11 +513,11 @@ fn a_pack_that_could_not_be_installed_is_discarded_with_its_reason() {
     built.place(&data);
     unpack(&delivery, &data, &keys(), &AtomicBool::new(false)).unwrap();
     assert_eq!(status_of(&data, Some(&delivery)).state, "ready");
-    discard(&data, &ready(&data), "runtime_epoch_rollback");
+    discard(&data, &ready(&data), "runtime_signature_invalid");
     assert!(!ready(&data).exists());
     let status = status_of(&data, Some(&delivery));
     assert_eq!(status.state, "failed");
-    assert_eq!(status.code.as_deref(), Some("runtime_epoch_rollback"));
+    assert_eq!(status.code.as_deref(), Some("runtime_signature_invalid"));
     assert_eq!(status.provider.as_deref(), Some(CUDA));
     assert_eq!(status.bytes, delivery.bytes());
     // The reason belongs to that pack: another release's pack is simply available.
@@ -1104,40 +1101,11 @@ async fn a_redirect_from_https_to_plain_http_is_refused() {
     assert!(contacted, "an https redirect target was not contacted");
 }
 
-/// An epoch authority that lives in memory, in place of the credential store.
-struct Epochs(Mutex<crate::runtime_epochs::RuntimeEpochs>);
-impl crate::runtime_epochs::EpochAuthority for Epochs {
-    fn installation_id(&self) -> Result<String, String> {
-        Ok("7b0d3c1e-5a4f-4e6b-9c2d-1f0e8a7b6c5d".into())
-    }
-    fn with_current(
-        &self,
-        _: &str,
-        runtime: &crate::native_runtime::VerifiedRuntime,
-        operation: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.0.lock().unwrap().check(runtime)?;
-        operation()
-    }
-    fn activate(
-        &self,
-        _: &str,
-        runtime: &crate::native_runtime::VerifiedRuntime,
-        publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.0.lock().unwrap().admit(runtime)?;
-        publish()
-    }
-}
-
 #[test]
 fn a_downloaded_pack_reaches_the_runtime_store_only_at_the_processor_runtimes_epoch() {
     use crate::provider_selection::{install_downloaded, Installer};
     let data = scratch();
-    let authority = Arc::new(Epochs(Mutex::new(Default::default())));
-    let opened = authority.clone();
-    let store =
-        move |path: &Path| crate::runtime_store::RuntimeStore::new(path, keys(), 2, opened.clone());
+    let store = |path: &Path| crate::runtime_store::RuntimeStore::new(path, keys(), 2);
     let with = Installer {
         eligible: &|provider| provider == CUDA,
         outdated: &|_| false,

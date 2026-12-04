@@ -9,10 +9,6 @@ on:
         description: Run only Windows directory and shared-cache qualification
         type: boolean
         default: false
-      keystore_probe:
-        description: Qualify real OS credential persistence on disposable hosted runners
-        type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
@@ -20,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   check:
-    if: ${{ !inputs.directory_probe && !inputs.keystore_probe }}
+    if: ${{ !inputs.directory_probe }}
     strategy:
       fail-fast: false
       matrix:
@@ -235,7 +231,7 @@ jobs:
   # binaries also load on Debian 12. The check job above stays on Ubuntu 24.04, which the host
   # package qualification needs. The steps before the build are the ones the release runs there.
   linux-package:
-    if: ${{ !inputs.directory_probe && !inputs.keystore_probe }}
+    if: ${{ !inputs.directory_probe }}
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -284,7 +280,7 @@ jobs:
           bash tools/qualify_linux_deb_install.sh "${packages[0]}"
 
   directory-probe:
-    if: ${{ inputs.directory_probe && !inputs.keystore_probe }}
+    if: ${{ inputs.directory_probe }}
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -352,51 +348,3 @@ jobs:
       - name: Check Windows production and test code with strict Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-
-  keystore-probe:
-    if: ${{ inputs.keystore_probe }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    env:
-      CARGO_BUILD_JOBS: '2'
-      FRAMELEAF_TEST_DISPOSABLE_KEYSTORE: '1'
-    steps:
-      - name: Reject conflicting qualification probes
-        if: ${{ inputs.directory_probe }}
-        shell: bash
-        run: |
-          echo 'Select either directory_probe or keystore_probe, not both.' >&2
-          exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Linux native dependencies and Secret Service
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libdbus-1-dev dbus-x11 gnome-keyring
-      - name: Rust stable
-        run: rustup update stable && rustup default stable
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.12'
-      - name: Verify the real credential fixture is compiled
-        shell: python
-        run: |
-          import subprocess
-          tests = subprocess.check_output(["cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "--", "--list"], text=True)
-          if tests.splitlines().count("credentials::qualification::disposable_runner_epoch_persistence: test") != 1:
-              raise SystemExit("Real credential qualification fixture is missing")
-      - name: Qualify actual macOS and Windows credential persistence
-        if: runner.os != 'Linux'
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib credentials::qualification::disposable_runner_epoch_persistence -- --exact --ignored
-      - name: Qualify actual Linux Secret Service persistence
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          dbus-run-session -- bash -euo pipefail -c '
-            python3 -c "import secrets, sys; sys.stdout.write(secrets.token_hex(32))" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test --locked --manifest-path src-tauri/Cargo.toml --lib credentials::qualification::disposable_runner_epoch_persistence -- --exact --ignored
-          '

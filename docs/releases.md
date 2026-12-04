@@ -386,10 +386,11 @@ release of `Frameleaf/frameleaf-app`, unless `allow_unreleased_catalogue` is set
 
 ### Runtime epoch
 
-An installed app remembers the highest runtime epoch it accepted for its
-platform. It refuses a pack with a lower epoch (`runtime_epoch_rollback`) and a
-different pack with the same epoch (`runtime_epoch_reused`), so an epoch is
-never used twice for different bytes on one platform, and never goes down.
+An installed app keeps no runtime history (removed 2026-12-03: it stopped AI
+processing after upgrades with no way to recover). It installs any signed pack
+at or above the app's `minimumRuntimeEpoch`, and the app's own bundle never
+replaces a newer active runtime. Epochs still go up with each release and are
+never reused for different bytes, so packs stay easy to tell apart.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
 pack was built with for a release or a draft. It is 14 (the packs of the published

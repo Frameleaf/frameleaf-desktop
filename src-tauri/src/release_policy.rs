@@ -62,12 +62,7 @@ pub(crate) fn trust() -> Result<(u64, Vec<VerifyingKey>), String> {
 }
 pub fn open_runtime_store(root: &Path) -> Result<RuntimeStore, String> {
     let (floor, keys) = parse_policy(POLICY)?;
-    RuntimeStore::new(
-        root,
-        keys,
-        floor,
-        std::sync::Arc::new(crate::credentials::CredentialEpochAuthority),
-    )
+    RuntimeStore::new(root, keys, floor)
 }
 
 /// The release the app's own bundle would install: the rollback target pruning keeps.
