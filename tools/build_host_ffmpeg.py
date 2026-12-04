@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
 import tarfile
 import tomllib
 import unicodedata
@@ -320,6 +321,17 @@ def build(source: Path, revision: str, output: Path) -> None:
                     apple_library(reference) for reference in dependencies
                 ):
                     raise BuildError("host_ffmpeg_external_dependency")
+                # Jellyfin's Intel (x86_64) builds ship unsigned; arm64 ones carry the linker's
+                # ad-hoc signature. Give an unsigned binary the same local ad-hoc signature that
+                # relocate_macos gives rewritten libraries; release identity signing follows packaging.
+                if subprocess.run(
+                    ["/usr/bin/codesign", "-d", path], capture_output=True, timeout=60
+                ).returncode:
+                    run(
+                        ["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", path],
+                        cwd=work,
+                        env=env,
+                    )
                 run(
                     ["/usr/bin/codesign", "--verify", "--strict", path],
                     cwd=work,

@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'tools/build_runtime.py'
+      - 'tools/build_host_ffmpeg.py'
       - 'tools/test_build_runtime.py'
       - 'tools/build_coreml_observer.py'
       - 'tools/smoke_accelerated_runtime.py'
