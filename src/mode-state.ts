@@ -26,23 +26,6 @@ export function workerStatus({ state, workerSupported }: { state: string; worker
   return 'Preparing this computer';
 }
 
-export function runtimeRecoveryMessage(code: string | null): string | null {
-  switch (code) {
-    case 'runtime_epoch_credential_missing':
-    case 'runtime_epoch_identity_changed':
-    case 'runtime_epoch_recovery_required':
-    case 'runtime_epoch_record_invalid':
-    case 'runtime_epoch_binding_invalid':
-    case 'runtime_epoch_identity_invalid':
-      return 'AI processing needs recovery because this computer’s saved runtime history could not be verified. Photos remain available.';
-    case 'runtime_epoch_rollback':
-    case 'runtime_epoch_reused':
-      return 'This AI runtime was rejected because it does not match this computer’s accepted runtime history. Photos remain available.';
-    default:
-      return null;
-  }
-}
-
 // ---- what the AI processing card says -------------------------------------------------------------
 /** 'waiting' continues by itself; 'needs-you' stays as it is until somebody does something. */
 export type WorkerAttention = 'none' | 'waiting' | 'needs-you';
@@ -217,8 +200,6 @@ export function workerView({ connectionState, connectionCode, workerSupported, c
     case 'model-download-required':
       return needs(label, 'The selected models need downloading. Downloading waits for your permission on metered or unclassified networks. Choose Download models to allow it.', 'download-models');
     case 'setup-needs-attention': {
-      const history = runtimeRecoveryMessage(code);
-      if (history) return needs('AI processing needs recovery', history, 'retry-setup');
       // Only a newer macOS changes this, so there is nothing to retry.
       if (code === 'runtime_os_unsupported') return needs('This Mac’s macOS is too old for AI processing', errorCopy(code)!);
       // This build ships without a runtime: retrying, or installing it again, would not change that.

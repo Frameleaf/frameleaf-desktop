@@ -28,7 +28,6 @@ mod host_state;
 #[cfg(windows)]
 pub use host_state::media_move as windows_library_move;
 mod host_storage;
-mod identity_anchor;
 mod import_album;
 mod library_switch;
 pub mod lifecycle;
@@ -57,7 +56,6 @@ mod provider_selection;
 mod reconnect;
 pub mod release_policy;
 mod resource_policy;
-pub mod runtime_epochs;
 pub mod runtime_store;
 mod saved_sign_in;
 mod server_admin;

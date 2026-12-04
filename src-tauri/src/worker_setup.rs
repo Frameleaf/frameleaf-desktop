@@ -3990,7 +3990,7 @@ mod tests {
         let active_sha = format!("{:x}", Sha256::digest(active));
         assert!(!bundle_supersedes(&active_sha, 6, active));
         assert!(bundle_supersedes(&active_sha, 6, br#"{"epoch":7}"#));
-        // Same epoch, new bytes: activation must run so the store reports runtime_epoch_reused.
+        // Same epoch, new bytes: the bundled runtime is installed.
         assert!(bundle_supersedes(
             &active_sha,
             6,

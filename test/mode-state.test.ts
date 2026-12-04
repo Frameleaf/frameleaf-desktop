@@ -158,22 +158,6 @@ test('reconnection is visible without claiming current inference or acceleration
   assert.equal(workerStatus({ state: 'reconnecting', workerSupported: false }), 'Reconnecting to your server');
 });
 
-test('runtime history failures explain recovery without suggesting a network retry', async () => {
-  const { runtimeRecoveryMessage } = await import('../src/mode-state.ts');
-  for (const code of ['runtime_epoch_credential_missing', 'runtime_epoch_identity_changed', 'runtime_epoch_recovery_required', 'runtime_epoch_record_invalid', 'runtime_epoch_binding_invalid', 'runtime_epoch_identity_invalid']) {
-    assert.match(runtimeRecoveryMessage(code)!, /recovery/i);
-    assert.match(runtimeRecoveryMessage(code)!, /Photos remain available/);
-    assert.doesNotMatch(runtimeRecoveryMessage(code)!, /network|sign out|delete|reset/i);
-  }
-  for (const code of ['runtime_epoch_rollback', 'runtime_epoch_reused']) {
-    assert.match(runtimeRecoveryMessage(code)!, /runtime was rejected/i);
-    assert.match(runtimeRecoveryMessage(code)!, /Photos remain available/);
-  }
-  assert.equal(runtimeRecoveryMessage(null), null);
-  assert.equal(runtimeRecoveryMessage('server_unreachable'), null);
-  assert.equal(runtimeRecoveryMessage('runtime_epoch_unknown'), null);
-});
-
 const card = async (setup: {
   state: string; code?: string | null; control?: string; activeWorkload?: string | null; completedTasks?: number;
   concurrentTasks?: number; concurrentLimit?: string | null; runningTasks?: number; pace?: { tasks: number; seconds: number } | null; lastTaskMs?: number | null;
@@ -222,7 +206,6 @@ test('each worker failure family shows its own reason and the action that fixes 
     ['worker_lease_invalid', /out of step/, /Update Frameleaf and your server/],
     ['worker_session_required', /setting up again/, /Sign out and sign in again/],
     ['credential_store_locked_or_unavailable', /Unlock your credential store/, /Unlock.*Retry setup/],
-    ['runtime_epoch_rollback', /needs recovery/, /runtime was rejected/],
   ];
   const generic = await card({ state: 'setup-needs-attention', code: 'brand_new_backend_code' });
   const seen = new Set<string>();
@@ -237,7 +220,7 @@ test('each worker failure family shows its own reason and the action that fixes 
     assert.notEqual(view.detail, generic.detail, code);
     seen.add(view.headline);
   }
-  assert.equal(seen.size, 12, 'the two storage codes share a headline; every other family has its own');
+  assert.equal(seen.size, 11,'the two storage codes share a headline; every other family has its own');
   // A build without a runtime cannot be repaired by reinstalling it or by retrying, and says so.
   const absent = await card({ state: 'setup-needs-attention', code: 'runtime_pack_unavailable' });
   assert.equal(absent.detail, errorCopy('runtime_pack_unavailable'));
@@ -407,7 +390,7 @@ test('the card says how many tasks run at once, what sets that, and how fast the
 
 test('no worker card text shows a raw code or state name', async () => {
   const states = ['', 'preparing', 'preparing-runtime', 'preparing-models', 'model-download-required', 'qualifying', 'qualified', 'starting-worker', 'working', 'waiting-for-work', 'reconnecting', 'pausing', 'stopped', 'paused', 'setup-needs-attention', 'no-eligible-work', 'awaiting-approval', 'worker-setup-failed', 'credential-store-unavailable', 'unsupported-server', 'incompatible'];
-  const codes = [null, 'user_paused', 'memory_low', 'server_http_401', 'server_http_503', 'model_file_write_failed', 'worker_setup_failed', 'runtime_epoch_reused', 'brand_new_backend_code'];
+  const codes = [null, 'user_paused', 'memory_low', 'server_http_401', 'server_http_503', 'model_file_write_failed', 'worker_setup_failed', 'brand_new_backend_code'];
   for (const connectionState of ['preparing', 'offline', 'identity-changed', 'enrollment-failed', 'awaiting-approval'])
     for (const state of states) for (const code of codes) {
       const view = await card(state ? { state, code } : null, connectionState);

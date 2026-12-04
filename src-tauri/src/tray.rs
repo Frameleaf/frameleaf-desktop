@@ -136,7 +136,6 @@ fn stopped_for(code: &str) -> &'static str {
         | "desktop_protocol_unsupported"
         | "desktop_worker_session_unavailable" => "server needs an update",
         _ if code.starts_with("credential_") => "unlock your credential store",
-        _ if code.starts_with("runtime_epoch_") => "needs recovery",
         _ if code.starts_with("runtime_process_")
             || matches!(code, "runtime_start_failed" | "runtime_not_ready") =>
         {

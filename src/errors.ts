@@ -297,7 +297,7 @@ const messages: Record<string, string> = {
 /** Why AI processing on this computer is not running, for the codes that can stop it. */
 export type WorkerReason =
   | 'network' | 'download' | 'storage' | 'not-enabled' | 'removed' | 'memory' | 'runtime' | 'restart' | 'checks'
-  | 'renewing' | 'update' | 'power' | 'metered' | 'resumed' | 'by-you' | 'setup-mismatch' | 'credential-store' | 'history';
+  | 'renewing' | 'update' | 'power' | 'metered' | 'resumed' | 'by-you' | 'setup-mismatch' | 'credential-store';
 
 // Copy shared by a family of backend codes: [worker reason or '', what happened and what to do, codes].
 // Every code is listed by name, so test/errors.test.ts still fails when the backend adds one without copy.
@@ -362,7 +362,7 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['', 'The downloaded graphics card support does not belong to this version of Frameleaf, so it was removed. Download it again.', 'accelerated_pack_epoch_mismatch accelerated_pack_missing'],
   ['', 'The graphics card download is already running.', 'accelerated_pack_busy'],
   ['', 'There is no graphics card download for this computer.', 'accelerated_pack_unavailable'],
-  ['restart', 'The AI runtime could not start on this computer. Quit and reopen Frameleaf, then try again.', 'runtime_start_failed runtime_epoch_operation_repeated runtime_gate_failed runtime_port_invalid runtime_port_unavailable runtime_process_invalid runtime_process_owner_failed runtime_process_shutdown_unconfirmed runtime_process_status_failed runtime_process_state_unavailable runtime_process_stop_failed runtime_health_invalid runtime_client_failed runtime_activation_failed runtime_preparation_failed'],
+  ['restart', 'The AI runtime could not start on this computer. Quit and reopen Frameleaf, then try again.', 'runtime_start_failed runtime_gate_failed runtime_port_invalid runtime_port_unavailable runtime_process_invalid runtime_process_owner_failed runtime_process_shutdown_unconfirmed runtime_process_status_failed runtime_process_state_unavailable runtime_process_stop_failed runtime_health_invalid runtime_client_failed runtime_activation_failed runtime_preparation_failed'],
   ['restart', 'The AI runtime stopped unexpectedly. Frameleaf starts it again by itself.', 'runtime_process_stopped'],
   ['restart', 'The AI runtime did not answer in time after it started. Frameleaf starts it again by itself.', 'runtime_not_ready'],
   ['restart', 'The AI runtime stopped answering in the middle of a task. The task went back to your server and Frameleaf starts the runtime again by itself.', 'runtime_prediction_interrupted'],
@@ -373,8 +373,7 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['', 'The AI runtime stopped three times in a row on this computer, so AI processing was stopped. Close other apps to free memory, then try again. If it keeps stopping, install Frameleaf again.', 'runtime_crash_loop'],
   ['restart', 'Another copy of Frameleaf is using the AI files on this computer. Close it, then try again.', 'runtime_store_busy runtime_store_lock_failed'],
   ['', 'Frameleaf’s AI folder on this computer is not private to your account, so it was not used. Photos remain available. If this keeps happening, contact Frameleaf support.', 'runtime_store_directory_not_private runtime_store_directory_exists runtime_store_path_invalid runtime_store_lock_invalid runtime_store_privacy_inventory_limit'],
-  ['history', 'AI processing needs recovery because this computer’s saved runtime history could not be verified. Photos remain available.', 'runtime_epoch_credential_missing runtime_epoch_identity_changed runtime_epoch_recovery_required runtime_epoch_record_invalid runtime_epoch_binding_invalid runtime_epoch_identity_invalid runtime_epoch_invalid runtime_epoch_operation_missing runtime_active_invalid runtime_active_epoch_changed runtime_store_file_invalid runtime_store_read_failed runtime_attestation_compression_failed runtime_attestation_too_large'],
-  ['history', 'This AI runtime was rejected because it does not match this computer’s accepted runtime history. Photos remain available.', 'runtime_epoch_rollback runtime_epoch_reused'],
+  ['restart', 'Frameleaf could not read its AI files on this computer. Quit and reopen Frameleaf, then try again. Photos remain available.', 'runtime_epoch_invalid runtime_active_invalid runtime_active_epoch_changed runtime_store_file_invalid runtime_store_read_failed runtime_attestation_compression_failed runtime_attestation_too_large'],
   // ---- AI processing: checks and tasks ----
   ['checks', 'This computer did not pass the checks for the selected AI models. Try again. If it keeps failing, this computer may not be able to run them.', 'worker_no_qualified_workloads worker_qualification_invalid worker_predictor_qualification_changed runtime_qualification_binding_invalid runtime_qualification_failed runtime_qualification_input_invalid runtime_qualification_report_invalid runtime_qwen_binary_unavailable'],
   ['checks', 'Checking the selected model took too long on this computer. Close other apps, then try again.', 'runtime_qualification_timeout'],
