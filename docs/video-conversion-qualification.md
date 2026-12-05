@@ -40,8 +40,8 @@ update the table above.
 ## 2. End to end, once per platform
 
 1. Install Frameleaf Desktop 1.3.3 or newer and pair it with a test server on 1.3.0 or newer.
-2. In **Settings → Computers & background work → Computers**, choose the computer and turn on
-   **Playback copies of videos**.
+2. In **Settings → Computers & background work → Computers**, under **Whose photos each computer
+   works on**, find the computer by name and turn on **Playback copies of videos**.
 3. Upload a 1080p phone video. In **Computers**, check the computer shows the file and its progress.
 4. When it finishes, play the video on the web and on a phone. The job log on the server shows the
    copy was made on that computer, not by the server.
