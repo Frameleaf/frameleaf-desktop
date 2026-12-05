@@ -929,6 +929,8 @@ async fn prepare_once(
             // Frameleaf's Hugging Face repositories hold every file of each profile byte for byte
             // except the model cards, which are new there: a pinned card is written from Desktop.
             write_pinned(&path, model_card(sha256, *bytes)?, cancel)?;
+            // A card an earlier version was downloading leaves its partial behind; drop it.
+            let _ = fs::remove_file(partial_path(&path, sha256));
         } else {
             if !path.exists() && !allow_download {
                 return Err("model_download_permission_required".into());
