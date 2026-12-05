@@ -580,9 +580,23 @@ pub(crate) fn client() -> Result<Client, String> {
         .build()
         .map_err(|_| "network_client_unavailable".into())
 }
-/// The self-hosted mirror, kept only for profiles a shipped runtime cannot take from Hugging Face
-/// (see `prepare_once`); it goes once no granted profile needs it.
-const MIRROR: &str = "https://models.frameleaf.cloud/frameleaf";
+/// The upstream model cards (`README.md`) the catalogue pins. Frameleaf's Hugging Face repositories
+/// carry Frameleaf's own cards instead, so for a runtime that hashes every cached file (`25b22c16`,
+/// `35ba35dd`) Desktop writes the pinned card from these bytes, never from a download.
+const MODEL_CARDS: &[&[u8]] = &[
+    include_bytes!("../model-cards/clip.md"),
+    include_bytes!("../model-cards/antelopev2.md"),
+    include_bytes!("../model-cards/buffalo_m.md"),
+    include_bytes!("../model-cards/buffalo_s.md"),
+];
+/// The card with exactly this size and SHA-256; any other card is refused.
+fn model_card(sha256: &str, bytes: u64) -> Result<&'static [u8], String> {
+    MODEL_CARDS
+        .iter()
+        .copied()
+        .find(|card| card.len() as u64 == bytes && format!("{:x}", Sha256::digest(card)) == sha256)
+        .ok_or_else(|| "model_download_invalid".into())
+}
 /// Frameleaf's own Hugging Face organisation, read anonymously (FL-1839).
 const HUGGING_FACE: &str = "https://huggingface.co/frameleaf";
 /// `(model, catalogue snapshot revision, Hugging Face commit)`. The catalogue pins the revisions
@@ -749,7 +763,7 @@ pub(crate) async fn prepare(
     progress: impl Fn(CacheProgress),
 ) -> Result<PathBuf, String> {
     prepare_from(
-        (MIRROR, HUGGING_FACE),
+        HUGGING_FACE,
         plan,
         root,
         client,
@@ -762,7 +776,7 @@ pub(crate) async fn prepare(
 /// A cache that fails its hash or inventory check is discarded and acquired again once; nothing
 /// is returned for use until every file has passed the catalogue check.
 async fn prepare_from(
-    sources: (&str, &str),
+    hugging_face: &str,
     plan: CachePlan<'_>,
     root: &Path,
     client: &Client,
@@ -772,7 +786,7 @@ async fn prepare_from(
 ) -> Result<PathBuf, String> {
     let credited = std::sync::atomic::AtomicU64::new(0);
     let first = prepare_once(
-        sources,
+        hugging_face,
         plan,
         root,
         client,
@@ -812,7 +826,7 @@ async fn prepare_from(
     }
     // Files already reported as verified must not be counted twice.
     prepare_once(
-        sources,
+        hugging_face,
         plan,
         root,
         client,
@@ -828,7 +842,7 @@ async fn prepare_from(
     .await
 }
 async fn prepare_once(
-    (mirror, hugging_face): (&str, &str),
+    hugging_face: &str,
     plan: CachePlan<'_>,
     root: &Path,
     client: &Client,
@@ -867,14 +881,6 @@ async fn prepare_once(
         drop_non_deciding_files(&model, plan.hashes, cancel)?;
     }
     let reference = format!("models--frameleaf--{}/refs/main", plan.name);
-    // Frameleaf's Hugging Face repositories hold every file of each profile byte for byte except
-    // the model cards (`README.md`), which are new there. A plan that still lists a card is for a
-    // runtime that hashes every file, so it comes from the mirror; every other plan comes from
-    // Hugging Face at the commit mapped from its catalogue revision.
-    let from_hugging_face = !plan
-        .sizes
-        .keys()
-        .any(|name| name.to_ascii_lowercase().ends_with(".md"));
     if !complete {
         // Before the first request: what is still to download must fit, with room to spare.
         let remaining: u64 = plan
@@ -919,17 +925,17 @@ async fn prepare_once(
         let sha256 = plan.hashes[name].as_str().ok_or("model_plan_invalid")?;
         if name == &reference {
             write_pinned(&path, plan.revision.as_bytes(), cancel)?;
+        } else if name.to_ascii_lowercase().ends_with(".md") {
+            // Frameleaf's Hugging Face repositories hold every file of each profile byte for byte
+            // except the model cards, which are new there: a pinned card is written from Desktop.
+            write_pinned(&path, model_card(sha256, *bytes)?, cancel)?;
         } else {
             if !path.exists() && !allow_download {
                 return Err("model_download_permission_required".into());
             }
-            let url = if from_hugging_face {
-                let commit = hugging_face_revision(plan.name, plan.revision)
-                    .ok_or("model_download_invalid")?;
-                format!("{hugging_face}/{}/resolve/{commit}/{name}", plan.name)
-            } else {
-                format!("{mirror}/{}/resolve/{}/{name}", plan.name, plan.revision)
-            };
+            let commit =
+                hugging_face_revision(plan.name, plan.revision).ok_or("model_download_invalid")?;
+            let url = format!("{hugging_face}/{}/resolve/{commit}/{name}", plan.name);
             acquire_file_with_progress(client, &url, &path, *bytes, sha256, cancel, |received| {
                 progress(CacheProgress::Download {
                     received,
@@ -1257,14 +1263,14 @@ mod tests {
     #[tokio::test]
     async fn a_model_that_cannot_fit_is_refused_before_anything_is_requested() {
         let root = Root::new();
-        // Larger than any disk; the mirror would be asked for it first otherwise.
+        // Larger than any disk; the source would be asked for it first otherwise.
         let hashes = serde_json::json!({"visual/model.onnx": "a".repeat(64)});
         let sizes = std::collections::BTreeMap::from([("visual/model.onnx".into(), 1u64 << 60)]);
-        // A mirror that would notice any connection made to it.
+        // A source that would notice any connection made to it.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mirror = format!("http://{}", listener.local_addr().unwrap());
+        let source = format!("http://{}", listener.local_addr().unwrap());
         let result = prepare_from(
-            (&mirror, &mirror),
+            &source,
             CachePlan {
                 task: "clip",
                 name: "test",
@@ -1281,7 +1287,7 @@ mod tests {
         .await;
         assert_eq!(result.unwrap_err(), "model_disk_space_insufficient");
         listener.set_nonblocking(true).unwrap();
-        assert!(listener.accept().is_err(), "the mirror was contacted");
+        assert!(listener.accept().is_err(), "the source was contacted");
         // Nothing half-written is left to take up the space that is missing.
         let staging = root.0.join(format!(".staging-{}", "1".repeat(40)));
         let partials = walk(&staging)
@@ -1461,7 +1467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mirror_without_range_support_restarts_cleanly() {
+    async fn source_without_range_support_restarts_cleanly() {
         let root = Root::new();
         let path = root.0.join("model.onnx");
         let (url, server) = serve(vec![
@@ -1515,7 +1521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_mirror_is_retried_and_missing_or_forbidden_model_is_terminal() {
+    async fn busy_source_is_retried_and_missing_or_forbidden_model_is_terminal() {
         let client = crate::transport::client().unwrap();
         let cancel = AtomicBool::new(false);
         for status in [
@@ -1538,7 +1544,7 @@ mod tests {
         for status in ["404 Not Found", "403 Forbidden"] {
             let root = Root::new();
             let (url, server) = serve(vec![reply(status, "", 0, b"")]);
-            // A retry would find the fixture gone and report the mirror unavailable instead.
+            // A retry would find the fixture gone and report the source unavailable instead.
             assert_eq!(
                 acquire_file(
                     &client,
@@ -1588,7 +1594,7 @@ mod tests {
             .unwrap();
         let model = cache.join("clip/test/visual/model.onnx");
         // A file already in place is checked by size, not read (owner, 2026-11-23): the same
-        // length with other bytes is used as it is, without asking the mirror.
+        // length with other bytes is used as it is, without asking the source.
         fs::write(&model, b"wrights").unwrap();
         assert_eq!(
             prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
@@ -1596,12 +1602,12 @@ mod tests {
                 .unwrap(),
             cache
         );
-        // Another length is noticed and repaired from the mirror, once.
+        // Another length is noticed and repaired from the source, once.
         fs::write(&model, b"changed!").unwrap();
-        let (mirror, server) = serve(vec![reply("200 OK", "", 7, b"weights")]);
+        let (source, server) = serve(vec![reply("200 OK", "", 7, b"weights")]);
         let verified = std::cell::Cell::new(0);
         let repaired = prepare_from(
-            (&mirror, &mirror),
+            &source,
             staged.plan(),
             &root.0,
             &client,
@@ -1625,16 +1631,16 @@ mod tests {
         assert_eq!(repaired, cache);
         assert_eq!(fs::read(&model).unwrap(), b"weights");
         assert_eq!(verified.get(), 47, "repair must not count a file twice");
-        // A mirror that keeps serving other bytes fails after that one repair, with nothing
+        // A source that keeps serving other bytes fails after that one repair, with nothing
         // unverified left where the runtime would load it.
         fs::write(&model, b"changed!").unwrap();
-        let (mirror, server) = serve(vec![
+        let (source, server) = serve(vec![
             reply("200 OK", "", 7, b"changed"),
             reply("200 OK", "", 7, b"changed"),
         ]);
         assert_eq!(
             prepare_from(
-                (&mirror, &mirror),
+                &source,
                 staged.plan(),
                 &root.0,
                 &client,
@@ -1658,11 +1664,11 @@ mod tests {
     }
 
     #[test]
-    fn every_catalogue_model_has_a_fixed_hugging_face_commit_and_cards_stay_on_the_mirror() {
+    fn every_catalogue_model_has_a_fixed_hugging_face_commit_and_every_kept_card_is_in_desktop() {
         assert_eq!(HUGGING_FACE, "https://huggingface.co/frameleaf");
         let catalogue: serde_json::Value =
             serde_json::from_str(include_str!("../../runtime/model-catalogue.json")).unwrap();
-        let mut from_mirror = std::collections::BTreeSet::new();
+        let mut with_card = std::collections::BTreeSet::new();
         let mut decisive_profiles = 0;
         for profile in catalogue["profiles"].as_array().unwrap() {
             let name = profile["modelName"].as_str().unwrap();
@@ -1674,8 +1680,8 @@ mod tests {
                 "{name}: {commit} is not a commit"
             );
             assert_ne!(commit, revision, "{name}");
-            // A runtime that hashes every file keeps the card, so that profile stays on the
-            // mirror; a decisive runtime keeps no card, so all of its profiles come from Hugging Face.
+            // A runtime that hashes every file keeps the card, written from Desktop's own copy; a
+            // decisive runtime keeps no card.
             let runtime = profile["runtimeSourceRevision"].as_str().unwrap();
             let artifacts = profile["artifactBytes"].as_object().unwrap();
             let decisive = DECISIVE_RUNTIMES.contains(&runtime);
@@ -1684,16 +1690,20 @@ mod tests {
                 !decisive || !artifacts.keys().any(|file| non_deciding(file)),
                 "{name} {runtime}"
             );
-            if artifacts
-                .keys()
-                .any(|file| file == "README.md" && stored(file, runtime))
-            {
-                from_mirror.insert(name);
+            for file in artifacts.keys().filter(|file| non_deciding(file)) {
+                if file.to_ascii_lowercase().ends_with(".md") && stored(file, runtime) {
+                    let sha256 = profile["spec"]["models"][0]["artifacts"][file]
+                        .as_str()
+                        .unwrap();
+                    let bytes = artifacts[file].as_u64().unwrap();
+                    assert!(model_card(sha256, bytes).is_ok(), "{name} {file}");
+                    with_card.insert(name);
+                }
             }
             decisive_profiles += usize::from(decisive);
         }
         assert_eq!(
-            from_mirror,
+            with_card,
             std::collections::BTreeSet::from([
                 "ViT-B-16-SigLIP-384__webli",
                 "ViT-B-32__openai",
@@ -1817,9 +1827,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plan_with_a_card_comes_from_the_mirror_at_its_catalogue_revision() {
+    async fn a_pinned_card_is_written_from_desktop_and_the_rest_comes_from_hugging_face() {
         let root = Root::new();
-        let card = b"card";
+        let card = MODEL_CARDS[0];
         let revision = "1".repeat(40);
         let hashes = serde_json::json!({
             "README.md": format!("{:x}", Sha256::digest(card)),
@@ -1827,20 +1837,13 @@ mod tests {
             "models--frameleaf--test/refs/main": format!("{:x}", Sha256::digest(revision.as_bytes())),
         });
         let sizes = std::collections::BTreeMap::from([
-            ("README.md".into(), 4),
+            ("README.md".into(), card.len() as u64),
             ("visual/model.onnx".into(), 7),
             ("models--frameleaf--test/refs/main".into(), 40),
         ]);
-        let (mirror, server) = serve(vec![
-            reply("200 OK", "", 4, card),
-            reply("200 OK", "", 7, b"weights"),
-        ]);
-        let hugging_face = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (hugging_face, server) = serve(vec![reply("200 OK", "", 7, b"weights")]);
         let cache = prepare_from(
-            (
-                &mirror,
-                &format!("http://{}", hugging_face.local_addr().unwrap()),
-            ),
+            &hugging_face,
             CachePlan {
                 task: "clip",
                 name: "test",
@@ -1857,13 +1860,21 @@ mod tests {
         .await
         .unwrap();
         let requests = server.join().unwrap();
-        assert!(requests[0].starts_with(&format!("get /test/resolve/{revision}/readme.md ")));
-        assert!(
-            requests[1].starts_with(&format!("get /test/resolve/{revision}/visual/model.onnx "))
-        );
-        hugging_face.set_nonblocking(true).unwrap();
-        assert!(hugging_face.accept().is_err(), "Hugging Face was contacted");
+        assert_eq!(requests.len(), 1, "only the weights are downloaded");
+        assert!(requests[0].starts_with(&format!(
+            "get /test/resolve/{}/visual/model.onnx ",
+            "2".repeat(40)
+        )));
         assert_eq!(fs::read(cache.join("clip/test/README.md")).unwrap(), card);
+    }
+
+    #[test]
+    fn a_card_desktop_does_not_hold_is_refused() {
+        let card = MODEL_CARDS[1];
+        let sha256 = format!("{:x}", Sha256::digest(card));
+        assert_eq!(model_card(&sha256, card.len() as u64).unwrap(), card);
+        assert!(model_card(&sha256, card.len() as u64 + 1).is_err());
+        assert!(model_card(&"a".repeat(64), card.len() as u64).is_err());
     }
 
     #[tokio::test]
@@ -1875,7 +1886,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let source = format!("http://{}", listener.local_addr().unwrap());
         let result = prepare_from(
-            (&source, &source),
+            &source,
             CachePlan {
                 task: "clip",
                 name: "test",
@@ -1918,7 +1929,7 @@ mod tests {
             // The check alone reports what is missing; the repair acquires it again.
             assert_eq!(
                 prepare_once(
-                    ("http://127.0.0.1:1", "http://127.0.0.1:1"),
+                    "http://127.0.0.1:1",
                     staged.plan(),
                     &root.0,
                     &client,
@@ -1930,9 +1941,9 @@ mod tests {
                 .unwrap_err(),
                 code
             );
-            let (mirror, server) = serve(vec![reply("200 OK", "", 7, b"weights")]);
+            let (source, server) = serve(vec![reply("200 OK", "", 7, b"weights")]);
             let repaired = prepare_from(
-                (&mirror, &mirror),
+                &source,
                 staged.plan(),
                 &root.0,
                 &client,
