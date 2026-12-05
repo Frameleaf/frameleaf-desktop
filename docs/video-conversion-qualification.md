@@ -34,7 +34,7 @@ On Windows run it from Git Bash. The script writes the commands the server sends
 (`server/src/utils/desktop-transcode-commands.spec.ts`), runs the ignored Rust test
 `the_pinned_ffmpeg_runs_the_servers_commands_and_keeps_to_its_whitelists` against them (one pass,
 capped, two pass and HDR tone map, from an ordinary and a non-ASCII job path), then prints a
-`PASSED` line with the OS, processor and FFmpeg version. Paste that line into the Jira issue and
+`PASSED` line with the OS and processor, and a line with the FFmpeg version. Paste both lines into the Jira issue and
 update the table above.
 
 ## 2. End to end, once per platform

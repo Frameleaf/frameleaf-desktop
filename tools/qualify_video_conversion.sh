@@ -24,7 +24,7 @@ FRAMELEAF_PINNED_MEDIA="$media" cargo test --manifest-path "$desktop/src-tauri/C
 
 case "$(uname -s)" in
   Darwin) cpu=$(sysctl -n machdep.cpu.brand_string) ;;
-  Linux) cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-) ;;
+  Linux) cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- || echo unknown) ;;
   *) cpu=$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name' 2>/dev/null || echo unknown) ;;
 esac
 echo
