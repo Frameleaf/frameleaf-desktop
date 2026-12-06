@@ -100,7 +100,7 @@ class HostServerTests(unittest.TestCase):
                         return "12.11.2"
                     else:
                         commands.append(arguments)
-                        self.assertEqual(env["NODE_OPTIONS"], "--max-old-space-size=3072")
+                        self.assertEqual(env["NODE_OPTIONS"], "--max-old-space-size=12288")
                         if "build" in arguments:
                             options = [arg for arg in arguments if str(arg).startswith("--config.script-shell=")]
                             self.assertEqual(options, ["--config.script-shell=" + str(bash)] if system == "Windows" else [])
@@ -248,7 +248,7 @@ class HostServerTests(unittest.TestCase):
             node.write_text("fixture")
 
             def inspect_environment(git, source, revision, name, env):
-                self.assertEqual(env.get("NODE_OPTIONS"), "--max-old-space-size=3072")
+                self.assertEqual(env.get("NODE_OPTIONS"), "--max-old-space-size=12288")
                 raise BuildError("fixture_environment_checked")
 
             with (
