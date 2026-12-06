@@ -523,21 +523,21 @@ pub(crate) fn private_data_directory(data: &Path) -> Result<(), String> {
     }
     private_directory(data)
 }
-/// The most tasks `local_limit` or `max_speed_limit` gives at once on `cores`, for how long a
-/// stop waits to hand back every lease in hand.
-fn most_at_once(cores: usize) -> u32 {
-    max_speed_limit(true, cores)
-        .0
-        .max(max_speed_limit(false, cores).0)
-}
+/// The most tasks this computer runs at once, under any setting (`max_speed_limit` is the
+/// highest). `STOP_GRACE` and `QUIT_GRACE` give that many leases time to be handed back.
+const MOST_AT_ONCE: u32 = 16;
+/// How long a stop waits for every lease in hand to be handed back, one request each. Taken
+/// for the most there could be, since the number at once can rise while working: it is only
+/// a limit, and a stop that hands them back sooner ends sooner.
+const STOP_GRACE: Duration = Duration::from_secs(LEASE_RETURN.as_secs() + MOST_AT_ONCE as u64 - 1);
 /// `local_limit` under Maximum speed: no guess from free memory, and the device's limits
 /// raised: sixteen on a graphics card or neural engine, every core on the processor (four
 /// threads to a task). Running short still lowers it (`Progress::lower_capacity`).
 fn max_speed_limit(accelerated: bool, cores: usize) -> (u32, &'static str) {
     let tasks = if accelerated {
-        16
+        MOST_AT_ONCE
     } else {
-        (cores / 4).max(1) as u32
+        ((cores / 4).max(1) as u32).min(MOST_AT_ONCE)
     };
     (tasks, "max-speed")
 }
@@ -897,8 +897,9 @@ impl GrantStrikes {
 const CHALLENGE_REJECTED_LIMIT: u32 = 3;
 /// How long a stop waits for the held lease to be handed back to the server.
 const LEASE_RETURN: Duration = Duration::from_secs(3);
-/// How long quitting the app waits for the worker to stop and hand its lease back.
-pub(crate) const QUIT_GRACE: Duration = Duration::from_secs(11);
+/// How long quitting the app waits for the worker to stop and hand its leases back: a stop's
+/// own wait, and a moment for the runtime to end.
+pub(crate) const QUIT_GRACE: Duration = Duration::from_secs(STOP_GRACE.as_secs() + 1);
 /// The AI runtime ending by itself this many times in a row, with no task finished in between,
 /// stops the worker with `runtime_crash_loop`.
 const CRASH_LIMIT: u32 = 3;
@@ -2668,9 +2669,6 @@ async fn serve(
                     progress.running(in_hand.now());
                     on_task(task)
                 };
-                // A stop waits for every lease in hand to be handed back, one request each.
-                let grace = LEASE_RETURN
-                    + Duration::from_secs(u64::from(at_once.min(most_at_once(cores))) - 1);
                 let completed = returning_lease(
                     predictor.work(
                         worker,
@@ -2686,7 +2684,7 @@ async fn serve(
                     ),
                     lease_interruption(&progress, &clock),
                     &stop,
-                    grace,
+                    STOP_GRACE,
                 )
                 .await;
                 progress.active(None);
@@ -4927,6 +4925,10 @@ mod tests {
         assert_eq!(max_speed_limit(true, 8), (16, "max-speed"));
         assert_eq!(max_speed_limit(false, 2), (1, "max-speed"));
         assert_eq!(max_speed_limit(false, 24), (6, "max-speed"));
+        assert_eq!(max_speed_limit(false, 256), (MOST_AT_ONCE, "max-speed"));
+        // A stop, and quitting, wait long enough for the most leases there can be in hand.
+        assert!(STOP_GRACE >= LEASE_RETURN + Duration::from_secs(u64::from(MOST_AT_ONCE) - 1));
+        assert!(QUIT_GRACE > STOP_GRACE);
     }
 
     #[test]

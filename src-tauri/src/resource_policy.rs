@@ -296,6 +296,11 @@ mod tests {
         assert_eq!(larger(Some(5), None), Some(5));
         assert_eq!(larger(None, Some(5)), Some(5));
         assert_eq!(larger(None, None), None);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "reads this Mac's live memory pressure"]
+    fn live_macos_memory_pressure_reading() {
         assert!(macos_memory_free_by_pressure().is_some_and(|bytes| bytes > 0));
     }
     #[test]
