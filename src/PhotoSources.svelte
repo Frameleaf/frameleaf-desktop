@@ -23,7 +23,6 @@
   let consent = $state<Consent | null>(null);
   let blockedConsent = $state(false);
   let allowReads = $state(false);
-  let watchFolder = $state(false);
   let albumMode = $state(false);
   let destination = $state<AlbumDestination | null>(null);
   let watchAvailable = $state(false);
@@ -107,9 +106,9 @@
     if (!retry && (!folder || !allowReads || (albumMode && !destination))) return;
     busy = true; message = '';
     try {
-      consent = await invoke<Consent>('approve_photo_folder', { selectionId: retry ? null : folder!.selectionId, allowDownload: allowReads, watch: watchFolder, album: retry ? null : destination });
+      consent = await invoke<Consent>('approve_photo_folder', { selectionId: retry ? null : folder!.selectionId, allowDownload: allowReads, watch: false, album: retry ? null : destination });
       if (consent.watch) job = await invoke<CopyJob | null>('photo_import_status');
-      folder = null; allowReads = false; watchFolder = false; albumMode = false; destination = null;
+      folder = null; allowReads = false; albumMode = false; destination = null;
     } catch (error) { await loadConsent(); message = explain(error); }
     finally { busy = false; }
   }
@@ -134,7 +133,7 @@
     busy = true; message = '';
     try {
       const selected = await invoke<Inventory | null>('choose_photo_folder', { oneDrive, camera });
-      if (selected) { folder = selected; allowReads = false; watchFolder = false; albumMode = false; destination = null; watchAvailable = oneDrive === null && camera === null; }
+      if (selected) { folder = selected; allowReads = false; albumMode = false; destination = null; watchAvailable = oneDrive === null && camera === null; }
     } catch (error) { message = errors[String(error)] ?? explainError(error, 'Could not preview this folder. Choose an accessible photo folder and try again.'); }
     finally { busy = false; }
   }
@@ -177,7 +176,9 @@
         {#if consent && job}<button class="btn quiet" onclick={() => { detailsOpen = true; }}>Details</button>{/if}
       </div>
       <div class="group">
-        {#if consent}
+        {#if consent?.watch}
+          <div class="row"><span class="ic" aria-hidden="true"><Icon name="folder" /></span><span class="l"><b>{consent.name}</b><small>{consent.path} · Backed up on Folders to back up, where you can pause or remove it.</small></span></div>
+        {:else if consent}
           <div class="row" class:top={!!job && !['complete', 'cancelled'].includes(job.state)} aria-label="Approved photo folder">
             <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
             <span class="l">
@@ -228,13 +229,13 @@
               <small>{folder.photos.toLocaleString()} photo or video filenames found{folder.truncated ? ' in a partial preview' : ''}. {folder.skipped ? `${folder.skipped} unavailable, linked or excluded entries skipped. ` : ''}Nothing has been opened, downloaded or copied yet.</small>
               {#if folder.availability && availabilityText(folder.availability)}<small aria-label="Where these files are">{availabilityText(folder.availability)}</small>{/if}
               <PhotoImportDestination bind:albumMode bind:destination disabled={busy} onchange={() => { allowReads = false; }} />
-              {#if watchAvailable && !folder.truncated}
-                <label class="check muted" style="margin-top:10px"><input type="checkbox" bind:checked={watchFolder} onchange={() => { allowReads = false; }} disabled={busy} /> Watch this folder and automatically copy photos and videos to the selected destination.</label>
+              {#if watchAvailable}
+                <small style="margin-top:10px">To back up this folder now and whenever new photos arrive, add it on Folders to back up instead.</small>
               {/if}
-              <label class="check muted" style="margin-top:10px"><input type="checkbox" bind:checked={allowReads} disabled={busy} /> {watchFolder ? 'Allow Frameleaf to read this folder in the background, including after I close the window. Existing files are included. Originals stay in place.' : 'Allow this folder to be read for copying. Cloud-only originals may require downloading; approval does not start a copy.'}</label>
+              <label class="check muted" style="margin-top:10px"><input type="checkbox" bind:checked={allowReads} disabled={busy} /> Allow this folder to be read for copying. Cloud-only originals may require downloading; approval does not start a copy.</label>
             </span>
-            <button class="btn quiet" disabled={busy} onclick={() => { folder = null; allowReads = false; watchFolder = false; albumMode = false; destination = null; }}>Clear</button>
-            <button class="btn primary" disabled={busy || !allowReads || (albumMode && !destination)} onclick={() => approve()}>{watchFolder ? 'Approve and watch' : 'Approve folder'}</button>
+            <button class="btn quiet" disabled={busy} onclick={() => { folder = null; allowReads = false; albumMode = false; destination = null; }}>Clear</button>
+            <button class="btn primary" disabled={busy || !allowReads || (albumMode && !destination)} onclick={() => approve()}>Approve folder</button>
           </div>
         {/if}
       </div>

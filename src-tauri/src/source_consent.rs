@@ -54,15 +54,15 @@ pub struct Consent {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsentView {
-    id: String,
-    name: String,
-    path: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
     allow_download: bool,
     camera: bool,
     can_reconnect: bool,
-    registered: bool,
+    pub(crate) registered: bool,
     watch: bool,
-    destination: Option<Destination>,
+    pub(crate) destination: Option<Destination>,
 }
 fn is_false(value: &bool) -> bool {
     !value

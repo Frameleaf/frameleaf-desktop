@@ -26,7 +26,8 @@ await withBrowser(async ({ browser, origin }) => {
   await page.exposeFunction('navigationInvoke', (command, args) => {
     calls.push(command);
     if (command === 'plugin:event|listen') return 1;
-    if (['discover_camera_folders', 'photo_import_history'].includes(command)) return [];
+    if (['discover_camera_folders', 'photo_import_history', 'watched_folders'].includes(command)) return [];
+    if (command === 'folder_options') return { metered: false, hideStatusIcon: false, battery: true, openAtLogin: true };
     if (command === 'local_host_status') return { backgroundActive: false };
     if (command === 'restore_connection') return {
       navigationScope: scope, server: 'https://nas.example', name: 'Pat', mode: 'client', state: 'ready',
@@ -64,7 +65,11 @@ await withBrowser(async ({ browser, origin }) => {
   await page.keyboard.press('Enter');
   assert.equal(await heading('Overview').evaluate(element => element === document.activeElement), true);
 
+  // FL-1926: Folders to back up is second in the approved navigation, so Photo sources moved to 3.
   await page.keyboard.press('Meta+2');
+  await heading('Folders to back up').waitFor();
+  assert.equal(await heading('Folders to back up').evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Meta+3');
   await heading('Photo sources').waitFor();
   assert.equal(await heading('Photo sources').evaluate(element => element === document.activeElement), true);
   await page.reload();
@@ -118,9 +123,13 @@ await withBrowser(async ({ browser, origin }) => {
   // The beta opt-in survives a restart.
   assert.equal(updateChecks.at(-1), true);
   await sidebar.getByRole('button', { name: 'AI credit' }).waitFor();
-  await page.keyboard.press('Meta+8');
-  await heading('AI credit').waitFor();
+  // Only the first nine pages have a ⌘-number; AI credit and Remote access open from the sidebar.
   await page.keyboard.press('Meta+9');
+  await heading('Account & plan').waitFor();
+  assert.equal(await sidebar.getByRole('button', { name: 'AI credit' }).getAttribute('aria-keyshortcuts'), null);
+  await sidebar.getByRole('button', { name: 'AI credit' }).click();
+  await heading('AI credit').waitFor();
+  await sidebar.getByRole('button', { name: 'Remote access' }).click();
   await heading('Remote access').waitFor();
   const remoteToggle = page.getByRole('switch', { name: 'Remote access' });
   const refreshCount = calls.filter(command => command === 'server_summary').length;
@@ -150,7 +159,7 @@ await withBrowser(async ({ browser, origin }) => {
   await page.reload();
   await heading('Overview').waitFor();
   assert.equal(await sidebar.getByRole('button', { name: 'AI credit' }).count(), 0);
-  await page.keyboard.press('Meta+5');
+  await page.keyboard.press('Meta+7');
   await heading('Test library').waitFor();
   const authorize = page.getByRole('button', { name: 'Authorize…' });
   await authorize.click();

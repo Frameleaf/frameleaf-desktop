@@ -1,11 +1,13 @@
 //! Background activity and controls in the menu bar or system tray.
 
 use crate::connection::{normalize_server, SavedConnection};
+use crate::folder_watch::{Summary, Tone};
 use crate::source_import::ImportView;
 use crate::worker_control::{self, Preference, WorkerControl};
 use crate::worker_setup::SetupStatus;
 use std::{sync::Mutex, time::Duration};
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, WebviewWindow, Wry,
@@ -15,6 +17,9 @@ use tauri_plugin_notification::NotificationExt;
 const NOT_CONNECTED: &str = "Not connected";
 
 struct Items {
+    menu: Menu<Wry>,
+    /// FL-1926: Folders to back up, at the top of the menu.
+    folders: FolderItems,
     server: MenuItem<Wry>,
     worker: MenuItem<Wry>,
     import: MenuItem<Wry>,
@@ -26,9 +31,141 @@ struct Items {
     stop: MenuItem<Wry>,
 }
 
+struct FolderItems {
+    title: MenuItem<Wry>,
+    sub: MenuItem<Wry>,
+    lines: Vec<MenuItem<Wry>>,
+    needs_you: MenuItem<Wry>,
+    needs_shown: bool,
+    pause: MenuItem<Wry>,
+    tone: Option<Tone>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FolderAction {
+    #[default]
+    Add,
+    PauseHour,
+    Resume,
+}
+impl FolderAction {
+    fn of(summary: &Summary) -> Self {
+        if summary.empty {
+            Self::Add
+        } else if summary.all_paused {
+            Self::Resume
+        } else {
+            Self::PauseHour
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Add => "Add a Folder to Back Up…",
+            Self::PauseHour => "Pause for 1 Hour",
+            Self::Resume => "Resume Backing Up",
+        }
+    }
+}
+
+/// The status dot's colour: none when up to date.
+fn dot(tone: Tone) -> Option<[u8; 3]> {
+    match tone {
+        Tone::Clear => None,
+        Tone::Busy => Some([0xF5, 0xA5, 0x24]),
+        Tone::Quiet => Some([0x8E, 0x8E, 0x93]),
+        Tone::Bad => Some([0xFF, 0x45, 0x3A]),
+    }
+}
+
+/// The app icon with a status dot in its lower right corner.
+fn with_dot(rgba: &[u8], width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    let radius = width.min(height) as f32 * 0.2;
+    let (cx, cy) = (width as f32 - radius - 1.0, height as f32 - radius - 1.0);
+    for y in 0..height {
+        for x in 0..width {
+            let distance = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            if distance <= radius {
+                let at = ((y * width + x) * 4) as usize;
+                out[at..at + 4].copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+            }
+        }
+    }
+    out
+}
+
+/// The folder section of the menu, and the dot on the icon, from the folders' summary.
+pub(crate) fn set_folders(app: &AppHandle, summary: &Summary) {
+    let Some(state) = app.try_state::<TrayState>() else {
+        return;
+    };
+    let Ok(mut slot) = state.items.lock() else {
+        return;
+    };
+    let Some(items) = slot.as_mut() else {
+        return;
+    };
+    let menu = &items.menu;
+    let folders = &mut items.folders;
+    let _ = folders.title.set_text(&summary.title);
+    let _ = folders.sub.set_text(&summary.sub);
+    if folders.lines.len() != summary.lines.len() {
+        if folders.needs_shown {
+            let _ = menu.remove(&folders.needs_you);
+            folders.needs_shown = false;
+        }
+        for line in folders.lines.drain(..) {
+            let _ = menu.remove(&line);
+        }
+        for (index, text) in summary.lines.iter().enumerate() {
+            if let Ok(line) = MenuItem::new(app, text, false, None::<&str>) {
+                if menu.insert(&line, 2 + index).is_ok() {
+                    folders.lines.push(line);
+                }
+            }
+        }
+    } else {
+        for (line, text) in folders.lines.iter().zip(&summary.lines) {
+            let _ = line.set_text(text);
+        }
+    }
+    if summary.needs_you != folders.needs_shown {
+        let placed = if summary.needs_you {
+            menu.insert(&folders.needs_you, 2 + folders.lines.len())
+        } else {
+            menu.remove(&folders.needs_you)
+        };
+        if placed.is_ok() {
+            folders.needs_shown = summary.needs_you;
+        }
+    }
+    let action = FolderAction::of(summary);
+    let _ = folders.pause.set_text(action.label());
+    if folders.tone != Some(summary.tone) {
+        folders.tone = Some(summary.tone);
+        if let (Some(tray), Some(icon)) = (app.tray_by_id("frameleaf"), app.default_window_icon()) {
+            let image = match dot(summary.tone) {
+                Some(color) => Image::new_owned(
+                    with_dot(icon.rgba(), icon.width(), icon.height(), color),
+                    icon.width(),
+                    icon.height(),
+                ),
+                None => icon.clone().to_owned(),
+            };
+            let _ = tray.set_icon(Some(image));
+        }
+    }
+    drop(slot);
+    if let Ok(mut current) = state.folder_action.lock() {
+        *current = action;
+    };
+}
+
 #[derive(Default)]
 pub(crate) struct TrayState {
     items: Mutex<Option<Items>>,
+    /// What the folder item does now. Apart from `items`, so the menu handler on the main thread
+    /// never waits on a lock held while a menu change waits for the main thread.
+    folder_action: Mutex<FolderAction>,
     resume: Mutex<Option<(String, u64)>>,
 }
 
@@ -278,13 +415,7 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let photos = MenuItem::with_id(app, "open-photos", "Open Photos", false, None::<&str>)?;
-    let open = MenuItem::with_id(
-        app,
-        "open-desktop",
-        "Open Frameleaf Desktop",
-        true,
-        None::<&str>,
-    )?;
+    let open = MenuItem::with_id(app, "open-desktop", "Open Frameleaf", true, None::<&str>)?;
     let toggle = MenuItem::with_id(
         app,
         "toggle-worker",
@@ -307,9 +438,29 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(app, "quit", "Quit Frameleaf", true, None::<&str>)?;
+    let folder_title = MenuItem::new(app, "No folders yet", false, None::<&str>)?;
+    let folder_sub = MenuItem::new(app, "", false, None::<&str>)?;
+    let needs_you = MenuItem::with_id(
+        app,
+        "folder-needs-you",
+        "Show What Needs You…",
+        true,
+        None::<&str>,
+    )?;
+    let folder_pause = MenuItem::with_id(
+        app,
+        "folder-pause",
+        FolderAction::Add.label(),
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
+            &folder_title,
+            &folder_sub,
+            &folder_pause,
+            &PredefinedMenuItem::separator(app)?,
             &server,
             &worker,
             &import,
@@ -335,6 +486,16 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
     builder.build(app)?;
     if let Ok(mut slot) = app.state::<TrayState>().items.lock() {
         *slot = Some(Items {
+            menu,
+            folders: FolderItems {
+                title: folder_title,
+                sub: folder_sub,
+                lines: Vec::new(),
+                needs_you,
+                needs_shown: false,
+                pause: folder_pause,
+                tone: None,
+            },
             server,
             worker,
             import,
@@ -357,9 +518,43 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Opens the window on Folders to back up.
+fn show_folders(app: &AppHandle) {
+    show_main(app);
+    let _ = app.emit_to("main", "tray-open-page", "folders");
+}
+
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "open-desktop" => show_main(app),
+        "folder-needs-you" => show_folders(app),
+        "folder-pause" => {
+            let action = app
+                .state::<TrayState>()
+                .folder_action
+                .lock()
+                .map(|action| *action)
+                .ok();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let result = match action {
+                    Some(FolderAction::PauseHour) => {
+                        crate::folder_watch::pause_all(&app, true).await
+                    }
+                    Some(FolderAction::Resume) => {
+                        crate::folder_watch::resume_all_folders(&app).await
+                    }
+                    _ => {
+                        show_folders(&app);
+                        Ok(())
+                    }
+                };
+                if let Err(code) = result {
+                    let _ = app.emit_to("main", "tray-action-failed", code);
+                    show_main(&app);
+                }
+            });
+        }
         "quit" => app.exit(0),
         "open-photos" => {
             let app = app.clone();
@@ -586,6 +781,41 @@ pub(crate) async fn tray_refresh(window: WebviewWindow, app: AppHandle) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_item_adds_pauses_for_an_hour_or_resumes_and_the_dot_follows_the_tone() {
+        let summary = |empty, all_paused| Summary {
+            tone: Tone::Clear,
+            title: String::new(),
+            sub: String::new(),
+            lines: Vec::new(),
+            needs_you: false,
+            all_paused,
+            empty,
+        };
+        assert_eq!(
+            FolderAction::of(&summary(true, false)).label(),
+            "Add a Folder to Back Up…"
+        );
+        assert_eq!(
+            FolderAction::of(&summary(false, false)).label(),
+            "Pause for 1 Hour"
+        );
+        assert_eq!(
+            FolderAction::of(&summary(false, true)).label(),
+            "Resume Backing Up"
+        );
+        assert_eq!(dot(Tone::Clear), None);
+        assert_eq!(dot(Tone::Bad), Some([0xFF, 0x45, 0x3A]));
+        // The dot sits in the lower right corner and leaves the rest of the icon alone.
+        let icon = vec![0u8; 10 * 10 * 4];
+        let marked = with_dot(&icon, 10, 10, [1, 2, 3]);
+        assert_eq!(
+            &marked[(8 * 10 + 7) * 4..(8 * 10 + 7) * 4 + 4],
+            &[1, 2, 3, 0xFF]
+        );
+        assert_eq!(&marked[..4], &[0, 0, 0, 0]);
+    }
 
     fn status(state: &str, control: WorkerControl, code: Option<&str>) -> SetupStatus {
         SetupStatus {

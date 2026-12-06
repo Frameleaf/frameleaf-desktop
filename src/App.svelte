@@ -10,6 +10,8 @@
   import Welcome from './pages/Welcome.svelte';
   import Overview from './pages/Overview.svelte';
   import PhotoSourcesPage from './pages/PhotoSources.svelte';
+  import FoldersToBackUp from './FoldersToBackUp.svelte';
+  import Catalogs from './pages/Catalogs.svelte';
   import PhotoDrop from './PhotoDrop.svelte';
   import Manager from './pages/Manager.svelte';
   import Backups from './pages/Backups.svelte';
@@ -181,6 +183,8 @@
       busy = true;
       try {
         unlisten.push(await listen<SetupStatus>('worker-setup', event => { setup = event.payload; }));
+        unlisten.push(await listen<string>('tray-open-page', event => { if (connection) go(event.payload, true); }));
+        unlisten.push(await listen<{ status: string }[]>('folder-watch', event => { folderNeeds = event.payload.filter(folder => folder.status === 'needs-you').length; }));
         unlisten.push(await listen<string>('tray-action-failed', event => {
           if (event.payload === 'media_copy_exit_blocked') {
             notice = explain(event.payload);
@@ -304,8 +308,9 @@
     event.preventDefault();
     go(target, true);
   }
+  let folderNeeds = $state(0);
   const nav: { section: string; items: { id: Page; label: string; icon: string }[]; admin?: boolean }[] = [
-    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'ai', label: 'AI processing', icon: 'ai' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
+    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'folders', label: 'Folders to back up', icon: 'folder' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'catalogs', label: 'Catalogs', icon: 'catalog' }, { id: 'ai', label: 'AI processing', icon: 'ai' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
     { section: 'Server', items: [{ id: 'manager', label: 'Manager', icon: 'server' }, { id: 'backups', label: 'Recovery points', icon: 'backup' }] },
     { section: 'Frameleaf Cloud', admin: true, items: [{ id: 'cloud', label: 'Account & plan', icon: 'cloud' }, { id: 'wallet', label: 'AI credit', icon: 'wallet' }, { id: 'remote', label: 'Remote access', icon: 'globe' }] },
   ];
@@ -349,9 +354,11 @@
           {#if !group.admin || isAdmin}
             <div class="sec">{group.section}</div>
             {#each group.items as item (item.id)}
-              <button class="nav-item" class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={`${mac ? 'Meta' : 'Control'}+${pages.indexOf(item.id) + 1}`} onclick={event => go(item.id, event.detail === 0)}>
+              <button class="nav-item" class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pages.indexOf(item.id) < 9 ? `${mac ? 'Meta' : 'Control'}+${pages.indexOf(item.id) + 1}` : undefined} onclick={event => go(item.id, event.detail === 0)}>
                 <Icon name={item.icon} />{item.label}
                 {#if item.id === 'manager' && managerPaired}<span class="dot" aria-label="Paired"></span>{/if}
+                {#if item.id === 'catalogs'}<span class="soon">April</span>{/if}
+                {#if item.id === 'folders' && folderNeeds}<span class="badge" aria-label="{folderNeeds} {folderNeeds === 1 ? 'folder needs' : 'folders need'} you">{folderNeeds}</span>{/if}
                 {#if item.id === 'overview' && attentionCount}<span class="badge" aria-label="{attentionCount} items need attention">{attentionCount}</span>{/if}
               </button>
             {/each}
@@ -406,6 +413,10 @@
       <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} onlibraries={native && !hostActive ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
     {:else if page === 'overview' || page === 'ai'}
       <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
+    {:else if page === 'folders'}
+      <FoldersToBackUp />
+    {:else if page === 'catalogs'}
+      <Catalogs onopen={target => go(target, true)} />
     {:else if page === 'sources'}
       <PhotoSourcesPage />
     {:else if page === 'computer-backup'}

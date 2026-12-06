@@ -66,10 +66,11 @@ pub(crate) fn worker_active(status: &crate::worker_setup::SetupStatus) -> bool {
 pub(crate) fn activity(app: &AppHandle) -> Activity {
     let imports = app.state::<crate::source_import::SourceJobs>();
     let drops = app.state::<crate::drop_import::DropImport>();
+    let (watches, uploads) = crate::folder_watch::watches_active(app);
     Activity {
         worker: worker_active(&app.state::<crate::worker_setup::WorkerSetup>().status()),
-        import: imports.copying() || drops.jobs.copying(),
-        watch: imports.watching(),
+        import: imports.copying() || drops.jobs.copying() || uploads,
+        watch: imports.watching() || watches,
         local_host: app
             .state::<crate::host_setup::HostSetup>()
             .background_active(),

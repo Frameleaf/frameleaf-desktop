@@ -41,7 +41,8 @@ function withoutComments(source: string): string {
 
 /** Every forbidden word in `source`, as `line: word in "token"`. */
 export function vocabularyProblems(source: string): string[] {
-  const code = withoutComments(source);
+  // FL-1926: the approved mock's "Open at login" names the OS's own setting, not a sign-in.
+  const code = withoutComments(source).replaceAll('Open at login', 'Open at _____');
   const problems: string[] = [];
   const report = (index: number, what: string) => {
     let start = index, end = index;
@@ -97,6 +98,7 @@ test('the vocabulary check finds forbidden words in markup and strings, and leav
     const messages = { server_refused_two_factor_setup_required: 'Set up Two-Step Verification.', manager_login_details_invalid: 'Enter your Manager password.' };
     let { passwordLogin, onownlogin, loginMessage } = options; const url = 'https://example.test/sign-in';
     <p>Enter the Verification Code, a Recovery Code or your Password, or sign in with a Passkey.</p>`), []);
+  assert.deepEqual(found(`<b>Open at login</b> <small>Log in to open at login.</small>`), ['1: "login"', '1: "login"']);
   assert.deepEqual(found(`'Check your email and password.' 'or with email and Password'`), ['1: "email and password" should be "email and Password"']);
   // An allowed identifier does not excuse the same words in a sentence.
   assert.deepEqual(found(`'Enter your email_code or the email code'`), ['1: "email code"']);
