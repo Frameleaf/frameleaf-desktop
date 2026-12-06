@@ -36,6 +36,13 @@ SOURCE_FILES = (
     "model.safetensors.index.json", "preprocessor_config.json", "tokenizer.json",
     "tokenizer_config.json", "video_preprocessor_config.json", "vocab.json",
 )
+# The ggml-org Qwen2.5-VL-7B-Instruct GGUF export the catalogue pins (revision b58477fc, served from
+# huggingface.co/frameleaf), so the diagnostic can qualify the files Desktop downloads (FD-31).
+QWEN25_EXPORT = "b58477fc3ac80fa7f38d5cabf30bd2cdc1d9444f"
+QWEN25_EXPORTED_FILES = {
+    "model": (4683072032, "9258bf05b12686d097ff3b6b18d968ab393649780aa2b3cd67fec43d50554392"),
+    "projector": (1354162912, "c24a7f5fcfc68286f0a217023b6738e73bea4f11787a43e8238d4bb1b8604cde"),
+}
 # Qwen/Qwen2.5-VL-7B-Instruct at its pinned upstream revision (filled from the verified checkout).
 QWEN25_SOURCE = "cc594898137f460bfe9f0759e9844b3ce807cfb5"
 QWEN25_FILES = (
@@ -57,7 +64,8 @@ MODEL_NAME = "Qwen3.5-4B"
 MODELS = {
     MODEL_NAME: {"source": SOURCE, "files": SOURCE_FILES, "export": (EXPORT, EXPORTED_FILES), "seconds": 30},
     "Qwen2.5-VL-7B-Instruct": {
-        "source": QWEN25_SOURCE, "files": QWEN25_FILES, "export": None, "seconds": 90,
+        "source": QWEN25_SOURCE, "files": QWEN25_FILES,
+        "export": (QWEN25_EXPORT, QWEN25_EXPORTED_FILES), "seconds": 90,
         # The checkpoint ships no LICENSE file; its model card states the license, whose text is supplied.
         "license": ("README.md", "apache-2.0"),
     },
@@ -381,6 +389,8 @@ def qualify(binary, model, projector, backend, output, receipt=None, model_name=
             process = subprocess.Popen([
                 str(binary), "--host", "127.0.0.1", "--port", str(port), "--offline",
                 "--api-key-file", str(key_file), "--no-webui", "--no-ui-mcp-proxy", "--no-warmup",
+                # As Library's binding (frameleaf_ml/native_qwen.py) starts it.
+                "--no-agent", "--no-cache-prompt",
                 "-m", str(model), "--mmproj", str(projector), "--ctx-size", "4096",
                 "--threads", "4", "--parallel", "1", "--batch-size", "128", "--ubatch-size", "128",
                 "--n-gpu-layers", "0" if backend == "cpu" else "99",

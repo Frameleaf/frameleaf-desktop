@@ -1919,4 +1919,38 @@ mod tests {
         ocr["spec"]["engine"] = json!("qwen-gguf");
         assert!(parse(&ocr).is_err());
     }
+    /// FD-31 qualification: downloads every catalogue profile of `FRAMELEAF_STAGE_MODELS` (comma
+    /// separated) for runtime source `FRAMELEAF_STAGE_SOURCE` into `FRAMELEAF_STAGE_ROOT`, the way the
+    /// app does (Frameleaf's Hugging Face organisation, pinned commit, hash-checked), so
+    /// `tools/qualify_runtime_models.py --staged` can run their fixtures in a built pack.
+    #[tokio::test]
+    #[ignore = "downloads models; run by hand for hardware qualification"]
+    async fn stage_catalogue_models_for_qualification() {
+        let root = std::path::PathBuf::from(std::env::var("FRAMELEAF_STAGE_ROOT").unwrap());
+        let source = std::env::var("FRAMELEAF_STAGE_SOURCE").unwrap();
+        let models = std::env::var("FRAMELEAF_STAGE_MODELS").unwrap();
+        let catalogue: Value = serde_json::from_str(DATA).unwrap();
+        let mut staged = 0;
+        for value in catalogue["profiles"].as_array().unwrap() {
+            if value["runtimeSourceRevision"] != source.as_str()
+                || !models.split(',').any(|name| value["modelName"] == name)
+            {
+                continue;
+            }
+            let profile = ApprovedProfile::from_served(value).unwrap();
+            let path = profile
+                .prepare_cache(
+                    &root,
+                    &crate::model_cache::client().unwrap(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    true,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            println!("{} staged at {}", profile.model_name(), path.display());
+            staged += 1;
+        }
+        assert!(staged > 0, "no profile for {models} on {source}");
+    }
 }
