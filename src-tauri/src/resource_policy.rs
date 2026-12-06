@@ -131,11 +131,44 @@ pub(crate) fn sample() -> Snapshot {
             (u64::from(stats.free_count) + u64::from(stats.inactive_count)).checked_mul(page as u64)
         }
     };
+    // Free + inactive leaves out the file cache macOS drops on demand, so a Mac with plenty of
+    // headroom reads as short and runs one task at a time. macOS's own measure
+    // (`kern.memorystatus_level`, the "memory free percentage" `memory_pressure` prints) counts
+    // it: take whichever is larger.
+    let memory = larger(memory, macos_memory_free_by_pressure());
     Snapshot {
         external_power: power,
         unmetered,
         available_memory: memory,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn larger(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.max(b)
+}
+
+/// Memory macOS counts as free for memory pressure: `kern.memorystatus_level` percent of
+/// `hw.memsize`.
+#[cfg(target_os = "macos")]
+fn macos_memory_free_by_pressure() -> Option<u64> {
+    fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
+        let mut value = T::default();
+        let mut size = std::mem::size_of::<T>();
+        let result = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut value as *mut T).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (result == 0 && size == std::mem::size_of::<T>()).then_some(value)
+    }
+    let percent = sysctl::<u32>(c"kern.memorystatus_level")?;
+    let total = sysctl::<u64>(c"hw.memsize")?;
+    (percent <= 100).then(|| total / 100 * u64::from(percent))
 }
 
 #[cfg(target_os = "linux")]
@@ -256,6 +289,15 @@ pub(crate) fn sample() -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_counts_reclaimable_file_cache_as_available() {
+        assert_eq!(larger(Some(2), Some(5)), Some(5));
+        assert_eq!(larger(Some(5), None), Some(5));
+        assert_eq!(larger(None, Some(5)), Some(5));
+        assert_eq!(larger(None, None), None);
+        assert!(macos_memory_free_by_pressure().is_some_and(|bytes| bytes > 0));
+    }
     #[test]
     #[ignore = "requires a supported desktop OS with live power/network services"]
     fn live_native_resource_probe_reports_bounded_platform_facts() {

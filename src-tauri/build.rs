@@ -101,6 +101,8 @@ fn main() {
             "retry_accelerated_provider",
             "prepare_models",
             "control_worker",
+            "max_speed_status",
+            "set_max_speed",
             "discover_camera_folders",
             "reconnect_photo_camera",
             "discover_onedrive",

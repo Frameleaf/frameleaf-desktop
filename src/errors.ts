@@ -109,6 +109,7 @@ const messages: Record<string, string> = {
   cloud_sign_in_required: 'Your Frameleaf Cloud session ended. Sign in again.',
   cloud_exchange_unsupported: 'This server does not accept Frameleaf Cloud sign-in yet. Sign in with its address, email and Password.',
   cloud_server_unreachable: 'None of this server’s addresses answered. Check that it is online, or try again on its home network.',
+  max_speed_unsaved: 'Maximum speed couldn’t be saved on this computer. Check that the disk has space, then try again.',
   worker_control_unsaved: 'AI processing couldn’t start, and its saved setting couldn’t be restored. Unlock your credential store, then choose Pause or Resume again.',
   server_identity_unverified: 'This server couldn’t prove it is the server your Frameleaf account lists. Check the address, or sign in with the server’s own sign-in.',
   server_identity_keys_unavailable: 'Frameleaf can’t confirm this server’s identity yet. Update the server, or sign in with its own sign-in.',

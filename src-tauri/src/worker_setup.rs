@@ -502,6 +502,45 @@ fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTr
         })
         .collect()
 }
+/// Maximum speed (the switch on the AI processing page): set by the person, who would rather
+/// finish sooner than keep this computer responsive.
+pub(crate) fn max_speed_file(data: &std::path::Path) -> PathBuf {
+    data.join("max-speed")
+}
+/// Create the worker's data directory, and any missing parent, private to this user: worker
+/// setup refuses one anyone else can read.
+pub(crate) fn private_data_directory(data: &Path) -> Result<(), String> {
+    use crate::runtime_store::private_directory;
+    let mut missing = Vec::new();
+    let mut parent = data;
+    while std::fs::symlink_metadata(parent).is_err() {
+        missing.push(parent.to_path_buf());
+        parent = parent.parent().ok_or("app_data_directory_unavailable")?;
+    }
+    crate::native_runtime::absolute_directory(parent)?;
+    for directory in missing.iter().rev() {
+        private_directory(directory)?;
+    }
+    private_directory(data)
+}
+/// The most tasks `local_limit` or `max_speed_limit` gives at once on `cores`, for how long a
+/// stop waits to hand back every lease in hand.
+fn most_at_once(cores: usize) -> u32 {
+    max_speed_limit(true, cores)
+        .0
+        .max(max_speed_limit(false, cores).0)
+}
+/// `local_limit` under Maximum speed: no guess from free memory, and the device's limits
+/// raised: sixteen on a graphics card or neural engine, every core on the processor (four
+/// threads to a task). Running short still lowers it (`Progress::lower_capacity`).
+fn max_speed_limit(accelerated: bool, cores: usize) -> (u32, &'static str) {
+    let tasks = if accelerated {
+        16
+    } else {
+        (cores / 4).max(1) as u32
+    };
+    (tasks, "max-speed")
+}
 /// How many tasks this computer can work on at once, whatever the server would allow.
 ///
 /// - Memory: beside the loaded models (`model_memory`), each task in hand needs working memory
@@ -1725,17 +1764,7 @@ async fn prepare_on(
     let (data, bundle) = (paths.data.clone(), paths.bundle.clone());
     let (installed, attestation) = tauri::async_runtime::spawn_blocking(move || {
         check_cancel(&cancelled)?;
-        let mut missing = Vec::new();
-        let mut parent = data.as_path();
-        while std::fs::symlink_metadata(parent).is_err() {
-            missing.push(parent.to_path_buf());
-            parent = parent.parent().ok_or("app_data_directory_unavailable")?;
-        }
-        crate::native_runtime::absolute_directory(parent)?;
-        for directory in missing.iter().rev() {
-            private_directory(directory)?;
-        }
-        private_directory(&data)?;
+        private_data_directory(&data)?;
         private_directory(&data.join("models"))?;
         private_directory(&data.join("scratch"))?;
         if !bundle.exists()
@@ -2373,7 +2402,11 @@ async fn serve(
                 .ok()
                 .and_then(|status| status.available_memory);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-            let local_limits = local_limit(accelerated, cores, free_memory, required_memory);
+            let local_limits = if max_speed_file(&paths.data).exists() {
+                max_speed_limit(accelerated, cores)
+            } else {
+                local_limit(accelerated, cores, free_memory, required_memory)
+            };
             let local = local_limits.0;
             let mut at_once = match several_leases {
                 true => concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling()),
@@ -2636,7 +2669,8 @@ async fn serve(
                     on_task(task)
                 };
                 // A stop waits for every lease in hand to be handed back, one request each.
-                let grace = LEASE_RETURN + Duration::from_secs(u64::from(at_once.min(8)) - 1);
+                let grace = LEASE_RETURN
+                    + Duration::from_secs(u64::from(at_once.min(most_at_once(cores))) - 1);
                 let completed = returning_lease(
                     predictor.work(
                         worker,
@@ -4886,6 +4920,13 @@ mod tests {
             progress.status.lock().unwrap().concurrent_limit.as_deref(),
             Some("memory-shortfall")
         );
+    }
+
+    #[test]
+    fn maximum_speed_ignores_free_memory_and_uses_every_core() {
+        assert_eq!(max_speed_limit(true, 8), (16, "max-speed"));
+        assert_eq!(max_speed_limit(false, 2), (1, "max-speed"));
+        assert_eq!(max_speed_limit(false, 24), (6, "max-speed"));
     }
 
     #[test]
