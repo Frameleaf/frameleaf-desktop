@@ -253,9 +253,97 @@ pub(crate) fn sample() -> Snapshot {
     }
 }
 
+/// FL-1926: the battery's charge in percent while this computer runs on it. `None` on mains
+/// power, on a desktop, or when the platform can't say; none of those hold back uploads.
+#[cfg(target_os = "macos")]
+pub(crate) fn battery_charge() -> Option<u8> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFType, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        string::CFString,
+    };
+    use std::ffi::c_void;
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            blob: *const c_void,
+            source: *const c_void,
+        ) -> *const c_void;
+    }
+    unsafe {
+        let raw = IOPSCopyPowerSourcesInfo();
+        if raw.is_null() {
+            return None;
+        }
+        let info = CFType::wrap_under_create_rule(raw);
+        let list = IOPSCopyPowerSourcesList(info.as_CFTypeRef());
+        if list.is_null() {
+            return None;
+        }
+        let list = CFArray::<CFType>::wrap_under_create_rule(list.cast());
+        list.iter().find_map(|source| {
+            let description =
+                IOPSGetPowerSourceDescription(info.as_CFTypeRef(), source.as_CFTypeRef());
+            if description.is_null() {
+                return None;
+            }
+            let description =
+                CFDictionary::<CFString, CFType>::wrap_under_get_rule(description.cast());
+            let value = |key: &'static str| description.find(CFString::from_static_string(key));
+            let state = value("Power Source State")?.downcast::<CFString>()?;
+            if state != CFString::from_static_string("Battery Power") {
+                return None;
+            }
+            let number = |key| value(key)?.downcast::<CFNumber>()?.to_i64();
+            let (current, max) = (number("Current Capacity")?, number("Max Capacity")?);
+            (max > 0).then(|| (current * 100 / max).clamp(0, 100) as u8)
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn battery_charge() -> Option<u8> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut value: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut value) } == 0 {
+        return None;
+    }
+    (value.ACLineStatus == 0 && value.BatteryLifePercent <= 100).then_some(value.BatteryLifePercent)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn battery_charge() -> Option<u8> {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok();
+    std::fs::read_dir("/sys/class/power_supply")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find_map(|path| {
+            if read(path.join("type"))?.trim() != "Battery"
+                || read(path.join("status"))?.trim() != "Discharging"
+            {
+                return None;
+            }
+            read(path.join("capacity"))?.trim().parse::<u8>().ok()
+        })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub(crate) fn battery_charge() -> Option<u8> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_battery_reading_is_a_percentage_or_nothing() {
+        assert!(battery_charge().is_none_or(|charge| charge <= 100));
+    }
     #[test]
     #[ignore = "requires a supported desktop OS with live power/network services"]
     fn live_native_resource_probe_reports_bounded_platform_facts() {

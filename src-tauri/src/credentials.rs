@@ -203,10 +203,16 @@ fn delete_record(account: &str) -> Result<(), String> {
     #[cfg(any(not(target_os = "macos"), test))]
     remove(account)
 }
-const SOURCE_APPROVALS: [&str; 2] = [
-    crate::source_consent::CREDENTIAL,
-    crate::drop_import::CREDENTIAL,
-];
+const SOURCE_APPROVALS: [&str; 2 + crate::folder_watch::SLOTS.len()] = {
+    let mut all = [crate::source_consent::CREDENTIAL; 2 + crate::folder_watch::SLOTS.len()];
+    all[1] = crate::drop_import::CREDENTIAL;
+    let mut index = 0;
+    while index < crate::folder_watch::SLOTS.len() {
+        all[2 + index] = crate::folder_watch::SLOTS[index];
+        index += 1;
+    }
+    all
+};
 
 fn scoped_source_account(account: &str, saved: &SavedConnection) -> String {
     // Consent is signed for the precise photo session, even when the same account signs in again.

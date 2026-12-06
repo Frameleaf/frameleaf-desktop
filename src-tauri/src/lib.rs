@@ -17,6 +17,7 @@ mod credentials;
 mod discovery;
 mod drop_import;
 mod file_manager_import;
+mod folder_watch;
 mod host_carry;
 mod host_commands;
 pub mod host_control;
@@ -672,10 +673,8 @@ pub(crate) async fn restore_saved(
         // The server answered that this computer has no AI work now; a lost reply says nothing.
         app.state::<worker_setup::WorkerSetup>().stop().await;
     }
-    let jobs = app.state::<source_import::SourceJobs>();
-    if !(checking && (jobs.watching() || jobs.copying())) {
-        resume_approved_watch(app, &saved).await;
-    }
+    // Every watched folder, the first included, starts unless it is already running.
+    folder_watch::resume_all(app, &saved, checking).await;
     *current = Some(saved);
     if !checking {
         // A different session: media copies listed for the previous one can no longer start.
@@ -708,25 +707,11 @@ async fn verify_photo_account(
     Ok(())
 }
 
-async fn resume_approved_watch(app: &AppHandle, saved: &SavedConnection) {
-    if let Ok(Some(consent)) =
-        credentials::load::<source_consent::Consent>(source_consent::CREDENTIAL)
-    {
-        if consent.watch && consent.registered && !consent.watch_paused {
-            if let Ok(base) = import_base(app) {
-                let _ = app
-                    .state::<source_import::SourceJobs>()
-                    .start(app.clone(), base, saved.clone())
-                    .await;
-            }
-        }
-    }
-}
-
 /// Ends the imports, media copy and worker that belong to a connection no longer in use.
 async fn stop_connection_work(app: &AppHandle) {
     app.state::<media_copy::MediaCopy>().cancel();
     app.state::<source_import::SourceJobs>().stop().await;
+    folder_watch::stop_watches(app).await;
     app.state::<drop_import::DropImport>()
         .reset_for_restore()
         .await;
@@ -744,6 +729,7 @@ async fn sign_out(
     let mut current = state.0.lock().await;
     app.state::<media_copy::MediaCopy>().cancel();
     app.state::<source_import::SourceJobs>().stop().await;
+    folder_watch::stop_watches(&app).await;
     app.state::<drop_import::DropImport>().stop().await;
     app.state::<source_consent::SourceConsent>().clear()?;
     app.state::<worker_setup::WorkerSetup>().stop().await;
@@ -996,6 +982,7 @@ pub fn run() {
         .manage(accelerated_pack::AcceleratedPack::default())
         .manage(source_consent::SourceConsent::default())
         .manage(source_import::SourceJobs::default())
+        .manage(folder_watch::FolderWatches::default())
         .manage(source_import::ImportTransfer::default())
         .manage(drop_import::DropImport::default())
         .manage(media_copy::MediaCopy::default())
@@ -1023,6 +1010,9 @@ pub fn run() {
             // A desktop without a tray (some Linux sessions) still gets the window.
             if let Err(error) = tray::build(app.handle()) {
                 eprintln!("tray unavailable: {error}");
+            }
+            if let Ok(base) = import_base(app.handle()) {
+                folder_watch::apply_status_icon(app.handle(), folder_watch::options(&base));
             }
             updates::observe_restart(app.handle());
             #[cfg(target_os = "macos")]
@@ -1154,6 +1144,14 @@ pub fn run() {
             server_admin::saved_sign_in_verification,
             server_admin::open_external,
             tray::tray_refresh,
+            folder_watch::watched_folders,
+            folder_watch::add_watched_folder,
+            folder_watch::control_watched_folder,
+            folder_watch::remove_watched_folder,
+            folder_watch::show_watched_folder,
+            folder_watch::control_all_folders,
+            folder_watch::folder_options,
+            folder_watch::set_folder_options,
             cloud_account::cloud_sign_in,
             cloud_account::cloud_account,
             cloud_account::cloud_sign_out,

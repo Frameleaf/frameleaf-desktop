@@ -184,6 +184,18 @@ fn status_at(
     Ok(view(&manifest, &cursor, "watch-paused", None))
 }
 
+/// How many files of this folder the server has verified. ponytail: a sealed segment counts as
+/// `SEGMENT_KEYS`, so a folder past 40,000 files may read a little low; count segments exactly if
+/// that ever matters.
+pub(super) fn verified_count(
+    base: &Path,
+    consent: &Consent,
+    identity: &DeviceIdentity,
+) -> Result<u64, String> {
+    let state = WatchState::load(&Journal::new(base, consent.source_id())?, consent, identity)?;
+    Ok(state.verified.len() as u64 + u64::from(state.segments) * SEGMENT_KEYS as u64)
+}
+
 pub(super) fn history_run(
     journal: &Journal,
     saved: &SavedConnection,

@@ -326,9 +326,10 @@ pub(crate) async fn photo_import_history(
             eprintln!("Desktop could not read archived import history");
             Vec::new()
         });
-    let folder = app.state::<SourceJobs>();
     let drops = app.state::<crate::drop_import::DropImport>();
-    for jobs in [&*folder, &drops.jobs] {
+    let mut every = crate::folder_watch::all(&app);
+    every.push(&drops.jobs);
+    for jobs in every {
         // A source may be changing while the worker checkpoints. Preserve the archive and the
         // other source if the current pair of signed files cannot be read as one run.
         if let Ok(Some(entry)) = current_entry(&base, saved, &identity, jobs, running(jobs).await) {
@@ -353,17 +354,28 @@ pub(crate) async fn retry_photo_import(
     let saved = current.as_ref().ok_or("sign_in_required")?;
     let base = crate::import_base(&app)?;
     let identity = credentials::identity()?;
-    let folder = app.state::<SourceJobs>();
     let drops = app.state::<crate::drop_import::DropImport>();
-    let jobs = if kind == Kind::Drop {
-        &drops.jobs
+    let candidates = if kind == Kind::Drop {
+        vec![&drops.jobs]
     } else {
-        &*folder
+        crate::folder_watch::all(&app)
     };
-    if running(jobs).await
-        || current_entry(&base, saved, &identity, jobs, false)?
-            .is_none_or(|entry| !entry.permits_retry(kind, &run_id))
-    {
+    // The folder job whose current run this is; every watched folder has its own.
+    let mut found = None;
+    for jobs in candidates {
+        if current_entry(&base, saved, &identity, jobs, false)
+            .ok()
+            .flatten()
+            .is_some_and(|entry| entry.permits_retry(kind, &run_id))
+        {
+            found = Some(jobs);
+            break;
+        }
+    }
+    let Some(jobs) = found else {
+        return Err("source_history_retry_unavailable".into());
+    };
+    if running(jobs).await {
         return Err("source_history_retry_unavailable".into());
     }
     if kind == Kind::Watch {

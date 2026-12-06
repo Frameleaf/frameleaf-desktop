@@ -1432,7 +1432,11 @@ fn sweep_abandoned(base: &Path, current: &[String]) {
 }
 fn sweep_abandoned_sources(base: &Path) {
     let mut current = Vec::new();
-    for credential in [CREDENTIAL, crate::drop_import::CREDENTIAL] {
+    let watched = crate::folder_watch::SLOTS.iter().copied();
+    for credential in [CREDENTIAL, crate::drop_import::CREDENTIAL]
+        .into_iter()
+        .chain(watched)
+    {
         match credentials::load::<Consent>(credential) {
             Ok(Some(consent)) => current.push(consent.source_id().to_string()),
             Ok(None) => {}
@@ -1484,6 +1488,22 @@ impl SourceJobs {
 
     pub fn watching(&self) -> bool {
         self.watching.load(Ordering::Acquire)
+    }
+    /// The approval this job runs under.
+    pub(crate) fn credential(&self) -> &'static str {
+        self.credential
+    }
+    /// The last status this job published, without reading any file or credential.
+    pub(crate) fn live(&self) -> Option<ImportView> {
+        self.status
+            .lock()
+            .ok()
+            .filter(|status| !status.state.is_empty())
+            .map(|status| status.clone())
+    }
+    /// Files of a watched folder the server has verified.
+    pub(crate) fn verified_count(base: &Path, consent: &Consent) -> Option<u64> {
+        watch::verified_count(base, consent, &credentials::identity().ok()?).ok()
     }
     /// A copy is running, or queued behind the other import.
     pub fn copying(&self) -> bool {
@@ -1619,7 +1639,13 @@ impl SourceJobs {
         let wake_task = wake.clone();
         let watching = self.watching.clone();
         let credential = self.credential;
-        let ordinary = credential == CREDENTIAL;
+        // Every folder job publishes like the first; only the dropped import queues behind it.
+        let ordinary = credential != crate::drop_import::CREDENTIAL;
+        let first = credential == CREDENTIAL;
+        // FL-1926: a watched folder may upload on a metered connection when the person allows it.
+        // FL-1926: and on battery, until the charge drops below 20%, unless the person turned that off.
+        let options = crate::folder_watch::options(&base);
+        let metered_allowed = watch && options.metered;
         let mut value = value;
         value.state = if watch {
             "watching"
@@ -1633,11 +1659,12 @@ impl SourceJobs {
         *status.lock().map_err(|_| "source_status_unavailable")? = value.clone();
         watching.store(watch, Ordering::Release);
         let _ = app.emit_to("main", "photo-import-history", ());
-        if ordinary {
+        if first {
             crate::tray::set_import_status(&app, Some(&value));
-        } else {
+        } else if !ordinary {
             crate::tray::set_drop_status(&app, Some(&value));
         }
+        crate::folder_watch::changed(&app);
         // Network probes and journal I/O must not occupy an async worker.
         let task = tauri::async_runtime::spawn_blocking(move || {
             tauri::async_runtime::block_on(async move {
@@ -1645,10 +1672,13 @@ impl SourceJobs {
                     if let Ok(mut current) = status.lock() {
                         *current = value.clone();
                     }
-                    if ordinary {
+                    if first {
                         crate::tray::set_import_status(&app, Some(&value));
-                    } else {
+                    } else if !ordinary {
                         crate::tray::set_drop_status(&app, Some(&value));
+                    }
+                    if ordinary {
+                        crate::folder_watch::changed(&app);
                     }
                     let _ = app.emit_to(
                         "main",
@@ -1668,6 +1698,7 @@ impl SourceJobs {
                     let network = Mutex::new((
                         std::time::Instant::now() - std::time::Duration::from_secs(2),
                         None,
+                        None,
                     ));
                     let gate = || {
                         if stop.load(Ordering::Acquire) {
@@ -1683,7 +1714,16 @@ impl SourceJobs {
                             *snapshot = (
                                 std::time::Instant::now(),
                                 crate::resource_policy::sample().unmetered,
+                                if watch {
+                                    crate::resource_policy::battery_charge()
+                                } else {
+                                    None
+                                },
                             );
+                        }
+                        crate::folder_watch::battery_admission(snapshot.2, options.battery)?;
+                        if metered_allowed && snapshot.1 == Some(false) {
+                            return Ok(());
                         }
                         network_admission(snapshot.1)
                     };

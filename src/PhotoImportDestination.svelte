@@ -9,8 +9,9 @@
     albumMode = $bindable(false),
     destination = $bindable<AlbumDestination | null>(null),
     disabled = false,
+    checkbox = false,
     onchange,
-  }: { albumMode?: boolean; destination?: AlbumDestination | null; disabled?: boolean; onchange?: () => void } = $props();
+  }: { albumMode?: boolean; destination?: AlbumDestination | null; disabled?: boolean; checkbox?: boolean; onchange?: () => void } = $props();
 
   let query = $state('');
   let albums = $state<AlbumDestination[]>([]);
@@ -43,7 +44,8 @@
   const shown = $derived(destination && !albums.some(album => album.id === destination?.id) ? [destination, ...albums] : albums);
 
   async function selectMode(event: Event) {
-    albumMode = (event.currentTarget as HTMLSelectElement).value === 'album';
+    const control = event.currentTarget as HTMLSelectElement | HTMLInputElement;
+    albumMode = control instanceof HTMLInputElement ? control.checked : control.value === 'album';
     onchange?.();
     if (!albumMode) {
       destination = null;
@@ -57,13 +59,17 @@
 </script>
 
 <div class="destination">
-  <label>
-    Destination
-    <select value={albumMode ? 'album' : 'library'} onchange={selectMode} {disabled}>
-      <option value="library">Library</option>
-      <option value="album">Album</option>
-    </select>
-  </label>
+  {#if checkbox}
+    <label class="check"><input type="checkbox" checked={albumMode} onchange={selectMode} {disabled} />Also add them to an album</label>
+  {:else}
+    <label>
+      Destination
+      <select value={albumMode ? 'album' : 'library'} onchange={selectMode} {disabled}>
+        <option value="library">Library</option>
+        <option value="album">Album</option>
+      </select>
+    </label>
+  {/if}
   {#if albumMode}
     <input type="search" maxlength="100" placeholder="Find an album" aria-label="Find an album" bind:this={field} bind:value={query} oninput={typed} onkeydown={event => { if (event.key === 'Enter') { event.preventDefault(); clearTimeout(timer); void search(); } }} {disabled} />
     {#if error}<small role="status" class="danger-text"><ErrorText text={error} /></small>
