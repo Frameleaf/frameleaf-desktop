@@ -109,6 +109,29 @@ after an interrupted run. This optional path does not change the existing
 installed restart qualification. Package installation, supported upgrades, and
 interrupted upgrade recovery require their own installed evidence.
 
+## Installed Windows library move qualification
+
+The library move stays off for users until this run passes. Dispatch
+`windows-compiled-host.yml` from `main` with `media_move: true`, alone, and
+`media_move_manager_revision` set to the Manager source SHA in the signed host.
+That SHA must include the Manager move counterpart (frameleaf-app #1071, merge
+`961bedd`). Use a signed host from `windows-host-signing.yml` and a signed
+Desktop candidate from `installer-candidates.yml` at the same `main` revision.
+The job builds the controller with `qualify-windows-media-move`, signs and
+installs it, then pairs it with the installed Manager. It runs
+`tools/qualify_windows_media_move.mjs` and must pass both scenarios: one admits
+the copied target and one rolls back to the original. Both scenarios are
+interrupted after the cutover intent is saved and then resumed.
+
+A move copies, never deletes. The original media stays in place after the target
+is admitted or rolled back. Writers are fenced from staging until the cutover
+completes. A refused or interrupted run keeps both copies, the database backup
+and the journals for inspection.
+
+The Windows host components are pinned to frameleaf-app `9f22a57` (1.2.4),
+which predates #1071. Rebuild the host from a Manager revision with #1071 before
+dispatching this run.
+
 ## Staged rollout evidence
 
 Desktop provides local status for these checks. This view does not aggregate
