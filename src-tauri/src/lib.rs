@@ -1114,6 +1114,8 @@ pub fn run() {
             retry_accelerated_provider,
             prepare_models,
             control_worker,
+            max_speed_status,
+            set_max_speed,
             discover_camera_folders,
             reconnect_photo_camera,
             discover_onedrive,
@@ -1437,6 +1439,39 @@ async fn control_worker(
     let status = apply_worker_control(&app, control).await?;
     tray::refresh(&app).await;
     Ok(status)
+}
+
+/// Whether AI processing runs at Maximum speed on this computer.
+#[tauri::command]
+fn max_speed_status(window: WebviewWindow, app: tauri::AppHandle) -> Result<bool, String> {
+    require_local(&window)?;
+    Ok(worker_setup::max_speed_file(&worker_paths(&app)?.data).exists())
+}
+
+/// Turn Maximum speed on or off. A worker that is running starts again to take it up now.
+#[tauri::command]
+async fn set_max_speed(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    on: bool,
+) -> Result<bool, String> {
+    require_local(&window)?;
+    let data = worker_paths(&app)?.data;
+    let file = worker_setup::max_speed_file(&data);
+    let saved = if on {
+        std::fs::create_dir_all(&data).and_then(|()| std::fs::write(&file, b""))
+    } else {
+        std::fs::remove_file(&file).or_else(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        })
+    };
+    saved.map_err(|_| "max_speed_unsaved")?;
+    if app.state::<worker_setup::WorkerSetup>().running().await {
+        apply_worker_control(&app, worker_control::WorkerControl::Running).await?;
+        tray::refresh(&app).await;
+    }
+    Ok(on)
 }
 
 /// Pause, stop or resume the worker for the signed-in connection, from the window or the tray.

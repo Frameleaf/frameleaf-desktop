@@ -502,6 +502,18 @@ fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTr
         })
         .collect()
 }
+/// Maximum speed (the switch on the AI processing page): set by the person, who would rather
+/// finish sooner than keep this computer responsive.
+pub(crate) fn max_speed_file(data: &std::path::Path) -> PathBuf {
+    data.join("max-speed")
+}
+/// `local_limit` under Maximum speed: no guess from free memory, and the device's limits
+/// raised: sixteen on a graphics card or neural engine, every core on the processor (four
+/// threads to a task). Running short still lowers it (`Progress::lower_capacity`).
+fn max_speed_limit(accelerated: bool, cores: usize) -> (u32, &'static str) {
+    let tasks = if accelerated { 16 } else { (cores / 4).max(1) as u32 };
+    (tasks, "max-speed")
+}
 /// How many tasks this computer can work on at once, whatever the server would allow.
 ///
 /// - Memory: beside the loaded models (`model_memory`), each task in hand needs working memory
@@ -2373,7 +2385,11 @@ async fn serve(
                 .ok()
                 .and_then(|status| status.available_memory);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-            let local_limits = local_limit(accelerated, cores, free_memory, required_memory);
+            let local_limits = if max_speed_file(&paths.data).exists() {
+                max_speed_limit(accelerated, cores)
+            } else {
+                local_limit(accelerated, cores, free_memory, required_memory)
+            };
             let local = local_limits.0;
             let mut at_once = match several_leases {
                 true => concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling()),
@@ -4886,6 +4902,13 @@ mod tests {
             progress.status.lock().unwrap().concurrent_limit.as_deref(),
             Some("memory-shortfall")
         );
+    }
+
+    #[test]
+    fn maximum_speed_ignores_free_memory_and_uses_every_core() {
+        assert_eq!(max_speed_limit(true, 8), (16, "max-speed"));
+        assert_eq!(max_speed_limit(false, 2), (1, "max-speed"));
+        assert_eq!(max_speed_limit(false, 24), (6, "max-speed"));
     }
 
     #[test]

@@ -112,6 +112,21 @@
     }
     finally { busy = false; }
   }
+  // Maximum speed: more tasks at once, whatever it costs this computer's responsiveness.
+  let maxSpeed = $state(false);
+  $effect(() => {
+    if (!native || section !== 'ai') return;
+    invoke<boolean>('max_speed_status').then(value => { maxSpeed = value; }).catch(() => {});
+  });
+  async function setMaxSpeed(on: boolean) {
+    if (!native || busy) return;
+    busy = true; failure = '';
+    try {
+      maxSpeed = await invoke<boolean>('set_max_speed', { on });
+      onsetup(await invoke<SetupStatus>('worker_setup_status').catch(() => setup));
+    } catch (error) { fail(error); }
+    finally { busy = false; }
+  }
   async function prepareModels(allowDownload: boolean) {
     if (!native || busy) return;
     busy = true; failure = '';
@@ -247,6 +262,15 @@
         {/if}
         {#if worker.pace}
           <div class="row"><span class="l"><b>Pace</b><small>{worker.pace}</small></span></div>
+        {/if}
+        {#if section === 'ai' && canControl}
+          <div class="row">
+            <span class="l"><b>Speed</b><small>{maxSpeed ? 'Maximum: as many tasks at once as this computer can take. Other apps may slow down.' : 'Balanced: leaves room for other apps.'}</small></span>
+            <div class="seg" role="group" aria-label="AI processing speed">
+              <button class:on={!maxSpeed} aria-pressed={!maxSpeed} disabled={busy || !native} onclick={() => setMaxSpeed(false)}>Balanced</button>
+              <button class:on={maxSpeed} aria-pressed={maxSpeed} disabled={busy || !native} onclick={() => setMaxSpeed(true)}>Maximum</button>
+            </div>
+          </div>
         {/if}
         {#if section === 'ai'}
           {#if setup?.activeWorkload}
