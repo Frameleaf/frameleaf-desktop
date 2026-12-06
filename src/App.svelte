@@ -46,6 +46,18 @@
   let updateVersion = $state<string | null>(null);
   let installingUpdate = $state(false);
   let updateError = $state('');
+  // FL-872: beta testers opt in here; the choice stays on this computer.
+  const betaKey = 'frameleaf.updates.beta';
+  let betaUpdates = $state((() => { try { return localStorage.getItem(betaKey) === 'true'; } catch { return false; } })());
+  function checkUpdate() {
+    return invoke<string | null>('check_desktop_update', { beta: betaUpdates });
+  }
+  function toggleBeta() {
+    betaUpdates = !betaUpdates;
+    try { localStorage.setItem(betaKey, String(betaUpdates)); } catch { /* Applies until Frameleaf restarts. */ }
+    updateError = '';
+    void checkUpdate().then(version => { updateVersion = version; }).catch(() => {});
+  }
   let accountMenu = $state(false);
   let signOutSheet = $state(false);
   let librariesOpen = $state(false);
@@ -161,7 +173,7 @@
   onMount(() => {
     if (!native) return;
     let disposed = false;
-    void invoke<string | null>('check_desktop_update')
+    void checkUpdate()
       .then(version => { if (!disposed) updateVersion = version; })
       .catch(() => {});
     const unlisten: UnlistenFn[] = [];
@@ -197,10 +209,10 @@
     installingUpdate = true;
     updateError = '';
     try {
-      await invoke('install_desktop_update', { version: updateVersion });
+      await invoke('install_desktop_update', { version: updateVersion, beta: betaUpdates });
     } catch (error) {
       if (error === 'update_changed') {
-        updateVersion = await invoke<string | null>('check_desktop_update').catch(() => null);
+        updateVersion = await checkUpdate().catch(() => null);
       }
       updateError = error === 'update_host_active'
         ? 'Your library is running on this computer. Stop it first, then install the update.'
@@ -265,7 +277,7 @@
   }
   // The account menu: arrow keys, Home and End move between its items; Tab still works.
   function moveInMenu(to: 'first' | 'last' | 1 | -1) {
-    const items = [...document.querySelectorAll<HTMLButtonElement>('#account-actions [role="menuitem"]:not(:disabled)')];
+    const items = [...document.querySelectorAll<HTMLButtonElement>('#account-actions :is([role="menuitem"], [role="menuitemcheckbox"]):not(:disabled)')];
     if (!items.length) return;
     const at = items.indexOf(document.activeElement as HTMLButtonElement);
     const next = to === 'first' ? 0 : to === 'last' ? items.length - 1 : (at + to + items.length) % items.length;
@@ -355,6 +367,7 @@
             <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
             <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
             <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
+            <button role="menuitemcheckbox" aria-checked={betaUpdates} onclick={toggleBeta} disabled={!native}>Beta updates{#if betaUpdates}<span aria-hidden="true"> ✓</span>{/if}</button>
             <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
           </div>
         </div>

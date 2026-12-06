@@ -1,0 +1,78 @@
+name: Beta update feed
+run-name: Beta update feed ${{ inputs.tag || github.event.release.tag_name }}
+
+# FL-872: Desktop's beta channel reads
+# https://github.com/Frameleaf/frameleaf-desktop/releases/download/beta/latest.json, the only asset
+# of the `beta` prerelease. Publishing a version release, prerelease or not, copies its
+# `latest.json` there when it is newer, so beta installs get betas and every stable release.
+# The stable channel stays GitHub's Latest release, which never includes a prerelease.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published version tag to put on the beta feed, even when older (withdraws a bad beta)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: beta-update-feed
+  cancel-in-progress: false
+
+jobs:
+  feed:
+    name: Update the beta feed
+    if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22
+      - name: Copy the release's manifest to the beta feed when it is newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/feed"
+          mkdir -p "$work/published" "$work/current" "$work/next"
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != false ]; then
+            echo "::error::$TAG is not a published release"; exit 1
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir "$work/published"
+          feed_exists=false
+          if gh release view beta --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            feed_exists=true
+            gh release download beta --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir "$work/current" || true
+          fi
+          WORK="$work" node --input-type=module <<'JS'
+          import { existsSync, readFileSync, writeFileSync } from "node:fs";
+          import { betaFeedManifest } from "./tools/release_inputs.mjs";
+          const read = (path) => existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
+          const { WORK, TAG, FORCE } = process.env;
+          const next = betaFeedManifest(TAG, read(`${WORK}/published/latest.json`), read(`${WORK}/current/latest.json`), FORCE === "true");
+          if (next) writeFileSync(`${WORK}/next/latest.json`, JSON.stringify(next));
+          JS
+          if [ ! -f "$work/next/latest.json" ]; then
+            echo "The beta feed already offers a version at or above $TAG; unchanged." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$feed_exists" = true ]; then
+            gh release upload beta "$work/next/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create beta "$work/next/latest.json" --repo "$GITHUB_REPOSITORY" --target main \
+              --prerelease --latest=false --title "Beta update feed" \
+              --notes "Desktop's beta update channel. Its latest.json is replaced by the Beta update feed workflow; install from the version releases, not from here."
+          fi
+          echo "The beta feed now offers ${TAG#v}." >> "$GITHUB_STEP_SUMMARY"

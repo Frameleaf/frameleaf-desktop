@@ -16,6 +16,23 @@ use crate::{host_setup::HostSetup, require_local, runtime_store};
 const PENDING: &str = "pending.json";
 const RECEIPT: &str = "last-verified-restart.json";
 const MAX_RESTART_DELAY: u64 = 60 * 60;
+/// The stable channel: GitHub's Latest release, never a prerelease. Also in `tauri.conf.json`.
+const STABLE_FEED: &str =
+    "https://github.com/Frameleaf/frameleaf-desktop/releases/latest/download/latest.json";
+/// The beta channel: the newest published release, prerelease or not, kept by `update-feed.yml`.
+const BETA_FEED: &str =
+    "https://github.com/Frameleaf/frameleaf-desktop/releases/download/beta/latest.json";
+
+/// Where a channel looks for updates, in order. The updater moves to the next feed only when one
+/// cannot be read, so a missing beta feed still offers stable releases.
+fn feeds(beta: bool) -> Vec<url::Url> {
+    let feeds: &[&str] = if beta {
+        &[BETA_FEED, STABLE_FEED]
+    } else {
+        &[STABLE_FEED]
+    };
+    feeds.iter().map(|feed| feed.parse().unwrap()).collect()
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -174,12 +191,14 @@ pub(crate) fn observe_restart(app: &AppHandle) {
     }
 }
 
-async fn latest(app: &AppHandle) -> Result<Option<Update>, String> {
+async fn latest(app: &AppHandle, beta: bool) -> Result<Option<Update>, String> {
     if cfg!(debug_assertions) || tauri::utils::platform::bundle_type().is_none() {
         return Ok(None);
     }
     let updater = app
         .updater_builder()
+        .endpoints(feeds(beta))
+        .map_err(|_| "update_check_failed")?
         .timeout(Duration::from_secs(15))
         // Downloads have no total deadline; only a stalled connection fails.
         .configure_client(|client| {
@@ -203,9 +222,12 @@ async fn latest(app: &AppHandle) -> Result<Option<Update>, String> {
 pub(crate) async fn check_desktop_update(
     window: WebviewWindow,
     app: AppHandle,
+    beta: Option<bool>,
 ) -> Result<Option<String>, String> {
     require_local(&window)?;
-    Ok(latest(&app).await?.map(|update| update.version))
+    Ok(latest(&app, beta.unwrap_or(false))
+        .await?
+        .map(|update| update.version))
 }
 
 #[tauri::command]
@@ -213,6 +235,7 @@ pub(crate) async fn install_desktop_update(
     window: WebviewWindow,
     app: AppHandle,
     version: String,
+    beta: Option<bool>,
 ) -> Result<(), String> {
     require_local(&window)?;
     let host = app.state::<HostSetup>();
@@ -223,7 +246,7 @@ pub(crate) async fn install_desktop_update(
     #[cfg(not(windows))]
     drop(host.lock_for_update()?);
     drop(copies.lock_for_update()?);
-    let mut update = latest(&app)
+    let mut update = latest(&app, beta.unwrap_or(false))
         .await?
         .filter(|update| update.version == version)
         .ok_or("update_changed")?;
@@ -351,6 +374,29 @@ mod tests {
             assert!(!confirm_restart(directory, version, path, pid, now).unwrap());
             assert!(!directory.join(PENDING).exists());
             assert!(!directory.join(RECEIPT).exists());
+        }
+    }
+
+    #[test]
+    fn stable_reads_latest_and_beta_falls_back_to_it() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            config["plugins"]["updater"]["endpoints"],
+            serde_json::json!([STABLE_FEED])
+        );
+        let stable: Vec<String> = feeds(false).iter().map(|url| url.to_string()).collect();
+        assert_eq!(stable, [STABLE_FEED]);
+        let beta: Vec<String> = feeds(true).iter().map(|url| url.to_string()).collect();
+        assert_eq!(beta, [BETA_FEED, STABLE_FEED]);
+        // Both channels are unversioned and on the host install_desktop_update accepts.
+        for feed in feeds(true) {
+            assert_eq!(feed.scheme(), "https");
+            assert_eq!(feed.host_str(), Some("github.com"));
+            assert!(feed
+                .path()
+                .starts_with("/Frameleaf/frameleaf-desktop/releases/"));
+            assert!(!feed.path().contains("/v"));
         }
     }
 

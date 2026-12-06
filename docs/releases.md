@@ -503,11 +503,48 @@ the same verified runtime. Linux package repositories use their own signing poli
 
 For a tagged build, the workflow signs the verified NSIS, DEB and AppImage
 packages and archives the signed, stapled macOS app for in-app upgrades. Desktop
-checks GitHub's Latest release for `latest.json` at launch and offers to install a
+checks its update channel for `latest.json` at launch and offers to install a
 newer version when the manifest includes its architecture and installer format.
 Users on builds that predate the updater need one manual install. Publish a release
 covering all supported formats when promoting it to Latest so each can receive
 the update.
+
+### Update channels ([FL-872](https://heroit.atlassian.net/browse/FL-872))
+
+Both channel URLs are unversioned and on GitHub; the app sends nothing but the
+request for the file.
+
+| Channel | Feed | Offers |
+| --- | --- | --- |
+| `latest` (default) | `releases/latest/download/latest.json` | GitHub's Latest release, which is never a prerelease |
+| `beta` | `releases/download/beta/latest.json` | The newest published release, prerelease or not |
+
+Beta testers turn on **Beta updates** in the account menu; the choice is kept on
+that computer and takes effect at once. A beta install reads the beta feed and,
+when that cannot be read (before the first beta, say), the stable one, so it is
+never left without stable releases. Turning it off stops offering betas; an
+installed beta stays until a newer stable release comes out. Updates never go
+back to an older version.
+
+`update-feed.yml` keeps the beta feed: when a `v*` release is published,
+prerelease or not, it copies that release's `latest.json` as the only asset of the
+`beta` prerelease (created by the first run, never marked Latest) when its
+version is newer than the one there (`betaFeedManifest` in
+`tools/release_inputs.mjs`). A stable patch on an older line therefore does not
+take a newer beta away. To withdraw a bad beta, delete or unpublish it and run
+the workflow by hand with the tag to offer instead; a manual run replaces the
+feed even with an older version:
+
+```sh
+gh workflow run update-feed.yml --repo Frameleaf/frameleaf-desktop --ref main -f tag=v<version>
+```
+
+A beta is an ordinary release with a plain version (`v1.4.0`), built and staged
+exactly like a stable one; only how the draft is published differs (step 10 of
+the checklist), and promoting it to stable needs no rebuild. Do not tag a semver
+prerelease (`v1.4.0-beta.1`): the MSI cannot carry one without a separate
+`bundle.windows.wix.version`, and none is set. The feed and the app do order
+prereleases correctly should that change.
 
 ### Checks before anything is built
 
@@ -897,7 +934,12 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    after step 10 (or from the factory artifacts with
    `tools/deliver_runtime.mjs --reassemble` before it).
 10. **Publish**: clear "pre-release", set it as the latest release and publish.
-    From then the updater offers it to every target in `latest.json`.
+    From then the updater offers it to every target in `latest.json`, on both
+    channels. **For a beta**, publish with "pre-release" left checked and not as
+    Latest: only installs with Beta updates on are offered it
+    ([Update channels](#update-channels-fl-872)). Promote it later by clearing
+    "pre-release" and setting it as Latest. Check that the `Beta update feed` run
+    for the tag says the feed offers it.
 11. **Afterwards**: publish the AUR files, and Chocolatey only when the release
     has the signed MSI (Windows; the `package-manager-files` artifact of the last
     run, [`packaging/README.md`](../packaging/README.md)); raise
