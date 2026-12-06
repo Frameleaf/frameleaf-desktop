@@ -59,6 +59,7 @@ const limitWords: Readonly<Record<string, string>> = {
   memory: 'the free memory on this computer',
   graphics: 'the most Frameleaf runs at once on a graphics card',
   processor: 'this computer’s processor',
+  'max-speed': 'Maximum speed',
   'memory-shortfall': 'Frameleaf, after tasks running together failed on this computer',
   'one-at-a-time': 'your server, which sends each computer one task at a time',
 };

@@ -66,6 +66,8 @@
     "allow-retry-accelerated-provider",
     "allow-prepare-models",
     "allow-control-worker",
+    "allow-max-speed-status",
+    "allow-set-max-speed",
     "allow-discover-camera-folders",
     "allow-reconnect-photo-camera",
     "allow-discover-onedrive",

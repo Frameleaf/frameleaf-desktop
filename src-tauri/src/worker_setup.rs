@@ -502,6 +502,45 @@ fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTr
         })
         .collect()
 }
+/// Maximum speed (the switch on the AI processing page): set by the person, who would rather
+/// finish sooner than keep this computer responsive.
+pub(crate) fn max_speed_file(data: &std::path::Path) -> PathBuf {
+    data.join("max-speed")
+}
+/// Create the worker's data directory, and any missing parent, private to this user: worker
+/// setup refuses one anyone else can read.
+pub(crate) fn private_data_directory(data: &Path) -> Result<(), String> {
+    use crate::runtime_store::private_directory;
+    let mut missing = Vec::new();
+    let mut parent = data;
+    while std::fs::symlink_metadata(parent).is_err() {
+        missing.push(parent.to_path_buf());
+        parent = parent.parent().ok_or("app_data_directory_unavailable")?;
+    }
+    crate::native_runtime::absolute_directory(parent)?;
+    for directory in missing.iter().rev() {
+        private_directory(directory)?;
+    }
+    private_directory(data)
+}
+/// The most tasks this computer runs at once, under any setting (`max_speed_limit` is the
+/// highest). `STOP_GRACE` and `QUIT_GRACE` give that many leases time to be handed back.
+const MOST_AT_ONCE: u32 = 16;
+/// How long a stop waits for every lease in hand to be handed back, one request each. Taken
+/// for the most there could be, since the number at once can rise while working: it is only
+/// a limit, and a stop that hands them back sooner ends sooner.
+const STOP_GRACE: Duration = Duration::from_secs(LEASE_RETURN.as_secs() + MOST_AT_ONCE as u64 - 1);
+/// `local_limit` under Maximum speed: no guess from free memory, and the device's limits
+/// raised: sixteen on a graphics card or neural engine, every core on the processor (four
+/// threads to a task). Running short still lowers it (`Progress::lower_capacity`).
+fn max_speed_limit(accelerated: bool, cores: usize) -> (u32, &'static str) {
+    let tasks = if accelerated {
+        MOST_AT_ONCE
+    } else {
+        ((cores / 4).max(1) as u32).min(MOST_AT_ONCE)
+    };
+    (tasks, "max-speed")
+}
 /// How many tasks this computer can work on at once, whatever the server would allow.
 ///
 /// - Memory: beside the loaded models (`model_memory`), each task in hand needs working memory
@@ -858,8 +897,9 @@ impl GrantStrikes {
 const CHALLENGE_REJECTED_LIMIT: u32 = 3;
 /// How long a stop waits for the held lease to be handed back to the server.
 const LEASE_RETURN: Duration = Duration::from_secs(3);
-/// How long quitting the app waits for the worker to stop and hand its lease back.
-pub(crate) const QUIT_GRACE: Duration = Duration::from_secs(11);
+/// How long quitting the app waits for the worker to stop and hand its leases back: a stop's
+/// own wait, and a moment for the runtime to end.
+pub(crate) const QUIT_GRACE: Duration = Duration::from_secs(STOP_GRACE.as_secs() + 1);
 /// The AI runtime ending by itself this many times in a row, with no task finished in between,
 /// stops the worker with `runtime_crash_loop`.
 const CRASH_LIMIT: u32 = 3;
@@ -1725,17 +1765,7 @@ async fn prepare_on(
     let (data, bundle) = (paths.data.clone(), paths.bundle.clone());
     let (installed, attestation) = tauri::async_runtime::spawn_blocking(move || {
         check_cancel(&cancelled)?;
-        let mut missing = Vec::new();
-        let mut parent = data.as_path();
-        while std::fs::symlink_metadata(parent).is_err() {
-            missing.push(parent.to_path_buf());
-            parent = parent.parent().ok_or("app_data_directory_unavailable")?;
-        }
-        crate::native_runtime::absolute_directory(parent)?;
-        for directory in missing.iter().rev() {
-            private_directory(directory)?;
-        }
-        private_directory(&data)?;
+        private_data_directory(&data)?;
         private_directory(&data.join("models"))?;
         private_directory(&data.join("scratch"))?;
         if !bundle.exists()
@@ -2373,7 +2403,11 @@ async fn serve(
                 .ok()
                 .and_then(|status| status.available_memory);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-            let local_limits = local_limit(accelerated, cores, free_memory, required_memory);
+            let local_limits = if max_speed_file(&paths.data).exists() {
+                max_speed_limit(accelerated, cores)
+            } else {
+                local_limit(accelerated, cores, free_memory, required_memory)
+            };
             let local = local_limits.0;
             let mut at_once = match several_leases {
                 true => concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling()),
@@ -2635,8 +2669,6 @@ async fn serve(
                     progress.running(in_hand.now());
                     on_task(task)
                 };
-                // A stop waits for every lease in hand to be handed back, one request each.
-                let grace = LEASE_RETURN + Duration::from_secs(u64::from(at_once.min(8)) - 1);
                 let completed = returning_lease(
                     predictor.work(
                         worker,
@@ -2652,7 +2684,7 @@ async fn serve(
                     ),
                     lease_interruption(&progress, &clock),
                     &stop,
-                    grace,
+                    STOP_GRACE,
                 )
                 .await;
                 progress.active(None);
@@ -4886,6 +4918,17 @@ mod tests {
             progress.status.lock().unwrap().concurrent_limit.as_deref(),
             Some("memory-shortfall")
         );
+    }
+
+    #[test]
+    fn maximum_speed_ignores_free_memory_and_uses_every_core() {
+        assert_eq!(max_speed_limit(true, 8), (16, "max-speed"));
+        assert_eq!(max_speed_limit(false, 2), (1, "max-speed"));
+        assert_eq!(max_speed_limit(false, 24), (6, "max-speed"));
+        assert_eq!(max_speed_limit(false, 256), (MOST_AT_ONCE, "max-speed"));
+        // A stop, and quitting, wait long enough for the most leases there can be in hand.
+        assert!(STOP_GRACE >= LEASE_RETURN + Duration::from_secs(u64::from(MOST_AT_ONCE) - 1));
+        assert!(QUIT_GRACE > STOP_GRACE);
     }
 
     #[test]
