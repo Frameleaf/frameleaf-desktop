@@ -139,7 +139,7 @@ are unchanged and their components are reused.
 
 To move to another revision, update `SOURCE_REVISION`, the five
 `SOURCE_ARCHIVES` digests (from `git archive` of each builder's paths) and the
-revision in `windows-host-{assets,server,manager,raw,assembly}.yml`,
+revision in `windows-host-{assets,server,manager,raw,hdr,assembly}.yml`,
 `obtain_windows_host_candidate.py` and `release_policy.rs`. Then rebuild the host
 in order from `main`:
 

@@ -36,7 +36,7 @@ class HostMediaTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"fixture")
 
-            def inspect_environment(git, source, revision, name, env):
+            def inspect_environment(*args, env, **kwargs):
                 self.assertEqual(env.get("PROCESSOR_ARCHITECTURE"), "AMD64")
                 self.assertEqual(env.get("CL"), "/DNOMINMAX")
                 self.assertNotIn("PROCESSOR_ARCHITEW6432", env)
@@ -48,7 +48,7 @@ class HostMediaTests(unittest.TestCase):
                 patch("build_host_media.platform.system", return_value="Windows"),
                 patch("build_host_media.platform.machine", return_value="AMD64"),
                 patch("build_host_media.shutil.which", return_value=str(root / "tools/tool.exe")),
-                patch("build_host_media.git_blob", side_effect=inspect_environment),
+                patch("build_host_media.subprocess.check_output", side_effect=inspect_environment),
                 patch.dict(os.environ, {"PROCESSOR_ARCHITECTURE": "untrusted", "PROCESSOR_ARCHITEW6432": "ARM64", "NODE_OPTIONS": "--require=untrusted.js", "CL": "/FIuntrusted.h", "_CL_": "/FIuntrusted.h"}),
                 self.assertRaisesRegex(BuildError, "verified_architecture_checked"),
             ):
