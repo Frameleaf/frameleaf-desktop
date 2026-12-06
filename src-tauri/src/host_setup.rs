@@ -2733,14 +2733,6 @@ mod tests {
             Stored::Present(Box::new(permit.clone()))
         );
         assert_eq!(permit.stage, Stage::Switched);
-        let marker = crate::host_state::Owner::peek(&state).unwrap().unwrap();
-        assert_eq!(
-            (
-                marker.installation_id.as_str(),
-                marker.manifest_sha256.as_str()
-            ),
-            (id, next.as_str())
-        );
         // The new package starts from the restored directory; the original is as it was.
         owner.activate(id, &next, HostMode::Server).unwrap();
         assert_eq!(
@@ -2750,6 +2742,15 @@ mod tests {
         owner.clean_stop().unwrap();
         assert_eq!(contents(&database), original);
         drop(owner);
+        // Read once the journal is released: Windows holds it exclusively.
+        let marker = crate::host_state::Owner::peek(&state).unwrap().unwrap();
+        assert_eq!(
+            (
+                marker.installation_id.as_str(),
+                marker.manifest_sha256.as_str()
+            ),
+            (id, next.as_str())
+        );
         drop(profile);
         // Nothing the move left inside the profile stops the next start's admission.
         drop(crate::windows_host_profile::admit(&state, &data).unwrap());
