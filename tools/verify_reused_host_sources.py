@@ -19,13 +19,16 @@ from build_host_media import codec_pin
 from build_host_raw import raw_contract
 from build_runtime import BuildError, git_blob, regular
 
-def verify(source: Path, revision: str, receipts: dict) -> dict:
+def verify(source: Path, revision: str, receipts: dict, database_revision: str | None = None) -> dict:
     """Check original receipts from already authenticated artifacts; never rewrite their identities.
 
     The caller must separately verify producer identity, payload inventories and current runtime consumers.
+    database_revision, when given, is the application revision whose database image the reused database matches.
     """
+    database_revision = database_revision or revision
     if (not source.is_absolute() or source.resolve() != source
             or not re.fullmatch(r'[a-f0-9]{40}', revision)
+            or not re.fullmatch(r'[a-f0-9]{40}', database_revision)
             or not isinstance(receipts, dict) or set(receipts) != {'database', 'raw', 'media', 'hdr'}):
         raise BuildError('host_reused_sources_invalid')
     for report in receipts.values():
@@ -40,8 +43,8 @@ def verify(source: Path, revision: str, receipts: dict) -> dict:
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
                GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0')
     consumed = {}
-    def blob(name):
-        data = git_blob(git, source, revision, name, env)
+    def blob(name, at=revision):
+        data = git_blob(git, source, at, name, env)
         consumed[name] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
         return data
     try:
@@ -49,7 +52,7 @@ def verify(source: Path, revision: str, receipts: dict) -> dict:
         expected = json.loads((Path(__file__).parents[1] / 'runtime/host-database.json').read_text())
         if database['pins'] != expected:
             raise BuildError('host_reused_database_pin_changed')
-        database_contract(blob('docker/postgres/Dockerfile').decode(), database['pins'])
+        database_contract(blob('docker/postgres/Dockerfile', database_revision).decode(), database['pins'])
         raw = receipts['raw']
         pin = json.loads(blob('server/base-image/sources/darktable.json'))
         libraw = json.loads(blob('server/base-image/sources/libraw.json'))
@@ -102,7 +105,7 @@ def verify(source: Path, revision: str, receipts: dict) -> dict:
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise BuildError('host_reused_contract_invalid') from error
     return {
-        'schemaVersion': 1, 'sourceRevision': revision, 'sourceContractsMatch': True,
+        'schemaVersion': 1, 'sourceRevision': revision, 'databaseSourceRevision': database_revision, 'sourceContractsMatch': True,
         'originalSourceRevisions': {role: receipt['sourceRevision'] for role, receipt in receipts.items()},
         'receiptCanonicalSha256': {role: hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
                          for role, receipt in receipts.items()},

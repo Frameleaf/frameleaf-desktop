@@ -23,7 +23,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      HOST_SOURCE_REVISION: 9f22a57adb7a271d97ead305103c094fb3d25ad2
+      HOST_SOURCE_REVISION: 4bb6a63c20f6aad5bda0eb838abcf995faf106f8
       UV_THREADPOOL_SIZE: '1'
       OMP_THREAD_LIMIT: '1'
       GOMAXPROCS: '1'

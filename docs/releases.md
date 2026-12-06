@@ -128,11 +128,20 @@ is admitted or rolled back. Writers are fenced from staging until the cutover
 completes. A refused or interrupted run keeps both copies, the database backup
 and the journals for inspection.
 
-The Windows host's Manager is pinned to Manager 1.3.5 (`4bb6a63`), which
-includes #1071. The Library server and the other components stay at `9f22a57`
-(1.2.4), as `MANAGER_REVISION` and `SOURCE_REVISION` in
-`tools/obtain_windows_host_components.py` record. Rebuild the host in order
-from `main`:
+The Windows host is built from one frameleaf-app revision, `SOURCE_REVISION` in
+`tools/obtain_windows_host_components.py`, which includes #1071. Manager, the
+server, web, plugin, Studio and RAW all come from it. The database is the one
+exception: it stays on the qualified PostgreSQL 19beta4 build from `9f22a57`
+(`DATABASE_REVISION`). The server accepts any PostgreSQL 19, and moving an
+existing Windows library to 19.0 needs a dump and restore. That is FD-58
+carry-forward, which is not on Windows yet. FFmpeg, HDR codecs and darktable
+are unchanged and their components are reused.
+
+To move to another revision, update `SOURCE_REVISION`, the five
+`SOURCE_ARCHIVES` digests (from `git archive` of each builder's paths) and the
+revision in `windows-host-{assets,server,manager,raw,assembly}.yml`,
+`obtain_windows_host_candidate.py` and `release_policy.rs`. Then rebuild the host
+in order from `main`:
 
 1. Dispatch all nine component runs: the `windows-host-*` component workflows,
    `native-backup.yml` and `factory-runtime.yml`. Their artifacts are kept for
@@ -140,8 +149,8 @@ from `main`:
 2. Run `windows-host-assembly.yml` with the nine approvals.
 3. Run `windows-host-signing.yml`.
 4. Run `installer-candidates.yml` for Windows.
-5. Run this qualification with `media_move_manager_revision`
-   `4bb6a63c20f6aad5bda0eb838abcf995faf106f8`.
+5. Run this qualification with `media_move_manager_revision` set to
+   `SOURCE_REVISION`.
 
 ## Staged rollout evidence
 

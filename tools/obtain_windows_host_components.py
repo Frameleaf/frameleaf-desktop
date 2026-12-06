@@ -23,15 +23,17 @@ from build_runtime import BuildError, git_blob, inventory, regular, sha256
 from obtain_host_component import obtain as obtain_component, validate_approval
 from verify_reused_host_sources import verify as verify_reused
 
-SOURCE_REVISION = '9f22a57adb7a271d97ead305103c094fb3d25ad2'
-# Manager 1.3.5: includes the media move counterpart (frameleaf-app #1071) that FD-33 qualifies.
-MANAGER_REVISION = '4bb6a63c20f6aad5bda0eb838abcf995faf106f8'
+SOURCE_REVISION = '4bb6a63c20f6aad5bda0eb838abcf995faf106f8'
+MANAGER_REVISION = SOURCE_REVISION
+# The Windows database stays on the qualified PostgreSQL 19beta4 build from this revision. The server accepts
+# any 19.x, and moving existing data directories to 19.0 needs a dump and restore (FD-58 carry-forward).
+DATABASE_REVISION = '9f22a57adb7a271d97ead305103c094fb3d25ad2'
 # Canonical Git archives independently verified for this immutable application snapshot.
 SOURCE_ARCHIVES = {
-    'web': 'b43160636c09198b2797c54d8a4684989331e44f1c54755d66c69b18976e64a9',
-    'plugin': 'f16879136e3992c099f520c757acd63b94742c40fd02196851810ccfb978e5df',
-    'studio': '28df5e9c03c1846791625289a6c1ce92753385e1f332fc8c065cb31ce45a32d2',
-    'server': '386d262bf6f640cafbea419019d2241fd1bf2daf14f2b045966d60d4c0a66746',
+    'web': '26c5a12db6965e46fd8961d5ac592cbe959c5d6aaaa1c48afad24ddfd3d47ca6',
+    'plugin': 'db871b61b36a342a96a8bbff62646f5e9e892e17cc4cdf5722bdc133d20f72e9',
+    'studio': '4d068b60c4e3d71d7e2ec2fa5a411523c8d1ddf0802e8c6c5ad35f43fb2e9739',
+    'server': '6b24769744c82fdec2047eb8dd5d58ebc3eaaa3d55e1db20c1750b109180bda6',
     'manager': 'da116a570b446109aa5c34cb436dc3bc88d88cf81d685b425794a0af5aefa3c4',
 }
 BUILD_NODE_SHA = 'dccc52de28d8df2ee22d2062424f8c563070d95d8ad70c54c4bf01d590dec14f'
@@ -167,7 +169,8 @@ def obtain(source: Path, approvals: dict, output: Path) -> None:
                 check_source(role, current, blobs)
                 if role == 'server' and receipts[role]['sourceRevision'] != SOURCE_REVISION:
                     raise BuildError('host_windows_component_source_mismatch:' + role)
-        reused = verify_reused(source, SOURCE_REVISION, {role: receipts[role] for role in ['database', 'raw', 'media', 'hdr']})
+        reused = verify_reused(source, SOURCE_REVISION, {role: receipts[role] for role in ['database', 'raw', 'media', 'hdr']},
+                               DATABASE_REVISION)
         # This existing binder checks the original/adapted module pins and component-bound metadata proof.
         bind_raw(source, roots['server'], roots['raw'], output / 'bound-server-raw')
         ml = roots['ml']

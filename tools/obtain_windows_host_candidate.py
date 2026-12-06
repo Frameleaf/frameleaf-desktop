@@ -12,7 +12,7 @@ from build_host_ffmpeg import unpack
 from build_runtime import BuildError, regular
 from obtain_host_component import obtain as obtain_component, validate_approval
 
-SOURCE_REVISION = '9f22a57adb7a271d97ead305103c094fb3d25ad2'
+SOURCE_REVISION = '4bb6a63c20f6aad5bda0eb838abcf995faf106f8'
 
 
 def obtain(approved: dict, output: Path) -> None:
