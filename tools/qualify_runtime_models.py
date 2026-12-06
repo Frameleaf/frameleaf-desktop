@@ -1,12 +1,17 @@
 """Qualify catalogue models with a built processor pack, as the app does after installing it.
 
-    python tools/qualify_runtime_models.py <pack> <work folder> <model name>...
+    python tools/qualify_runtime_models.py [--staged <model root>] <pack> <work folder> <model name>...
 
 For each named model, every processor profile the catalogue has for the pack's source is run:
 the model is staged with the pack's own staging command (a download from the model hub), then
 the pack's qualification command runs the profile's fixture and compares the output with the
 catalogue's expected output. FD-6: this is what shows a pack whose onnxruntime differs from the
 one the runtime source locks (Intel macOS) still produces the catalogue's results.
+
+FD-31: `--staged` takes a model root the app's own download code filled (Frameleaf's Hugging Face
+organisation at a pinned commit, hash-checked; `cargo test -- --ignored
+stage_catalogue_models_for_qualification`) instead of the pack's staging command, and runs offline
+with the thread settings the app gives a qualification.
 """
 
 import base64
@@ -20,6 +25,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main(arguments):
+    staged = None
+    if arguments[:1] == ["--staged"]:
+        staged, arguments = Path(arguments[1]).resolve(), arguments[2:]
     pack, work, names = Path(arguments[0]).resolve(), Path(arguments[1]).resolve(), arguments[2:]
     manifest = json.loads((pack / "manifest.json").read_text())
     python = pack / "payload" / manifest["python"]
@@ -35,6 +43,14 @@ def main(arguments):
         "MACHINE_LEARNING_CACHE_FOLDER": str(cache),
         **({"SystemRoot": os.environ["SystemRoot"]} if "SystemRoot" in os.environ else {}),
     }
+    if staged:
+        environment |= {
+            "HF_HUB_OFFLINE": "1",
+            "OMP_NUM_THREADS": "1",
+            "MACHINE_LEARNING_MODEL_INTRA_OP_THREADS": "4",
+            "MACHINE_LEARNING_MODEL_INTER_OP_THREADS": "1",
+            "MACHINE_LEARNING_REQUEST_THREADS": "1",
+        }
     failed = False
     for name in names:
         profiles = [
@@ -49,7 +65,8 @@ def main(arguments):
             failed = True
         for index, profile in enumerate(profiles):
             spec = profile["spec"]
-            for model in spec["models"]:
+            models = staged / profile["modelSnapshotRevision"] if staged else cache
+            for model in spec["models"] if not staged else []:
                 options = spec["entries"][model["task"]][model["type"]].get("options", {})
                 subprocess.run(
                     [python, "-I", "-B", "-m", f"{namespace}.staging", "--task", model["task"], "--type", model["type"],
@@ -63,7 +80,7 @@ def main(arguments):
             report = folder / "report.json"
             result = subprocess.run(
                 [python, "-I", "-B", "-m", f"{namespace}.native_qualification", "--spec", folder / "spec.json",
-                 "--cache-dir", cache, "--output", report],
+                 "--cache-dir", models, "--output", report],
                 env=environment, cwd=work, timeout=spec["deadlineSeconds"] + 60,
             )  # fmt: skip
             value = json.loads(report.read_text()) if report.is_file() else {}

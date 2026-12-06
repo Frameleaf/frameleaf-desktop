@@ -360,8 +360,8 @@ runtime in `runtime/profiles.json` is one the server approves.
 admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
-The CPU profile builds `35ba35dd` (since catalogue epoch 20, FD-31): `b3905b4a` plus the native
-Qwen binding, with the same face and text keys as `f2c451a6`, whose packs stay packageable on every
+The CPU profile builds `eab83324` (FL-1839), which follows `35ba35dd` (catalogue epoch 20, FD-31):
+`b3905b4a` plus the native Qwen binding, with the same face and text keys as `f2c451a6`, whose packs stay packageable on every
 target. Its pack also carries the pinned `llama-server` for photo descriptions, which the factory
 builds in the same job (`.github/workflows/factory-runtime.yml`).
 The accelerated profiles build their own runtime source (since catalogue epoch 16;
