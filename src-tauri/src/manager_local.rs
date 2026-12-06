@@ -47,7 +47,10 @@ impl Features {
 }
 
 /// Whether a verified package's Manager declares one capability by name.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) fn package_declares(runtime: &Path, capability: &str) -> bool {
     crate::runtime_store::read_bounded(&runtime.join("payload/manager/package.json"), 64 * 1024)
         .is_ok_and(|package| declares(&package, capability))

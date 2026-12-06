@@ -172,6 +172,19 @@ jobs:
         env:
           FRAMELEAF_TEST_DISPOSABLE_HOST_PROFILE: '1'
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib windows_host_profile::tests::disposable_runner_prepares_only_a_fresh_os_selected_profile -- --exact --ignored
+      # Runs after the step above, which leaves no profile behind; this one removes its own.
+      - name: Qualify carrying a stopped library forward on a disposable Windows profile
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        env:
+          FRAMELEAF_TEST_DISPOSABLE_HOST_PROFILE: '1'
+        shell: pwsh
+        run: |
+          $tests = cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --list
+          if ($LASTEXITCODE) { throw 'Carry-forward test discovery failed' }
+          $fixture = @($tests | Select-String '^host_setup::tests::disposable_runner_carries_a_stopped_library: test$')
+          if ($fixture.Count -ne 1) { throw 'Disposable carry-forward fixture is missing' }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib host_setup::tests::disposable_runner_carries_a_stopped_library -- --exact --ignored --nocapture
+          if ($LASTEXITCODE) { throw 'Windows carry-forward qualification failed' }
       - name: Check Windows real restore test is compiled
         if: runner.os == 'Windows'
         shell: pwsh

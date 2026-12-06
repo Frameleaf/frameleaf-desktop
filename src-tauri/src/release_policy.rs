@@ -102,7 +102,10 @@ pub fn verify_host_runtime(
 /// The package a library last ran with, admitted for its one export run and nothing else: the
 /// same keys and release floor, and only the database builds this app declares it carries
 /// libraries forward from.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) fn verify_host_carry_source(
     root: &Path,
     manifest: &[u8],

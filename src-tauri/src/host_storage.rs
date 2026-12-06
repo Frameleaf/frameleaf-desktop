@@ -74,7 +74,10 @@ pub(crate) fn check_cleanup(path: &Path) -> Result<(), String> {
 }
 
 /// The bytes an ordinary user may still write on the volume that holds `path`.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) fn available_bytes(path: &Path) -> Result<u64, String> {
     Ok(inspect(&directory(path)?)?.available_bytes)
 }
