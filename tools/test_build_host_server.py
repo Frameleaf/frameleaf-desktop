@@ -30,6 +30,7 @@ class HostServerTests(unittest.TestCase):
                 "packages/sdk/fixture": b"fixture", "packages/plugin-sdk/fixture": b"fixture",
                 "packages/sql-tools/fixture": b"fixture", "packages/patches/fixture": b"fixture",
                 "packages/locked-crypto/dist/index.js": b"export const fixture = true;\n",
+                "packages/backup-core/dist/index.js": b"export const fixture = true;\n",
                 "server/src/schema/catalog/fixture.json": canonical,
                 "manager/src/fixture.ts": canonical,
                 "manager/import-rename.c": canonical,
@@ -148,6 +149,12 @@ class HostServerTests(unittest.TestCase):
                     path.parent.mkdir(exist_ok=True)
                     path.write_text("private build-only state")
                 (root / "dist/main.js").write_text("export const value = 42;")
+                if version == "0.0.0":  # a later workspace package is rewritten too
+                    package = root / "node_modules/@frameleaf/backup-core/package.json"
+                    package.parent.mkdir(parents=True)
+                    package.write_text(json.dumps({"name": "@frameleaf/backup-core", "version": version}))
+                    original["dependencies"]["@frameleaf/backup-core"] = "link:../packages/backup-core"
+                    (root / "package.json").write_text(json.dumps(original))
                 retained = root / "node_modules/@frameleaf/plugin-sdk/pnpm-lock.yaml"
                 retained.write_text("dependency source provenance")
                 build_host_server.clean_runtime_metadata(root)

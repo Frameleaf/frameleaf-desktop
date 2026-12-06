@@ -121,7 +121,9 @@ The job builds the controller with `qualify-windows-media-move`, signs and
 installs it, then pairs it with the installed Manager. It runs
 `tools/qualify_windows_media_move.mjs` and must pass both scenarios: one admits
 the copied target and one rolls back to the original. Both scenarios are
-interrupted after the cutover intent is saved and then resumed.
+interrupted after the cutover intent is saved and then resumed. Afterwards the
+host's own owner record must name the staged copy after the target decision and
+no moved copy after the rollback.
 
 A move copies, never deletes. The original media stays in place after the target
 is admitted or rolled back. Writers are fenced from staging until the cutover
@@ -131,8 +133,10 @@ and the journals for inspection.
 The Windows host is built from one frameleaf-app revision, `SOURCE_REVISION` in
 `tools/obtain_windows_host_components.py`, which includes #1071. Manager, the
 server, web, plugin, Studio and RAW all come from it. The database is the one
-exception: it stays on the qualified PostgreSQL 19beta4 build from `9f22a57`
-(`DATABASE_REVISION`). The server accepts any PostgreSQL 19, and moving an
+exception: it stays on the qualified PostgreSQL 19beta4 build. That build comes
+from `windows-host-database.yml` at frameleaf-app `94d52a8`. Assembly checks its
+pins against the database image at `DATABASE_REVISION` (`9f22a57`) and fetches
+that revision for the check. The server accepts any PostgreSQL 19, and moving an
 existing Windows library to 19.0 needs a dump and restore. That is FD-58
 carry-forward, which is not on Windows yet. FFmpeg, HDR codecs and darktable
 are unchanged and their components are reused.

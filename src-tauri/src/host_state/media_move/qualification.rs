@@ -33,6 +33,7 @@ enum Action {
     AbortStage,
     InterruptNextCutover,
     CheckInterruptedCutover,
+    CheckActiveMedia,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +238,15 @@ pub(crate) fn run(raw: &[u8]) -> Result<Value, String> {
     owner.check_movable(&host.installation_id, &host.manifest_sha256)?;
     let marker = owner.inspect(&host.installation_id, &host.manifest_sha256)?;
     let secure_installation_id = owner.secure_installation_id();
+
+    if matches!(input.action, Action::CheckActiveMedia) {
+        // The owner record the host starts from, independent of Manager's report.
+        super::super::no_media_move(&owner.root)?;
+        return Ok(json!({
+            "protocolVersion":1,"state":"fixture-active-media",
+            "mediaIdentity":marker.media_reference.as_ref().map(|reference| &reference.identity)
+        }));
+    }
 
     if matches!(input.action, Action::Seed) {
         super::super::no_media_move(&owner.root)?;

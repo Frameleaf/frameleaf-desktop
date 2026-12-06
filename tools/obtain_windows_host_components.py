@@ -33,7 +33,7 @@ SOURCE_ARCHIVES = {
     'web': '26c5a12db6965e46fd8961d5ac592cbe959c5d6aaaa1c48afad24ddfd3d47ca6',
     'plugin': 'db871b61b36a342a96a8bbff62646f5e9e892e17cc4cdf5722bdc133d20f72e9',
     'studio': '4d068b60c4e3d71d7e2ec2fa5a411523c8d1ddf0802e8c6c5ad35f43fb2e9739',
-    'server': '6b24769744c82fdec2047eb8dd5d58ebc3eaaa3d55e1db20c1750b109180bda6',
+    'server': '5e08db8d4818c213d29dd23d61b75da67b587316d0683a254f0b202f5e2a734b',
     'manager': 'da116a570b446109aa5c34cb436dc3bc88d88cf81d685b425794a0af5aefa3c4',
 }
 BUILD_NODE_SHA = 'dccc52de28d8df2ee22d2062424f8c563070d95d8ad70c54c4bf01d590dec14f'

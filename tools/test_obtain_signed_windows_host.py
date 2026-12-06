@@ -11,7 +11,7 @@ import zipfile
 
 from build_host_ffmpeg import unpack
 from build_runtime import BuildError
-from obtain_signed_windows_host import obtain
+from obtain_signed_windows_host import SOURCE_REVISION, obtain
 
 
 class SignedWindowsHostTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class SignedWindowsHostTests(unittest.TestCase):
         policy = self.policy()
         manifest = {'schemaVersion': 1, 'protocolVersion': 2, 'platform': 'windows',
                     'architecture': 'x86_64', 'epoch': 18, 'certified': False,
-                    'sourceRevision': '4bb6a63c20f6aad5bda0eb838abcf995faf106f8',
+                    'sourceRevision': SOURCE_REVISION,
                     'files': {'fixture': {'bytes': 7, 'sha256': hashlib.sha256(b'fixture').hexdigest()}}}
         raw, signature = json.dumps(manifest).encode(), b's' * 64
         unsigned = {'schemaVersion': 1, 'qualification': 'passed', 'sourceRevision': manifest['sourceRevision'],

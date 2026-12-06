@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from build_runtime import BuildError, inventory, sha256
-from build_windows_host import build
+from build_windows_host import SOURCE_REVISION, build
 from windows_private_directory import create_private_directory
 
 
@@ -78,7 +78,7 @@ class WindowsHostAssemblyTests(unittest.TestCase):
         self.file(host, 'raw/bin/darktable-cli.exe')
         self.file(host, 'raw/bin/dcraw_emu.exe')
         self.file(host, 'work/home/fixture', b'private authoring scratch')
-        binding = {'qualification':'passed','sourceRevision':'4bb6a63c20f6aad5bda0eb838abcf995faf106f8',
+        binding = {'qualification':'passed','sourceRevision':SOURCE_REVISION,
                    'rawSource':{'fixture':True},'librawSource':{'fixture':True},
                    'files':{name:inventory(host/name) for name in ['server','raw']}}
         self.file(host, 'qualification.json', json.dumps(binding).encode())
@@ -129,7 +129,7 @@ class WindowsHostAssemblyTests(unittest.TestCase):
             if failure == name: raise BuildError('synthetic consumer refusal')
             if failure == 'payload-change' and name == 'qualify_host_raw.mjs':
                 (Path(args[2])/'server/dist/main.js').write_bytes(b'unexpected mutation')
-            result = {'qualification':'passed','sourceRevision':'4bb6a63c20f6aad5bda0eb838abcf995faf106f8'}
+            result = {'qualification':'passed','sourceRevision':SOURCE_REVISION}
             if name == 'qualify_host_exiftool.mjs':
                 result['componentReceiptSha256'] = sha256(Path(args[2])/'qualification.json')
             return json.dumps(result)

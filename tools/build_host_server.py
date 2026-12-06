@@ -77,7 +77,9 @@ def clean_runtime_metadata(runtime: Path) -> None:
     dependencies = metadata.get("dependencies") if isinstance(metadata, dict) else None
     if not isinstance(dependencies, dict):
         raise BuildError("host_server_package_metadata_invalid")
-    for name in ["@frameleaf/plugin-sdk", "@frameleaf/sql-tools", "@frameleaf/locked-crypto"]:
+    # Later revisions add workspace packages (backup-core); older ones still need these three.
+    required = ["@frameleaf/plugin-sdk", "@frameleaf/sql-tools", "@frameleaf/locked-crypto"]
+    for name in required + sorted(name for name in dependencies if name.startswith("@frameleaf/") and name not in required):
         path = runtime / "node_modules" / name / "package.json"
         regular(path)
         workspace = json.loads(path.read_text())
@@ -139,6 +141,7 @@ def build(source: Path, revision: str, node: Path, output: Path) -> None:
         "packages/plugin-sdk",
         "packages/sql-tools",
         "packages/locked-crypto",
+        "packages/backup-core",
         "packages/patches",
         "server",
         "manager/src",
