@@ -9,7 +9,10 @@
 //! Every answer built on evidence that can be missing or unreadable has three values, and the
 //! one that is neither yes nor no refuses: nothing starts, nothing is selected, nothing is
 //! removed.
-#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -249,6 +252,8 @@ pub(crate) fn save(data: &Path, permit: &Permit) -> Result<(), String> {
     directory
         .rename(TEMPORARY, &directory, RECORD)
         .map_err(failed)?;
+    // Windows cannot flush a directory; NTFS journals the rename, and the read-back below
+    // still has to find exactly this permit.
     #[cfg(unix)]
     crate::host_storage::directory(data)
         .map_err(|_| "host_carry_permit_unavailable".to_string())?
@@ -545,7 +550,6 @@ pub(crate) fn agent_refusal(state: &Path) -> Option<String> {
 
 /// Wait for one carry-forward step of the host agent and stop it. The agent does all of its
 /// work before it reports ready, so ready is the step's success.
-#[cfg(unix)]
 pub(crate) fn run_step(
     mut process: crate::host_runtime::HostProcess,
     cancel: &std::sync::atomic::AtomicBool,

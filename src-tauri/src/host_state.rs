@@ -463,7 +463,7 @@ impl Owner {
     /// restore under way. Nothing is written. A database process file is deliberately not
     /// required to be absent: an export run that was killed leaves one, and only the previous
     /// Postgres, which refuses a directory another Postgres holds, can clear it.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn carry_state(
         &mut self,
         id: &str,
@@ -476,6 +476,8 @@ impl Owner {
             return Err("host_recovery_requires_manager".into());
         }
         no_activation(&self.root)?;
+        // A media move rewrites what the journal names; a carry waits until it has finished.
+        no_media_move(&self.root)?;
         let marker = self.read()?.ok_or("host_recovery_requires_manager")?;
         self.binding(&marker, id, previous)?;
         if marker.phase != Phase::Stopped || marker.restore_pending {
@@ -489,7 +491,7 @@ impl Owner {
     }
     /// `carry_state`, and nothing in the operation directories but this permit's own work.
     /// This is what an export run needs; the restore and the switch need `check_carriable`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn carry_admitted(
         &mut self,
         id: &str,
@@ -519,6 +521,7 @@ impl Owner {
             return Err("host_recovery_requires_manager".into());
         }
         no_activation(&self.root)?;
+        no_media_move(&self.root)?;
         let current = self.inspect(id, previous)?;
         if current.restore_pending {
             return Err("host_recovery_requires_manager".into());
@@ -935,7 +938,7 @@ mod tests {
     }
 
     /// A stopped library of package `sha()` with a restore target under `permit`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn carried(fixture: &Fixture, permit: &str) -> crate::host_database::Reference {
         let mut owner = Owner::acquire(&fixture.0, true).unwrap();
         owner
@@ -961,7 +964,7 @@ mod tests {
         crate::host_database::Reference::capture(&fixture.0, permit, &attempt).unwrap()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_carried_library_switches_package_and_directory_in_one_write_and_keeps_the_original() {
         let fixture = Fixture::new();
@@ -1037,12 +1040,16 @@ mod tests {
         owner.clean_stop().unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn nothing_is_switched_while_anything_about_the_library_is_unknown() {
         let next = "c".repeat(64);
         type Spoil = fn(&Fixture, &str, &crate::host_database::Reference);
-        let cases: [(&str, Spoil); 7] = [
+        let cases: [(&str, Spoil); 8] = [
+            // A media move rewrites what the journal names: a carry waits for it.
+            ("host_media_move_pending", |fixture, _, _| {
+                fs::write(fixture.0.join(MEDIA_MOVE), b"synthetic").unwrap()
+            }),
             // A database process file in the original: something may still be running there.
             ("host_process_state_requires_review", |fixture, _, _| {
                 fs::write(fixture.0.join("database/postmaster.pid"), b"1").unwrap()
@@ -1096,6 +1103,19 @@ mod tests {
             assert_eq!(refusal, code, "case {index}");
             assert_eq!(owner.read().unwrap(), Some(before), "case {index}");
         }
+        // Nor is the export run started while a media move is pending.
+        let fixture = Fixture::new();
+        let permit = Uuid::new_v4().to_string();
+        carried(&fixture, &permit);
+        fs::write(fixture.0.join(MEDIA_MOVE), b"synthetic").unwrap();
+        let mut owner = Owner::acquire(&fixture.0, true).unwrap();
+        for result in [
+            owner.carry_state(ID, &sha()).map(|_| ()),
+            owner.carry_admitted(ID, &sha(), &permit),
+        ] {
+            assert_eq!(result.unwrap_err(), "host_media_move_pending");
+        }
+        drop(owner);
         // A library that did not stop cleanly is not carried at all, not even for its export.
         let fixture = Fixture::new();
         let permit = Uuid::new_v4().to_string();
@@ -1114,7 +1134,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn an_export_run_may_follow_a_killed_one_but_the_restore_and_the_switch_may_not() {
         let fixture = Fixture::new();
@@ -1130,7 +1150,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_finished_carry_forward_does_not_block_the_next_package_move() {
         let fixture = Fixture::new();

@@ -425,14 +425,14 @@ impl HostSetup {
             return CarryView::refused("native_host_busy");
         };
         tauri::async_runtime::spawn_blocking(move || {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 match Installation::read(&manifest) {
                     Ok(record) => carry_status(&record),
                     Err(code) => CarryView::refused(code),
                 }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
                 let _ = manifest;
                 CarryView::refused("host_carry_platform_unsupported")
@@ -459,13 +459,13 @@ impl HostSetup {
             self.carry_step.clone(),
         );
         let result = tauri::async_runtime::spawn_blocking(move || {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 CarryPlan::read(&record)?.run(&cancel, &|name| {
                     *step.lock().unwrap_or_else(|error| error.into_inner()) = Some(name);
                 })
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
                 let _ = (record, cancel, step);
                 Err("host_carry_platform_unsupported".to_string())
@@ -496,11 +496,11 @@ impl HostSetup {
     pub(crate) async fn carry_confirm(&self, manifest: String) -> Result<CarryView, String> {
         let _owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
         tauri::async_runtime::spawn_blocking(move || {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 carried_view(&Installation::read(&manifest)?, true)
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
                 let _ = manifest;
                 Err("host_carry_platform_unsupported".to_string())
@@ -1431,7 +1431,7 @@ fn package_files(
 /// The package a library last ran with, verified as the source of its one export run: the same
 /// record, controller, signature and file checks as `verified`, with the database build
 /// allowed to be an earlier one this app declares it carries libraries forward from.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn verified_carry_source(
     record: &Installation,
 ) -> Result<
@@ -1885,7 +1885,7 @@ impl CarryView {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn carry_clock() -> Result<u64, String> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1896,7 +1896,7 @@ fn carry_clock() -> Result<u64, String> {
 /// Everything a carry-forward needs, verified before anything is changed: the selected
 /// package, the package this library last ran with admitted as an export source, and the two
 /// configurations Manager knows them by.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct CarryPlan {
     record: Installation,
     layout: crate::host_install::Layout,
@@ -1910,12 +1910,54 @@ struct CarryPlan {
         crate::host_carry::PackageIdentity,
         crate::host_carry::PackageIdentity,
     ),
+    /// Held for the whole move: the profile folders stay the ones admitted.
+    _profile: CarryProfile,
+}
+/// This account's library folders, found and admitted as `launch` does.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+struct CarryProfile {
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(windows)]
+    uid: String,
+    state: std::path::PathBuf,
+    data: std::path::PathBuf,
+    /// Windows: both folders stay pinned while this is held.
+    #[cfg(windows)]
+    _pins: [Vec<std::fs::File>; 2],
+}
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn carry_profile(layout: &crate::host_install::Layout) -> Result<CarryProfile, String> {
+    #[cfg(unix)]
+    {
+        let uid = account_uid()?;
+        let profile = layout.profiles.join(uid.to_string());
+        let (state, data) = (profile.join("state"), profile.join("manager"));
+        require_leaf(&state)?;
+        require_leaf(&data)?;
+        Ok(CarryProfile { uid, state, data })
+    }
+    #[cfg(windows)]
+    {
+        // Windows keeps one profile per account outside the package layout, as `launch` uses.
+        let _ = layout;
+        let uid = crate::windows_protection::process_user_sid()?;
+        let (state, data) = crate::windows_host_profile::paths()?;
+        let pins = [pin_profile_leaf(&state)?, pin_profile_leaf(&data)?];
+        require_leaf(&data)?;
+        Ok(CarryProfile {
+            uid,
+            state,
+            data,
+            _pins: pins,
+        })
+    }
 }
 /// A database carry builds its transition from the package the journal names. While a package
 /// move is unconfirmed, Manager may still hold the package before it, so a carry would be
 /// refused by Manager and then leave neither side of the move startable. Only a library with
 /// no unconfirmed move is carried; a record that cannot be read refuses.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn no_unconfirmed_move(data: &std::path::Path) -> Result<(), String> {
     match crate::package_move::stored(data) {
         crate::package_move::Stored::Absent => Ok(()),
@@ -1924,26 +1966,22 @@ fn no_unconfirmed_move(data: &std::path::Path) -> Result<(), String> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl CarryPlan {
     /// Read-only. `host_carry_not_needed` means there is nothing to carry: no library, a
     /// library already on this package, or one whose package has the same database build.
     fn read(record: &Installation) -> Result<Self, String> {
         use crate::host_carry::PackageIdentity;
         let (layout, runtime) = verified(record)?;
-        let uid = account_uid()?;
-        let profile = layout.profiles.join(uid.to_string());
-        let (state, data) = (profile.join("state"), profile.join("manager"));
-        require_leaf(&state)?;
-        require_leaf(&data)?;
-        let recorded = crate::manager_local::recorded(&data)?;
+        let profile = carry_profile(&layout)?;
+        let recorded = crate::manager_local::recorded(&profile.data)?;
         let mut next = configuration(
             record,
             &layout,
             runtime.source_revision(),
-            &uid,
-            state,
-            data,
+            &profile.uid,
+            profile.state.clone(),
+            profile.data.clone(),
             recorded.ports,
         )?;
         let marker = crate::host_state::Owner::peek(&next.state)?.ok_or("host_carry_not_needed")?;
@@ -1974,7 +2012,7 @@ impl CarryPlan {
             &previous_record,
             &previous_layout,
             source.source_revision(),
-            &uid,
+            &profile.uid,
             next.state.clone(),
             next.data.clone(),
             next.ports()?,
@@ -2003,6 +2041,7 @@ impl CarryPlan {
             previous,
             next,
             packages,
+            _profile: profile,
         })
     }
     /// The permit on disk for this move, or the one that would be written. Nothing is saved.
@@ -2164,6 +2203,9 @@ impl CarryPlan {
                             manifest_sha256: previous_manifest,
                         },
                         &request,
+                        // The previous package's own controller, verified with it.
+                        #[cfg(windows)]
+                        &self.previous_layout.controller,
                     )?;
                     let mut process = Some(process);
                     watched(&permit, &mut || {
@@ -2202,6 +2244,8 @@ impl CarryPlan {
                         manifest_sha256: previous_manifest,
                     },
                     &request,
+                    #[cfg(windows)]
+                    &self.layout.controller,
                 )?;
                 let mut process = Some(process);
                 watched(&permit, &mut || {
@@ -2290,14 +2334,13 @@ impl CarryPlan {
 
 /// After the move: what the permit says about the directory that is no longer used. A journal
 /// that already names this package with a permit one write behind is brought up to date.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn carried_view(record: &Installation, confirm: bool) -> Result<CarryView, String> {
     use crate::host_carry::{self as carry, Stage, Stored};
-    let uid = account_uid()?;
-    let profile = record.layout()?.profiles.join(uid.to_string());
-    let (state, data) = (profile.join("state"), profile.join("manager"));
-    let marker = crate::host_state::Owner::peek(&state)?.ok_or("host_carry_not_needed")?;
-    let mut permit = match carry::stored(&data) {
+    let profile = carry_profile(&record.layout()?)?;
+    let (state, data) = (&profile.state, &profile.data);
+    let marker = crate::host_state::Owner::peek(state)?.ok_or("host_carry_not_needed")?;
+    let mut permit = match carry::stored(data) {
         Stored::Present(permit) => *permit,
         Stored::Absent => return Err("host_carry_not_needed".into()),
         Stored::Unreadable => return Err("host_carry_permit_unreadable".into()),
@@ -2312,11 +2355,11 @@ fn carried_view(record: &Installation, confirm: bool) -> Result<CarryView, Strin
     if permit.stage == Stage::Restored {
         // The journal write committed the move; only this record of it was not yet written.
         permit.switched(carry_clock()?)?;
-        carry::save(&data, &permit)?;
+        carry::save(data, &permit)?;
     }
     if confirm && permit.stage == Stage::Switched {
         permit.confirmed()?;
-        carry::save(&data, &permit)?;
+        carry::save(data, &permit)?;
     }
     Ok(CarryView {
         stage: Some(permit.stage),
@@ -2327,7 +2370,7 @@ fn carried_view(record: &Installation, confirm: bool) -> Result<CarryView, Strin
         ..CarryView::default()
     })
 }
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn carry_status(record: &Installation) -> CarryView {
     match CarryPlan::read(record) {
         Ok(plan) => plan.status(),
@@ -2477,7 +2520,7 @@ mod tests {
 
     /// A carry from a package whose move is unconfirmed would build its transition from a
     /// package Manager may not hold, and the move record would then refuse both sides of it.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn a_database_carry_is_refused_while_a_package_move_is_unconfirmed_or_unknown() {
         let data = std::env::temp_dir()
@@ -2512,6 +2555,208 @@ mod tests {
         let checked = run.find("no_unconfirmed_move(data)?").unwrap();
         assert!(held < checked && checked < run.find("self.permit()?").unwrap());
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// A stopped library carried on a real, freshly prepared Windows profile, as far as this
+    /// app drives it: the profile found and admitted as `launch` finds it, the permit kept on
+    /// NTFS, an export run after a killed one, a corrupted export record refused, the journal
+    /// switched to a restored directory in one write, the original left as it was, and the
+    /// whole profile admitted again afterwards. The host agent's export and restore are not
+    /// run: they need two signed packages whose Postgres pins differ.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a fresh disposable hosted Windows profile with explicit opt-in"]
+    fn disposable_runner_carries_a_stopped_library() {
+        use crate::host_carry::{self as carry, PackageIdentity, Stage, Stored};
+        use crate::host_runtime::HostMode;
+        use std::collections::BTreeMap;
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(
+            std::env::var("FRAMELEAF_TEST_DISPOSABLE_HOST_PROFILE").as_deref(),
+            Ok("1")
+        );
+        let (state, data) = crate::windows_host_profile::paths().unwrap();
+        let root = state.parent().unwrap().to_path_buf();
+        assert!(!root.exists(), "expected a fresh disposable profile");
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Remove(root.clone());
+        crate::windows_protection::create_private_directory(&root).unwrap();
+        for path in [&state, &data] {
+            drop(crate::windows_protection::private_directory_pinned(path).unwrap());
+        }
+        let layout = crate::host_install::Layout::new(&"a".repeat(64), &"b".repeat(64)).unwrap();
+        let profile = carry_profile(&layout).unwrap();
+        assert_eq!((&profile.state, &profile.data), (&state, &data));
+        assert_eq!(
+            profile.uid,
+            crate::windows_protection::process_user_sid().unwrap()
+        );
+
+        // A library that last ran with the previous package and stopped cleanly.
+        let (id, previous, next) = ("cccccccccccc", "a".repeat(64), "b".repeat(64));
+        let mut owner = crate::host_state::Owner::acquire(&state, true).unwrap();
+        owner.activate(id, &previous, HostMode::Server).unwrap();
+        owner.clean_stop().unwrap();
+        let database = state.join("database");
+        crate::runtime_store::private_directory(&database).unwrap();
+        std::fs::write(database.join("PG_VERSION"), b"18\n").unwrap();
+        std::fs::write(database.join("synthetic-relation"), b"original rows").unwrap();
+        let contents = |path: &std::path::Path| -> BTreeMap<String, Vec<u8>> {
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let original = contents(&database);
+        let packages = (
+            PackageIdentity {
+                manifest_sha256: previous.clone(),
+                postgres_version: "18.7".into(),
+                pgvector_version: "0.8.7".into(),
+            },
+            PackageIdentity {
+                manifest_sha256: next.clone(),
+                postgres_version: "19beta4".into(),
+                pgvector_version: "0.8.7".into(),
+            },
+        );
+
+        // The permit is durable before the run it permits.
+        assert_eq!(carry::stored(&data), Stored::Absent);
+        let mut permit =
+            carry::permit_for(carry::stored(&data), id, &packages.0, &packages.1, 1).unwrap();
+        owner
+            .carry_admitted(id, &previous, &permit.permit_id)
+            .unwrap();
+        permit.begin_export().unwrap();
+        carry::save(&data, &permit).unwrap();
+        assert_eq!(
+            carry::stored(&data),
+            Stored::Present(Box::new(permit.clone()))
+        );
+        // A killed export run leaves its Postgres's process file: the same permit runs again,
+        // its record replaced in place, but nothing may restore or switch beside it.
+        std::fs::write(database.join("postmaster.pid"), b"1").unwrap();
+        owner
+            .carry_admitted(id, &previous, &permit.permit_id)
+            .unwrap();
+        assert_eq!(
+            owner
+                .check_carriable(id, &previous, &permit.permit_id)
+                .unwrap_err(),
+            "host_process_state_requires_review"
+        );
+        let mut again =
+            carry::permit_for(carry::stored(&data), id, &packages.0, &packages.1, 2).unwrap();
+        assert_eq!(again.permit_id, permit.permit_id);
+        again.begin_export().unwrap();
+        carry::save(&data, &again).unwrap();
+        assert_eq!(
+            carry::stored(&data),
+            Stored::Present(Box::new(again.clone()))
+        );
+        let mut permit = again;
+        std::fs::remove_file(database.join("postmaster.pid")).unwrap();
+
+        // The export record: a corrupted one is refused, the agent's one is read back.
+        let records = state.join("carry-forward").join(&permit.permit_id);
+        for path in [state.join("carry-forward"), records.clone()] {
+            crate::runtime_store::private_directory(&path).unwrap();
+        }
+        crate::runtime_store::private_directory(&state.join("checkpoints")).unwrap();
+        crate::runtime_store::private_directory(&state.join("checkpoints").join(&permit.permit_id))
+            .unwrap();
+        std::fs::write(records.join("export.json"), b"{").unwrap();
+        assert_eq!(
+            carry::read_export(&state, &permit).unwrap_err(),
+            "host_carry_record_invalid"
+        );
+        let export = serde_json::json!({"schemaVersion":1,"permitId":permit.permit_id,"libraryId":id,
+            "source":{"manifestSha256":previous,"sourceRevision":"1".repeat(40),"postgresMajor":"18","postgresVersion":"18.7","vectorVersion":"0.8.7"},
+            "target":{"manifestSha256":next,"postgresVersion":"19beta4","vectorVersion":"0.8.7"},
+            "checkpoint":{"operationId":permit.permit_id},"extensions":[],"tables":[{"name":"public.asset","rows":3}],"vectorIndexes":[]});
+        std::fs::write(
+            records.join("export.json"),
+            serde_json::to_vec(&export).unwrap(),
+        )
+        .unwrap();
+        let digest = carry::read_export(&state, &permit).unwrap().unwrap();
+        permit.exported(digest).unwrap();
+        carry::save(&data, &permit).unwrap();
+        assert_eq!(permit.begin_export().unwrap_err(), "host_carry_permit_used");
+
+        // The restored directory beside the original, then the one journal write.
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let target = state
+            .join("restore-targets")
+            .join(&permit.permit_id)
+            .join(&attempt);
+        for path in [
+            state.join("restore-targets"),
+            state.join("restore-targets").join(&permit.permit_id),
+            target.clone(),
+            target.join("database"),
+        ] {
+            crate::runtime_store::private_directory(&path).unwrap();
+        }
+        let reference =
+            crate::host_database::Reference::capture(&state, &permit.permit_id, &attempt).unwrap();
+        permit.restored(attempt).unwrap();
+        carry::save(&data, &permit).unwrap();
+        owner
+            .check_carriable(id, &previous, &permit.permit_id)
+            .unwrap();
+        owner
+            .carry_forward_database(id, &previous, &next, &permit.permit_id, &reference)
+            .unwrap();
+        permit.switched(3).unwrap();
+        carry::save(&data, &permit).unwrap();
+        carry::label_previous(&state, &permit, &database);
+        assert!(records.join("PREVIOUS-DATABASE.txt").is_file());
+        assert_eq!(
+            carry::stored(&data),
+            Stored::Present(Box::new(permit.clone()))
+        );
+        assert_eq!(permit.stage, Stage::Switched);
+        // The new package starts from the restored directory; the original is as it was.
+        owner.activate(id, &next, HostMode::Server).unwrap();
+        assert_eq!(
+            owner.launch_state(&next, HostMode::Server).unwrap().1,
+            Some(reference)
+        );
+        owner.clean_stop().unwrap();
+        assert_eq!(contents(&database), original);
+        drop(owner);
+        // Read once the journal is released: Windows holds it exclusively.
+        let marker = crate::host_state::Owner::peek(&state).unwrap().unwrap();
+        assert_eq!(
+            (
+                marker.installation_id.as_str(),
+                marker.manifest_sha256.as_str()
+            ),
+            (id, next.as_str())
+        );
+        drop(profile);
+        // Nothing the move left inside the profile stops the next start's admission.
+        drop(crate::windows_host_profile::admit(&state, &data).unwrap());
+        for path in [&records, &target] {
+            crate::windows_protection::require_private_directory(path).unwrap();
+        }
     }
 
     /// A new file only this account can read, as the host agent writes its own.

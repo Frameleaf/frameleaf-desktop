@@ -257,7 +257,10 @@ impl VerifiedHostRuntime {
         postgres_major(&self.manifest.postgres_version)
     }
     /// The database build this package carries: Postgres and pgvector versions.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", windows)),
+        allow(dead_code)
+    )]
     pub(crate) fn database_build(&self) -> (&str, &str) {
         (
             &self.manifest.postgres_version,
@@ -398,7 +401,10 @@ fn database_pins_admitted(
 
 /// A verified earlier package. It exposes its identity and one thing it can do: the export run.
 pub(crate) struct CarrySourceRuntime(VerifiedHostRuntime);
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl CarrySourceRuntime {
     pub(crate) fn manifest_sha256(&self) -> &str {
         self.0.manifest_sha256()
@@ -419,7 +425,6 @@ impl CarrySourceRuntime {
         self.0.postgres_major()
     }
     /// The descriptor Manager last stored for this package, which the move must start from.
-    #[cfg(unix)]
     pub(crate) fn descriptor_fingerprint(
         &self,
         config: &crate::manager_host::Configuration,
@@ -437,7 +442,7 @@ impl CarrySourceRuntime {
     }
     /// Start this package's database for the one export its permit allows: read-only, on
     /// loopback, with no photo server. The journal stays as it is and is held throughout.
-    #[cfg(unix)]
+    /// On Windows `supervisor` is this package's own verified native controller.
     pub(crate) fn start_export(
         &self,
         state: &Path,
@@ -445,6 +450,7 @@ impl CarrySourceRuntime {
         ports: (u16, u16),
         journal: CarryJournal<'_>,
         carry: &serde_json::Value,
+        #[cfg(windows)] supervisor: &Path,
     ) -> Result<HostProcess, String> {
         self.0.start_admitted(
             state,
@@ -453,11 +459,12 @@ impl CarrySourceRuntime {
             ports.1,
             HostMode::CarryExport,
             Admission::Carry(journal, carry),
+            #[cfg(windows)]
+            supervisor,
         )
     }
 }
 /// The held journal of a library that is being carried forward, and the package it names.
-#[cfg(unix)]
 pub(crate) struct CarryJournal<'a> {
     pub(crate) owner: &'a mut crate::host_state::Owner,
     pub(crate) installation_id: &'a str,
@@ -470,7 +477,6 @@ enum Admission<'a> {
     /// The controller, with its journal active for this package.
     Controller(&'a mut crate::host_state::Owner),
     /// A carry-forward step: the journal is held, stopped and left exactly as it is.
-    #[cfg(unix)]
     Carry(CarryJournal<'a>, &'a serde_json::Value),
 }
 impl Admission<'_> {
@@ -493,7 +499,6 @@ impl Admission<'_> {
                 }
                 Ok((reference, Some(generation)))
             }
-            #[cfg(unix)]
             Self::Carry(journal, _) => {
                 if !mode.carries() {
                     return Err("host_carry_config_invalid".into());
@@ -513,15 +518,15 @@ impl Admission<'_> {
     fn media_reference(&self) -> Option<&crate::host_state::media_move::MediaReference> {
         match self {
             Self::Controller(owner) => owner.media_reference(),
-            Self::Direct => None,
+            // A carry never starts the photo server, and its journal is stopped: no media.
+            Self::Direct | Self::Carry(..) => None,
         }
     }
     fn carry(&self) -> Option<&serde_json::Value> {
-        #[cfg(unix)]
-        if let Self::Carry(_, carry) = self {
-            return Some(carry);
+        match self {
+            Self::Carry(_, carry) => Some(carry),
+            _ => None,
         }
-        None
     }
 }
 
@@ -1410,7 +1415,7 @@ impl VerifiedHostRuntime {
     }
     /// Restore the export of this library's previous package into a fresh directory beside the
     /// original and prove it. The journal stays as it is and is held throughout.
-    #[cfg(unix)]
+    /// On Windows `supervisor` is this package's own verified native controller.
     pub(crate) fn start_carry_restore(
         &self,
         state: &Path,
@@ -1418,6 +1423,7 @@ impl VerifiedHostRuntime {
         ports: (u16, u16),
         journal: CarryJournal<'_>,
         carry: &serde_json::Value,
+        #[cfg(windows)] supervisor: &Path,
     ) -> Result<HostProcess, String> {
         self.start_admitted(
             state,
@@ -1426,6 +1432,8 @@ impl VerifiedHostRuntime {
             ports.1,
             HostMode::CarryRestore,
             Admission::Carry(journal, carry),
+            #[cfg(windows)]
+            supervisor,
         )
     }
     #[cfg_attr(windows, allow(clippy::too_many_arguments))]
@@ -2735,6 +2743,52 @@ mod carry_tests {
             root,
             raw,
         }
+    }
+
+    /// The carry transition Manager is handed is fingerprinted by the same function as an
+    /// ordinary package move, so on Windows it has the separator Manager rewrites (FD-67).
+    #[test]
+    fn a_carry_source_fingerprints_its_descriptor_as_an_ordinary_package_move_does() {
+        let earlier = package("18.7", "0.8.7");
+        let source = VerifiedHostRuntime::verify_carry_source(
+            &earlier.root,
+            &earlier.raw,
+            &earlier.signature,
+            &[earlier.key],
+            1,
+            &declared("18.7", "0.8.7"),
+        )
+        .unwrap();
+        let base = earlier.root.parent().unwrap();
+        let state = base.join("state");
+        crate::runtime_store::private_directory(&state).unwrap();
+        let config = crate::manager_host::Configuration {
+            installation_id: "aaaaaaaaaaaa".into(),
+            name: "My Frameleaf library".into(),
+            release: "frameleaf-v1.2.3-native.111111111111-1".into(),
+            controller: base.join("frameleaf-native-host"),
+            state,
+            data: base.join("manager"),
+            origin: "https://127.0.0.1:2284".into(),
+            database_port: 54329,
+            api_port: 2283,
+        };
+        let controller = "c".repeat(64);
+        let carried = source
+            .descriptor_fingerprint(&config, base, &controller, "synthetic certificate")
+            .unwrap();
+        assert_eq!(
+            carried,
+            crate::manager_host::descriptor_fingerprint(
+                &config,
+                base,
+                &source.0,
+                &controller,
+                "synthetic certificate"
+            )
+            .unwrap()
+        );
+        assert!(crate::native_runtime::digest_valid(&carried, 64));
     }
 
     #[test]
