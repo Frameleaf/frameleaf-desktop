@@ -157,6 +157,11 @@ export async function qualifyWindowsMediaMove({
     assert.deepEqual(await readFile(join(profile.statePath, 'media', name)), pixels);
     assert.deepEqual(await readFile(join(profile.targetPath, `frameleaf-media-${stage.binding.moveId}`, name)), pixels);
     await control('stop');
+    // Which copy the host now serves: the staged copy after "target", the original after "original".
+    assert.deepEqual(invoke('check-active-media', { host }), {
+      protocolVersion: 1, state: 'fixture-active-media',
+      mediaIdentity: decision === 'target' ? stage.binding.stagedIdentity : null,
+    });
     return { fixtureId, operationId: id, decision };
   } finally {
     await manager.close();

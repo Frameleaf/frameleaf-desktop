@@ -109,6 +109,53 @@ after an interrupted run. This optional path does not change the existing
 installed restart qualification. Package installation, supported upgrades, and
 interrupted upgrade recovery require their own installed evidence.
 
+## Installed Windows library move qualification
+
+The library move stays off for users until this run passes. Dispatch
+`windows-compiled-host.yml` from `main` with `media_move: true`, alone, and
+`media_move_manager_revision` set to the Manager source SHA in the signed host.
+That SHA must include the Manager move counterpart (frameleaf-app #1071, merge
+`961bedd`). Use a signed host from `windows-host-signing.yml` and a signed
+Desktop candidate from `installer-candidates.yml` at the same `main` revision.
+The job builds the controller with `qualify-windows-media-move`, signs and
+installs it, then pairs it with the installed Manager. It runs
+`tools/qualify_windows_media_move.mjs` and must pass both scenarios: one admits
+the copied target and one rolls back to the original. Both scenarios are
+interrupted after the cutover intent is saved and then resumed. Afterwards the
+host's own owner record must name the staged copy after the target decision and
+no moved copy after the rollback.
+
+A move copies, never deletes. The original media stays in place after the target
+is admitted or rolled back. Writers are fenced from staging until the cutover
+completes. A refused or interrupted run keeps both copies, the database backup
+and the journals for inspection.
+
+The Windows host is built from one frameleaf-app revision, `SOURCE_REVISION` in
+`tools/obtain_windows_host_components.py`, which includes #1071. Manager, the
+server, web, plugin, Studio and RAW all come from it. The database is the one
+exception: it stays on the qualified PostgreSQL 19beta4 build. That build comes
+from `windows-host-database.yml` at frameleaf-app `94d52a8`. Assembly checks its
+pins against the database image at `DATABASE_REVISION` (`9f22a57`) and fetches
+that revision for the check. The server accepts any PostgreSQL 19, and moving an
+existing Windows library to 19.0 needs a dump and restore. That is FD-58
+carry-forward, which is not on Windows yet. FFmpeg, HDR codecs and darktable
+are unchanged and their components are reused.
+
+To move to another revision, update `SOURCE_REVISION`, the five
+`SOURCE_ARCHIVES` digests (from `git archive` of each builder's paths) and the
+revision in `windows-host-{assets,server,manager,raw,hdr,assembly}.yml`,
+`obtain_windows_host_candidate.py` and `release_policy.rs`. Then rebuild the host
+in order from `main`:
+
+1. Dispatch all nine component runs: the `windows-host-*` component workflows,
+   `native-backup.yml` and `factory-runtime.yml`. Their artifacts are kept for
+   only 7 days.
+2. Run `windows-host-assembly.yml` with the nine approvals.
+3. Run `windows-host-signing.yml`.
+4. Run `installer-candidates.yml` for Windows.
+5. Run this qualification with `media_move_manager_revision` set to
+   `SOURCE_REVISION`.
+
 ## Staged rollout evidence
 
 Desktop provides local status for these checks. This view does not aggregate

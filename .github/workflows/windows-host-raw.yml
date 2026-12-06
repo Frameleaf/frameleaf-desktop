@@ -1,5 +1,10 @@
 name: Private Windows RAW candidate
 on:
+  pull_request:
+    paths:
+      - 'tools/build_host_raw.py'
+      - 'tools/bind_host_raw.py'
+      - '.github/workflows/windows-host-raw.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -8,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   raw:
-    if: github.ref == 'refs/heads/main'
+    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
     runs-on: windows-2022
     timeout-minutes: 90
     env:
@@ -24,7 +29,7 @@ jobs:
           repository: Frameleaf/frameleaf-app
           github-server-url: https://github.com
           token: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
-          ref: 3e5d58be808a8b48cf69f32e59d2f54c6ddf25c4
+          ref: 4bb6a63c20f6aad5bda0eb838abcf995faf106f8
           fetch-depth: 2
           path: server-source
           persist-credentials: false
@@ -75,7 +80,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libxml2
             mingw-w64-ucrt-x86_64-potrace
             mingw-w64-ucrt-x86_64-pugixml
-            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-sqlite
             mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-zstd
       - name: Record authoring toolchain versions
@@ -135,7 +140,7 @@ jobs:
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          python tools/build_host_raw.py --source "$env:GITHUB_WORKSPACE/server-source" --revision 3e5d58be808a8b48cf69f32e59d2f54c6ddf25c4 --dependency-prefix "$env:MSYS2_LOCATION/ucrt64" --output "$env:RUNNER_TEMP/fl-windows-raw"
+          python tools/build_host_raw.py --source "$env:GITHUB_WORKSPACE/server-source" --revision 4bb6a63c20f6aad5bda0eb838abcf995faf106f8 --dependency-prefix "$env:MSYS2_LOCATION/ucrt64" --output "$env:RUNNER_TEMP/fl-windows-raw"
           if ($LASTEXITCODE) { throw 'Native Windows RAW component qualification failed' }
       - name: Compile and verify the source-matched server consumer
         shell: pwsh
@@ -145,7 +150,7 @@ jobs:
           npm install --global pnpm@12.11.2
           if ($LASTEXITCODE) { throw 'Pinned package manager installation failed' }
           $node = (Get-Command node).Source
-          python tools/build_host_server.py --source "$env:GITHUB_WORKSPACE/server-source" --revision 3e5d58be808a8b48cf69f32e59d2f54c6ddf25c4 --node $node --output "$env:RUNNER_TEMP/fl-raw-server"
+          python tools/build_host_server.py --source "$env:GITHUB_WORKSPACE/server-source" --revision 4bb6a63c20f6aad5bda0eb838abcf995faf106f8 --node $node --output "$env:RUNNER_TEMP/fl-raw-server"
           if ($LASTEXITCODE) { throw 'RAW server consumer qualification failed' }
       - name: Bind and qualify actual production RAW consumers
         shell: pwsh

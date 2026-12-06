@@ -23,7 +23,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      HOST_SOURCE_REVISION: 9f22a57adb7a271d97ead305103c094fb3d25ad2
+      HOST_SOURCE_REVISION: 4bb6a63c20f6aad5bda0eb838abcf995faf106f8
       UV_THREADPOOL_SIZE: '1'
       OMP_THREAD_LIMIT: '1'
       GOMAXPROCS: '1'
@@ -42,6 +42,13 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
+      - name: Fetch the database contract revision the reused database is checked against
+        shell: pwsh
+        run: |
+          $revision = python -c "import sys; sys.path.insert(0, 'tools'); from obtain_windows_host_components import DATABASE_REVISION; print(DATABASE_REVISION)"
+          if ($LASTEXITCODE -or $revision -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid database contract revision' }
+          git -C application-source fetch --no-tags --depth=1 origin $revision
+          if ($LASTEXITCODE) { throw 'Database contract revision unavailable' }
       - name: Validate the bounded manual assembly request
         shell: python
         env:

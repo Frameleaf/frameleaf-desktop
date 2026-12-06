@@ -90,7 +90,8 @@ class WindowsComponentSetTests(unittest.TestCase):
                 patch('obtain_windows_host_components.bind_raw', side_effect=bind), \
                 patch('obtain_windows_host_components.git_blob', side_effect=lambda git, source, rev, name, env: {
                     'package.json': b'{"packageManager":"pnpm@12.11.2"}',
-                    'pnpm-lock.yaml': b'workspace', 'manager/package-lock.json': b'manager',
+                    # Manager's lock is read at its own revision.
+                    'pnpm-lock.yaml': b'workspace', 'manager/package-lock.json': b'manager' if rev == MANAGER_REVISION else b'server-revision',
                     'studio/engine-package-lock.json': b'studio',
                     'studio/engine-build.json': b'{"npm":"12.2.0"}',
                 }[name]), \

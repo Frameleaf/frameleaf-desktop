@@ -11,13 +11,13 @@ import zipfile
 
 from build_runtime import BuildError
 from build_host_ffmpeg import unpack
-from obtain_windows_host_candidate import obtain
+from obtain_windows_host_candidate import SOURCE_REVISION, obtain
 
 
 class WindowsHostCandidateTests(unittest.TestCase):
     def fixture(self, root, change=None, extra=None, payload_file=False):
         manifest = {'platform': 'windows', 'architecture': 'x86_64',
-                    'sourceRevision': '9f22a57adb7a271d97ead305103c094fb3d25ad2',
+                    'sourceRevision': SOURCE_REVISION,
                     'files': {'fixture': {'bytes': 7, 'sha256': hashlib.sha256(b'fixture').hexdigest()}}}
         raw = json.dumps(manifest).encode()
         receipt = {'schemaVersion': 1, 'qualification': 'passed',

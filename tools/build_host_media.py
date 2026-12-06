@@ -14,6 +14,8 @@ from pathlib import Path
 
 from build_runtime import BuildError, build_environment, git_blob, inventory, regular, sha256
 
+HOST_NODE_VERSION = "26.11.1"
+
 
 def windows_binding_project(original: str) -> str:
     replacements = {
@@ -139,12 +141,9 @@ def build(
                 )
 
         try:
-            expected_node = (
-                git_blob(git, source, revision, ".nvmrc", env)
-                .decode()
-                .strip()
-                .removeprefix("v")
-            )
+            # The add-on loads in the host's Node (build_host_windows_support.NODE_URL), not the
+            # application's development Node in .nvmrc.
+            expected_node = HOST_NODE_VERSION
             actual_node = (
                 subprocess.check_output(
                     [node, "--version"], env=env, text=True, timeout=30

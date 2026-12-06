@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(host.manifest_sha256(), expected);
         assert_eq!(
             host.source_revision(),
-            "9f22a57adb7a271d97ead305103c094fb3d25ad2"
+            "4bb6a63c20f6aad5bda0eb838abcf995faf106f8"
         );
         assert!(!host.certified());
         let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();

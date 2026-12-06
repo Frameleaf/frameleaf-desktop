@@ -74,6 +74,24 @@ class ReusedHostSourceTests(unittest.TestCase):
                     patch('verify_reused_host_sources.subprocess.check_output', return_value=names):
                 return verify(source, 'e' * 40, receipts)
 
+    def test_database_contract_is_read_at_its_own_revision(self):
+        blobs, receipts = self.fixture()
+        current = dict(blobs, **{'docker/postgres/Dockerfile': b'ARG POSTGRES_IMAGE=newer\n'})
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td).resolve()
+            def blob(git, root, revision, name, env):
+                if name == 'docker/postgres/Dockerfile':
+                    return blobs[name] if revision == 'd' * 40 else current[name]
+                self.assertEqual(revision, 'e' * 40)
+                return current[name]
+            names = '\0'.join(name for name in blobs if name.startswith(('server/native/', 'server/test/native/')))
+            with patch('verify_reused_host_sources.git_blob', side_effect=blob), \
+                    patch('verify_reused_host_sources.subprocess.check_output', return_value=names):
+                result = verify(source, 'e' * 40, receipts, 'd' * 40)
+                self.assertEqual(result['databaseSourceRevision'], 'd' * 40)
+                with self.assertRaises(BuildError):
+                    verify(source, 'e' * 40, receipts)
+
     def test_original_receipts_unchanged_and_test_drift_requires_runtime_qualification(self):
         blobs, receipts = self.fixture()
         original = deepcopy(receipts)

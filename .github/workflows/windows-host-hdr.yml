@@ -33,7 +33,7 @@ jobs:
           repository: Frameleaf/frameleaf-app
           github-server-url: https://github.com
           token: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
-          ref: 9bc18ba0474dc7df13ae80d6870e331f6c7641e6
+          ref: 4bb6a63c20f6aad5bda0eb838abcf995faf106f8
           path: server-source
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -77,8 +77,9 @@ jobs:
       - name: Prepare version-matched Node SDK
         shell: pwsh
         run: |
-          $version = (Get-Content server-source/.nvmrc -Raw).Trim().TrimStart('v')
-          if ($version -ne '26.11.1' -or (& node --version) -ne "v$version") { throw 'Node source version mismatch' }
+          # The add-on is built for the Node the Windows host ships, not the application's .nvmrc.
+          $version = '26.11.1'
+          if ((& node --version) -ne "v$version") { throw 'Node host version mismatch' }
           $sdk = Join-Path $env:RUNNER_TEMP 'fl-hdr-node'
           New-Item -ItemType Directory -Path "$sdk/bin","$sdk/lib" | Out-Null
           Copy-Item (Get-Command node).Source "$sdk/bin/node.exe"
@@ -125,7 +126,7 @@ jobs:
       - name: Build patched codecs and execute all native HDR fixtures
         shell: pwsh
         run: |
-          python tools/build_host_media.py --source "$env:GITHUB_WORKSPACE/server-source" --revision 9bc18ba0474dc7df13ae80d6870e331f6c7641e6 --node-root "$env:FRAMELEAF_HDR_NODE_ROOT" --dependency-prefix "$env:FRAMELEAF_HDR_DEPENDENCIES" --output "$env:RUNNER_TEMP/fl-hdr"
+          python tools/build_host_media.py --source "$env:GITHUB_WORKSPACE/server-source" --revision 4bb6a63c20f6aad5bda0eb838abcf995faf106f8 --node-root "$env:FRAMELEAF_HDR_NODE_ROOT" --dependency-prefix "$env:FRAMELEAF_HDR_DEPENDENCIES" --output "$env:RUNNER_TEMP/fl-hdr"
           if ($LASTEXITCODE) { throw 'Native HDR qualification failed' }
       - name: Retain private component and diagnostics
         if: always()
