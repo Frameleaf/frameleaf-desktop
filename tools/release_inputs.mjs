@@ -138,6 +138,41 @@ export function updateFeedSummary(manifest) {
   return lines.join("\n") + "\n";
 }
 
+/** Semantic version precedence: <0, 0 or >0, as Desktop's updater orders versions. Build metadata is not used. */
+export function compareVersions(a, b) {
+  const parse = (version) => {
+    const [core, pre] = version.split("+")[0].split(/-(.*)/s);
+    return [core.split(".").map(Number), pre === undefined ? [] : pre.split(".")];
+  };
+  const [[x, xPre], [y, yPre]] = [parse(a), parse(b)];
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+  // A prerelease sorts before its release.
+  if (!xPre.length || !yPre.length) return yPre.length - xPre.length;
+  for (let i = 0; i < Math.max(xPre.length, yPre.length); i++) {
+    const [p, q] = [xPre[i], yPre[i]];
+    if (p === undefined) return -1;
+    if (q === undefined) return 1;
+    if (p === q) continue;
+    const [pn, qn] = [/^\d+$/.test(p), /^\d+$/.test(q)];
+    if (pn && qn) return Number(p) - Number(q);
+    if (pn !== qn) return pn ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The beta channel's `latest.json` after `tag` was published, or null to leave it as it is.
+ * The beta feed offers the newest published release, prerelease or not, so beta installs also
+ * receive every stable release. `force` puts an older release back (to withdraw a bad beta).
+ */
+export function betaFeedManifest(tag, published, current, force = false) {
+  validateReleaseTag(tag, [published?.version]);
+  if (!published.platforms || !Object.keys(published.platforms).length) throw new Error("update_assets_missing");
+  if (force || !current?.version || compareVersions(published.version, current.version) > 0) return published;
+  return null;
+}
+
 /** The version each file records. The lock files are included: `cargo --locked` and `npm ci` fail on a stale one. */
 export function applicationVersions(root = new URL("../", import.meta.url)) {
   const read = (path) => readFileSync(new URL(path, root), "utf8");

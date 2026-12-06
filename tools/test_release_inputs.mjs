@@ -196,3 +196,29 @@ test("updater verification requires the embedded key, exact bytes and release ve
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("versions order as the updater orders them", async () => {
+  const { compareVersions } = await import("./release_inputs.mjs");
+  const ordered = ["1.3.3", "1.4.0-beta.1", "1.4.0-beta.2", "1.4.0-beta.10", "1.4.0-rc.1", "1.4.0", "1.4.1", "1.10.0"];
+  for (let i = 0; i < ordered.length - 1; i++) {
+    assert.ok(compareVersions(ordered[i], ordered[i + 1]) < 0, `${ordered[i]} < ${ordered[i + 1]}`);
+    assert.ok(compareVersions(ordered[i + 1], ordered[i]) > 0, `${ordered[i + 1]} > ${ordered[i]}`);
+  }
+  assert.equal(compareVersions("1.4.0", "1.4.0"), 0);
+  assert.ok(compareVersions("1.4.0-1", "1.4.0-alpha") < 0);
+});
+
+test("the beta feed only moves forward unless forced", async () => {
+  const { betaFeedManifest } = await import("./release_inputs.mjs");
+  const feed = (version) => ({ version, platforms: { "darwin-aarch64-app": { url: "u", signature: "s" } } });
+  assert.deepEqual(betaFeedManifest("v1.4.0", feed("1.4.0"), null), feed("1.4.0"));
+  assert.deepEqual(betaFeedManifest("v1.4.0", feed("1.4.0"), feed("1.4.0-beta.2")), feed("1.4.0"));
+  assert.deepEqual(betaFeedManifest("v1.5.0-beta.1", feed("1.5.0-beta.1"), feed("1.4.0")), feed("1.5.0-beta.1"));
+  // A stable hotfix on an older line does not take newer betas away.
+  assert.equal(betaFeedManifest("v1.4.1", feed("1.4.1"), feed("1.5.0-beta.1")), null);
+  assert.equal(betaFeedManifest("v1.4.0", feed("1.4.0"), feed("1.4.0")), null);
+  assert.deepEqual(betaFeedManifest("v1.4.1", feed("1.4.1"), feed("1.5.0-beta.1"), true), feed("1.4.1"));
+  assert.throws(() => betaFeedManifest("v1.4.0", feed("1.4.1"), null), /release_version_mismatch/);
+  assert.throws(() => betaFeedManifest("v1.4.0", { version: "1.4.0", platforms: {} }, null), /update_assets_missing/);
+  assert.throws(() => betaFeedManifest("beta", feed("1.4.0"), null), /release_version_invalid/);
+});
