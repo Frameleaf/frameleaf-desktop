@@ -128,9 +128,20 @@ is admitted or rolled back. Writers are fenced from staging until the cutover
 completes. A refused or interrupted run keeps both copies, the database backup
 and the journals for inspection.
 
-The Windows host components are pinned to frameleaf-app `9f22a57` (1.2.4),
-which predates #1071. Rebuild the host from a Manager revision with #1071 before
-dispatching this run.
+The Windows host's Manager is pinned to Manager 1.3.5 (`4bb6a63`), which
+includes #1071. The Library server and the other components stay at `9f22a57`
+(1.2.4), as `MANAGER_REVISION` and `SOURCE_REVISION` in
+`tools/obtain_windows_host_components.py` record. Rebuild the host in order
+from `main`:
+
+1. Dispatch all nine component runs: the `windows-host-*` component workflows,
+   `native-backup.yml` and `factory-runtime.yml`. Their artifacts are kept for
+   only 7 days.
+2. Run `windows-host-assembly.yml` with the nine approvals.
+3. Run `windows-host-signing.yml`.
+4. Run `installer-candidates.yml` for Windows.
+5. Run this qualification with `media_move_manager_revision`
+   `4bb6a63c20f6aad5bda0eb838abcf995faf106f8`.
 
 ## Staged rollout evidence
 

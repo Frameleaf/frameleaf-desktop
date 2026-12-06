@@ -130,6 +130,8 @@ def build(source: Path, revision: str, node: Path, output: Path) -> None:
     archive = work / "source.tar"
     archive_paths = [
         "manager",
+        # Manager's file: dependency, installed as a copy by manager/.npmrc install-links.
+        "packages/backup-core",
         "LICENSE",
         ".github/frameleaf-release.cjs",
         ".github/verify-release-bundle.cjs",
