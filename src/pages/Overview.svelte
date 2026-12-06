@@ -123,9 +123,14 @@
     busy = true; failure = '';
     try {
       maxSpeed = await invoke<boolean>('set_max_speed', { on });
+    } catch (error) {
+      fail(error);
+      // The setting may be saved even when the restart after it failed.
+      maxSpeed = await invoke<boolean>('max_speed_status').catch(() => maxSpeed);
+    } finally {
       onsetup(await invoke<SetupStatus>('worker_setup_status').catch(() => setup));
-    } catch (error) { fail(error); }
-    finally { busy = false; }
+      busy = false;
+    }
   }
   async function prepareModels(allowDownload: boolean) {
     if (!native || busy) return;

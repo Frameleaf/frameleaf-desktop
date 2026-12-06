@@ -1459,7 +1459,8 @@ async fn set_max_speed(
     let data = worker_paths(&app)?.data;
     let file = worker_setup::max_speed_file(&data);
     let saved = if on {
-        std::fs::create_dir_all(&data).and_then(|()| std::fs::write(&file, b""))
+        worker_setup::private_data_directory(&data)?;
+        std::fs::write(&file, b"")
     } else {
         std::fs::remove_file(&file).or_else(|error| match error.kind() {
             std::io::ErrorKind::NotFound => Ok(()),
@@ -1467,7 +1468,9 @@ async fn set_max_speed(
         })
     };
     saved.map_err(|_| "max_speed_unsaved")?;
-    if app.state::<worker_setup::WorkerSetup>().running().await {
+    // A paused or stopped worker stays that way: it takes up the setting when resumed.
+    let setup = app.state::<worker_setup::WorkerSetup>();
+    if setup.status().control == worker_control::WorkerControl::Running && setup.running().await {
         apply_worker_control(&app, worker_control::WorkerControl::Running).await?;
         tray::refresh(&app).await;
     }

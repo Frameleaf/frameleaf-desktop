@@ -135,15 +135,17 @@ pub(crate) fn sample() -> Snapshot {
     // headroom reads as short and runs one task at a time. macOS's own measure
     // (`kern.memorystatus_level`, the "memory free percentage" `memory_pressure` prints) counts
     // it: take whichever is larger.
-    let memory = match (memory, macos_memory_free_by_pressure()) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
+    let memory = larger(memory, macos_memory_free_by_pressure());
     Snapshot {
         external_power: power,
         unmetered,
         available_memory: memory,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn larger(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.max(b)
 }
 
 /// Memory macOS counts as free for memory pressure: `kern.memorystatus_level` percent of
@@ -290,10 +292,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_counts_reclaimable_file_cache_as_available() {
-        let by_pressure = macos_memory_free_by_pressure().expect("macOS reports memory pressure");
-        let total = sample().available_memory.expect("macOS reports available memory");
-        assert!(by_pressure > 0);
-        assert!(total >= by_pressure);
+        assert_eq!(larger(Some(2), Some(5)), Some(5));
+        assert_eq!(larger(Some(5), None), Some(5));
+        assert_eq!(larger(None, Some(5)), Some(5));
+        assert_eq!(larger(None, None), None);
+        assert!(macos_memory_free_by_pressure().is_some_and(|bytes| bytes > 0));
     }
     #[test]
     #[ignore = "requires a supported desktop OS with live power/network services"]
