@@ -19,6 +19,7 @@ await withBrowser(async ({ browser, origin }) => {
   let admin = true;
   let summaryUnavailable = false;
   const remoteUpdates = [];
+  const updateChecks = [];
   let releaseSignOut;
   const signOut = new Promise(resolve => { releaseSignOut = resolve; });
   page.on('pageerror', error => errors.push(error.message));
@@ -43,6 +44,7 @@ await withBrowser(async ({ browser, origin }) => {
       return { manager, installation: { name: 'Test library', release: '1.2.3' }, operations: [] };
     }
     if (command === 'sign_out') return signOut;
+    if (command === 'check_desktop_update') { updateChecks.push(args.beta); return args.beta ? '9.9.9-beta.1' : null; }
     return null;
   });
   await page.addInitScript(() => {
@@ -84,6 +86,16 @@ await withBrowser(async ({ browser, origin }) => {
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Your libraries…');
   await page.keyboard.press('Tab');
+  // FL-872: opting in to beta updates checks the beta channel at once and is kept on this computer.
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Beta updates');
+  assert.ok(updateChecks.length && updateChecks.every(beta => beta === false));
+  updateChecks.length = 0;
+  await page.keyboard.press('Enter');
+  await page.getByText('Frameleaf 9.9.9-beta.1 is available.').waitFor();
+  assert.deepEqual(updateChecks, [true]);
+  assert.equal(await sidebar.getByRole('menuitemcheckbox', { name: 'Beta updates' }).getAttribute('aria-checked'), 'true');
+  assert.equal(await page.evaluate(() => localStorage.getItem('frameleaf.updates.beta')), 'true');
+  await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Sign out…');
   await page.keyboard.press('Enter');
   const dialog = page.getByRole('dialog');
@@ -103,6 +115,8 @@ await withBrowser(async ({ browser, origin }) => {
   scope = 'server-account-b';
   await page.reload();
   await heading('Overview').waitFor();
+  // The beta opt-in survives a restart.
+  assert.equal(updateChecks.at(-1), true);
   await sidebar.getByRole('button', { name: 'AI credit' }).waitFor();
   await page.keyboard.press('Meta+8');
   await heading('AI credit').waitFor();
