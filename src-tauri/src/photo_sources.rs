@@ -414,7 +414,15 @@ fn list(
             } else {
                 crate::copy_source::watch_version
             };
-            Some(version(dir, Path::new(name), &meta)?)
+            // A file that changes while it is looked at is skipped like one that cannot be
+            // read; it must not end the scan of everything else. The next scan sees it again.
+            match version(dir, Path::new(name), &meta) {
+                Ok(version) => Some(version),
+                Err(_) => {
+                    scan.skip_unreadable(listing.source, ENTRY_UNREADABLE)?;
+                    continue;
+                }
+            }
         } else {
             None
         };

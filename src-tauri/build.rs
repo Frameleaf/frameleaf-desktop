@@ -78,7 +78,6 @@ fn main() {
             "quit_local_host",
             "connect_server",
             "approved_libraries",
-            "add_approved_library",
             "activate_approved_library",
             "remove_approved_library",
             "connect_server_step",

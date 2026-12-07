@@ -52,8 +52,7 @@ export function checkFactoryEpoch(input, record = repositoryFile("runtime/factor
   if (epoch <= highest) {
     throw new Error(
       `runtime_factory_epoch_used: epoch ${epoch} is not above ${highest}, the highest epoch a pack was already built with ` +
-      `(runtime/factory-epochs.json). An installed app refuses a lower epoch (runtime_epoch_rollback) and a different pack ` +
-      `with the same one (runtime_epoch_reused). Use ${highest + 1}.`,
+      `(runtime/factory-epochs.json). Every pack is built with an epoch of its own. Use ${highest + 1}.`,
     );
   }
   return epoch;

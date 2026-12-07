@@ -15,6 +15,12 @@ const MAX_BACKOFF: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(15 * 60)
 };
+/// The longest pause between looks at a folder where nothing has been changing.
+const MAX_QUIET: Duration = if cfg!(test) {
+    Duration::from_millis(40)
+} else {
+    Duration::from_secs(10 * 60)
+};
 /// Verified keys kept in the state file itself; a signed journal file stays under 4 MiB.
 const SEGMENT_KEYS: usize = 40_000;
 const MAX_SEGMENTS: u32 = 4096;
@@ -332,6 +338,15 @@ fn backoff(failures: u32) -> Duration {
         .min(MAX_BACKOFF.max(SCAN_INTERVAL))
 }
 
+/// The pause before the next look: the scan interval, doubled after each look in a row that
+/// found nothing new. ponytail: a quiet folder is walked every 10 minutes at most, so a new file
+/// there can wait that long; use the system's file events if that latency ever matters.
+fn quiet_pause(quiet: u32) -> Duration {
+    SCAN_INTERVAL
+        .saturating_mul(1u32 << quiet.min(16))
+        .min(MAX_QUIET.max(SCAN_INTERVAL))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     client: &Client,
@@ -354,6 +369,7 @@ pub(super) async fn run(
     let mut set_aside = BTreeSet::new();
     let mut backfill = true;
     let mut failures = 0;
+    let mut quiet = 0u32;
     while !cancel.load(Ordering::Acquire) {
         let result = async {
             // Recheck the current session and pause state before inspecting any folder entries.
@@ -424,11 +440,17 @@ pub(super) async fn run(
         match result {
             Ok(()) => {
                 failures = 0;
+                // Nothing new seen and nothing waiting for its second look.
+                quiet = match observed.is_empty() {
+                    true => quiet.saturating_add(1),
+                    false => 0,
+                };
                 notify(idle(consent, "watching"));
             }
             Err(code) if cancel.load(Ordering::Acquire) => return Err(code),
             Err(code) if retryable(&code) => {
                 failures += 1;
+                quiet = 0;
                 observed.clear();
                 // The stored state may itself be what could not be read; keep watching.
                 let mut value = status_at(journal, saved, consent, identity)
@@ -440,8 +462,11 @@ pub(super) async fn run(
             Err(code) => return Err(code),
         }
         tokio::select! {
-            _ = tokio::time::sleep(backoff(failures)) => {}
-            _ = wake.notified() => {}
+            _ = tokio::time::sleep(match failures {
+                0 => quiet_pause(quiet.saturating_sub(1)),
+                _ => backoff(failures),
+            }) => {}
+            _ = wake.notified() => quiet = 0,
         }
     }
     Ok(())
@@ -450,6 +475,13 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_folder_is_looked_at_less_often_up_to_a_ceiling() {
+        assert_eq!(quiet_pause(0), SCAN_INTERVAL);
+        assert_eq!(quiet_pause(1), SCAN_INTERVAL * 2);
+        assert_eq!(quiet_pause(30), MAX_QUIET);
+    }
 
     #[test]
     fn interrupted_inventory_retries_but_replaced_roots_require_approval() {

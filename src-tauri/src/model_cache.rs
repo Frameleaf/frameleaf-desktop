@@ -365,7 +365,8 @@ pub(crate) async fn acquire_file_with_progress(
     crate::native_runtime::absolute_directory(path.parent().ok_or("model_path_invalid")?)?;
     let partial = partial_path(path, sha256);
     if fs::symlink_metadata(path).is_ok() {
-        verify_file(path, bytes, sha256, cancel)?;
+        // Published only by hard link after passing `verify_file`: checked once, on arrival.
+        check_file(path, bytes)?;
         // A crash right after publication leaves the partial linked beside the model.
         let _ = fs::remove_file(&partial);
         return Ok(());
@@ -1224,7 +1225,8 @@ mod tests {
         .await
         .is_err());
         assert!(!path.exists());
-        fs::write(&path, b"changed").unwrap();
+        // A file already published was hashed when it arrived; after that its size is checked.
+        fs::write(&path, b"changed!").unwrap();
         assert!(acquire_file(
             &client,
             "http://127.0.0.1:1",
@@ -1235,7 +1237,7 @@ mod tests {
         )
         .await
         .is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"changed");
+        assert_eq!(fs::read(&path).unwrap(), b"changed!");
     }
 
     #[tokio::test]

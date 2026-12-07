@@ -63,6 +63,8 @@
   let accountMenu = $state(false);
   let signOutSheet = $state(false);
   let librariesOpen = $state(false);
+  // Add library: the sign-in screens, over the library in use, until one is approved or it is cancelled.
+  let addingLibrary = $state(false);
   let libraryRevision = $state(0);
   // A sign-in left in the credential store with no connection shown (restore failed, or sign-out could not delete it):
   // native connect refuses until it is cleared, so the clear action stays reachable.
@@ -178,6 +180,10 @@
     void checkUpdate()
       .then(version => { if (!disposed) updateVersion = version; })
       .catch(() => {});
+    // Frameleaf stays open in the tray for weeks: it looks for an update again every six hours.
+    const updateTimer = setInterval(() => {
+      if (!installingUpdate) void checkUpdate().then(version => { if (!disposed) updateVersion = version; }).catch(() => {});
+    }, 6 * 60 * 60 * 1000);
     const unlisten: UnlistenFn[] = [];
     void (async () => {
       busy = true;
@@ -206,7 +212,7 @@
       } catch (error) { failure = explain(error); }
       finally { busy = false; importReady = !disposed; }
     })();
-    return () => { disposed = true; unlisten.forEach(stop => stop()); };
+    return () => { disposed = true; clearInterval(updateTimer); unlisten.forEach(stop => stop()); };
   });
   async function installUpdate() {
     if (!updateVersion || installingUpdate) return;
@@ -236,22 +242,35 @@
   }
   function connected(view: Connection) {
     const revision = ++libraryRevision;
-    librariesOpen = false;
+    librariesOpen = false; addingLibrary = false;
     keptSignIn = null;
     summaryRequest += 1; connection = view; setup = null; summary = null; summaryStepUp = noStepUp; failure = ''; notice = ''; page = 'overview'; staleSignIn = false; connectionLocked = false;
     void loadSummary();
     void invoke<SetupStatus>('worker_setup_status').then(value => {
       if (libraryRevision === revision) setup = value;
     }).catch(() => {});
+    // The sidebar badge is otherwise set only by the watcher's next event.
+    folderNeeds = 0;
+    void invoke<{ status: string }[]>('watched_folders').then(folders => {
+      if (libraryRevision === revision) folderNeeds = folders.filter(folder => folder.status === 'needs-you').length;
+    }).catch(() => {});
   }
   async function signOut() {
     busy = true; failure = '';
+    // Sign-out wipes the Photos web data, and on some systems this window's storage with it. What
+    // is kept here are this computer's own choices (beta updates, Manager's pending steps), not the
+    // library's session: they are put back.
+    let kept: [string, string][] = [];
+    try { kept = Object.entries(localStorage).filter(([key]) => key !== lastPageKey); } catch { /* Nothing to keep. */ }
     try {
       const result = await invoke<{ remoteRevoked: boolean; localCleared: boolean; photosCleared: boolean }>('sign_out');
-      try { localStorage.removeItem(lastPageKey); } catch { /* Sign-out still succeeds. */ }
+      try {
+        localStorage.removeItem(lastPageKey);
+        for (const [key, value] of kept) if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+      } catch { /* Sign-out still succeeds. */ }
       libraryRevision += 1;
       keptSignIn = null;
-      summaryRequest += 1; connection = null; setup = null; summary = null; summaryStepUp = noStepUp; signOutSheet = false; accountMenu = false; page = 'overview'; staleSignIn = !result.localCleared;
+      summaryRequest += 1; connection = null; setup = null; summary = null; summaryStepUp = noStepUp; signOutSheet = false; accountMenu = false; page = 'overview'; folderNeeds = 0; staleSignIn = !result.localCleared;
       notice = !result.localCleared ? 'Frameleaf could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock your computer’s secure credential store and try again; Frameleaf clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'You are signed out, but the Photos window could not be cleared. Close the Photos window to finish.' : result.remoteRevoked ? 'Signed out. The saved sign-in was removed from this computer.' : 'Signed out on this computer. Your server could not be reached, so it still lists this computer: remove it from your devices on the server when it is back.';
       void invoke('tray_refresh').catch(() => {});
       void tick().then(focusContent);
@@ -345,7 +364,7 @@
 <svelte:window onkeydown={keydown} ononline={networkBack} onpointerdown={event => { if (accountMenu && !(event.target as Element | null)?.closest?.('.acct-wrap')) accountMenu = false; }} />
 <a class="skip-link" href="#main-content" onclick={event => { event.preventDefault(); focusContent(); }}>Skip to main content</a>
 <div class="app">
-  {#if connection}
+  {#if connection && !addingLibrary}
     <nav class="sidebar" aria-label="Sidebar">
       <div class="drag" data-tauri-drag-region></div>
       <div class="brand" data-tauri-drag-region><img src={mark} alt="" />Frameleaf</div>
@@ -409,8 +428,8 @@
           </div>
         </div>
       </div>
-    {:else if !connection}
-      <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} onlibraries={native && !hostActive ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
+    {:else if !connection || addingLibrary}
+      <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} addLibrary={addingLibrary} oncanceladd={addingLibrary ? () => { addingLibrary = false; } : undefined} onlibraries={native && !hostActive && !addingLibrary ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
     {:else if page === 'overview' || page === 'ai'}
       <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
     {:else if page === 'folders'}
@@ -426,7 +445,7 @@
     {:else if page === 'backups'}
       {#key managerRevision}<Backups onstate={paired => { managerPaired = paired; }} />{/key}
     {:else if page === 'cloud'}
-      <Cloud {native} {summary} />
+      <Cloud {native} />
     {:else if page === 'wallet'}
       <Wallet {native} />
     {:else if page === 'remote'}
@@ -435,9 +454,9 @@
     {/key}
   </main>
 </div>
-{#if librariesOpen}<LibrarySwitcher onclose={() => { librariesOpen = false; }} onactivate={connected} />{/if}
+{#if librariesOpen}<LibrarySwitcher onclose={() => { librariesOpen = false; }} onactivate={connected} onadd={() => { librariesOpen = false; addingLibrary = true; }} />{/if}
 {#if signOutSheet}
-  <Sheet title={connection ? `Sign out of “${hostOf(connection.server)}”?` : 'Clear the saved sign-in?'} kind="warning" {busy} onclose={() => { signOutSheet = false; }} onsubmit={signOut}>
+  <Sheet title={connection ? `Sign out of “${hostOf(connection.server)}”?` : 'Clear the saved sign-in?'} kind="warning" {busy} error={failure} onclose={() => { signOutSheet = false; }} onsubmit={signOut}>
     <p>Frameleaf removes the saved sign-in for this library and asks the server to end this computer’s session. Photo imports and AI processing for this library stop, and its offline copies are removed from this computer.</p>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { signOutSheet = false; }}>Cancel</button>

@@ -73,7 +73,7 @@
   let now = $state(Date.now());
   let showCertificate = $state(false);
   const active = $derived(!!restorePending || !!pending || (!!operation && operation.state !== 'complete'));
-  const expired = $derived(!!manager && manager.expiresAt <= Date.now());
+  const expired = $derived(!!manager && manager.expiresAt <= now);
   const library = $derived(status?.installation.name || 'your server');
   const authorized = $derived(authorizedUntil !== null && authorizedUntil > now);
   const lastKind = $derived.by(() => { const done = status?.operations.find(value => value.state === 'complete' && !value.error && value.kind !== 'backup' && value.kind !== 'other'); return done?.kind ?? null; });
@@ -86,7 +86,7 @@
   });
   $effect(() => { onstate?.(!!manager); });
   $effect(() => {
-    const timer = setInterval(() => { now = Date.now(); if (authorizedUntil !== null && authorizedUntil <= now) authorizedUntil = null; }, 1000);
+    const timer = setInterval(() => { if (document.hidden) return; now = Date.now(); if (authorizedUntil !== null && authorizedUntil <= now) authorizedUntil = null; }, 1000);
     return () => clearInterval(timer);
   });
 
@@ -522,11 +522,10 @@
   </Sheet>
 {/if}
 {#if authorization}
-  <Sheet title={authorization === 'disconnect' ? 'Disconnect Manager?' : 'Authorize Manager actions'} kind={authorization === 'disconnect' ? 'danger' : 'plain'} {busy} onclose={closeAuthorization} onsubmit={authorize}>
+  <Sheet title={authorization === 'disconnect' ? 'Disconnect Manager?' : 'Authorize Manager actions'} kind={authorization === 'disconnect' ? 'danger' : 'plain'} {busy} error={sheetFailure} onclose={closeAuthorization} onsubmit={authorize}>
     <p>{authorization === 'disconnect' ? 'Remove this computer’s Manager access? It is always removed from this computer. With your Manager password it is also revoked in Manager; leave the password empty if Manager cannot be reached. Server operations continue, and your photo sign-in stays separate.' : restoreAuthorization ? 'Enter your Manager password to continue the confirmed database restore.' : recoveryAuthorization ? 'Enter your Manager password to authorize backup review.' : pending ? 'Enter your Manager password to authorize and continue this operation.' : 'Enter your Manager password to authorize server actions for five minutes.'}</p>
     <label for="manager-authorization-password">Manager password</label>
     <input id="manager-authorization-password" type="password" bind:value={password} required={authorization !== 'disconnect'} maxlength="256" autocomplete="current-password" disabled={busy} />
-    {#if sheetFailure}<p class="danger-text" role="alert"><ErrorText text={sheetFailure} /></p>{/if}
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={closeAuthorization}>Cancel</button>
       <button class="btn {authorization === 'disconnect' ? 'danger' : 'primary'}" type="submit" disabled={busy}>{authorization === 'disconnect' ? 'Remove pairing' : restoreAuthorization ? 'Authorize restore' : recoveryAuthorization ? 'Authorize and review' : pending ? 'Authorize and continue' : 'Authorize'}</button>
@@ -534,7 +533,7 @@
   </Sheet>
 {/if}
 {#if restoreConfirmation && !restorePending && recoveryIntent}
-  <Sheet title="Restore the database for “{library}”?" kind="danger" {busy} onclose={() => { restoreConfirmation = false; restoreApproved = false; }} onsubmit={() => { void perform(confirmBackupRestore, false, 'send'); }}>
+  <Sheet title="Restore the database for “{library}”?" kind="danger" {busy} error={failure} onclose={() => { restoreConfirmation = false; restoreApproved = false; }} onsubmit={() => { void perform(confirmBackupRestore, false, 'send'); }}>
     <p>Manager will prepare a separate database from backup {shortId(recoveryIntent.snapshot)}{recovery?.state === 'prepared' ? ` from ${formatWhen(recovery.createdAt, now)}` : ''}. After verification it switches “{library}” to that database. The server stops during the switch. Manager keeps the previous database and a verified safety backup.</p>
     <p>This action covers the database only. Recover missing photos and videos separately. Changes made after this recovery point will be absent from the restored database.</p>
     <label class="check"><input type="checkbox" bind:checked={restoreApproved} required disabled={busy} />I understand and want to restore this database backup.</label>

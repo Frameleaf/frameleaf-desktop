@@ -2,7 +2,7 @@
   // One server's sign-in (mobile onboarding screens 6 and 8): every method the server offers, on one screen.
   import ErrorText from './ErrorText.svelte';
   import { onMount, tick } from 'svelte';
-  import { invoke } from '@tauri-apps/api/core';
+  import { invoke as call } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
   import { connectionError, savedSignInNeedsRecovery } from './errors';
   import { signInMethods } from './ui-state';
@@ -10,11 +10,14 @@
   import { beginStep, chooseMethod, stepFailed, stepReady, type Step } from './sign-in-steps';
   import type { Connection, CloudAccount, SignInOptions, SignInOutcome } from './server-types';
 
-  let { options, native, computer, cloudAccount, autostart = false, deviceName = $bindable('My computer'), onconnected, onlocked, oncloudsignin, onback }: {
+  let { options, native, computer, cloudAccount, autostart = false, addLibrary = false, deviceName = $bindable('My computer'), onconnected, onlocked, oncloudsignin, onback }: {
     options: SignInOptions; native: boolean; computer: string; cloudAccount: CloudAccount | null; autostart?: boolean; deviceName?: string;
+    /** From Add library: the sign-in becomes another approved library and the one in use is kept. */
+    addLibrary?: boolean;
     onconnected: (connection: Connection) => void; onlocked: () => void;
     oncloudsignin: () => Promise<boolean>; onback: () => void;
   } = $props();
+  const invoke = <T,>(command: string, args: Record<string, unknown>) => call<T>(command, addLibrary ? { ...args, addLibrary } : args);
   let email = $state('');
   let password = $state('');
   let busy = $state(false);

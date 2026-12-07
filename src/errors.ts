@@ -98,7 +98,6 @@ const messages: Record<string, string> = {
   offline_album_storage_unavailable: 'Desktop could not access this library’s offline copies. Check local storage and try again.',
   library_not_approved: 'This library is no longer approved on this computer.',
   library_photos_clear_failed: 'Desktop could not clear the previous Photos window. Close it and try again.',
-  library_sign_in_steps_required: 'This library asks for another sign-in step. Sign out, then sign in to it from the start screen to finish that step.',
   sign_out_before_switching_servers: 'Sign out before connecting to another server.',
   account_identity_changed: 'This session no longer matches the saved account. Sign out before continuing.',
   device_details_invalid: 'Enter a computer name between 1 and 128 characters.',
@@ -421,6 +420,7 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['metered', 'Network cost could not be determined. AI processing is paused.', 'network_unknown'],
   ['memory', 'Waiting for enough memory for the selected model. Closing other apps can help.', 'memory_low'],
   ['memory', 'Photo descriptions need more free memory than this computer has now. Other AI tasks continue, and descriptions are tried again later. Closing other apps can help.', 'workload_memory_low'],
+  ['', 'The photo description models are downloading. Other AI tasks continue, and descriptions start when the download is done.', 'workload_model_downloading'],
   ['memory', 'Memory status could not be read. AI processing is paused.', 'memory_unknown'],
   ['', 'This computer’s power, network and memory could not be checked. AI processing is paused.', 'status_unavailable resource_status_unavailable'],
   // ---- photo folders and imports ----

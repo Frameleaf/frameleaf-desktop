@@ -116,6 +116,13 @@ pub(crate) fn on_close_requested(window: &Window) -> bool {
     let app = window.app_handle();
     let tray = tray_available(app);
     match close_action(cfg!(target_os = "macos"), tray, activity(app)) {
+        // With Photos or a sign-in window still open the app goes on running, and nothing can
+        // open a main window that was closed: it is hidden, for the tray to bring back.
+        CloseAction::Close if tray && app.webview_windows().len() > 1 => {
+            let _ = window.hide();
+            tell_once(app);
+            true
+        }
         CloseAction::Close => false,
         CloseAction::Hide => {
             let _ = window.hide();

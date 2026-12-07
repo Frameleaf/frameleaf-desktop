@@ -3,7 +3,6 @@
 // Sources: frameleaf-app server/src/dtos/{frameleaf-cloud,cloud-ml,frameleaf-remote-access,server,attention,
 // frameleaf-license,cloud-backup}.dto.ts and frameleaf-cloud packages/contracts/src/instance/access.ts.
 
-export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 // ---- discover_servers / cloud account -----------------------------------------------------------
 export type DiscoveredServer = {

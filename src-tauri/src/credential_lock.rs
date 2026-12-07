@@ -1,4 +1,5 @@
-//! A process crash releases this lock; runtime-file restoration never chooses its location.
+//! One process at a time makes this installation's identity. A process crash releases this
+//! lock. Its file keeps the name it had when it also guarded runtime epochs.
 #[cfg(unix)]
 pub(crate) struct Guard(std::fs::File);
 #[cfg(unix)]

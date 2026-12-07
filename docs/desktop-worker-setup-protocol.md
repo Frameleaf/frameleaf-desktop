@@ -102,16 +102,41 @@ A challenge and an accepted qualification are bound to the worker session id and
 epoch, not to the session token: renewing the session (`POST /api/desktop/worker/session`) leaves
 them valid.
 
+**A model is tested once per install.** What a qualification proves (the signed runtime, the
+model, this computer) does not change with time, with a new session or with an app restart. The
+desktop keeps each model's proof (`qualifications/` in its data folder: the challenge it answered
+and its report) and from then on asks the server to carry the qualification on:
+
+`POST /api/desktop/worker/qualifications/{id}/renew` (signed operation `renew-qualification:{id}`,
+payload `{}`) answers as `GET …/qualifications/{id}` does. The server checks the qualification
+against the model configured now, grants the model to the current session and lets it stand for
+another hour. It finds one that lapsed while the computer was off, and one made under an earlier
+session of the same device and authorization epoch (a new session keeps the device's
+qualifications, granting nothing until each is renewed).
+
+The desktop renews at setup, before asking for a challenge, and again each time the hour is
+nearly up, between tasks, with nothing unloaded. A model is tested again only when the renewal is
+refused: the server withdrew the model after failed tasks, the model's profile or the runtime
+changed, the device was approved again, or the server is from before this endpoint (it answers
+404). With such an older server the desktop still keeps its models loaded through the hourly
+test: each answers a new challenge in a process of its own and the serving processes carry on
+under the new qualifications.
+
 ### The desktop follows the server
 
 The desktop never needs a restart or **Retry setup** because the server changed something.
 
-- **Models.** While it works, the desktop reads `/models` again every 5 minutes, and at once when a
+- **Models.** While it works, the desktop reads `/models` again every 5 minutes, beside the tasks
+  in hand (they are not finished and handed back first; the session is renewed the same way), and
+  at once when a
   challenge or report is refused with `desktop_model_profile_unavailable` / `_changed`. It compares
   each task's `state` and `modelKeys`. On a difference it stops its runtime, downloads and
   hash-checks the new models, qualifies them, and carries on. A task turned on later starts; a task
   turned off stops; with no task left it shows "no work assigned" and asks again every 5 minutes.
   Model files the server no longer lists are removed after the new set has qualified.
+- **Description models.** They are large and optional. Where another task can start without them,
+  they download beside the work (`workload_model_downloading`), and the desktop sets up again
+  with them once they are in.
 - **Refused tasks.** A task refused for another reason (`desktop_clip_index_*`) stays off while the
   others work, and is tried again 2 minutes after the refusal (a model change still being
   applied) or 30 minutes after it (a library built with another model). Offering it again

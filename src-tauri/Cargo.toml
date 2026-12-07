@@ -81,10 +81,15 @@ core-foundation = "0.10"
 dbus = "0.9"
 
 # On Arm, sha2 0.10 uses the processor's SHA-256 instructions only through its assembly backend:
-# 1.9 GB/s against 0.31 GB/s, so checking the 4.7 GB of models at each launch takes seconds, not
+# 1.9 GB/s against 0.31 GB/s, so checking the 4.7 GB of models as they arrive takes seconds, not
 # 14 s. x86_64 detects its SHA instructions without this; the backend does not build with MSVC.
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+
+# The released app: optimised across crates. Slower to build, smaller and faster to run.
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 # Large signed-pack verification must stay practical in unsigned development builds.
 [profile.dev.package.frameleaf-desktop]

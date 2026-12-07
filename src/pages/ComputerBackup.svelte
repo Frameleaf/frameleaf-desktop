@@ -43,6 +43,7 @@
     // Progress and the browser approval come from elsewhere: asked for every second while they matter.
     let ticks = 0;
     const timer = setInterval(() => {
+      if (document.hidden) return;
       ticks += 1;
       if (view?.running || view?.connecting || ticks % 10 === 0) void load();
       if (view?.connecting && ticks % 5 === 0) void poll();
@@ -102,7 +103,7 @@
   }
   function back() {
     if (step === 4 && view?.restoring) { step = 0; takeover = true; return; }
-    if (step === 1) { void invoke('computer_backup_cancel_connect').then(load); step = 0; }
+    if (step === 1) { void invoke('computer_backup_cancel_connect').then(load).catch(fail); step = 0; }
     else step -= 1;
   }
   const saveFolders = () => invoke('computer_backup_set_folders', { folders: Object.entries(on).map(([id, value]) => ({ id, on: value })) });
@@ -331,7 +332,7 @@
     <div class="group">
       <div class="row">
         {@render row('restart', 'As it was on', 'Every backup is a date you can open. Folders show what they held then.')}
-        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { ticked = {}; void act(() => browse(path)).catch(() => browse([])); }}>
+        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { ticked = {}; void act(() => browse(path).catch(() => browse([]))); }}>
           {#each dates as date (date.key)}<option value={date.key}>{when(date.time)}</option>{/each}
           {#if !dates.length}<option value="">No backups yet</option>{/if}
         </select>
@@ -448,7 +449,7 @@
       {@render restoreFiles()}
       <div class="actions end"><button class="btn quiet" disabled={busy} onclick={() => { byFile = false; notice = ''; }}>Back</button></div>
     {:else if takeover}
-      <ComputerBackupTakeover {view} {native} {busy} bind:done={brought} bind:line={broughtLine} {act} {load}
+      <ComputerBackupTakeover {view} {native} {busy} {failure} bind:done={brought} bind:line={broughtLine} {act} {load}
         onclose={() => { takeover = false; }} ondisconnect={() => { sheet = 'disconnect'; }}
         onfiles={async () => { await openRestore(); if (!failure) byFile = true; }}
         onschedule={() => { draft = { ...view!.schedule }; step = 4; }} />
@@ -585,7 +586,7 @@
 </section>
 
 {#if sheet && view}
-  <Sheet title={sheetTitle} {busy} onclose={() => { sheet = null; }} onsubmit={confirmSheet}>
+  <Sheet title={sheetTitle} {busy} error={failure} onclose={() => { sheet = null; }} onsubmit={confirmSheet}>
     {#if sheet === 'restore'}
       <label class="check"><input type="radio" name="where" checked={where === 'original'} onchange={() => { where = 'original'; }} />Back where they were. A file already there is kept and renamed with today’s date.</label>
       <label class="check"><input type="radio" name="where" checked={where === 'other'} onchange={() => { where = 'other'; }} />Into another folder. Your folders aren’t touched.</label>

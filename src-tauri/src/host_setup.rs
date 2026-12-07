@@ -667,7 +667,7 @@ impl HostSetup {
                     .and_then(|value| value)?;
                     running
                         .manager
-                        .wait_ready(Duration::from_secs(20), &self.cancel)
+                        .wait_ready(Duration::from_secs(90), &self.cancel)
                         .await?;
                     Ok(running)
                 }
@@ -1392,7 +1392,7 @@ pub(crate) fn verified(
     String,
 > {
     let (layout, raw, signature) = package_files(record)?;
-    let runtime = crate::release_policy::verify_host_runtime(
+    let runtime = crate::release_policy::verify_installed_host_runtime(
         &layout.runtime.join("payload"),
         &raw,
         &signature,
@@ -1769,9 +1769,14 @@ fn host_state_package_named(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             for entry in root.entries().map_err(|_| "host_state_invalid")? {
                 let name = entry.map_err(|_| "host_state_invalid")?.file_name();
-                if !["lease.lock", "agent.log", "controller-state.json"]
-                    .iter()
-                    .any(|allowed| name == std::ffi::OsStr::new(allowed))
+                if ![
+                    "lease.lock",
+                    "agent.log",
+                    "controller-state.json",
+                    "controller-state.json.next",
+                ]
+                .iter()
+                .any(|allowed| name == std::ffi::OsStr::new(allowed))
                 {
                     return Err("host_update_requires_manager".into());
                 }

@@ -511,7 +511,7 @@ export async function claimState(c) {
   if (
     (await fs.readdir(c.state)).some(
       (name) =>
-        !["lease.lock", "agent.log", "controller-state.json"].includes(name),
+        !["lease.lock", "agent.log", "controller-state.json", "controller-state.json.next"].includes(name),
     )
   )
     fail("host_state_not_empty");
@@ -876,6 +876,9 @@ export async function runHost(c, stopping, ready, restoreSession) {
     const meta = await fs.lstat(logPath);
     if (!meta.isFile() || meta.isSymbolicLink())
       fail("host_state_file_invalid");
+    // ponytail: the log starts again once it passes 32 MB, so it cannot fill the disk. Keep the
+    // previous one beside it if its history is ever needed.
+    if (meta.size > 32 * 1024 * 1024) await fs.truncate(logPath, 0);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
@@ -938,6 +941,20 @@ export async function runHost(c, stopping, ready, restoreSession) {
     return output;
   }
   try {
+    // A database whose creation was cut short (a crash, a full disk) is not a library: the
+    // folder this agent was still making, and no other, is cleared and made again.
+    const initializing = `${data}.initializing`;
+    try {
+      const made = await fs.readFile(initializing, "utf8");
+      const current = await fs.lstat(data, { bigint: true });
+      if (current.isDirectory() && !current.isSymbolicLink() && `${current.dev}:${current.ino}` === made)
+        await fs.rm(data, { recursive: true, force: true });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    await fs.rm(initializing, { force: true });
+    // Only an empty folder goes: one cut short before it was recorded above.
+    await fs.rmdir(data).catch(() => {});
     let initialized = false;
     try {
       const directory = await fs.lstat(data);
@@ -968,6 +985,7 @@ export async function runHost(c, stopping, ready, restoreSession) {
         // Capture cleanup authority before canonical-path validation can fail.
         created = await fs.lstat(data, { bigint: true });
         await checkpointIdentity(data, true, c.statePathBinding);
+        await fs.writeFile(initializing, `${created.dev}:${created.ino}`, { mode: 0o600 });
         await command([
           executable("initdb"),
           "-D",
@@ -979,14 +997,18 @@ export async function runHost(c, stopping, ready, restoreSession) {
           "--auth-local=scram-sha-256",
           "--auth-host=scram-sha-256",
           `--pwfile=${passwordFile}`,
-        ]);
+        // A slow disk takes longer than a command's usual half minute to write a new database.
+        ], {}, false, { timeout: 150_000 });
+        await fs.rm(initializing, { force: true });
       } catch (error) {
         try {
           if (created?.isDirectory() && !created.isSymbolicLink() && created.ino > 0n) {
             const current = await fs.lstat(data, { bigint: true });
             if (current.isDirectory() && !current.isSymbolicLink() &&
-                current.dev === created.dev && current.ino === created.ino)
+                current.dev === created.dev && current.ino === created.ino) {
               await fs.rmdir(data);
+              await fs.rm(initializing, { force: true });
+            }
           }
         } catch {}
         throw error;
@@ -1006,7 +1028,8 @@ export async function runHost(c, stopping, ready, restoreSession) {
       String(c.databasePort),
       ...(databaseOnly ? ["-c", "default_transaction_read_only=on"] : []),
     ]);
-    const deadline = Date.now() + 30_000;
+    // After a stop that was cut short the database replays its log before it answers.
+    const deadline = Date.now() + 120_000;
     while (true) {
       if (
         cancelled ||
@@ -1241,10 +1264,11 @@ export async function runHost(c, stopping, ready, restoreSession) {
               "fast",
               "-w",
               "-t",
-              "20",
+              "60",
             ],
             {},
             true,
+            { timeout: 70_000 },
           );
           restoreStopped = true;
         } catch {

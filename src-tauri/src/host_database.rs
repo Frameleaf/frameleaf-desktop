@@ -110,7 +110,10 @@ impl Reference {
             database.parent().ok_or("host_database_reference_invalid")?,
         )?);
         let id = crate::copy_source::root_identity(&root)?;
-        if format!("{:x}", Sha256::digest(id.as_bytes())) != self.identities[3] {
+        let paths = Self::paths(profile, &self.operation_id, &self.attempt_id)?;
+        if format!("{:x}", Sha256::digest(id.as_bytes())) != self.identities[3]
+            && Self::identities(&paths)?[0] == self.identities[0]
+        {
             return Err("host_database_reference_invalid".into());
         }
         Ok(root)
@@ -121,9 +124,14 @@ impl Reference {
             .identities
             .iter()
             .any(|value| !crate::native_runtime::digest_valid(value, 64))
-            || Self::identities(&paths).map_err(|_| "host_database_reference_invalid")?
-                != self.identities
         {
+            return Err("host_database_reference_invalid".into());
+        }
+        let current = Self::identities(&paths).map_err(|_| "host_database_reference_invalid")?;
+        // A library restored from a backup or moved to a new disk is a new folder, and the
+        // folders inside it moved with it: they are found by name, as when first recorded.
+        // ponytail: the folders are not recorded again, so they stay found by name from then on.
+        if current != self.identities && current[0] == self.identities[0] {
             return Err("host_database_reference_invalid".into());
         }
         Ok(paths[4].clone())

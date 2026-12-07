@@ -111,7 +111,7 @@ async function restoreFixture(t, run) {
  });
 }
 
-test('failed initialization removes only its own empty directory and retains partial or replaced state',async t=>{
+test('failed initialization removes its own empty directory, marks its own partial one to be made again, and retains replaced state',async t=>{
  for(const mode of ['empty','partial','replaced'])await restoreFixture(t,async({c,binding,calls,failInitdb})=>{
   failInitdb(mode);
   await assert.rejects(owner.restoreHostDatabase(c,binding,new Promise(()=>{})),/host_command_failed/);
@@ -119,6 +119,11 @@ test('failed initialization removes only its own empty directory and retains par
   if(mode==='empty')await assert.rejects(filesystem.lstat(data),{code:'ENOENT'});
   if(mode==='partial')assert.equal(await readFile(join(data,'partial'),'utf8'),'retain partial database');
   if(mode==='replaced')assert.ok((await filesystem.lstat(data)).isDirectory());
+  // The marker names the folder this agent was making: the next start clears that folder only.
+  const made=await readFile(data+'.initializing','utf8').catch(()=>null),now=mode==='empty'?null:await filesystem.lstat(data,{bigint:true});
+  if(mode==='empty')assert.equal(made,null);
+  if(mode==='partial')assert.equal(made,`${now.dev}:${now.ino}`);
+  if(mode==='replaced')assert.notEqual(made,`${now.dev}:${now.ino}`);
   await assert.rejects(readFile(join(data,'..','database-password.tmp')),{code:'ENOENT'});
   assert.equal(await readFile(join(c.state,'database','sentinel'),'utf8'),'original database must survive');
  });

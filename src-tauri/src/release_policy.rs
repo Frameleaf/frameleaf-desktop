@@ -99,6 +99,17 @@ pub fn verify_host_runtime(
     let (floor, keys) = parse_policy(POLICY)?;
     crate::host_runtime::VerifiedHostRuntime::verify(root, manifest, signature, &keys, floor)
 }
+/// As `verify_host_runtime`, for the package installed on this computer, hashed when it arrived.
+pub(crate) fn verify_installed_host_runtime(
+    root: &Path,
+    manifest: &[u8],
+    signature: &[u8; 64],
+) -> Result<crate::host_runtime::VerifiedHostRuntime, String> {
+    let (floor, keys) = parse_policy(POLICY)?;
+    crate::host_runtime::VerifiedHostRuntime::verify_installed(
+        root, manifest, signature, &keys, floor,
+    )
+}
 /// The package a library last ran with, admitted for its one export run and nothing else: the
 /// same keys and release floor, and only the database builds this app declares it carries
 /// libraries forward from.

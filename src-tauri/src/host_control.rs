@@ -139,8 +139,13 @@ pub(crate) fn verify_candidate(
     let signature: [u8; 64] = candidate_file(&candidate.join("manifest.sig"), 64)?
         .try_into()
         .map_err(|_| "host_control_candidate_invalid")?;
-    let runtime =
-        release_policy::verify_host_runtime(&candidate.join("payload"), &raw, &signature)?;
+    // The installed package, in the owner's own folder and hashed when it arrived: the signed
+    // manifest is checked here, and each file's presence and size.
+    let runtime = release_policy::verify_installed_host_runtime(
+        &candidate.join("payload"),
+        &raw,
+        &signature,
+    )?;
     if runtime.manifest_sha256() != expected {
         return Err("host_control_candidate_changed".into());
     }
@@ -513,7 +518,12 @@ fn serve(
     if cancelled.load(Ordering::Acquire) {
         return stopped(&invalid);
     }
-    if config.mode == crate::host_runtime::HostMode::CheckpointCleanup {
+    // Serving applies the free-space floor itself, and only while there is no library yet
+    // (`start_admitted`): a full disk must not keep an owner out of a library that exists.
+    if matches!(
+        config.mode,
+        crate::host_runtime::HostMode::CheckpointCleanup | crate::host_runtime::HostMode::Server
+    ) {
         crate::host_storage::check_cleanup(&config.state)?;
     } else {
         crate::host_storage::check(&config.state)?;
@@ -533,9 +543,19 @@ fn serve(
         #[cfg(windows)]
         &std::env::current_exe().map_err(|_| "host_agent_start_failed")?,
     )?;
-    if !process.wait_ready_or_cancel(Duration::from_secs(240), &cancelled)? {
-        owner.clean_stop()?;
-        return stopped(&invalid);
+    match process.wait_ready_or_cancel(Duration::from_secs(240), &cancelled) {
+        Ok(true) => {}
+        Ok(false) => {
+            owner.clean_stop()?;
+            return stopped(&invalid);
+        }
+        Err(error) => {
+            // Ask for an orderly stop: dropping the process would kill the database where it is.
+            if process.stop().is_ok() {
+                owner.clean_stop()?;
+            }
+            return Err(error);
+        }
     }
     let mut receipt = json!({"protocolVersion":1,"state":config.mode.ready_state(), "manifestSha256":runtime.manifest_sha256(),
         "sourceRevision":runtime.source_revision(),"certified":runtime.certified()});

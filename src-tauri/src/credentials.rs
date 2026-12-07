@@ -296,12 +296,18 @@ pub fn foreground_identity(window: &tauri::WebviewWindow) -> Result<DeviceIdenti
     })
 }
 pub fn unlock_existing_identity(window: &tauri::WebviewWindow) -> Result<(), String> {
-    let _lock = installation_lock()?;
+    let _lock = process_lock()?;
     read_record::<DeviceIdentity>("installation", foreground_prompt(window, true)).map(|_| ())
 }
 fn identity_with_prompt(prompt: Prompt) -> Result<DeviceIdentity, String> {
-    let _lock = installation_lock()?;
+    let _lock = process_lock()?;
     if let Some(identity) = read_record("installation", prompt)? {
+        return Ok(identity);
+    }
+    // Only making the identity is kept to one process at a time (the window and the backup
+    // agent can both start first): reading one that exists never waits on, or fails for, the lock.
+    let _system = crate::credential_lock::acquire()?;
+    if let Some(identity) = load_record("installation")? {
         return Ok(identity);
     }
     let identity = DeviceIdentity::generate();
@@ -317,12 +323,10 @@ pub fn save_worker_checkpoint(expected: &SavedWorker, next: &SavedWorker) -> Res
     })
 }
 
-fn installation_lock() -> Result<(MutexGuard<'static, ()>, crate::credential_lock::Guard), String> {
-    let process = INSTALLATION_LOCK
+fn process_lock() -> Result<MutexGuard<'static, ()>, String> {
+    INSTALLATION_LOCK
         .lock()
-        .map_err(|_| "credential_store_unavailable")?;
-    let system = crate::credential_lock::acquire()?;
-    Ok((process, system))
+        .map_err(|_| "credential_store_unavailable".into())
 }
 #[cfg(all(test, windows))]
 mod windows_limit_tests {

@@ -172,14 +172,16 @@ fn sign_out_removes_the_saved_sign_in_before_it_releases_the_connection() {
     }
     assert!(position(&body, "tray::refresh(&app).await") > released);
     // Every path that saves a sign-in does so holding the same lock.
-    for signature in [
-        "async fn connect_with(",
-        "pub(crate) async fn restore_saved(",
+    // (`connect_with` saves through `keep_or_add`, which is handed the locked connection.)
+    for (signature, saves) in [
+        ("async fn connect_with(", "keep_or_add("),
+        (
+            "pub(crate) async fn restore_saved(",
+            "*current = Some(saved)",
+        ),
     ] {
         let body = function(signature);
-        assert!(
-            position(&body, "state.0.lock().await") < position(&body, "*current = Some(saved)")
-        );
+        assert!(position(&body, "state.0.lock().await") < position(&body, saves));
     }
 }
 
