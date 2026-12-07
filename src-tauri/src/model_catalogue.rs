@@ -1540,7 +1540,8 @@ mod tests {
         let (desktop, rest) = profiles.split_at(expected.len());
         let (server_ai, rest) = rest.split_at(27);
         let (epoch20, rest) = rest.split_at(17);
-        let (epoch21, epoch22) = rest.split_at(9);
+        let (epoch21, rest) = rest.split_at(9);
+        let (epoch22, server_builds) = rest.split_at(77);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1624,7 +1625,8 @@ mod tests {
                 "eab833240036a10b33c1eff5155be154793143cc",
             ),
         ];
-        let originals: Vec<&ProfileData> = profiles[..profiles.len() - epoch22.len()]
+        let originals: Vec<&ProfileData> = profiles
+            [..profiles.len() - epoch22.len() - server_builds.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -1644,6 +1646,21 @@ mod tests {
             assert_eq!(twin.spec, original.spec);
             assert_eq!(twin.artifact_bytes, original.artifact_bytes);
             assert_eq!(challenge(twin), challenge(original));
+        }
+        // Epochs 23, 24 and 25 (FL-1862, FL-1880, FL-823): the server's own AI build, nine
+        // smart-search profiles each. No desktop runtime is built from these sources.
+        const SERVER_BUILDS: [&str; 3] = [
+            "6b841ea98948d3da0f9a75f49406f615bc8c9280",
+            "2317baddc5be676dbdebbb93f988c09672fcfba2",
+            "64e126ea69068bb89b6111b04b8080e67a3221d6",
+        ];
+        assert_eq!(server_builds.len(), 27);
+        for (index, profile) in server_builds.iter().enumerate() {
+            assert_eq!(profile.runtime_source_revision, SERVER_BUILDS[index / 9]);
+            assert_eq!(profile.workload, "clip");
+            assert!(profile
+                .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
+                .is_ok());
         }
     }
     #[test]
