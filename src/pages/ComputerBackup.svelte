@@ -336,7 +336,7 @@
     <div class="group">
       <div class="row">
         {@render row('restart', 'As it was on', 'Every backup is a date you can open. Folders show what they held then.')}
-        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { ticked = {}; void act(() => browse(path).catch(() => browse([]))); }}>
+        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { const backup = chosen; ticked = {}; items = []; void act(() => browse(path).catch(() => backup === chosen ? browse([]) : undefined)); }}>
           {#each dates as date (date.key)}<option value={date.key}>{when(date.time)}</option>{/each}
           {#if !dates.length}<option value="">No backups yet</option>{/if}
         </select>
