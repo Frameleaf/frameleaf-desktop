@@ -2229,6 +2229,8 @@ async fn serve(
     }
     // Set once the models left for later are in: everything is then set up again with them.
     let fetched = Arc::new(AtomicBool::new(false));
+    // Why the download beside the work ended without them, shown in place of "downloading".
+    let fetch_failed = Arc::new(std::sync::Mutex::new(None::<String>));
     let mut fetching = (!later.is_empty()).then(|| {
         let (root, client, progress, fetched) = (
             paths.data.join("models"),
@@ -2236,10 +2238,14 @@ async fn serve(
             progress.clone(),
             fetched.clone(),
         );
+        let fetch_failed = fetch_failed.clone();
         AbortOnDrop(tauri::async_runtime::spawn(async move {
             match fetch_later(&later, &root, &client, explicit_permission, &progress).await {
                 Ok(()) => fetched.store(true, Ordering::Release),
-                Err(code) => progress.workload("description", "unavailable", Some(code)),
+                Err(code) => {
+                    *fetch_failed.lock().unwrap() = Some(code.clone());
+                    progress.workload("description", "unavailable", Some(code))
+                }
             }
         }))
     });
@@ -2285,7 +2291,12 @@ async fn serve(
                     .ok_or("worker_model_binding_invalid")?;
                 let Some(cache) = caches[index].clone() else {
                     // Its model could not be prepared (above).
-                    let code = unprepared.get(profile.model_key()).cloned();
+                    let mut code = unprepared.get(profile.model_key()).cloned();
+                    if code.as_deref() == Some("workload_model_downloading") {
+                        if let Some(failed) = fetch_failed.lock().unwrap().clone() {
+                            code = Some(failed);
+                        }
+                    }
                     progress.workload(workload, "unavailable", code);
                     continue 'workload;
                 };

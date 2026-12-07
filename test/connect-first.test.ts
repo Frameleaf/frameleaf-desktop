@@ -63,6 +63,6 @@ test('the Frameleaf account screen signs in through the browser first and by ema
   const first = html.split('{:else}').at(-1)!;
   assert.match(first, /\{#if mode !== 'create'\}<button class="btn primary" type="button" disabled=\{busy \|\| !native\} onclick=\{onbrowser\}>Sign in with Frameleaf<\/button>\{\/if\}/);
   assert.match(first, /<button class="btn" class:primary=\{mode === 'create'\} type="submit" form="frameleaf-account"[^>]*>\{busy \? 'Sending…' : mode === 'create' \? 'Create account' : 'Email me a Verification Code'\}<\/button>/);
-  assert.match(first, /<button class="link" type="button" onclick=\{onownlogin\}>Sign in with a server Password instead<\/button>/);
+  assert.match(first, /<button class="link" type="button" disabled=\{busy\} onclick=\{onownlogin\}>Sign in with a server Password instead<\/button>/);
   assert.match(read('pages/Welcome.svelte'), /onownlogin=\{ownSignIn\}/);
 });

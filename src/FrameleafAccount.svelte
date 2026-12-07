@@ -201,7 +201,7 @@
     {#if mode === 'create'}
       <p>Already have an account? <button class="link" type="button" onclick={() => { mode = 'sign-in'; failure = ''; }}>Sign in</button></p>
     {:else}
-      <p>New to Frameleaf? <button class="link" type="button" onclick={() => { mode = 'create'; failure = ''; }}>Create an account</button>. <button class="link" type="button" onclick={onownlogin}>Sign in with a server Password instead</button>.</p>
+      <p>New to Frameleaf? <button class="link" type="button" onclick={() => { mode = 'create'; failure = ''; }}>Create an account</button>. <button class="link" type="button" disabled={busy} onclick={onownlogin}>Sign in with a server Password instead</button>.</p>
     {/if}
     <button class="btn quiet" type="button" disabled={busy} onclick={onback}>Back</button>
     <!-- Signing in goes through Sign in with Frameleaf in the browser; an emailed Verification Code is the other way. -->
