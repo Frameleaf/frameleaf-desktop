@@ -1381,16 +1381,20 @@ mod tests {
         owner.clean_stop().unwrap();
         assert!(!fixture.0.join(NEXT).exists());
         // As a crash leaves it: the next journal whole, the journal itself emptied.
-        fs::copy(fixture.0.join(NAME), fixture.0.join(NEXT)).unwrap();
+        // Read through the owner's own handle: on Windows the lease locks the journal to others.
+        let journal = |owner: &mut Owner| {
+            let mut bytes = Vec::new();
+            owner.file.rewind().unwrap();
+            owner.file.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        fs::write(fixture.0.join(NEXT), journal(&mut owner)).unwrap();
         owner.file.set_len(0).unwrap();
         assert_eq!(owner.inspect(ID, &sha()).unwrap().phase, Phase::Stopped);
         // The next write first makes the journal whole again, so the next journal is never the
         // only copy while it is being replaced.
         owner.repair().unwrap();
-        assert_eq!(
-            fs::read(fixture.0.join(NAME)).unwrap(),
-            fs::read(fixture.0.join(NEXT)).unwrap()
-        );
+        assert_eq!(journal(&mut owner), fs::read(fixture.0.join(NEXT)).unwrap());
         // A next journal that was itself cut short is not read: the journal stands.
         let marker = owner.read().unwrap().unwrap();
         owner.write(&marker).unwrap();
