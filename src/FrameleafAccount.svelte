@@ -12,8 +12,10 @@
 
   type Consent = { version: string; text: string; content: string };
   type Consents = { tos: Consent; privacy: Consent };
-  let { start, native, onsignedin, onbrowser, onownlogin, onback }: {
+  let { start, native, busy = $bindable(false), onsignedin, onbrowser, onownlogin, onback }: {
     start: 'sign-in' | 'create'; native: boolean;
+    /** True while a request is out, so the parent does not cancel under it. */
+    busy?: boolean;
     onsignedin: (account: CloudAccount) => void; onbrowser: () => void; onownlogin: () => void; onback: () => void;
   } = $props();
   // svelte-ignore state_referenced_locally
@@ -33,7 +35,6 @@
   let consents = $state<Consents | null>(null);
   let reading = $state<{ title: string; content: string } | null>(null);
   let disclosure = $state('');
-  let busy = $state(false);
   let failure = $state('');
   let failureCode = $state('');
   const countries = countryOptions(navigator.language);

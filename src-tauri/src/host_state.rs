@@ -334,7 +334,12 @@ impl Owner {
     }
     fn repair(&mut self) -> Result<(), String> {
         match self.root.read(NEXT) {
-            Ok(kept) if parse(&kept).is_some() => self.rewrite(&kept),
+            Ok(kept) if parse(&kept).is_some() => {
+                // Its name must be durable before the journal is emptied for it.
+                activation::sync_directory(&self.root)
+                    .map_err(|_| "host_controller_state_write_failed")?;
+                self.rewrite(&kept)
+            }
             _ => Ok(()),
         }
     }

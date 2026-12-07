@@ -190,7 +190,7 @@
       try {
         unlisten.push(await listen<SetupStatus>('worker-setup', event => { setup = event.payload; }));
         unlisten.push(await listen<string>('tray-open-page', event => { if (connection) go(event.payload, true); }));
-        unlisten.push(await listen<{ status: string }[]>('folder-watch', event => { folderNeeds = event.payload.filter(folder => folder.status === 'needs-you').length; }));
+        unlisten.push(await listen<{ status: string }[]>('folder-watch', event => { folderEvents += 1; folderNeeds = event.payload.filter(folder => folder.status === 'needs-you').length; }));
         unlisten.push(await listen<string>('tray-action-failed', event => {
           if (event.payload === 'media_copy_exit_blocked') {
             notice = explain(event.payload);
@@ -251,8 +251,9 @@
     }).catch(() => {});
     // The sidebar badge is otherwise set only by the watcher's next event.
     folderNeeds = 0;
+    const seen = folderEvents;
     void invoke<{ status: string }[]>('watched_folders').then(folders => {
-      if (libraryRevision === revision) folderNeeds = folders.filter(folder => folder.status === 'needs-you').length;
+      if (libraryRevision === revision && folderEvents === seen) folderNeeds = folders.filter(folder => folder.status === 'needs-you').length;
     }).catch(() => {});
   }
   async function signOut() {
@@ -328,6 +329,8 @@
     go(target, true);
   }
   let folderNeeds = $state(0);
+  // Counts watcher events, so an answer asked for before one arrived does not replace it.
+  let folderEvents = 0;
   const nav: { section: string; items: { id: Page; label: string; icon: string }[]; admin?: boolean }[] = [
     { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'folders', label: 'Folders to back up', icon: 'folder' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'catalogs', label: 'Catalogs', icon: 'catalog' }, { id: 'ai', label: 'AI processing', icon: 'ai' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
     { section: 'Server', items: [{ id: 'manager', label: 'Manager', icon: 'server' }, { id: 'backups', label: 'Recovery points', icon: 'backup' }] },

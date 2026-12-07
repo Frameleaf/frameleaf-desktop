@@ -2590,7 +2590,15 @@ async fn serve(
             // ones left to try: wait for them here, then set up again with them.
             if let Some(mut task) = fetching.take() {
                 progress.set("preparing-models", None);
-                let _ = (&mut task.0).await;
+                // Stop and sign-out do not wait for a stalled download: dropping the task ends it.
+                cancellable(
+                    async {
+                        let _ = (&mut task.0).await;
+                        Ok(())
+                    },
+                    &progress.cancelled,
+                )
+                .await?;
                 if fetched.load(Ordering::Acquire) {
                     return Err("worker_models_changed".into());
                 }

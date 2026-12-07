@@ -235,7 +235,7 @@
         oncloudsignin={async () => !!(await cloudSignIn(false, true))}
         onback={() => { step = 'start'; signIn = null; resumeFrameleaf = false; failure = ''; }} />
     {:else if step === 'account'}
-      <FrameleafAccount start="create" {native}
+      <FrameleafAccount start="create" {native} bind:busy={signInBusy}
         onsignedin={account => accountSignedIn(account)}
         onbrowser={async () => { const account = await cloudSignIn(false, true); if (account) accountSignedIn(account); }}
         onownlogin={ownSignIn}
