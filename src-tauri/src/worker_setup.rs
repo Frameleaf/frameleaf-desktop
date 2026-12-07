@@ -242,15 +242,18 @@ impl Progress {
         self.update(|status| status.workloads = workloads);
     }
     fn workload(&self, workload: &str, state: &str, code: Option<String>) {
-        let mut statuses = self.status.lock().unwrap().workloads.clone();
-        if let Some(item) = statuses
-            .iter_mut()
-            .find(|item| key_workload(&item.workload) == workload)
-        {
-            item.state = state.into();
-            item.code = code;
-        }
-        self.workloads(statuses);
+        // Changed in place under the status lock: two updates at once never write back a
+        // list one of them read earlier.
+        self.update(|status| {
+            if let Some(item) = status
+                .workloads
+                .iter_mut()
+                .find(|item| key_workload(&item.workload) == workload)
+            {
+                item.state = state.into();
+                item.code = code;
+            }
+        });
     }
 }
 struct Running {
