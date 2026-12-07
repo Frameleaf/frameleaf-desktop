@@ -412,7 +412,7 @@ The CPU profile builds `eab83324` (FL-1839), which follows `35ba35dd` (catalogue
 target. Its pack also carries the pinned `llama-server` for photo descriptions, which the factory
 builds in the same job (`.github/workflows/factory-runtime.yml`).
 The accelerated profiles build their own runtime source (since catalogue epoch 16;
-the catalogue is at epoch 20 today),
+the catalogue is at epoch 25 today, a copy of `frameleaf-v1.3.6`'s),
 which verifies the model bytes a session loads; the CPU profile is unchanged.
 
 `python tools/build_runtime.py --profile coreml-ort` builds an accelerated pack:
@@ -898,7 +898,9 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
    epoch than the latest `frameleaf-v<version>` server release (today: Desktop
-   17, `frameleaf-v1.2.25` 17, so no server release has to come first).
+   25, `frameleaf-v1.3.6` 25, so no server release has to come first). The
+   release only refuses a catalogue ahead of the server; one behind it still
+   fails the parity check above, so copy the server's catalogue first.
 3. **Merge everything that ships, including the version change**, to `main`.
    The commit to release is `<commit>`; `node tools/release_inputs.mjs v<version>`
    on it prints the tag.
