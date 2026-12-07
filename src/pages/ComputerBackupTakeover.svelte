@@ -8,8 +8,8 @@
   import Sheet from '../Sheet.svelte';
   import { formatBytes, restoredLine, shownPath, takeoverEnded, takeoverStage, when, type BackupDate, type ComputerBackupView, type Machine, type Place, type Restored } from '../computer-backup';
 
-  let { view, native, busy, done = $bindable(), line = $bindable(), act, load, onclose, ondisconnect, onfiles, onschedule }: {
-    view: ComputerBackupView; native: boolean; busy: boolean;
+  let { view, native, busy, failure, done = $bindable(), line = $bindable(), act, load, onclose, ondisconnect, onfiles, onschedule }: {
+    view: ComputerBackupView; native: boolean; busy: boolean; failure: string;
     /** The folders were put back, or left for now, and what that did. */
     done: boolean; line: string;
     act: (work: () => Promise<unknown>) => Promise<void>; load: () => Promise<void>;
@@ -46,7 +46,7 @@
     return `Not approved yet. Checked ${minutes < 1 ? 'just now' : minutes === 1 ? 'a minute ago' : `${minutes} minutes ago`}.`;
   });
   onMount(() => {
-    const timer = setInterval(() => { clockNow = Date.now(); void check(); }, 15_000);
+    const timer = setInterval(() => { if (document.hidden) return; clockNow = Date.now(); void check(); }, 15_000);
     return () => clearInterval(timer);
   });
 
@@ -245,7 +245,7 @@
 {/if}
 
 {#if asking}
-  <Sheet title="Open the locked copy" {busy} onclose={() => { asking = false; }} onsubmit={() => open('computer_backup_takeover_copy', { passphrase })}>
+  <Sheet title="Open the locked copy" {busy} error={failure} onclose={() => { asking = false; }} onsubmit={() => open('computer_backup_takeover_copy', { passphrase })}>
     <p>If you kept one on the old computer, its passphrase opens it here.</p>
     <input type="password" aria-label="Passphrase" autocomplete="off" bind:value={passphrase} />
     {#snippet actions()}

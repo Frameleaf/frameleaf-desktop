@@ -14,6 +14,32 @@ pub fn client() -> Result<Client, String> {
         return Ok(client.clone());
     }
 
+    // ponytail: one client for a minute, so a page's burst of commands shares connections
+    // instead of each making its own; built again after that, which is when changed system
+    // proxy settings are picked up. Tests build one each: theirs do not outlive a runtime.
+    #[cfg(not(test))]
+    {
+        static SHARED: std::sync::Mutex<Option<(std::time::Instant, Client)>> =
+            std::sync::Mutex::new(None);
+        let mut shared = SHARED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, client)) = shared
+            .as_ref()
+            .filter(|(built, _)| built.elapsed() < Duration::from_secs(60))
+        {
+            return Ok(client.clone());
+        }
+        let client = client_builder()
+            // Shorter than a server keeps an idle connection (five seconds), so a request is
+            // never sent down one the server is closing: nothing here sends it a second time.
+            .pool_idle_timeout(Duration::from_secs(4))
+            .build()
+            .map_err(|_| "network_client_unavailable")?;
+        *shared = Some((std::time::Instant::now(), client.clone()));
+        Ok(client)
+    }
+    #[cfg(test)]
     client_builder()
         .build()
         .map_err(|_| "network_client_unavailable".into())
@@ -61,6 +87,9 @@ pub(crate) fn public_client_builder() -> ClientBuilder {
         // Operating-system roots are loaded only for Manager's system-trust option.
         .tls_built_in_native_certs(false)
         .redirect(reqwest::redirect::Policy::none())
+        // An address that does not answer (a home server's, away from home) is given up on in
+        // seconds, not after the whole request limit.
+        .connect_timeout(Duration::from_secs(8))
         // A name reached over plain HTTP may connect only to the home network.
         .dns_resolver(std::sync::Arc::new(crate::connection::HomeResolver))
         // Retry only through our durable coordinators, so payload attempts cannot evade admission.

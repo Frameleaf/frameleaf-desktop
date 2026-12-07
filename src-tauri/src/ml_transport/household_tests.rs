@@ -414,6 +414,7 @@ impl FakeServer {
         Ok(WorkerTransport::over(Connection {
             client,
             base: normalize_server(&saved.server)?,
+            reserved: worker.next_sequence,
             worker,
             identity: serde_json::from_value(serde_json::to_value(&device.identity).unwrap())
                 .unwrap(),

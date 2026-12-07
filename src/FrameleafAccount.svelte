@@ -12,8 +12,10 @@
 
   type Consent = { version: string; text: string; content: string };
   type Consents = { tos: Consent; privacy: Consent };
-  let { start, native, onsignedin, onbrowser, onownlogin, onback }: {
+  let { start, native, busy = $bindable(false), onsignedin, onbrowser, onownlogin, onback }: {
     start: 'sign-in' | 'create'; native: boolean;
+    /** True while a request is out, so the parent does not cancel under it. */
+    busy?: boolean;
     onsignedin: (account: CloudAccount) => void; onbrowser: () => void; onownlogin: () => void; onback: () => void;
   } = $props();
   // svelte-ignore state_referenced_locally
@@ -33,7 +35,6 @@
   let consents = $state<Consents | null>(null);
   let reading = $state<{ title: string; content: string } | null>(null);
   let disclosure = $state('');
-  let busy = $state(false);
   let failure = $state('');
   let failureCode = $state('');
   const countries = countryOptions(navigator.language);
@@ -200,7 +201,7 @@
     {#if mode === 'create'}
       <p>Already have an account? <button class="link" type="button" onclick={() => { mode = 'sign-in'; failure = ''; }}>Sign in</button></p>
     {:else}
-      <p>New to Frameleaf? <button class="link" type="button" onclick={() => { mode = 'create'; failure = ''; }}>Create an account</button>. <button class="link" type="button" onclick={onownlogin}>Sign in with a server Password instead</button>.</p>
+      <p>New to Frameleaf? <button class="link" type="button" onclick={() => { mode = 'create'; failure = ''; }}>Create an account</button>. <button class="link" type="button" disabled={busy} onclick={onownlogin}>Sign in with a server Password instead</button>.</p>
     {/if}
     <button class="btn quiet" type="button" disabled={busy} onclick={onback}>Back</button>
     <!-- Signing in goes through Sign in with Frameleaf in the browser; an emailed Verification Code is the other way. -->

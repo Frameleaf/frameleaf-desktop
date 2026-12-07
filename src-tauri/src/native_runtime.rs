@@ -318,7 +318,10 @@ impl PackFfmpeg {
 /// checks. Every byte is hashed once, when the runtime is installed (`check_every_byte`): a
 /// launch does not read the runtime again (owner, 2026-11-23). Anything amiss takes the full
 /// check, which names what is wrong.
-fn check_listed_files(root: &Path, files: &BTreeMap<String, Artifact>) -> Result<(), String> {
+pub(crate) fn check_listed_files(
+    root: &Path,
+    files: &BTreeMap<String, Artifact>,
+) -> Result<(), String> {
     let listed = absolute_directory(root).is_ok()
         && inventory(root)
             .is_ok_and(|found| found == files.keys().cloned().collect::<BTreeSet<_>>())
@@ -602,6 +605,24 @@ impl NativeSidecar {
         Ok(())
     }
 }
+/// Where a runtime's compiled Python is kept. Making one for a new runtime removes those left
+/// by runtimes not started for two months; one still in use is simply compiled again.
+fn bytecode_directory(private_root: &Path, manifest_sha256: &str) -> Option<PathBuf> {
+    let all = private_root.parent()?.join("bytecode");
+    let directory = all.join(manifest_sha256.get(..16)?);
+    if !directory.is_dir() {
+        crate::runtime_store::create_private_directory(&all).ok();
+        let old = std::time::Duration::from_secs(60 * 24 * 60 * 60);
+        for entry in fs::read_dir(&all).ok()?.flatten() {
+            let age = entry.metadata().and_then(|data| data.modified()).ok();
+            if age.is_some_and(|at| at.elapsed().is_ok_and(|age| age > old)) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        crate::runtime_store::create_private_directory(&directory).ok()?;
+    }
+    Some(directory)
+}
 impl Drop for NativeSidecar {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -745,10 +766,16 @@ impl VerifiedRuntime {
             }
         };
         let mut command = Command::new(self.root.join(relative(&self.manifest.python)?));
+        command.env_clear().arg("-I");
+        // Compiled Python is kept beside the scratch directory, per runtime, so only the first
+        // start of a runtime compiles its modules. The signed runtime itself is never written to.
+        match bytecode_directory(private_root, &self.manifest_sha256) {
+            Some(directory) => command
+                .arg("-X")
+                .arg(format!("pycache_prefix={}", directory.display())),
+            None => command.arg("-B"),
+        };
         command
-            .env_clear()
-            .arg("-I")
-            .arg("-B")
             .arg("-c")
             .arg(GATE)
             .args(metal::arguments(&self.manifest, &self.root, module)?)
@@ -982,6 +1009,26 @@ impl QualifiedRuntime {
     }
     pub fn manifest_sha256(&self) -> &str {
         &self.manifest_sha256
+    }
+    /// For keeping on this computer, so the model is tested once and not at every start.
+    pub(crate) fn stored(&self) -> serde_json::Value {
+        serde_json::json!({
+            "spec": String::from_utf8_lossy(&self.spec),
+            "report": self.report,
+            "manifestSha256": self.manifest_sha256,
+        })
+    }
+    /// What `stored` kept. It is only ever used with a qualification the server still holds for
+    /// exactly this report (`AcceptedQualification::bind`), so a changed file is simply not
+    /// accepted and the model is tested again.
+    pub(crate) fn from_stored(value: &serde_json::Value) -> Option<Self> {
+        let spec = value["spec"].as_str()?.as_bytes().to_vec();
+        let manifest_sha256 = value["manifestSha256"].as_str()?;
+        (value["report"].is_object() && digest_valid(manifest_sha256, 64)).then(|| Self {
+            spec,
+            report: value["report"].clone(),
+            manifest_sha256: manifest_sha256.into(),
+        })
     }
 }
 impl VerifiedRuntime {
@@ -1703,6 +1750,30 @@ mod tests {
     fn check(provider: &str, state: &str, cpu_nodes: bool, runtime: &str) -> Result<(), String> {
         let [report, spec] = report_for(provider, state, cpu_nodes);
         validate_report(&report, &spec, &"c".repeat(64), runtime, None, None)
+    }
+    #[test]
+    fn a_kept_qualification_proof_reads_back_as_it_was_and_a_damaged_one_does_not() {
+        let kept = serde_json::json!({
+            "spec": "{\"modelKey\":\"clip:é\"}",
+            "report": {"bindingSha256": "b".repeat(64)},
+            "manifestSha256": "a".repeat(64),
+        });
+        let proof = QualifiedRuntime::from_stored(&kept).unwrap();
+        assert_eq!(
+            proof.specification(),
+            "{\"modelKey\":\"clip:é\"}".as_bytes()
+        );
+        assert_eq!(proof.manifest_sha256(), "a".repeat(64));
+        assert_eq!(proof.stored(), kept);
+        for (field, value) in [
+            ("spec", serde_json::json!(1)),
+            ("report", serde_json::json!("x")),
+            ("manifestSha256", serde_json::json!("short")),
+        ] {
+            let mut damaged = kept.clone();
+            damaged[field] = value;
+            assert!(QualifiedRuntime::from_stored(&damaged).is_none(), "{field}");
+        }
     }
     #[test]
     fn report_is_accepted_only_for_the_provider_the_runtime_declares() {

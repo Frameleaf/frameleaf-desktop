@@ -236,7 +236,10 @@ pub(crate) async fn server_oauth_sign_in(
     state: tauri::State<'_, crate::DesktopState>,
     server: String,
     device_name: String,
+    // Add library: the session becomes another approved library, not a first sign-in.
+    add_library: Option<bool>,
 ) -> Result<crate::connection::ConnectionView, String> {
+    let add_library = add_library.unwrap_or(false);
     use tauri::Manager;
     crate::require_local(&window)?;
     let base = normalize_server(&server)?;
@@ -247,9 +250,10 @@ pub(crate) async fn server_oauth_sign_in(
         {
             return Err("local_host_active".into());
         }
-        if current.is_some()
-            || crate::credentials::load::<crate::connection::SavedConnection>("connection")?
-                .is_some()
+        if !add_library
+            && (current.is_some()
+                || crate::credentials::load::<crate::connection::SavedConnection>("connection")?
+                    .is_some())
         {
             return Err("sign_out_before_switching_servers".into());
         }
@@ -296,19 +300,17 @@ pub(crate) async fn server_oauth_sign_in(
 
     let mut current = state.0.lock().await;
     ready(&current)?;
-    let (saved, mut view) = crate::keep_login(&client, &base, login, &device_name, |saved| {
-        crate::credentials::confirm_new_sign_in("connection", saved, &window)
-    })
-    .await?;
-    if view.state == "preparing"
-        && view.features.worker_session
-        && crate::start_worker_setup(&app, &saved, false)
-            .await
-            .is_err()
-    {
-        view.state = "worker-setup-failed".into();
-    }
-    *current = Some(saved);
+    let kept = crate::keep_or_add(
+        &app,
+        &window,
+        &mut current,
+        &client,
+        &base,
+        login,
+        &device_name,
+        add_library,
+    );
+    let view = kept.await?;
     drop(current);
     crate::tray::refresh(&app).await;
     Ok(view)
@@ -375,6 +377,14 @@ async fn provider_window(app: &tauri::AppHandle, base: &Url, page: Url) -> Resul
                 // The provider's pages only: https anywhere, plain http only on this network. A blocked
                 // page ends the sign-in with an error rather than leaving a stuck window.
                 let allowed = provider_page_allowed(url);
+                // A frame inside the provider's page (a bot check loads `about:blank`, `blob:`
+                // or `data:`) is not somewhere the sign-in went: empty frames load, the others
+                // are refused, and neither ends the sign-in.
+                match url.scheme() {
+                    "about" => return true,
+                    "blob" | "data" => return false,
+                    _ => {}
+                }
                 if !allowed {
                     let _ = returned.send(Err("server_oauth_failed"));
                 }

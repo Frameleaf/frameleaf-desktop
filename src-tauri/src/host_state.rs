@@ -15,6 +15,17 @@ pub mod media_move;
 pub(crate) use activation::SafetySnapshot;
 
 const NAME: &str = "controller-state.json";
+/// The journal's next content, complete and synced before the journal itself is rewritten in
+/// place: a crash during that rewrite leaves this to read instead of a torn journal.
+const NEXT: &str = "controller-state.json.next";
+fn parse(bytes: &[u8]) -> Option<Marker> {
+    (bytes.len() <= 4096)
+        .then(|| serde_json::from_slice(bytes).ok())
+        .flatten()
+}
+fn next(root: &Dir) -> Option<Marker> {
+    parse(&root.read(NEXT).ok()?)
+}
 const ACTIVATION: &str = "restore-activation.json";
 const MEDIA_MOVE: &str = "media-move.pending";
 fn no_media_move(root: &Dir) -> Result<(), String> {
@@ -69,6 +80,8 @@ pub(crate) struct Owner {
     root: Dir,
     file: File,
     profile_identity: String,
+    /// Where the folder was when this lease was taken (`placement`).
+    physical: String,
     active: Option<Marker>,
     writable: bool,
 }
@@ -85,10 +98,24 @@ impl Drop for Owner {
         let _ = self.file.unlock();
     }
 }
-fn identity(root: &Dir) -> Result<String, String> {
+/// Where the folder physically is now: changes when it is restored, cloned or migrated.
+fn physical(root: &Dir) -> Result<String, String> {
     let value =
         crate::copy_source::root_identity(root).map_err(|_| "host_profile_identity_unavailable")?;
     Ok(format!("{:x}", Sha256::digest(value.as_bytes())))
+}
+/// The library's identity, which names its secrets: the one its journal recorded when it first
+/// started, so a library restored from a backup or moved to a new disk is still itself. A
+/// library that never started is known by where it is.
+fn identity(root: &Dir) -> Result<String, String> {
+    let recorded = next(root)
+        .or_else(|| parse(&root.read(NAME).ok()?))
+        .map(|marker| marker.profile_identity)
+        .filter(|value| crate::native_runtime::digest_valid(value, 64));
+    match recorded {
+        Some(value) => Ok(value),
+        None => physical(root),
+    }
 }
 // Use the same physical profile identity as the controller journal, independent of runtime upgrades.
 fn installation_uuid(profile_identity: &str) -> Uuid {
@@ -206,6 +233,7 @@ impl Owner {
         }
         .map_err(|_| "host_controller_already_owned")?;
         let profile_identity = identity(&root)?;
+        let physical = physical(&root)?;
         let owner = Self {
             #[cfg(windows)]
             _profile_pins: profile_pins,
@@ -213,6 +241,7 @@ impl Owner {
             root,
             file,
             profile_identity,
+            physical,
             active: None,
             writable,
         };
@@ -221,7 +250,7 @@ impl Owner {
     }
     fn placement(&self) -> Result<(), String> {
         let current = Dir::from_std_file(crate::host_storage::directory(&self.path)?);
-        if identity(&current)? != self.profile_identity {
+        if physical(&current)? != self.physical {
             return Err("host_profile_identity_changed".into());
         }
         valid_file(&self.file)?;
@@ -253,15 +282,17 @@ impl Owner {
             .take(4097)
             .read_to_end(&mut bytes)
             .map_err(|_| "host_controller_state_invalid")?;
+        // A complete next journal is at least as new as the journal: the write it was made
+        // for either finished or was cut short.
+        if let Some(marker) = next(&self.root) {
+            return Ok(Some(marker));
+        }
         if bytes.is_empty() {
             return Ok(None);
         }
-        if bytes.len() > 4096 {
-            return Err("host_controller_state_invalid".into());
-        }
-        serde_json::from_slice(&bytes)
+        parse(&bytes)
             .map(Some)
-            .map_err(|_| "host_controller_state_invalid".into())
+            .ok_or_else(|| "host_controller_state_invalid".into())
     }
     fn binding(&self, marker: &Marker, id: &str, sha: &str) -> Result<(), String> {
         if marker.schema_version != 1
@@ -282,11 +313,41 @@ impl Owner {
         }
         self.placement()?;
         let bytes = serde_json::to_vec(marker).map_err(|_| "host_controller_state_invalid")?;
-        // Keep the locked inode fixed. A partial write is invalid; fsync completes before any host effect.
+        // The journal's inode is the lease, so it is rewritten in place and cannot be renamed
+        // over. Its next content is made whole first (`NEXT`); fsync completes before any host
+        // effect.
+        // One whole copy exists at every step: a next journal left by a cut-short write may be
+        // the only one, so the journal is made whole from it before it is replaced.
+        self.repair()?;
+        let mut options = options(true);
+        options.truncate(true);
+        self.root
+            .open_with(NEXT, &options)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|_| file.sync_all()))
+            .map_err(|_| "host_controller_state_write_failed")?;
+        // The new name must outlive a power cut before the journal is emptied.
+        activation::sync_directory(&self.root).map_err(|_| "host_controller_state_write_failed")?;
+        self.rewrite(&bytes)?;
+        let _ = self.root.remove_file(NEXT);
+        let _ = activation::sync_directory(&self.root);
+        Ok(())
+    }
+    fn repair(&mut self) -> Result<(), String> {
+        match self.root.read(NEXT) {
+            Ok(kept) if parse(&kept).is_some() => {
+                // Its name must be durable before the journal is emptied for it.
+                activation::sync_directory(&self.root)
+                    .map_err(|_| "host_controller_state_write_failed")?;
+                self.rewrite(&kept)
+            }
+            _ => Ok(()),
+        }
+    }
+    fn rewrite(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.file
             .seek(SeekFrom::Start(0))
             .and_then(|_| self.file.set_len(0))
-            .and_then(|_| self.file.write_all(&bytes))
+            .and_then(|_| self.file.write_all(bytes))
             .and_then(|_| self.file.sync_all())
             .map_err(|_| "host_controller_state_write_failed".into())
     }
@@ -341,11 +402,11 @@ impl Owner {
                     .entries()
                     .map_err(|_| "host_controller_state_invalid")?
                 {
-                    if entry
+                    let name = entry
                         .map_err(|_| "host_controller_state_invalid")?
-                        .file_name()
-                        != NAME
-                    {
+                        .file_name();
+                    // A first journal write that was cut short leaves its unfinished next.
+                    if name != NAME && name != NEXT {
                         return Err("host_recovery_requires_manager".into());
                     }
                 }
@@ -1300,11 +1361,45 @@ mod tests {
         drop(inspector);
         let copy = Fixture::new();
         fs::copy(fixture.0.join(NAME), copy.0.join(NAME)).unwrap();
+        // A library restored from a backup or moved to a new disk is a new folder: it is still
+        // the same library, with the identity (and so the secrets) it first started with.
         let mut inspector = Owner::acquire(&copy.0, false).unwrap();
+        assert_eq!(inspector.inspect(ID, &sha()).unwrap().phase, Phase::Stopped);
         assert_eq!(
-            inspector.inspect(ID, &sha()).unwrap_err(),
-            "host_profile_identity_changed"
+            secure_installation_id(&copy.0).unwrap(),
+            secure_installation_id(&fixture.0).unwrap()
         );
+    }
+
+    #[test]
+    fn a_journal_write_cut_short_leaves_the_whole_next_journal_to_read() {
+        let fixture = Fixture::new();
+        let mut owner = Owner::acquire(&fixture.0, true).unwrap();
+        owner
+            .activate(ID, &sha(), crate::host_runtime::HostMode::Server)
+            .unwrap();
+        owner.clean_stop().unwrap();
+        assert!(!fixture.0.join(NEXT).exists());
+        // As a crash leaves it: the next journal whole, the journal itself emptied.
+        // Read through the owner's own handle: on Windows the lease locks the journal to others.
+        let journal = |owner: &mut Owner| {
+            let mut bytes = Vec::new();
+            owner.file.rewind().unwrap();
+            owner.file.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        fs::write(fixture.0.join(NEXT), journal(&mut owner)).unwrap();
+        owner.file.set_len(0).unwrap();
+        assert_eq!(owner.inspect(ID, &sha()).unwrap().phase, Phase::Stopped);
+        // The next write first makes the journal whole again, so the next journal is never the
+        // only copy while it is being replaced.
+        owner.repair().unwrap();
+        assert_eq!(journal(&mut owner), fs::read(fixture.0.join(NEXT)).unwrap());
+        // A next journal that was itself cut short is not read: the journal stands.
+        let marker = owner.read().unwrap().unwrap();
+        owner.write(&marker).unwrap();
+        fs::write(fixture.0.join(NEXT), b"{").unwrap();
+        assert_eq!(owner.inspect(ID, &sha()).unwrap().phase, Phase::Stopped);
     }
 
     #[test]

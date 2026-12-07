@@ -327,6 +327,9 @@ impl Restorer<'_> {
                     }
                     own(&made, entry);
                     set_times(&file, entry.mtime)?;
+                    // On disk before it takes its place: a power cut must not leave a file of the
+                    // right size and date with nothing in it, which a second restore would keep.
+                    file.sync_all()?;
                     Ok(bytes)
                 };
                 let wrote = write();

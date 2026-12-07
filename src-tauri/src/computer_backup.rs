@@ -83,10 +83,25 @@ fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
         .map_err(|_| "computer_backup_storage_failed")?;
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(value).expect("JSON"))
-        .and_then(|_| fs::rename(&temporary, path))
-        .map_err(|_| "computer_backup_storage_failed".into())
+    // The window and the backup agent both write these files: a temporary file of this
+    // process's own, so neither can publish half of the other's.
+    static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let temporary = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = fs::File::create(&temporary)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(&serde_json::to_vec_pretty(value).expect("JSON"))?;
+            file.sync_all()
+        })
+        .and_then(|_| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written.map_err(|_| "computer_backup_storage_failed".into())
 }
 
 // ---------------------------------------------------------------- settings (the person's choices)
@@ -382,6 +397,15 @@ pub(crate) fn load_state() -> State {
 
 pub(crate) fn update_state(change: impl FnOnce(&mut State)) -> State {
     let _guard = STATE_LOCK.lock();
+    // The backup agent is another process writing the same file: one read-change-write at a
+    // time across both. The system frees the lock if its holder dies; without one, carry on.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state_path().with_extension("lock"))
+        .ok();
+    let _held = lock.as_ref().map(|file| file.lock());
     let mut state = load_state();
     change(&mut state);
     let _ = write_json(&state_path(), &state);

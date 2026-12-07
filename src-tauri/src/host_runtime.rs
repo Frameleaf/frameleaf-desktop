@@ -11,7 +11,7 @@ mod windows_agent;
 #[cfg(windows)]
 pub use windows_agent::run as run_windows_host_agent;
 
-use crate::native_runtime::{digest_valid, relative, verify_files, Artifact};
+use crate::native_runtime::{check_listed_files, digest_valid, relative, verify_files, Artifact};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -113,7 +113,7 @@ pub struct BackupEngine {
     pub sha256: String,
 }
 impl VerifiedHostRuntime {
-    /// Keys and rollback floor are supplied by compiled desktop release authority, never by a server.
+    /// Keys and the minimum epoch are supplied by compiled desktop release authority, never by a server.
     pub fn verify(
         root: &Path,
         raw: &[u8],
@@ -121,7 +121,19 @@ impl VerifiedHostRuntime {
         trusted: &[VerifyingKey],
         minimum_epoch: u64,
     ) -> Result<Self, String> {
-        Self::verify_pinned(root, raw, signature, trusted, minimum_epoch, None)
+        Self::verify_pinned(root, raw, signature, trusted, minimum_epoch, None, true)
+    }
+    /// As `verify`, for a package that was installed here and hashed then (`host_install`): its
+    /// files are checked to be there at their listed sizes, and read whole only if one is not.
+    /// Opening the page and starting the library do not read the package again.
+    pub(crate) fn verify_installed(
+        root: &Path,
+        raw: &[u8],
+        signature: &[u8; 64],
+        trusted: &[VerifyingKey],
+        minimum_epoch: u64,
+    ) -> Result<Self, String> {
+        Self::verify_pinned(root, raw, signature, trusted, minimum_epoch, None, false)
     }
     /// The package a library last ran with, when this build's pins have moved on from it. The
     /// signature, the release floor, the platform and every file are checked exactly as for
@@ -136,8 +148,16 @@ impl VerifiedHostRuntime {
         minimum_epoch: u64,
         sources: &[CarrySource],
     ) -> Result<CarrySourceRuntime, String> {
-        Self::verify_pinned(root, raw, signature, trusted, minimum_epoch, Some(sources))
-            .map(CarrySourceRuntime)
+        Self::verify_pinned(
+            root,
+            raw,
+            signature,
+            trusted,
+            minimum_epoch,
+            Some(sources),
+            true,
+        )
+        .map(CarrySourceRuntime)
     }
     fn verify_pinned(
         root: &Path,
@@ -146,6 +166,7 @@ impl VerifiedHostRuntime {
         trusted: &[VerifyingKey],
         minimum_epoch: u64,
         carry_sources: Option<&[CarrySource]>,
+        every_byte: bool,
     ) -> Result<Self, String> {
         if raw.is_empty()
             || raw.len() > 16 * 1024 * 1024
@@ -232,7 +253,11 @@ impl VerifiedHostRuntime {
             &manifest.platform,
             &manifest.architecture,
         )?;
-        verify_files(root, &manifest.files)?;
+        if every_byte {
+            verify_files(root, &manifest.files)?;
+        } else {
+            check_listed_files(root, &manifest.files)?;
+        }
         Ok(Self {
             root: root.into(),
             manifest,
@@ -302,8 +327,9 @@ impl VerifiedHostRuntime {
         programs.check()?;
         Ok(programs)
     }
+    /// What a start checks: the files are there at their listed sizes (owner, 2026-11-23).
     pub fn check_files(&self) -> Result<(), String> {
-        verify_files(&self.root, &self.manifest.files)
+        check_listed_files(&self.root, &self.manifest.files)
     }
 }
 
@@ -1504,20 +1530,32 @@ impl VerifiedHostRuntime {
             self.root.parent().ok_or("native_manager_layout_invalid")?,
         )?;
         crate::runtime_store::private_directory(state)?;
-        if mode == HostMode::CheckpointCleanup {
+        let database = match &database_reference {
+            Some(reference) if mode.uses_database() => Some(reference.resolve(state)?),
+            None if mode.uses_database() => Some(state.join("database")),
+            _ => None,
+        };
+        let existing = match database.as_deref().map(std::fs::symlink_metadata) {
+            Some(Ok(_)) => true,
+            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err("host_storage_unavailable".into())
+            }
+            _ => false,
+        };
+        // The free-space floor is for creating a library and for the modes that write a copy of
+        // it. A library that exists still opens on a full disk: opening it is how its owner
+        // makes room.
+        let opens_existing = matches!(mode, HostMode::Server | HostMode::Database) && existing;
+        if mode == HostMode::CheckpointCleanup || opens_existing {
             crate::host_storage::check_cleanup(state)?;
         } else {
             crate::host_storage::check(state)?;
         }
-        if mode.uses_database() {
-            let database = match &database_reference {
-                Some(reference) => reference.resolve(state)?,
-                None => state.join("database"),
-            };
-            match std::fs::symlink_metadata(&database) {
-                Ok(_) => crate::host_storage::check(&database)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("host_storage_unavailable".into()),
+        if let Some(database) = database.as_deref().filter(|_| existing) {
+            if opens_existing {
+                crate::host_storage::check_cleanup(database)?;
+            } else {
+                crate::host_storage::check(database)?;
             }
         }
         let lease = private_file(&state.join("lease.lock"), false)?;
@@ -1583,7 +1621,17 @@ impl VerifiedHostRuntime {
             .current_dir(state)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(private_file(&state.join("agent.log"), true)?);
+            .stderr({
+                let log = private_file(&state.join("agent.log"), true)?;
+                // Starts again past 32 MB, as `host.log` does, so it cannot fill the disk.
+                if log
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() > 32 * 1024 * 1024)
+                {
+                    let _ = log.set_len(0);
+                }
+                log
+            });
         #[cfg(windows)]
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system_root);

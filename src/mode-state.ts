@@ -1,9 +1,6 @@
 import { describeError, errorCopy, workerReason, type WorkerReason } from './errors.ts';
 
 export type DesktopMode = 'local-server' | 'client-worker';
-export function safeMode(value: unknown): DesktopMode | null {
-  return value === 'local-server' || value === 'client-worker' ? value : null;
-}
 export function workerStatus({ state, workerSupported }: { state: string; workerSupported: boolean }): string {
   if (state === 'preparing-runtime') return 'Preparing the AI runtime';
   if (state === 'preparing-models') return 'Preparing selected models';

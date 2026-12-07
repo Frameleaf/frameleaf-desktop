@@ -111,7 +111,7 @@ async function restoreFixture(t, run) {
  });
 }
 
-test('failed initialization removes only its own empty directory and retains partial or replaced state',async t=>{
+test('failed initialization removes its own empty directory, marks its own partial one to be made again, and retains replaced state',async t=>{
  for(const mode of ['empty','partial','replaced'])await restoreFixture(t,async({c,binding,calls,failInitdb})=>{
   failInitdb(mode);
   await assert.rejects(owner.restoreHostDatabase(c,binding,new Promise(()=>{})),/host_command_failed/);
@@ -119,6 +119,11 @@ test('failed initialization removes only its own empty directory and retains par
   if(mode==='empty')await assert.rejects(filesystem.lstat(data),{code:'ENOENT'});
   if(mode==='partial')assert.equal(await readFile(join(data,'partial'),'utf8'),'retain partial database');
   if(mode==='replaced')assert.ok((await filesystem.lstat(data)).isDirectory());
+  // The marker names the folder this agent was making: the next start clears that folder only.
+  const made=await readFile(data+'.initializing','utf8').catch(()=>null),now=mode==='empty'?null:await filesystem.lstat(data,{bigint:true});
+  if(mode==='empty')assert.equal(made,null);
+  if(mode==='partial')assert.equal(made,`${now.dev}:${now.ino}`);
+  if(mode==='replaced')assert.notEqual(made,`${now.dev}:${now.ino}`);
   await assert.rejects(readFile(join(data,'..','database-password.tmp')),{code:'ENOENT'});
   assert.equal(await readFile(join(c.state,'database','sentinel'),'utf8'),'original database must survive');
  });
@@ -818,4 +823,18 @@ test('canonical target validation never publishes proof for schema, helper, rece
       assert.equal(await readFile(join(f.c.state, 'database/sentinel'), 'utf8'), 'original database must survive');
     });
   }
+});
+
+test('a moved library finds its database by name; a swapped folder inside the recorded one is refused',{skip:process.platform==='win32'},async t=>{
+  const base=await realpath(await mkdtemp(join(tmpdir(),'fl-host-ref-')));t.after(()=>rm(base,{recursive:true,force:true}));
+  const op='11111111-1111-4111-8111-111111111111',attempt='22222222-2222-4222-8222-222222222222';
+  const make=async profile=>{const paths=[profile,join(profile,'restore-targets'),join(profile,'restore-targets',op),join(profile,'restore-targets',op,attempt),join(profile,'restore-targets',op,attempt,'database')];
+    for(const path of paths)await mkdir(path,{mode:0o700});
+    return paths.map(path=>{const meta=lstatSync(path,{bigint:true});return createHash('sha256').update(`${meta.dev}:${meta.ino}`).digest('hex');});};
+  const first=join(base,'a'),identities=await make(first),reference={operationId:op,attemptId:attempt,identities};
+  assert.equal(await owner.readHostDatabase(first,reference),join(first,'restore-targets',op,attempt,'database'));
+  const moved=join(base,'b');await make(moved);
+  assert.equal(await owner.readHostDatabase(moved,reference),join(moved,'restore-targets',op,attempt,'database'));
+  renameSync(join(first,'restore-targets',op,attempt,'database'),join(base,'away'));await mkdir(join(first,'restore-targets',op,attempt,'database'),{mode:0o700});
+  await assert.rejects(owner.readHostDatabase(first,reference),/host_database_reference_invalid/);
 });

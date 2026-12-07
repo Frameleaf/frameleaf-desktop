@@ -155,7 +155,7 @@ fn owned_runtime_clears_ambient_credentials_and_stops_on_drop() {
 use std::{env,fs,io::{self,Read},thread,time::Duration};
 fn main(){
  let mut gate=[0;23];io::stdin().read_exact(&mut gate).unwrap();assert_eq!(&gate,b"frameleaf-native-start\n");
- let args:Vec<_>=env::args().collect();assert_eq!(args[1],"-I");assert_eq!(args[2],"-B");assert_eq!(args[3],"-c");assert!(["immich_ml.native_runtime","frameleaf_ml.native_runtime"].contains(&args[5].as_str()));
+ let args:Vec<_>=env::args().collect();assert_eq!(args[1],"-I");assert_eq!(args[2],"-X");assert!(args[3].starts_with("pycache_prefix=")&&args[3].contains("bytecode"));assert_eq!(args[4],"-c");assert!(["immich_ml.native_runtime","frameleaf_ml.native_runtime"].contains(&args[6].as_str()));
  let token=env::var("FRAMELEAF_ML_AUTH_TOKEN").unwrap();assert_eq!(token.len(),64);
  assert!(env::var("HOME").is_err());assert!(env::var("PYTHONPATH").is_err());assert!(env::var("AWS_SECRET_ACCESS_KEY").is_err());
  assert_eq!(env::var("MACHINE_LEARNING_MODEL_INTRA_OP_THREADS").unwrap(),"4");
@@ -163,7 +163,7 @@ fn main(){
  assert_eq!(env::var("MACHINE_LEARNING_REQUEST_THREADS").unwrap(),"1");
  #[cfg(unix)] unsafe { unsafe extern "C" { fn getpriority(which:i32,who:u32)->i32; } assert!(getpriority(0,0)>=10); }
  #[cfg(windows)] unsafe { #[link(name="kernel32")] unsafe extern "system" { fn GetCurrentProcess()->*mut std::ffi::c_void; fn GetPriorityClass(process:*mut std::ffi::c_void)->u32; } assert_eq!(GetPriorityClass(GetCurrentProcess()),0x4000); }
- fs::write("ready",args[5].as_bytes()).unwrap();loop{thread::sleep(Duration::from_millis(20));}
+ fs::write("ready",args[6].as_bytes()).unwrap();loop{thread::sleep(Duration::from_millis(20));}
 }
 "#).unwrap();
     let executable = if cfg!(windows) {
@@ -290,9 +290,9 @@ fn qualifier_checks_exit_report_binding_deadline_and_cancellation() {
 use std::{{env,fs,io::{{self,Read}},thread,time::Duration}};
 fn main(){{
  let mut gate=[0;23];io::stdin().read_exact(&mut gate).unwrap();assert_eq!(&gate,b"frameleaf-native-start\n");
- let args:Vec<_>=env::args().collect();assert!(["immich_ml.native_qualification","frameleaf_ml.native_qualification"].contains(&args[5].as_str()));
+ let args:Vec<_>=env::args().collect();assert!(["immich_ml.native_qualification","frameleaf_ml.native_qualification"].contains(&args[6].as_str()));
  let argument=|name:&str|args[args.iter().position(|v|v==name).unwrap()+1].clone();
- fs::write(std::path::Path::new(&argument("--cache-dir")).join("module"),&args[5]).unwrap();
+ fs::write(std::path::Path::new(&argument("--cache-dir")).join("module"),&args[6]).unwrap();
  let mode=fs::read_to_string(std::path::Path::new(&argument("--cache-dir")).join("mode")).unwrap_or_default();
  let report={report:?};
  if mode=="block"{{thread::sleep(Duration::from_secs(10));}}

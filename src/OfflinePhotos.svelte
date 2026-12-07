@@ -20,6 +20,7 @@
   let loading = $state(false);
   let busy = $state(false);
   let message = $state('');
+  let refreshSaid = '';
   let generation = 0;
   // Removing copies is confirmed first: one album, or (`'all'`) everything kept offline for this Library.
   let confirming = $state<Album | 'all' | null>(null);
@@ -53,11 +54,14 @@
         albumId = '';
         closeMedia();
       }
-      message = progress?.error ? explain(progress.error) : '';
+      // A refresh replaces only what a refresh said: a save or preview error stays until the next action.
+      const said = progress?.error ? explain(progress.error) : '';
+      if (said || message === refreshSaid) message = said;
+      refreshSaid = said;
     } catch (error) {
       albums = [];
       closeMedia();
-      message = explain(error);
+      message = refreshSaid = explain(error);
     } finally {
       loading = false;
     }
@@ -68,6 +72,7 @@
     const focus = () => { void refresh(); };
     let ticks = 0;
     const timer = setInterval(() => {
+      if (document.hidden) return;
       ticks += 1;
       if (ticks % 30 === 0) now = Date.now();
       const live = albums.filter(({ expiresAt }) => expiresAt * 1000 > Date.now());

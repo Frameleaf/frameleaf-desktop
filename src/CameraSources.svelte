@@ -11,9 +11,11 @@
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
-      const found = await invoke<Hint[]>('discover_camera_folders').catch(() => []);
-      if (stopped) return;
-      hints = found;
+      if (!document.hidden) {
+        const found = await invoke<Hint[]>('discover_camera_folders').catch(() => []);
+        if (stopped) return;
+        hints = found;
+      }
       timer = setTimeout(refresh, 5000);
     }
     void refresh();

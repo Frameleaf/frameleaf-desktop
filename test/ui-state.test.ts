@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatUsd, formatMicroUsd, formatUsdShort, formatBytes, percent, relativeTime, formatWhen, countdown, initials, hostOf, connectionTransport, connectionPath, pathIndicator, mergeServers, platformClass, workloadPill, workerTone, fingerprintShort, signInMethods, nearbySignIn, countryOptions, defaultCountry } from '../src/ui-state.ts';
+import { formatUsd, formatUsdShort, formatBytes, percent, relativeTime, formatWhen, countdown, initials, hostOf, connectionTransport, connectionPath, pathIndicator, mergeServers, platformClass, workloadPill, fingerprintShort, signInMethods, nearbySignIn, countryOptions, defaultCountry } from '../src/ui-state.ts';
 import type { CloudServer, DiscoveredServer } from '../src/server-types.ts';
 import { offlineExpiry, verifiedImportCount } from '../src/ui-state.ts';
 
@@ -34,10 +34,6 @@ test('money renders USD doubles and micro-USD integers without ever printing NaN
   assert.equal(formatUsd('12.6'), '$12.60');
   assert.equal(formatUsd(1234.5), '$1,234.50');
   for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, 'abc', {}, []]) assert.equal(formatUsd(bad), '—');
-  assert.equal(formatMicroUsd(2_100_000), '$2.10');
-  assert.equal(formatMicroUsd(33_500_000n), '$33.50');
-  assert.equal(formatMicroUsd('25000000'), '$25.00');
-  assert.equal(formatMicroUsd(undefined), '—');
   assert.equal(formatUsdShort(20), '$20');
   assert.equal(formatUsdShort(12.5), '$12.50');
 });
@@ -150,9 +146,6 @@ test('platform classes and worker pills are derived from strings only', () => {
   assert.deepEqual(workloadPill('ready'), { label: 'Ready', tone: 'ok', detail: 'Ready to help' });
   assert.equal(workloadPill('disabled').label, 'Off');
   assert.equal(workloadPill('mystery').label, 'mystery');
-  assert.equal(workerTone('working'), 'ok');
-  assert.equal(workerTone('paused'), 'off');
-  assert.equal(workerTone('qualifying'), 'wait');
 });
 
 test('connection transport reflects the server URL', () => {

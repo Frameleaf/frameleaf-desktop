@@ -896,12 +896,16 @@ impl CopyApproval {
             use std::os::unix::fs::OpenOptionsExt;
             receipt.mode(0o600);
         }
+        // Written whole beside it first: a power cut must not leave half a receipt, which
+        // would keep this file from ever being staged again.
+        let partial = path.join("receipt.json.tmp");
         let mut receipt = receipt
-            .open(path.join("receipt.json"))
+            .open(&partial)
             .map_err(|_| "source_stage_write_failed")?;
         receipt
             .write_all(&data)
             .and_then(|_| receipt.sync_all())
+            .and_then(|_| fs::rename(&partial, path.join("receipt.json")))
             .map_err(|_| "source_stage_write_failed")?;
         cleanup.0.take();
         Ok(result)
@@ -1015,6 +1019,18 @@ impl StagedCopy {
         identity: &DeviceIdentity,
         destination: &Path,
     ) -> Result<cap_std::fs::File, String> {
+        self.open(saved, identity, destination, true)
+    }
+    /// The staged original, its signed receipt checked. `every_byte` reads it all against the
+    /// receipt's hash; without it only the size is compared, for a copy already read once (the
+    /// server compares the hash of what it receives before it keeps anything).
+    pub(crate) fn open(
+        &self,
+        saved: &SavedConnection,
+        identity: &DeviceIdentity,
+        destination: &Path,
+        every_byte: bool,
+    ) -> Result<cap_std::fs::File, String> {
         self.approval.validate(saved, identity)?;
         if Uuid::parse_str(&self.id)
             .map_err(|_| "source_stage_invalid")?
@@ -1031,6 +1047,13 @@ impl StagedCopy {
         crate::native_runtime::absolute_directory(&destination.join(&self.id))?;
         let relative = Path::new(&self.id).join("original");
         let mut file = staged_file(&dir, &relative)?;
+        if !every_byte {
+            let size = file.metadata().map_err(|_| "source_stage_unavailable")?;
+            return match size.len() == self.bytes {
+                true => Ok(file),
+                false => Err("source_stage_changed".into()),
+            };
+        }
         let mut hash = Sha256::new();
         let mut bytes = 0u64;
         let mut buffer = [0u8; 65536];

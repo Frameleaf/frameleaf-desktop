@@ -29,13 +29,6 @@ export function formatUsd(value: unknown): string {
   const text = usdFormat.format(Math.abs(amount) < 0.005 ? 0 : amount);
   return text.startsWith('-$') ? `−$${text.slice(2)}` : text;
 }
-/** Micro-USD integers (1,000,000 = $1.00) as the cloud ledger keeps them; bigint and numeric strings are accepted. */
-export function formatMicroUsd(value: unknown): string {
-  if (typeof value === 'bigint') return formatUsd(Number(value) / 1_000_000);
-  const micro = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
-  if (typeof micro !== 'number' || !Number.isFinite(micro)) return '—';
-  return formatUsd(micro / 1_000_000);
-}
 /** "$31.40" or "$20" for whole-dollar caps shown in segmented controls. */
 export function formatUsdShort(value: number): string {
   return Number.isInteger(value) ? `$${value.toLocaleString('en-US')}` : formatUsd(value);
@@ -253,11 +246,6 @@ export function workloadPill(state: string): { label: string; tone: 'ok' | 'wait
     default: return { label: state, tone: 'off', detail: state };
   }
 }
-export function workerTone(state: string): 'ok' | 'wait' | 'off' {
-  if (['working', 'waiting-for-work', 'qualified'].includes(state)) return 'ok';
-  if (['stopped', 'paused', 'revoked', 'incompatible', 'setup-needs-attention', 'no-eligible-work', 'worker-setup-failed', 'credential-store-unavailable', 'identity-changed', 'offline', 'enrollment-failed'].includes(state)) return 'off';
-  return 'wait';
-}
 
 // ---- misc ---------------------------------------------------------------------------------------
 export function shortId(value: unknown, length = 12): string { return typeof value === 'string' ? value.slice(0, length) : ''; }
@@ -266,7 +254,6 @@ export function fingerprintShort(value: unknown): string {
   const hex = value.replace(/[^0-9a-f]/gi, '').toUpperCase();
   return hex.length >= 8 ? `${hex.slice(0, 4)}…${hex.slice(-4)}` : value;
 }
-export function clamp(value: number, min: number, max: number): number { return Math.min(max, Math.max(min, value)); }
 
 /** The sign-in methods to show for a server: Frameleaf only when linked, the OAuth provider's name when it has one. */
 export function signInMethods(options: Pick<SignInOptions, 'frameleafSignIn' | 'linked' | 'passwordLogin' | 'oauth' | 'oauthButtonText'>): { frameleaf: boolean; password: boolean; oauth: string } {

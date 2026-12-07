@@ -40,7 +40,7 @@ test('reconnect attempts back off from five seconds to a five minute ceiling, in
 test('the window renders the kept sign-in panel in place of the sign-in form and retries by itself', () => {
   const app = readFileSync(new URL('../src/App.svelte', import.meta.url), 'utf8');
   // The panel branch comes first, so the Welcome sign-in form is not rendered while a sign-in is kept.
-  assert.match(app, /\{#if kept\.panel\}[\s\S]*?\{kept\.panel\.title\}[\s\S]*?\{:else if !connection\}\s*<Welcome/);
+  assert.match(app, /\{#if kept\.panel && !addingLibrary\}[\s\S]*?\{kept\.panel\.title\}[\s\S]*?\{:else if !connection \|\| addingLibrary\}\s*<Welcome/);
   assert.match(app, /const kept = \$derived\(savedSignInView\(connection \? null : keptSignIn\)\)/);
   // The retries run in the backend, so they go on while the window is hidden: the window keeps no
   // timer of its own and only hears what an attempt led to.

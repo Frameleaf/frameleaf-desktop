@@ -281,20 +281,16 @@ enum Encoder {
     },
     Pack(Arc<InstalledFfmpeg>),
 }
-/// The program of one job. A pack's goes through its release's epoch check at every launch.
+/// The program of one job, and the pack it came from, kept installed while the job runs.
 #[derive(Clone)]
 struct Ffmpeg {
     path: PathBuf,
-    pack: Option<Arc<InstalledFfmpeg>>,
+    /// Never read: holding it keeps the pack's lease for as long as the job has the program.
+    _pack: Option<Arc<InstalledFfmpeg>>,
 }
 impl Ffmpeg {
     fn launch<T>(&self, start: impl FnOnce(&Path) -> Result<T, ()>) -> Result<T, ()> {
-        match &self.pack {
-            Some(pack) => pack
-                .launch(|| start(&self.path).map_err(|()| "transcode_launch_failed".to_string()))
-                .map_err(|_| ()),
-            None => start(&self.path),
-        }
+        start(&self.path)
     }
 }
 impl Encoder {
@@ -320,12 +316,12 @@ impl Encoder {
             Self::Host { package, runtime } => {
                 let lease = CodeLease::acquire_existing(package)?;
                 let path = runtime.ffmpeg()?;
-                Ok((Some(lease), Ffmpeg { path, pack: None }))
+                Ok((Some(lease), Ffmpeg { path, _pack: None }))
             }
             Self::Pack(pack) => {
                 let path = pack.check()?;
-                let pack = Some(pack.clone());
-                Ok((None, Ffmpeg { path, pack }))
+                let _pack = Some(pack.clone());
+                Ok((None, Ffmpeg { path, _pack }))
             }
         }
     }
@@ -673,6 +669,7 @@ async fn download(worker: &WorkerTransport, job: &Job, path: &Path) -> Result<()
         .and_then(Result::ok)
         .ok_or(End::HandBack("cancelled"))?;
     let mut received = 0u64;
+    let mut pending = Vec::new();
     loop {
         let chunk = tokio::time::timeout(STALL_LIMIT, response.chunk())
             .await
@@ -683,14 +680,23 @@ async fn download(worker: &WorkerTransport, job: &Job, path: &Path) -> Result<()
         if received > job.source_bytes {
             return Err(INVALID);
         }
-        file = blocking(move || file.write_all(&chunk).map(|()| file))
-            .await
-            .and_then(Result::ok)
-            .ok_or(End::HandBack("insufficient-disk"))?;
+        // One hop to the blocking pool per megabyte, not per network chunk.
+        pending.extend_from_slice(&chunk);
+        if pending.len() >= 1024 * 1024 {
+            let block = std::mem::take(&mut pending);
+            file = blocking(move || file.write_all(&block).map(|()| file))
+                .await
+                .and_then(Result::ok)
+                .ok_or(End::HandBack("insufficient-disk"))?;
+        }
     }
     if received != job.source_bytes {
         return Err(INVALID);
     }
+    file = blocking(move || file.write_all(&pending).map(|()| file))
+        .await
+        .and_then(Result::ok)
+        .ok_or(End::HandBack("insufficient-disk"))?;
     blocking(move || file.sync_all())
         .await
         .and_then(Result::ok)
@@ -1192,7 +1198,7 @@ mod tests {
             for pass in passes(two_pass) {
                 let program = Ffmpeg {
                     path: ffmpeg.clone(),
-                    pack: None,
+                    _pack: None,
                 };
                 encode(&job, &workspace.0, &program, *pass, &progress, &launches)
                     .await

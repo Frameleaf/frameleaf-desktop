@@ -8,9 +8,9 @@
   import StepUp from '../StepUp.svelte';
   import { verificationRequired, type StepOffer } from '../sign-in-steps';
   import { backupKeyText, backupRunText, formatBytes, formatDate, relativeTime, percent, formatWhen } from '../ui-state';
-  import type { CloudStatus, ServerSummary } from '../server-types';
+  import type { CloudStatus } from '../server-types';
 
-  let { native, summary }: { native: boolean; summary: ServerSummary | null } = $props();
+  let { native }: { native: boolean } = $props();
   let data = $state<CloudStatus | null>(null);
   let busy = $state(false);
   let failure = $state('');

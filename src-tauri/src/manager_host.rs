@@ -1231,12 +1231,15 @@ impl NativeManager {
             .ok_or("native_manager_launch_failed")?;
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let result = BufReader::new(stdout)
+            let mut stdout = BufReader::new(stdout);
+            let result = (&mut stdout)
                 .take(1025)
                 .read_until(b'\n', &mut bytes)
                 .map(|_| bytes)
                 .map_err(|_| "native_manager_receipt_invalid".into());
             let _ = receipt_tx.send(result);
+            // Keep the pipe open and empty: anything Manager prints later must not break it.
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         });
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {

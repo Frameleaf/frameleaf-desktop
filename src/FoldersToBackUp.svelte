@@ -194,7 +194,7 @@
 </section>
 
 {#if sheet === 'add'}
-  <Sheet title="Add a folder to back up" wide {busy} onclose={() => { sheet = null; }} onsubmit={add}>
+  <Sheet title="Add a folder to back up" wide {busy} error={message} onclose={() => { sheet = null; }} onsubmit={add}>
     <label for="fw-folder">Folder</label>
     <div class="with-button">
       <input id="fw-folder" readonly value={chosen?.path ?? ''} placeholder="No folder chosen" />

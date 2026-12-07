@@ -517,10 +517,16 @@ fn renewed_worker(
     Ok(renewed)
 }
 
+/// Sequence numbers reserved in the credential store at a time.
+const SEQUENCE_BLOCK: u32 = 64;
 struct Connection {
     client: Client,
     base: Url,
     worker: SavedWorker,
+    /// The `next_sequence` the credential store holds. Numbers below it are already reserved, so
+    /// only every `SEQUENCE_BLOCK`th signed request reads and writes the store. The server takes
+    /// any higher number than the last, so the numbers a crash leaves unused are simply skipped.
+    reserved: u32,
     identity: DeviceIdentity,
     /// Durable sequence and token checkpoints; tests keep them out of the OS credential store.
     checkpoint: fn(&SavedWorker, &SavedWorker) -> Result<(), String>,
@@ -620,6 +626,12 @@ impl Connection {
         }
         Ok(())
     }
+    /// The worker record as the credential store holds it.
+    fn stored(&self) -> SavedWorker {
+        let mut stored = self.worker.clone();
+        stored.next_sequence = self.reserved;
+        stored
+    }
     async fn ensure_current(&mut self) -> Result<(), String> {
         self.resync().await?;
         if renewal_due(&self.worker, self.now()?)? {
@@ -633,7 +645,8 @@ impl Connection {
             .await?;
         let session: SessionResponse = worker_json(response, 65_536).await?;
         let worker = renewed_worker(&self.worker, &session, self.now()?)?;
-        (self.checkpoint)(&self.worker, &worker)?;
+        (self.checkpoint)(&self.stored(), &worker)?;
+        self.reserved = worker.next_sequence;
         self.worker = worker;
         Ok(())
     }
@@ -658,15 +671,23 @@ impl Connection {
         payload: &str,
         body_limit: Option<std::time::Duration>,
     ) -> Result<Response, String> {
-        let expected = self.worker.clone();
-        let checkpoint = self.checkpoint;
+        if self.worker.next_sequence >= self.reserved {
+            // Reserve before sending so a crash can skip counters but can never replay one.
+            let mut block = self.worker.clone();
+            block.next_sequence = block
+                .next_sequence
+                .saturating_add(SEQUENCE_BLOCK)
+                .min(2_147_483_647);
+            (self.checkpoint)(&self.stored(), &block)?;
+            self.reserved = block.next_sequence;
+        }
         let proof = reserve_proof_at(
             &mut self.worker,
             &self.identity,
             operation,
             payload,
             self.clock.skew_ms(),
-            |value| checkpoint(&expected, value),
+            |_| Ok(()),
         )?;
         let header =
             STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| "worker_proof_invalid")?);
@@ -1122,6 +1143,7 @@ impl WorkerTransport {
         Ok(Self::over(Connection {
             client: transport::client()?,
             base: normalize_server(&saved.server)?,
+            reserved: worker.next_sequence,
             worker,
             identity,
             checkpoint: credentials::save_worker_checkpoint,
@@ -1164,36 +1186,6 @@ impl WorkerTransport {
             &raw,
             connection.now()?,
         )
-    }
-    pub async fn read_qualification(
-        &self,
-        profile: &ApprovedProfile,
-        attestation: &RuntimeAttestation,
-        id: &str,
-    ) -> Result<QualificationChallenge, String> {
-        profile.challenge(id)?;
-        let mut connection = self.0.lock().await;
-        let response = connection
-            .request(
-                Method::GET,
-                &format!("api/desktop/worker/challenges/{id}"),
-                &format!("challenge:{id}"),
-                "",
-            )
-            .await?;
-        let value: serde_json::Value = worker_json(response, 4 * 1024 * 1024).await?;
-        let raw = serde_json::to_vec(&value).map_err(|_| "worker_challenge_invalid")?;
-        let challenge = QualificationChallenge::bind(
-            &connection.worker,
-            profile,
-            attestation,
-            &raw,
-            connection.now()?,
-        )?;
-        if challenge.id() != id {
-            return Err("worker_challenge_invalid".into());
-        }
-        Ok(challenge)
     }
     pub async fn submit_qualification(
         &self,
@@ -1249,15 +1241,41 @@ impl WorkerTransport {
         Ok(accepted)
     }
 
-    pub async fn claim(
+    /// Carry on a qualification this computer already holds, with no test: the server checks it
+    /// against the models configured now and grants it to this session for another hour. Any
+    /// refusal (a server from before this, a withdrawn model, a changed profile) means the model
+    /// is tested again.
+    pub(crate) async fn renew_qualification(
         &self,
-        qualification: &AcceptedQualification,
-    ) -> Result<Option<ClaimedTask>, String> {
-        Ok(self
-            .claim_many(&[qualification])
-            .await?
-            .map(|(_, task)| task))
+        profile: &ApprovedProfile,
+        qualified: &QualifiedRuntime,
+        id: &str,
+    ) -> Result<AcceptedQualification, String> {
+        profile.challenge(id)?;
+        let mut connection = self.0.lock().await;
+        let response = connection
+            .request(
+                Method::POST,
+                &format!("api/desktop/worker/qualifications/{id}/renew"),
+                &format!("renew-qualification:{id}"),
+                "{}",
+            )
+            .await?;
+        let value: serde_json::Value = qualification_json(response, 65_536).await?;
+        let raw = serde_json::to_vec(&value).map_err(|_| "worker_qualification_invalid")?;
+        let accepted = AcceptedQualification::bind(
+            &connection.worker,
+            profile,
+            qualified,
+            &raw,
+            connection.now()?,
+        )?;
+        if accepted.id() != id {
+            return Err("worker_qualification_invalid".into());
+        }
+        Ok(accepted)
     }
+
     pub async fn claim_many(
         &self,
         qualifications: &[&AcceptedQualification],
@@ -1438,16 +1456,6 @@ impl WorkerTransport {
         )
         .await
         .map(|ack| ack.accepted)
-    }
-    pub async fn renew(&self) -> Result<(), String> {
-        self.0.lock().await.renew().await
-    }
-    pub async fn revoke(&self) -> Result<bool, String> {
-        let mut connection = self.0.lock().await;
-        let response = connection
-            .request(Method::DELETE, "api/desktop/worker/session", "revoke", "")
-            .await?;
-        Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
     }
 }
 

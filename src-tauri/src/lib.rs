@@ -297,6 +297,7 @@ async fn prepare_view(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn connect_server(
     window: WebviewWindow,
     app: tauri::AppHandle,
@@ -305,12 +306,15 @@ async fn connect_server(
     email: String,
     password: String,
     device_name: String,
+    // Add library: the session becomes another approved library, not a first sign-in.
+    add_library: Option<bool>,
 ) -> Result<SignInOutcome, String> {
+    let add_library = add_library.unwrap_or(false);
     let step = SignInStep::Password {
         email: &email,
         password: Zeroizing::new(password),
     };
-    connect_with(window, app, state, &server, step, &device_name).await
+    connect_with(window, app, state, &server, step, &device_name, add_library).await
 }
 
 /// The second step of `connect_server`: one proof for the transaction it returned.
@@ -325,13 +329,15 @@ async fn connect_server_step(
     method: String,
     proof: String,
     device_name: String,
+    add_library: Option<bool>,
 ) -> Result<SignInOutcome, String> {
+    let add_library = add_library.unwrap_or(false);
     let step = SignInStep::Proof {
         transaction: Zeroizing::new(transaction),
         method: &method,
         proof: Zeroizing::new(proof),
     };
-    connect_with(window, app, state, &server, step, &device_name).await
+    connect_with(window, app, state, &server, step, &device_name, add_library).await
 }
 
 /// What a sign-in command answers: the connection, or the step that would complete the sign-in.
@@ -365,9 +371,10 @@ enum SignInStep<'a> {
     },
 }
 
+#[cfg(test)]
 pub(crate) enum SignIn {
     Done(Box<SavedConnection>, ConnectionView),
-    Next(server_steps::Pending),
+    Next,
 }
 
 async fn connect_with(
@@ -377,28 +384,38 @@ async fn connect_with(
     server: &str,
     step: SignInStep<'_>,
     device_name: &str,
+    add_library: bool,
 ) -> Result<SignInOutcome, String> {
     require_local(&window)?;
     let mut current = state.0.lock().await;
     if app.state::<host_setup::HostSetup>().background_active() {
         return Err("local_host_active".into());
     }
-    if current.is_some() || credentials::load::<SavedConnection>("connection")?.is_some() {
+    if !add_library
+        && (current.is_some() || credentials::load::<SavedConnection>("connection")?.is_some())
+    {
         return Err("sign_out_before_switching_servers".into());
     }
     let client = transport::client()?;
-    let signed_in = sign_in_step(
-        &client,
-        server,
-        step,
-        device_name,
-        || credentials::foreground_identity(&window),
-        |saved| credentials::confirm_new_sign_in("connection", saved, &window),
-    )
+    let (base, answer) = step_answer(&client, server, step, device_name, || {
+        credentials::foreground_identity(&window)
+    })
     .await?;
-    let (saved, mut view) = match signed_in {
-        SignIn::Done(saved, view) => (*saved, view),
-        SignIn::Next(pending) => {
+    let connection = match answer {
+        server_steps::Step::Done(login) => {
+            let kept = keep_or_add(
+                &app,
+                &window,
+                &mut current,
+                &client,
+                &base,
+                login,
+                device_name,
+                add_library,
+            );
+            kept.await?
+        }
+        server_steps::Step::Next(pending) => {
             return Ok(SignInOutcome::Next {
                 transaction: pending.transaction.as_str().to_owned(),
                 methods: pending.methods,
@@ -407,16 +424,40 @@ async fn connect_with(
             })
         }
     };
+    drop(current);
+    tray::refresh(&app).await;
+    Ok(SignInOutcome::Done { connection })
+}
+
+/// A server session from any sign-in method: this computer's saved connection, or, from Add
+/// library, another approved library (the one in use is parked, not signed out).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn keep_or_add(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    current: &mut Option<SavedConnection>,
+    client: &reqwest::Client,
+    base: &url::Url,
+    login: LoginResponse,
+    device_name: &str,
+    add_library: bool,
+) -> Result<ConnectionView, String> {
+    if add_library {
+        let target = saved_login(base, login, device_name);
+        return library_switch::approve(window, app, current, client, target).await;
+    }
+    let (saved, mut view) = keep_login(client, base, login, device_name, |saved| {
+        credentials::confirm_new_sign_in("connection", saved, window)
+    })
+    .await?;
     if view.state == "preparing"
         && view.features.worker_session
-        && start_worker_setup(&app, &saved, false).await.is_err()
+        && start_worker_setup(app, &saved, false).await.is_err()
     {
         view.state = "worker-setup-failed".into();
     }
     *current = Some(saved);
-    drop(current);
-    tray::refresh(&app).await;
-    Ok(SignInOutcome::Done { connection: view })
+    Ok(view)
 }
 
 /// The password step alone, as the sign-in fixtures call it.
@@ -435,6 +476,7 @@ async fn sign_in(
     sign_in_step(client, server, step, device_name, identity, confirm).await
 }
 
+#[cfg(test)]
 async fn sign_in_step(
     client: &reqwest::Client,
     server: &str,
@@ -443,6 +485,24 @@ async fn sign_in_step(
     identity: impl FnOnce() -> Result<connection::DeviceIdentity, String>,
     confirm: impl FnOnce(&SavedConnection) -> Result<(), String>,
 ) -> Result<SignIn, String> {
+    match step_answer(client, server, step, device_name, identity).await? {
+        (base, server_steps::Step::Done(login)) => {
+            keep_login(client, &base, login, device_name, confirm)
+                .await
+                .map(|(saved, view)| SignIn::Done(Box::new(saved), view))
+        }
+        (_, server_steps::Step::Next(_)) => Ok(SignIn::Next),
+    }
+}
+
+/// One sign-in step sent to the server: its session, or the step it asks for next.
+async fn step_answer(
+    client: &reqwest::Client,
+    server: &str,
+    step: SignInStep<'_>,
+    device_name: &str,
+    identity: impl FnOnce() -> Result<connection::DeviceIdentity, String>,
+) -> Result<(url::Url, server_steps::Step), String> {
     let base = normalize_server(server)?;
     if let SignInStep::Password { email, password } = &step {
         let email = email.trim();
@@ -463,37 +523,7 @@ async fn sign_in_step(
             proof,
         } => server_steps::proof(client, &base, transaction, method, proof).await?,
     };
-    match answer {
-        server_steps::Step::Done(login) => keep_login(client, &base, login, device_name, confirm)
-            .await
-            .map(|(saved, view)| SignIn::Done(Box::new(saved), view)),
-        server_steps::Step::Next(pending) => Ok(SignIn::Next(pending)),
-    }
-}
-
-/// The password step for adding another approved library. A library that asks for another
-/// sign-in step is refused here; it can still be signed in to from the start screen.
-async fn request_login(
-    client: &reqwest::Client,
-    server: &str,
-    email: &str,
-    password: String,
-    device_name: &str,
-    identity: impl FnOnce() -> Result<connection::DeviceIdentity, String>,
-) -> Result<(url::Url, LoginResponse), String> {
-    let base = normalize_server(server)?;
-    let password = Zeroizing::new(password);
-    let email = email.trim();
-    if email.is_empty() || email.len() > 320 || password.is_empty() || password.len() > 4096 {
-        return Err("login_details_invalid".into());
-    }
-    // Check secure persistence and the device identity before sending a password.
-    let identity = identity()?;
-    identity.enrollment("validation", "validation", device_name, "client-worker")?;
-    match server_steps::password(client, &base, email, &password).await? {
-        server_steps::Step::Done(login) => Ok((base, login)),
-        server_steps::Step::Next(_) => Err("library_sign_in_steps_required".into()),
-    }
+    Ok((base, answer))
 }
 
 /// A server session from any sign-in method becomes this computer's saved connection.
@@ -1081,7 +1111,6 @@ pub fn run() {
             host_commands::quit_local_host,
             connect_server,
             library_switch::approved_libraries,
-            library_switch::add_approved_library,
             library_switch::activate_approved_library,
             library_switch::remove_approved_library,
             connect_server_step,
@@ -1852,17 +1881,6 @@ async fn control_photo_import(
     let saved = current.as_ref().ok_or("sign_in_required")?;
     let base = import_base(&app)?;
     let status = match action.as_str() {
-        "watch-resume" => {
-            return app
-                .state::<source_import::SourceJobs>()
-                .resume_watch(app.clone(), base, saved.clone())
-                .await;
-        }
-        "watch-pause" => {
-            app.state::<source_import::SourceJobs>()
-                .pause_watch(&base, saved)
-                .await
-        }
         "resume" => {
             return app
                 .state::<source_import::SourceJobs>()

@@ -816,23 +816,6 @@ impl NativePredictor {
         state.0.stop()?;
         outcome
     }
-    /// The sealed qualification and installed runtime must have the same signed manifest identity.
-    pub fn start(
-        installed: &InstalledRuntime,
-        qualified: &QualifiedRuntime,
-        qualification: &AcceptedQualification,
-        cache: &Path,
-        private_root: &Path,
-        port: u16,
-    ) -> Result<Self, String> {
-        Self::start_many(
-            installed,
-            &[(qualified, qualification)],
-            cache,
-            private_root,
-            port,
-        )
-    }
     pub fn start_many(
         installed: &InstalledRuntime,
         bindings: &[(&QualifiedRuntime, &AcceptedQualification)],
@@ -938,6 +921,21 @@ impl NativePredictor {
             roles,
             failed: None,
         })
+    }
+    /// Carry the loaded models on under newly accepted qualifications of the same models, in
+    /// the order they were started with: the processes are bound to a model and its settings,
+    /// not to the grant the server leases tasks under.
+    pub(crate) fn rebind<'a>(
+        &mut self,
+        accepted: impl ExactSizeIterator<Item = &'a AcceptedQualification>,
+    ) -> Result<(), String> {
+        if accepted.len() != self.roles.len() {
+            return Err("worker_predictor_qualification_changed".into());
+        }
+        for (role, accepted) in self.roles.iter_mut().zip(accepted) {
+            role.qualification_id = accepted.id().into();
+        }
+        Ok(())
     }
     /// Stop every process; the first failure is reported after all were asked to stop.
     pub fn stop(&mut self) -> Result<(), String> {

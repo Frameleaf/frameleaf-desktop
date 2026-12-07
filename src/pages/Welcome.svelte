@@ -14,9 +14,11 @@
   import { mergeServers, initials, computerWord, platformFromUserAgent, nearbySignIn, type ServerEntry } from '../ui-state';
   import type { Connection, CloudAccount, CloudServer, DiscoveredServer, SignInOptions, SignInOutcome } from '../server-types';
 
-  let { native, hostActive, cloudAccount, managerRevision, librariesBusy = false, onlibraries = undefined, onlocked, onconnected, oncloudaccount, onhostactive, onmanagerchange, onmanagerstate }: {
+  let { native, hostActive, cloudAccount, managerRevision, librariesBusy = false, onlibraries = undefined, addLibrary = false, oncanceladd = undefined, onlocked, onconnected, oncloudaccount, onhostactive, onmanagerchange, onmanagerstate }: {
     /** Opens the libraries saved on this computer; left out where switching is not possible. */
     librariesBusy?: boolean; onlibraries?: (() => void) | undefined;
+    /** Add library: every sign-in here approves another library and keeps the one in use; `oncanceladd` goes back to it. */
+    addLibrary?: boolean; oncanceladd?: (() => void) | undefined;
     native: boolean; hostActive: boolean; cloudAccount: CloudAccount | null; managerRevision: number;
     onlocked: () => void; onconnected: (connection: Connection) => void; oncloudaccount: (account: CloudAccount | null) => void;
     onhostactive: (active: boolean) => void; onmanagerchange: () => void; onmanagerstate: (paired: boolean) => void;
@@ -37,6 +39,7 @@
   let managerOnly = $state(false);
   let server = $state('');
   let busy = $state(false);
+  let signInBusy = $state(false);
   let discovering = $state(false);
   let cloudBusy = $state(false);
   let loadingServers = $state(false);
@@ -68,14 +71,21 @@
     } finally { cloudBusy = false; }
   }
   onMount(() => { if (native) { void restoreCloud(); void lookNearby(); } });
+  // One search of the network at a time: the page and the account's server list share its answer.
+  let discovery: Promise<DiscoveredServer[]> | null = null;
+  function discover() {
+    return discovery ??= invoke<DiscoveredServer[]>('discover_servers').then(value => value ?? []).finally(() => { discovery = null; });
+  }
   async function lookNearby() {
     looking = true;
-    try { nearby = await invoke<DiscoveredServer[]>('discover_servers') ?? []; } catch { nearby = []; }
+    try { nearby = await discover(); } catch { nearby = []; }
     finally { looking = false; }
   }
   /** Asks the server at `address` how one signs in, then shows its sign-in screen. Nothing secret is sent. */
   async function openServer(address: string) {
-    if (!native || lookingUp || !address) return;
+    if (!native || lookingUp) return;
+    // A server listed without an address that reaches it from here: its address is asked for.
+    if (!address) { if (step !== 'address') { step = 'address'; notice = ''; failure = 'Frameleaf has no address that reaches this server from here. Enter the server’s address to sign in.'; } return; }
     lookingUp = true; failure = ''; notice = '';
     try { signIn = await invoke<SignInOptions>('server_sign_in_options', { server: address.trim() }); step = 'server'; }
     catch (error) { failure = explain(error); }
@@ -89,7 +99,7 @@
   function lookUp(event: SubmitEvent) { event.preventDefault(); void openServer(server); }
   async function loadServers() {
     loadingServers = true; failure = '';
-    const [cloud, lan] = await Promise.allSettled([invoke<CloudServer[]>('cloud_servers'), invoke<DiscoveredServer[]>('discover_servers')]);
+    const [cloud, lan] = await Promise.allSettled([invoke<CloudServer[]>('cloud_servers'), discover()]);
     if (cloud.status === 'fulfilled') cloudServers = cloud.value ?? [];
     else { failure = explain(cloud.reason); if (String(cloud.reason) === 'cloud_sign_in_required') { oncloudaccount(null); cloudServers = []; } }
     nearby = lan.status === 'fulfilled' ? lan.value ?? [] : [];
@@ -120,7 +130,7 @@
     if (!native || busy || !entry.instanceId) return;
     busy = true; connectingKey = entry.key; failure = ''; notice = '';
     try {
-      const outcome = await invoke<SignInOutcome>('connect_cloud_server', { instanceId: entry.instanceId, deviceName, server: null });
+      const outcome = await invoke<SignInOutcome>('connect_cloud_server', { instanceId: entry.instanceId, deviceName, server: null, addLibrary });
       if (outcome.status === 'done') onconnected(outcome.connection);
       // The server wants its own Password or authenticator first: its sign-in screen asks for it.
       else { resumeFrameleaf = true; await openServer(outcome.server ?? entry.nearby?.url ?? entry.cloud?.connections?.[0]?.uri ?? ''); }
@@ -168,6 +178,9 @@
       <h2>Sign in to your server</h2>
     {:else if mode === 'client-worker' && step === 'account'}
       <!-- FrameleafAccount names its own screen: it switches between sign-in, create and code. -->
+    {:else if addLibrary}
+      <h2>Add a library</h2>
+      <p class="sub">Sign in to approve another library on this {computer}. Switching closes Photos and parks imports and AI work for the library in use.</p>
     {:else}
       <h2>Welcome</h2>
       <p class="sub">Keep everything on this {computer}, or connect to your server and put this {computer} to work.</p>
@@ -194,9 +207,9 @@
     {:else if showServers}
       <div class="list" role="list" aria-label="Your servers" aria-busy={loadingServers}>
         {#if loadingServers && entries.length === 0}
-          <div class="empty"><span class="spin" aria-hidden="true"></span> Looking for your servers…</div>
+          <div class="empty" role="listitem"><span class="spin" aria-hidden="true"></span> Looking for your servers…</div>
         {:else if entries.length === 0}
-          <div class="empty">No servers are linked to this account yet, and none answered on this network.</div>
+          <div class="empty" role="listitem">No servers are linked to this account yet, and none answered on this network.</div>
         {/if}
         {#each entries as entry (entry.key)}
           <div class="srv" role="listitem">
@@ -215,14 +228,14 @@
         <p>Choose a server from your account or your local network.</p>
         <button class="btn quiet" type="button" disabled={loadingServers} onclick={loadServers}>Refresh</button>
         <button class="btn quiet" type="button" onclick={() => { step = 'address'; }}>Enter an address…</button>
-        <button class="btn" type="button" disabled={busy} onclick={() => { mode = 'local-server'; }}>Run Frameleaf on this {computer}</button>
+        {#if !addLibrary}<button class="btn" type="button" disabled={busy} onclick={() => { mode = 'local-server'; }}>Run Frameleaf on this {computer}</button>{/if}
       </div>
     {:else if step === 'server' && signIn}
-      <ServerSignIn options={signIn} {native} {computer} {cloudAccount} {onconnected} {onlocked} autostart={resumeFrameleaf} bind:deviceName
+      <ServerSignIn options={signIn} {native} {computer} {cloudAccount} {onconnected} {onlocked} {addLibrary} autostart={resumeFrameleaf} bind:busy={signInBusy} bind:deviceName
         oncloudsignin={async () => !!(await cloudSignIn(false, true))}
         onback={() => { step = 'start'; signIn = null; resumeFrameleaf = false; failure = ''; }} />
     {:else if step === 'account'}
-      <FrameleafAccount start="create" {native}
+      <FrameleafAccount start="create" {native} bind:busy={signInBusy}
         onsignedin={account => accountSignedIn(account)}
         onbrowser={async () => { const account = await cloudSignIn(false, true); if (account) accountSignedIn(account); }}
         onownlogin={ownSignIn}
@@ -264,11 +277,11 @@
         <p>Signing in lets this {computer} help your server with AI processing. Photo folders are connected afterwards.</p>
         <button class="btn quiet" type="button" disabled={looking} onclick={lookNearby}>Look again</button>
       </div>
-      <details class="more other-ways">
+      {#if !addLibrary}<details class="more other-ways">
         <summary>Other ways to connect</summary>
         <p>Only want to start, stop and back up a server? Pair with its Frameleaf Manager without signing in to Photos.</p>
         <button class="btn" type="button" disabled={busy} onclick={() => { managerOnly = true; }}>Pair a Manager instead…</button>
-      </details>
+      </details>{/if}
     {/if}
   </div>
   <footer class="bar">
@@ -280,6 +293,7 @@
     {/if}
     <span class="sp"></span>
     {#if cloudDamaged}<button class="btn quiet" type="button" disabled={cloudBusy || !native} onclick={cloudSignOut}>Clear unreadable Cloud sign-in</button>{/if}
+    {#if oncanceladd}<button class="btn quiet" type="button" disabled={busy || cloudBusy || signInBusy} onclick={oncanceladd}>Cancel</button>{/if}
     {#if onlibraries}<button class="btn quiet" type="button" disabled={librariesBusy} onclick={onlibraries}>Your libraries…</button>{/if}
     Version {version}
   </footer>

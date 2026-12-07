@@ -1695,18 +1695,17 @@ impl SourceJobs {
                     let source = credentials::load_source::<Consent>(credential, &saved)?
                         .ok_or("source_approval_required")?;
                     let journal = Journal::new(&base, source.source_id())?;
+                    // What the gate asks the system, at most once a second: the network, the
+                    // battery, and the folder's permission in the credential store (the gate is
+                    // called for every megabyte copied).
                     let network = Mutex::new((
                         std::time::Instant::now() - std::time::Duration::from_secs(2),
                         None,
                         None,
+                        Ok::<_, String>((false, false)),
                     ));
                     let gate = || {
                         if stop.load(Ordering::Acquire) {
-                            return Err("source_copy_cancelled".into());
-                        }
-                        let permission =
-                            current(credential, &saved, &identity, source.source_id())?;
-                        if watch && (!permission.watch || permission.watch_paused) {
                             return Err("source_copy_cancelled".into());
                         }
                         let mut snapshot = network.lock().map_err(|_| "network_unknown")?;
@@ -1719,7 +1718,13 @@ impl SourceJobs {
                                 } else {
                                     None
                                 },
+                                current(credential, &saved, &identity, source.source_id())
+                                    .map(|permission| (permission.watch, permission.watch_paused)),
                             );
+                        }
+                        let (watching, paused) = snapshot.3.clone()?;
+                        if watch && (!watching || paused) {
+                            return Err("source_copy_cancelled".into());
                         }
                         crate::folder_watch::battery_admission(snapshot.2, options.battery)?;
                         if metered_allowed && snapshot.1 == Some(false) {

@@ -138,7 +138,7 @@ from `windows-host-database.yml` at frameleaf-app `94d52a8`. Assembly checks its
 pins against the database image at `DATABASE_REVISION` (`9f22a57`) and fetches
 that revision for the check. The server accepts any PostgreSQL 19, and moving an
 existing Windows library to 19.0 needs a dump and restore. That is FD-58
-carry-forward, which is not on Windows yet. FFmpeg, HDR codecs and darktable
+carry-forward, which Windows has too (#340). FFmpeg, HDR codecs and darktable
 are unchanged and their components are reused.
 
 To move to another revision, update `SOURCE_REVISION`, the five

@@ -8,56 +8,26 @@ use std::process::Command;
 
 // ---------------------------------------------------------------- one run at a time
 
-/// Held while a backup runs; a second agent started meanwhile exits at once. The file is created
-/// exclusively and holds the pid; one left by a crashed run is taken over once that process is gone.
-pub(crate) struct RunLock(PathBuf);
+/// Held while a backup runs; a second agent started meanwhile exits at once. An operating
+/// system lock on the file, so one left by a crashed run is free again whatever became of its pid.
+pub(crate) struct RunLock(#[allow(dead_code)] fs::File);
 
 impl RunLock {
     pub(crate) fn take(path: &Path) -> Result<RunLock, ()> {
-        for _ in 0..2 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = write!(file, "{}", std::process::id());
-                    return Ok(RunLock(path.to_path_buf()));
-                }
-                Err(_) => {
-                    let pid = fs::read_to_string(path)
-                        .ok()
-                        .and_then(|text| text.trim().parse::<u32>().ok());
-                    if pid.is_some_and(alive) {
-                        return Err(());
-                    }
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-        Err(())
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|_| ())?;
+        file.try_lock().map_err(|_| ())?;
+        // For whoever looks: which process holds it.
+        use std::io::Write;
+        let _ = file
+            .set_len(0)
+            .and_then(|_| write!(file, "{}", std::process::id()));
+        Ok(RunLock(file))
     }
-}
-
-impl Drop for RunLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-#[cfg(unix)]
-fn alive(pid: u32) -> bool {
-    // Signal 0 checks the process exists without touching it.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-#[cfg(windows)]
-fn alive(pid: u32) -> bool {
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
 }
 
 // ---------------------------------------------------------------- the computer
@@ -358,11 +328,20 @@ impl OpenFiles {
                 })
                 .filter(|root| root.ends_with(":\\"))
                 .collect();
+            volumes.sort();
             volumes.dedup();
-            let shadows = volumes
+            // Copies a run that was killed could not delete: the ones it noted here, no others.
+            // One backup runs at a time (`RunLock`), so none of these is in use.
+            let noted = crate::computer_backup::data_dir().join("shadows.txt");
+            for id in fs::read_to_string(&noted).unwrap_or_default().lines() {
+                remove_shadow(id);
+            }
+            let shadows: Vec<_> = volumes
                 .into_iter()
                 .filter_map(|volume| shadow(&volume).map(|(id, device)| (volume, id, device)))
                 .collect();
+            let ids: Vec<&str> = shadows.iter().map(|(_, id, _)| id.as_str()).collect();
+            let _ = fs::write(&noted, ids.join("\n"));
             return OpenFiles { shadows };
         }
         #[allow(unreachable_code)]
@@ -424,10 +403,24 @@ fn shadow(volume: &str) -> Option<(String, String)> {
 impl Drop for OpenFiles {
     fn drop(&mut self) {
         #[cfg(windows)]
-        for (_, id, _) in &self.shadows {
-            let id = id.replace('\'', "");
-            let _ = powershell(&format!("Get-CimInstance Win32_ShadowCopy | Where-Object {{ $_.ID -eq '{id}' }} | Remove-CimInstance"));
+        {
+            for (_, id, _) in &self.shadows {
+                remove_shadow(id);
+            }
+            let _ = fs::remove_file(crate::computer_backup::data_dir().join("shadows.txt"));
         }
+    }
+}
+
+/// Deletes one shadow copy by its id; anything that is not an id is left alone.
+#[cfg(windows)]
+fn remove_shadow(id: &str) {
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b"{}-".contains(&b))
+    {
+        let _ = powershell(&format!("Get-CimInstance Win32_ShadowCopy | Where-Object {{ $_.ID -eq '{id}' }} | Remove-CimInstance"));
     }
 }
 
@@ -451,8 +444,10 @@ mod tests {
         let held = RunLock::take(&path).unwrap();
         assert!(RunLock::take(&path).is_err());
         drop(held);
-        fs::write(&path, "999999999").unwrap();
+        // A file left by a run that died holds no lock, whatever pid it names.
+        fs::write(&path, std::process::id().to_string()).unwrap();
         assert!(RunLock::take(&path).is_ok());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

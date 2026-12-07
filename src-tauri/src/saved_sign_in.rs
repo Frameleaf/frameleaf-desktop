@@ -91,12 +91,17 @@ pub(crate) async fn check(client: &reqwest::Client, saved: &SavedConnection) -> 
             Err(_) => return AccountCheck::Unreachable,
         }
     }
+    // The server's refusals are JSON objects. A 401 or 403 with anything else (a captive portal's
+    // or a proxy's page) is not the server speaking, so it ends nothing.
+    let from_server =
+        serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|v| v.is_object());
     match status {
         200..=299 => match serde_json::from_slice::<User>(&body) {
             Ok(user) if user.id == saved.account_id => AccountCheck::Verified,
             Ok(_) => AccountCheck::Rejected("account_identity_changed".into()),
             Err(_) => AccountCheck::Failed("server_response_invalid".into()),
         },
+        401 | 403 if !from_server => AccountCheck::Unreachable,
         401 => AccountCheck::Rejected("server_http_401".into()),
         403 if serde_json::from_slice::<Refusal>(&body)
             .is_ok_and(|refusal| refusal.code == NEEDS_VERIFICATION) =>
@@ -216,15 +221,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_other_403_is_a_definitive_rejection() {
+    async fn any_other_403_from_the_server_is_a_definitive_rejection() {
         for body in [
             r#"{"message":"Forbidden","statusCode":403}"#,
             r#"{"statusCode":403,"code":"two_factor_setup_required"}"#,
-            "not json",
         ] {
             let plan = answer(403, body).await.plan();
             assert!(plan.purge_albums && plan.stop_work, "{body}");
             assert_eq!(plan.resume_work, Err("server_http_403".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_or_403_that_is_not_the_servers_json_ends_nothing() {
+        // A captive portal or proxy answering in the server's place.
+        for status in [401, 403] {
+            for body in ["not json", "<html>Sign in to Wi-Fi</html>", "[]"] {
+                assert_eq!(answer(status, body).await, AccountCheck::Unreachable);
+            }
         }
     }
 

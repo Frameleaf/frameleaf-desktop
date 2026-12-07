@@ -84,7 +84,7 @@
     catch (error) { message = explain(error); }
     finally { busy = false; }
   }
-  async function controlCopy(action: 'resume' | 'pause' | 'cancel' | 'approve-upload' | 'watch-pause' | 'watch-resume') {
+  async function controlCopy(action: 'resume' | 'pause' | 'cancel' | 'approve-upload') {
     busy = true; message = '';
     try { job = await invoke<CopyJob>('control_photo_import', { action }); }
     catch (error) { message = explain(error); }
@@ -107,7 +107,6 @@
     busy = true; message = '';
     try {
       consent = await invoke<Consent>('approve_photo_folder', { selectionId: retry ? null : folder!.selectionId, allowDownload: allowReads, watch: false, album: retry ? null : destination });
-      if (consent.watch) job = await invoke<CopyJob | null>('photo_import_status');
       folder = null; allowReads = false; albumMode = false; destination = null;
     } catch (error) { await loadConsent(); message = explain(error); }
     finally { busy = false; }
@@ -140,7 +139,6 @@
   const jobLabel = $derived(!job ? '' : job.state === 'watching' ? (job.code ? 'Watching · waiting' : 'Watching folder') : job.state === 'watch-paused' ? 'Watching paused' : job.state === 'complete' ? 'Copy complete' : job.state === 'cancelled' ? 'Copy cancelled' : job.state === 'copying' ? 'Copying' : job.state === 'ready' ? 'Copy prepared' : job.state === 'paused' ? 'Copy paused' : 'Copy needs attention');
   const jobTone = $derived(!job ? 'off' : ['complete', 'watching'].includes(job.state) ? 'ok' : job.state === 'copying' ? 'wait' : job.state === 'needs-attention' ? 'bad' : 'off');
   const canResume = $derived(!!job && ['ready', 'paused', 'needs-attention'].includes(job.state));
-  const watchRunning = $derived(!!job && ['watching', 'copying', 'complete'].includes(job.state));
   const needsAllowance = $derived(!!job && !job.albumPending && job.total > 0 && !['complete', 'cancelled', 'copying'].includes(job.state) && (job.uploadRemaining === null || job.code === 'source_upload_budget_exhausted'));
 </script>
 
@@ -185,27 +183,24 @@
               <b>{consent.name}</b>
               {#if consent.destination}<small>Album: {consent.destination.name}{consent.destination.shared ? ' (shared)' : ''}</small>{/if}
               {#if job?.albumPending}<small>Copy verified. Waiting to add it to the album.</small>{/if}
-              <small style={job && !['complete', 'cancelled'].includes(job.state) ? 'margin-bottom:8px' : ''}>{consent.path} · {consent.watch && (!job || job.total === 0) ? (job ? jobLabel : 'Automatic import to your current library') : job ? `${jobLabel} · ${importProgressText(job)}${job.skipped ? ` · ${job.skipped.toLocaleString()} skipped` : ''}${job.uploadRemaining !== null ? ` · ${size(job.uploadRemaining)} left of the upload you approved` : ' · no upload approved yet'}` : consent.registered ? 'Folder permission saved and registered with your server.' : 'Folder permission saved locally. Server registration still needs to finish.'}</small>
+              <small style={job && !['complete', 'cancelled'].includes(job.state) ? 'margin-bottom:8px' : ''}>{consent.path} · {job ? `${jobLabel} · ${importProgressText(job)}${job.skipped ? ` · ${job.skipped.toLocaleString()} skipped` : ''}${job.uploadRemaining !== null ? ` · ${size(job.uploadRemaining)} left of the upload you approved` : ' · no upload approved yet'}` : consent.registered ? 'Folder permission saved and registered with your server.' : 'Folder permission saved locally. Server registration still needs to finish.'}</small>
               {#if job && job.total > 0 && !['complete', 'cancelled'].includes(job.state)}{@const progress = importProgress(job)}<span class="progress" role="progressbar" aria-valuenow={percent(progress.completed, progress.total)} aria-valuemin="0" aria-valuemax="100" aria-label="Copies verified on your server"><span style="width:{percent(progress.completed, progress.total)}%"></span></span>{/if}
             </span>
             {#if job}<span class="pill {jobTone}" role="status"><i aria-hidden="true"></i>{job.state === 'complete' ? 'Up to date' : jobLabel.replace('Copy ', '')}</span>{/if}
             {#if !consent.registered}<button class="btn" disabled={busy} onclick={() => approve(true)}>Retry registration</button>{/if}
-            {#if consent.registered && !consent.watch && !job}<button class="btn primary" disabled={busy} onclick={prepareCopy}>Prepare copy</button>{/if}
+            {#if consent.registered && !job}<button class="btn primary" disabled={busy} onclick={prepareCopy}>Prepare copy</button>{/if}
             {#if needsAllowance}<button class="btn" disabled={busy} onclick={() => controlCopy('approve-upload')}>Approve {size(job!.additionalUploadAllowance)} more</button>{/if}
-            {#if consent.watch && consent.registered}
-              {#if watchRunning}<button class="btn" disabled={busy} onclick={() => controlCopy('watch-pause')}><Icon name="pause" />Pause watching</button>
-              {:else if job?.code !== 'source_run_terminal'}<button class="btn primary" disabled={busy || needsAllowance} onclick={() => controlCopy('watch-resume')}>Resume watching</button>{/if}
-            {:else if canResume}
+            {#if canResume}
               <button class="btn primary" disabled={busy || (!job!.albumPending && (job!.uploadRemaining === null || job!.code === 'source_upload_budget_exhausted'))} onclick={() => controlCopy('resume')}>{job!.state === 'ready' ? `Copy ${job!.total.toLocaleString()} files` : job!.albumPending ? 'Retry adding to album' : 'Resume'}</button>
               {#if consent.camera && consent.canReconnect && job!.state !== 'ready' && !job!.albumPending}
                 <button class="btn" disabled={busy || needsAllowance} onclick={reconnectCamera}>Reconnect camera…</button>
               {/if}
             {/if}
-            {#if !consent.watch && job?.state === 'copying'}<button class="btn" disabled={busy} onclick={() => controlCopy('pause')}><Icon name="pause" />Pause</button>{/if}
-            {#if !consent.watch && job && !['complete', 'cancelled'].includes(job.state)}<button class="btn quiet" disabled={busy} onclick={() => controlCopy('cancel')}>Cancel</button>{/if}
+            {#if job?.state === 'copying'}<button class="btn" disabled={busy} onclick={() => controlCopy('pause')}><Icon name="pause" />Pause</button>{/if}
+            {#if job && !['complete', 'cancelled'].includes(job.state)}<button class="btn quiet" disabled={busy} onclick={() => controlCopy('cancel')}>Cancel</button>{/if}
             <button class="btn quiet" disabled={busy} onclick={() => { revokeSheet = true; }}>Remove…</button>
           </div>
-          {#if consent.registered && !consent.watch && !job}
+          {#if consent.registered && !job}
             <div class="row"><span class="l"><small>Prepare the copy first: you see how many files and how much data it is before anything is copied.</small></span></div>
           {/if}
           {#if consent.camera && consent.canReconnect && job?.state === 'ready'}

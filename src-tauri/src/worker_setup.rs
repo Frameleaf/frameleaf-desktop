@@ -242,15 +242,18 @@ impl Progress {
         self.update(|status| status.workloads = workloads);
     }
     fn workload(&self, workload: &str, state: &str, code: Option<String>) {
-        let mut statuses = self.status.lock().unwrap().workloads.clone();
-        if let Some(item) = statuses
-            .iter_mut()
-            .find(|item| key_workload(&item.workload) == workload)
-        {
-            item.state = state.into();
-            item.code = code;
-        }
-        self.workloads(statuses);
+        // Changed in place under the status lock: two updates at once never write back a
+        // list one of them read earlier.
+        self.update(|status| {
+            if let Some(item) = status
+                .workloads
+                .iter_mut()
+                .find(|item| key_workload(&item.workload) == workload)
+            {
+                item.state = state.into();
+                item.code = code;
+            }
+        });
     }
 }
 struct Running {
@@ -1302,6 +1305,164 @@ async fn resource_loss(clock: &WakeClock) -> String {
         }
     }
 }
+/// Where a model's qualification is kept on this computer: its test is run once per install.
+fn qualification_file(
+    paths: &SetupPaths,
+    profile: &crate::model_catalogue::ApprovedProfile,
+) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let name = Sha256::digest(format!("{}\n{}", profile.model_key(), profile.provider()));
+    paths
+        .data
+        .join("qualifications")
+        .join(format!("{name:x}.json"))
+}
+/// Best effort: a qualification that could not be kept is simply made again at the next start.
+fn keep_qualification(
+    paths: &SetupPaths,
+    profile: &crate::model_catalogue::ApprovedProfile,
+    id: &str,
+    qualified: &crate::native_runtime::QualifiedRuntime,
+) {
+    let file = qualification_file(paths, profile);
+    let record = serde_json::json!({ "id": id, "proof": qualified.stored() });
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(file, record.to_string());
+}
+/// The model's test, passed earlier on this computer with this runtime, carried on with no new
+/// test where the server still holds it. `None`: the model is tested (again).
+async fn carried_qualification(
+    worker: &crate::ml_transport::WorkerTransport,
+    paths: &SetupPaths,
+    profile: &crate::model_catalogue::ApprovedProfile,
+    manifest_sha256: &str,
+    cancelled: &AtomicBool,
+) -> Result<
+    Option<(
+        crate::native_runtime::QualifiedRuntime,
+        crate::ml_transport::AcceptedQualification,
+    )>,
+    String,
+> {
+    let kept = std::fs::read(qualification_file(paths, profile))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let Some((id, proof)) = kept.as_ref().and_then(|kept| {
+        let proof = crate::native_runtime::QualifiedRuntime::from_stored(&kept["proof"])?;
+        (proof.manifest_sha256() == manifest_sha256).then_some((kept["id"].as_str()?, proof))
+    }) else {
+        return Ok(None);
+    };
+    match cancellable(worker.renew_qualification(profile, &proof, id), cancelled).await {
+        Ok(accepted) => Ok(Some((proof, accepted))),
+        Err(code) if code == "worker_setup_cancelled" => Err(code),
+        Err(_) => Ok(None),
+    }
+}
+/// The server lets a qualification stand for an hour, and nothing it proved (this runtime, this
+/// model, this computer) has changed by then. So each loaded model answers a new challenge in a
+/// process of its own while the serving processes keep their models, and the work carries on
+/// under the new grants. `None`: something was in the way (no memory for a second copy, a
+/// refusal, a pause); the caller then sets everything up again, as it always did.
+// ponytail: runs between tasks, so work waits for the checks. Running them beside the tasks
+// needs the old grant kept until the new one is in, which the server does not do yet.
+async fn renew_loaded(
+    worker: &crate::ml_transport::WorkerTransport,
+    mut installed: crate::provider_selection::Runtimes,
+    profiles: &[crate::model_catalogue::ApprovedProfile],
+    caches: &[PathBuf],
+    paths: &SetupPaths,
+    progress: &Progress,
+) -> Result<
+    (
+        crate::provider_selection::Runtimes,
+        Option<
+            Vec<(
+                crate::native_runtime::QualifiedRuntime,
+                crate::ml_transport::AcceptedQualification,
+            )>,
+        >,
+    ),
+    String,
+> {
+    // A refusal here is left to the full setup, which knows what each one means.
+    macro_rules! asked {
+        ($request:expr) => {
+            match cancellable($request, &progress.cancelled).await {
+                Ok(value) => value,
+                Err(code) if code == "worker_setup_cancelled" => return Err(code),
+                Err(_) => return Ok((installed, None)),
+            }
+        };
+    }
+    progress.set("qualifying", None);
+    let mut fresh = Vec::new();
+    for (profile, cache) in profiles.iter().zip(caches) {
+        let room = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+            .await
+            .is_ok_and(|status| status.refusal(profile.minimum_memory()).is_none());
+        let Some(attestation) = installed
+            .attestation(profile.provider())
+            .ok()
+            .filter(|_| room)
+        else {
+            return Ok((installed, None));
+        };
+        let challenge = asked!(worker.request_qualification(
+            profile,
+            attestation,
+            &uuid::Uuid::new_v4().to_string()
+        ));
+        let (spec, fixture) = (
+            challenge.specification().to_vec(),
+            challenge.fixture().to_vec(),
+        );
+        let (scratch, provider, cache) = (
+            paths.data.join("scratch"),
+            profile.provider().to_owned(),
+            cache.clone(),
+        );
+        let clock = WakeClock::new();
+        let ((runtime, qualified), interrupted) = monitored_preparation(
+            move |cancel| {
+                let qualified =
+                    installed.qualify(&provider, &cache, &scratch, &spec, &fixture, &cancel);
+                (installed, qualified)
+            },
+            async { resource_loss(&clock).await },
+            || worker.maintain_session(),
+            &progress.cancelled,
+        )
+        .await?;
+        installed = runtime;
+        check_cancel(&progress.cancelled)?;
+        let (Ok(qualified), None, false) = (
+            qualified,
+            interrupted,
+            clock.observe(std::time::SystemTime::now()),
+        ) else {
+            return Ok((installed, None));
+        };
+        if !asked!(worker.submit_qualification(&challenge, &qualified)) {
+            return Ok((installed, None));
+        }
+        let accepted =
+            asked!(worker.read_accepted_qualification(profile, &qualified, challenge.id()));
+        if let (Ok(runtime), Ok(now)) = (installed.runtime(profile.provider()), worker.now()) {
+            let _ = accepted.write_evidence(
+                &paths.data.join("qualification-evidence"),
+                &paths.app_version,
+                profile,
+                runtime,
+                &qualified,
+                now,
+            );
+        }
+        keep_qualification(paths, profile, accepted.id(), &qualified);
+        fresh.push((qualified, accepted));
+    }
+    Ok((installed, Some(fresh)))
+}
 async fn maintained<T, F: Future<Output = Result<(), String>>>(
     work: impl Future<Output = Result<T, String>>,
     interrupt: impl Future<Output = String>,
@@ -1366,6 +1527,52 @@ async fn acquisition<T, F: Future<Output = Result<(), String>>>(
         cancelled,
     )
     .await
+}
+/// Ends a task with its owner, at its next wait.
+struct AbortOnDrop(tauri::async_runtime::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+/// Download models while other tasks work. A pause keeps what was received and carries on from
+/// there; a network that turns metered ends it unless the person allowed the download.
+async fn fetch_later(
+    profiles: &[crate::model_catalogue::ApprovedProfile],
+    root: &std::path::Path,
+    client: &reqwest::Client,
+    explicit_permission: bool,
+    progress: &Progress,
+) -> Result<(), String> {
+    for profile in profiles {
+        loop {
+            while progress.user_paused.load(Ordering::Acquire) {
+                check_cancel(&progress.cancelled)?;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let metered = async {
+                if explicit_permission {
+                    std::future::pending::<()>().await;
+                }
+                download_network_loss(|| async {
+                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                        .await
+                        .ok()
+                        .and_then(|status| status.unmetered)
+                })
+                .await
+            };
+            tokio::select! {
+                fetched = profile.prepare_cache(root, client, &progress.cancelled, true, |_| {}) => {
+                    fetched.map_err(|code| disk_shortfall(code, root, profile.cache_bytes()))?;
+                    break;
+                }
+                () = flag_set(&progress.user_paused) => {}
+                () = metered => return Err("model_download_permission_required".into()),
+            }
+        }
+    }
+    Ok(())
 }
 async fn flag_set(flag: &AtomicBool) {
     while !flag.load(Ordering::Acquire) {
@@ -1939,8 +2146,37 @@ async fn serve(
     let models_began = std::time::Instant::now();
     let mut caches = Vec::new();
     let mut unprepared = std::collections::BTreeMap::<String, String>::new();
+    // FD-31: the description models are large and optional. Where other tasks can start without
+    // them they are fetched beside the work (`fetch_later`), not ahead of it.
+    let mut later = Vec::new();
+    let others = profiles
+        .iter()
+        .any(|profile| !profile.model_key().starts_with("description:"));
     for profile in &profiles {
         let count = counted.insert(profile.cache_identity());
+        if others
+            && allow_download
+            && profile.model_key().starts_with("description:")
+            && profile
+                .prepare_cache(
+                    &paths.data.join("models"),
+                    &models_client,
+                    &progress.cancelled,
+                    false,
+                    |_| {},
+                )
+                .await
+                .is_err()
+        {
+            check_cancel(&progress.cancelled)?;
+            unprepared.insert(
+                profile.model_key().to_owned(),
+                "workload_model_downloading".into(),
+            );
+            later.push(profile.clone());
+            caches.push(None);
+            continue;
+        }
         let cache = loop {
             wait_for_user(&progress, || worker.maintain_session()).await?;
             progress.set("preparing-models", None);
@@ -1994,6 +2230,30 @@ async fn serve(
             Err(code) => return Err(code),
         }
     }
+    // Set once the models left for later are in: everything is then set up again with them.
+    let fetched = Arc::new(AtomicBool::new(false));
+    // Why the download beside the work ended without them, shown in place of "downloading".
+    let fetch_failed = Arc::new(std::sync::Mutex::new(None::<String>));
+    let mut fetching = (!later.is_empty()).then(|| {
+        let (root, client, progress, fetched) = (
+            paths.data.join("models"),
+            models_client.clone(),
+            progress.clone(),
+            fetched.clone(),
+        );
+        let fetch_failed = fetch_failed.clone();
+        AbortOnDrop(tauri::async_runtime::spawn(async move {
+            match fetch_later(&later, &root, &client, explicit_permission, &progress).await {
+                Ok(()) => fetched.store(true, Ordering::Release),
+                Err(code) => {
+                    // Held across both, so the reason and its status change as one.
+                    let mut failed = fetch_failed.lock().unwrap();
+                    *failed = Some(code.clone());
+                    progress.workload("description", "unavailable", Some(code))
+                }
+            }
+        }))
+    });
     // Includes any download: a launch with nothing to fetch measures verification alone.
     timing.phase("model_files", models_began);
     let mut failures = TaskFailures::default();
@@ -2036,14 +2296,22 @@ async fn serve(
                     .ok_or("worker_model_binding_invalid")?;
                 let Some(cache) = caches[index].clone() else {
                     // Its model could not be prepared (above).
-                    let code = unprepared.get(profile.model_key()).cloned();
+                    let mut code = unprepared.get(profile.model_key()).cloned();
+                    // Read and shown under the same lock the download reports its failure
+                    // under, so "downloading" never replaces a reason that just arrived.
+                    let failed = fetch_failed.lock().unwrap();
+                    if code.as_deref() == Some("workload_model_downloading") && failed.is_some() {
+                        code = failed.clone();
+                    }
                     progress.workload(workload, "unavailable", code);
+                    drop(failed);
                     continue 'workload;
                 };
                 group_caches.push(cache);
                 // One model's qualification, from a new challenge to the accepted record. A
                 // refusal the server clears by itself starts this model again, not the others.
                 let mut rejected = 0u32;
+                let mut carry_tried = false;
                 let (qualified, accepted) = 'attempt: loop {
                     let cache = group_caches[group_caches.len() - 1].clone();
                     check_cancel(&progress.cancelled)?;
@@ -2123,6 +2391,21 @@ async fn serve(
                                 Refusal::Processor | Refusal::Stop => return Err(code),
                             }
                         }};
+                    }
+                    // Tested here before, with this runtime: carried on, not tested again.
+                    if !std::mem::replace(&mut carry_tried, true) {
+                        let manifest = installed.runtime(profile.provider())?.manifest_sha256();
+                        if let Some(carried) = carried_qualification(
+                            worker,
+                            &paths,
+                            profile,
+                            manifest,
+                            &progress.cancelled,
+                        )
+                        .await?
+                        {
+                            break carried;
+                        }
                     }
                     let challenge = match cancellable(
                         worker.request_qualification(
@@ -2243,6 +2526,7 @@ async fn serve(
                 }) {
                     eprintln!("worker_qualification_evidence_failed: {code}");
                 }
+                keep_qualification(&paths, profile, accepted.id(), &qualified);
                 group_prepared.push((qualified, accepted));
             }
             // FD-56: an accelerated provider keeps a workload only where it measured faster than
@@ -2320,6 +2604,23 @@ async fn serve(
             progress.workload(workload, "ready", None);
         }
         if prepared.is_empty() {
+            // Nothing else can work, so the description models still downloading are the only
+            // ones left to try: wait for them here, then set up again with them.
+            if let Some(mut task) = fetching.take() {
+                progress.set("preparing-models", None);
+                // Stop and sign-out do not wait for a stalled download: dropping the task ends it.
+                cancellable(
+                    async {
+                        let _ = (&mut task.0).await;
+                        Ok(())
+                    },
+                    &progress.cancelled,
+                )
+                .await?;
+                if fetched.load(Ordering::Acquire) {
+                    return Err("worker_models_changed".into());
+                }
+            }
             // The server offered work but none qualified here: say why (wrong answer, out of
             // memory, server refusal…), a fault Retry Setup can clear, not a server setting.
             let failure = first_failure(&progress.status.lock().unwrap().workloads);
@@ -2353,6 +2654,8 @@ async fn serve(
             .any(|profile| profile.provider() != crate::provider_selection::CPU);
         let combined = paths.data.join("model-sets");
         let cancelled = progress.cancelled.clone();
+        // For qualifying again later with the models still loaded (`renew_loaded`).
+        let (loaded_profiles, loaded_caches) = (accepted_profiles.clone(), accepted_caches.clone());
         let cache = tauri::async_runtime::spawn_blocking(move || {
             crate::model_catalogue::shared_cache(
                 &accepted_profiles,
@@ -2498,7 +2801,49 @@ async fn serve(
                 if prepared.iter().any(|(proof, accepted)| {
                     accepted.validate_runtime(proof, now + 60_000).is_err()
                 }) {
-                    continue 'qualification;
+                    // The server's hour is up: each qualification is carried on, with no test
+                    // and nothing unloaded.
+                    let mut carried = Vec::new();
+                    for ((proof, accepted), profile) in prepared.iter().zip(&loaded_profiles) {
+                        match cancellable(
+                            worker.renew_qualification(profile, proof, accepted.id()),
+                            &progress.cancelled,
+                        )
+                        .await
+                        {
+                            Ok(accepted) => carried.push(accepted),
+                            Err(code) if code == "worker_setup_cancelled" => return Err(code),
+                            Err(_) => break,
+                        }
+                    }
+                    if carried.len() == prepared.len() {
+                        for ((_, accepted), carried) in prepared.iter_mut().zip(carried) {
+                            *accepted = carried;
+                        }
+                        continue;
+                    }
+                    // A server from before that: the models stay loaded while each answers a
+                    // new challenge; only where that cannot be done is everything set up again.
+                    let (runtime, renewed) = renew_loaded(
+                        worker,
+                        installed,
+                        &loaded_profiles,
+                        &loaded_caches,
+                        &paths,
+                        &progress,
+                    )
+                    .await?;
+                    installed = runtime;
+                    match renewed.filter(|_| predictor.is_running().unwrap_or(false)) {
+                        Some(fresh)
+                            if predictor
+                                .rebind(fresh.iter().map(|(_, accepted)| accepted))
+                                .is_ok() =>
+                        {
+                            prepared = fresh
+                        }
+                        _ => continue 'qualification,
+                    }
                 }
                 // A task the server refused for a reason of its own is offered again in time.
                 let offer_again = progress
@@ -2519,10 +2864,12 @@ async fn serve(
                     return Err("worker_models_changed".into());
                 }
                 // A graphics card or neural engine that rested after crashes is tried again:
-                // set up again, and the plan made then gives it its work back.
-                if plan
-                    .rest_ends()
-                    .is_some_and(|due| std::time::Instant::now() >= due)
+                // set up again, and the plan made then gives it its work back. The same for
+                // models fetched beside the work, which can now be used.
+                if fetched.load(Ordering::Acquire)
+                    || plan
+                        .rest_ends()
+                        .is_some_and(|due| std::time::Instant::now() >= due)
                 {
                     predictor.stop()?;
                     return Err("worker_models_changed".into());
@@ -2558,7 +2905,8 @@ async fn serve(
                 // a pause, the next look at the server's models, a refused task due to be
                 // offered again, or the qualifications nearing their end. It then finishes
                 // what is in hand and hands back.
-                let models_due = models_checked + MODEL_RECHECK;
+                // Set when this loop is needed for the session or the server's models.
+                let upkeep_due = AtomicBool::new(false);
                 let offer_due = progress
                     .status
                     .lock()
@@ -2575,7 +2923,8 @@ async fn serve(
                 let rest_ends = plan.rest_ends();
                 let keep_claiming = || {
                     !progress.user_paused.load(Ordering::Acquire)
-                        && std::time::Instant::now() < models_due
+                        && !upkeep_due.load(Ordering::Acquire)
+                        && !fetched.load(Ordering::Acquire)
                         && rest_ends.is_none_or(|due| std::time::Instant::now() < due)
                         && offer_due.is_none_or(|due| tokio::time::Instant::now() < due)
                         && worker.now().is_ok_and(|now| {
@@ -2669,6 +3018,50 @@ async fn serve(
                     progress.running(in_hand.now());
                     on_task(task)
                 };
+                // Beside the tasks, every few minutes: the session is kept and the server is
+                // asked about its models and its Jobs setting, which is followed with the next
+                // claim. The tasks in hand are finished and handed back only when the models
+                // changed or the session is in trouble, for this loop to deal with.
+                let latest_limits = std::sync::Mutex::new(None);
+                // Set while a request that can change the server's token is in flight.
+                let renewing = AtomicBool::new(false);
+                let upkeep = async {
+                    let mut wait = MODEL_RECHECK.saturating_sub(models_checked.elapsed());
+                    loop {
+                        tokio::time::sleep(wait).await;
+                        wait = MODEL_RECHECK;
+                        renewing.store(true, Ordering::Release);
+                        let kept = worker.maintain_session().await.is_ok();
+                        let latest = match kept {
+                            true => latest_inventory().await,
+                            false => None,
+                        };
+                        renewing.store(false, Ordering::Release);
+                        if !kept {
+                            break;
+                        }
+                        let Some(latest) = latest else {
+                            continue;
+                        };
+                        if inventory_signature(&latest) != signature {
+                            break;
+                        }
+                        let allowed = inventory_concurrency(&latest);
+                        if several_leases {
+                            let tasks = concurrent_tasks(
+                                &allowed,
+                                ready_now,
+                                local,
+                                progress.capacity_ceiling(),
+                            );
+                            at_once_now.store(tasks, Ordering::Release);
+                            progress.running_at_once(tasks, limit_now(&allowed));
+                        }
+                        *latest_limits.lock().unwrap() = Some((std::time::Instant::now(), allowed));
+                    }
+                    upkeep_due.store(true, Ordering::Release);
+                    std::future::pending::<()>().await
+                };
                 let completed = returning_lease(
                     predictor.work(
                         worker,
@@ -2685,8 +3078,26 @@ async fn serve(
                     lease_interruption(&progress, &clock),
                     &stop,
                     STOP_GRACE,
-                )
-                .await;
+                );
+                let completed = {
+                    tokio::pin!(upkeep);
+                    let completed = tokio::select! {
+                        completed = completed => completed,
+                        () = &mut upkeep => unreachable!(),
+                    };
+                    // A renewal already sent may have changed the server's token: it is seen
+                    // through, so the new token is saved before anything else is asked.
+                    while renewing.load(Ordering::Acquire) {
+                        tokio::select! {
+                            () = &mut upkeep => unreachable!(),
+                            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        }
+                    }
+                    completed
+                };
+                if let Some((checked, allowed)) = latest_limits.into_inner().unwrap() {
+                    (models_checked, limits) = (checked, allowed);
+                }
                 progress.active(None);
                 progress.running(0);
                 let running = at_once_now.load(Ordering::Acquire);

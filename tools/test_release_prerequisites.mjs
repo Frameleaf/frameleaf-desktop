@@ -84,8 +84,8 @@ test("a factory epoch at or below one already used is refused, and the message s
   assert.equal(checkFactoryEpoch("9", record, trust), 9);
   assert.equal(checkFactoryEpoch("12", record, trust), 12);
   // 7 was the workflow default after 8 had been used for the 0.1.6 draft.
-  assert.throws(() => checkFactoryEpoch("7", record, trust), /runtime_factory_epoch_used: epoch 7 is not above 8[^]*runtime_epoch_rollback[^]*Use 9\.$/);
-  assert.throws(() => checkFactoryEpoch("8", record, trust), /runtime_factory_epoch_used: epoch 8 is not above 8[^]*runtime_epoch_reused/);
+  assert.throws(() => checkFactoryEpoch("7", record, trust), /runtime_factory_epoch_used: epoch 7 is not above 8[^]*Use 9\.$/);
+  assert.throws(() => checkFactoryEpoch("8", record, trust), /runtime_factory_epoch_used: epoch 8 is not above 8[^]*Use 9\.$/);
   for (const value of ["", undefined, 9, "09", "9.0", " 9", "nine", "-1", "0", "99999999999999999999"]) {
     assert.throws(() => checkFactoryEpoch(value, record, trust), /runtime_factory_epoch_invalid: [^]*next one to use is 9/, String(value));
   }

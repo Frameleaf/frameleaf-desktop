@@ -336,9 +336,8 @@ pub(crate) fn installed(directory: &Path) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     remove_tree(&directory.join("payload"));
 }
-/// A downloaded pack with a different epoch from the processor runtime must not be admitted: a
-/// newer one would make the runtime store refuse the processor runtime as a rollback, and an
-/// older one is itself a rollback.
+/// A downloaded pack is admitted only with the processor runtime's own epoch: the two are built
+/// and qualified together as one release.
 pub(crate) fn epoch_admissible(manifest: &[u8], processor_epoch: u64) -> Result<(), String> {
     match serde_json::from_slice::<serde_json::Value>(manifest)
         .ok()

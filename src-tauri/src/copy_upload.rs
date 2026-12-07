@@ -618,34 +618,12 @@ fn date(ms: i64) -> Result<String, String> {
         value.millisecond()
     ))
 }
+/// The server and account that last passed the recheck before an upload, and when.
+static RECHECKED: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+/// Tests answer each upload from a server of their own: every one is asked.
+const RECHECK: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 60 });
 /// `persist` must durably save the signed session before returning success. Cancellation pauses it.
-#[allow(clippy::too_many_arguments)]
-pub async fn upload(
-    saved: &SavedConnection,
-    identity: &DeviceIdentity,
-    copy: &StagedCopy,
-    binding: &FolderUploadBinding,
-    staging: &Path,
-    session: &mut Option<UploadSession>,
-    mut persist: impl FnMut(&UploadSession) -> Result<(), String>,
-    cancelled: &AtomicBool,
-    gate: &(dyn Fn() -> Result<(), String> + Sync),
-) -> Result<UploadOutcome, String> {
-    transfer(
-        &transport::client()?,
-        &normalize_server(&saved.server)?,
-        saved,
-        identity,
-        copy,
-        binding,
-        staging,
-        session,
-        |session, _| persist(session),
-        cancelled,
-        gate,
-    )
-    .await
-}
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn transfer(
     client: &Client,
@@ -663,7 +641,9 @@ pub(crate) async fn transfer(
     check_cancel(cancelled)?;
     gate()?;
     binding.validate(copy)?;
-    let mut file = copy.verify(saved, identity, staging)?;
+    // Read against its hash once, before the first byte is sent; a later call for the same
+    // upload (resumed, or asking whether the server has finished) checks its size.
+    let mut file = copy.open(saved, identity, staging, session.is_none())?;
     let filename = copy.filename()?;
     let metadata=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({"filename":filename,"fileCreatedAt":date(copy.file_created_at_ms)?,"fileModifiedAt":date(copy.file_modified_at_ms)?,"sourceIdentity":binding})).map_err(|_|"source_upload_metadata_invalid")?);
     if metadata.len() > 8192 {
@@ -686,22 +666,42 @@ pub(crate) async fn transfer(
             .request(method, base.join(path).expect("fixed API path"))
             .bearer_auth(&saved.token)
     };
-    let caps: Capabilities =
-        transport::json(send(request(Method::GET, "api/desktop/capabilities"), cancelled).await?)
-            .await?;
-    if saved.server_id.is_empty() || caps.protocol_version != 1 || caps.server_id != saved.server_id
-    {
-        return Err("server_identity_changed".into());
-    }
-    #[derive(Deserialize)]
-    struct Owner {
-        id: String,
-    }
-    gate()?;
-    let owner: Owner =
-        transport::json(send(request(Method::GET, "api/users/me"), cancelled).await?).await?;
-    if owner.id != saved.account_id {
-        return Err("account_identity_changed".into());
+    // ponytail: the answer stands for a minute, so a folder of small files asks once a minute,
+    // not twice per file; a server or account that changes is noticed within that minute.
+    let checked = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(format!(
+            "{base}\n{}\n{}\n{}",
+            saved.token, saved.server_id, saved.account_id
+        ))
+    );
+    let recent = RECHECKED.lock().is_ok_and(
+        |last| matches!(&*last, Some((key, at)) if *key == checked && at.elapsed() < RECHECK),
+    );
+    if !recent {
+        let caps: Capabilities = transport::json(
+            send(request(Method::GET, "api/desktop/capabilities"), cancelled).await?,
+        )
+        .await?;
+        if saved.server_id.is_empty()
+            || caps.protocol_version != 1
+            || caps.server_id != saved.server_id
+        {
+            return Err("server_identity_changed".into());
+        }
+        #[derive(Deserialize)]
+        struct Owner {
+            id: String,
+        }
+        gate()?;
+        let owner: Owner =
+            transport::json(send(request(Method::GET, "api/users/me"), cancelled).await?).await?;
+        if owner.id != saved.account_id {
+            return Err("account_identity_changed".into());
+        }
+        if let Ok(mut last) = RECHECKED.lock() {
+            *last = Some((checked, std::time::Instant::now()));
+        }
     }
     gate()?;
     let response = send(request(Method::OPTIONS, "api/assets/uploads"), cancelled).await?;
@@ -789,6 +789,12 @@ pub(crate) async fn transfer(
     );
     let mut finished = None;
     if let Some(max_parallel) = parallel {
+        // Asked off the async threads, as everywhere else: on Windows it starts and ends the
+        // system's runtime on the thread that asks. Tests leave the system out of it.
+        let metered = !cfg!(test)
+            && tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                .await
+                .is_ok_and(|status| status.unmetered == Some(false));
         // Never PATCH a resource once parts are in play; parts carry the same admission and signing.
         finished = put_parts(
             room,
@@ -797,7 +803,15 @@ pub(crate) async fn transfer(
             copy.bytes,
             Arc::new(file.into_std()),
             session.as_ref().unwrap(),
-            PartPolicy::new(Network::Unmetered, max_append, max_parallel),
+            // Smaller parts, fewer at once, where the person allowed a metered connection.
+            PartPolicy::new(
+                match metered {
+                    true => Network::Metered,
+                    false => Network::Unmetered,
+                },
+                max_append,
+                max_parallel,
+            ),
             &mut persist,
             cancelled,
             gate,

@@ -905,10 +905,12 @@ impl ServerStep {
     }
 }
 
-/// Nothing may be signed in, and the local server may not be running, before a new sign-in.
+/// Nothing may be signed in (except from Add library, which parks it), and the local server may
+/// not be running, before a new sign-in.
 fn ready_to_sign_in(
     app: &tauri::AppHandle,
     current: &Option<SavedConnection>,
+    add_library: bool,
 ) -> Result<(), String> {
     if app
         .state::<crate::host_setup::HostSetup>()
@@ -916,7 +918,9 @@ fn ready_to_sign_in(
     {
         return Err("local_host_active".into());
     }
-    if current.is_some() || credentials::load::<SavedConnection>("connection")?.is_some() {
+    if !add_library
+        && (current.is_some() || credentials::load::<SavedConnection>("connection")?.is_some())
+    {
         return Err("sign_out_before_switching_servers".into());
     }
     Ok(())
@@ -930,14 +934,17 @@ pub(crate) async fn connect_cloud_server(
     instance_id: String,
     device_name: String,
     server: Option<String>,
+    // Add library: the session becomes another approved library, not a first sign-in.
+    add_library: Option<bool>,
 ) -> Result<crate::SignInOutcome, String> {
+    let add_library = add_library.unwrap_or(false);
     crate::require_local(&window)?;
     let requested = server.as_deref().map(normalize_server).transpose()?;
     let instance = uuid::Uuid::parse_str(instance_id.trim())
         .map_err(|_| "cloud_server_invalid")?
         .to_string();
     let mut current = state.0.lock().await;
-    ready_to_sign_in(&app, &current)?;
+    ready_to_sign_in(&app, &current, add_library)?;
     // Check secure persistence and the device identity before any token is minted.
     let identity = credentials::foreground_identity(&window)?;
     identity.enrollment("validation", "validation", &device_name, "client-worker")?;
@@ -999,6 +1006,7 @@ pub(crate) async fn connect_cloud_server(
         &instance,
         base,
         device_name,
+        add_library,
     )
     .await;
     drop(current);
@@ -1022,13 +1030,15 @@ pub(crate) async fn connect_cloud_server_step(
     proof: Option<String>,
     password: Option<String>,
     device_name: String,
+    add_library: Option<bool>,
 ) -> Result<crate::SignInOutcome, String> {
+    let add_library = add_library.unwrap_or(false);
     crate::require_local(&window)?;
     let transaction = Zeroizing::new(transaction);
     let proof = proof.map(Zeroizing::new);
     let password = password.map(Zeroizing::new);
     let mut current = state.0.lock().await;
-    ready_to_sign_in(&app, &current)?;
+    ready_to_sign_in(&app, &current, add_library)?;
     let identity = credentials::foreground_identity(&window)?;
     identity.enrollment("validation", "validation", &device_name, "client-worker")?;
     // Only the address this app verified for the step ever receives the proof.
@@ -1060,6 +1070,7 @@ pub(crate) async fn connect_cloud_server_step(
                 &base,
                 login,
                 &device_name,
+                add_library,
             )
             .await
             .map(|connection| crate::SignInOutcome::Done { connection })
@@ -1134,6 +1145,7 @@ async fn connect_with_token(
     instance: &str,
     base: Url,
     device_name: String,
+    add_library: bool,
 ) -> Result<crate::SignInOutcome, String> {
     // 2. A 120-second server-audience token, minted only now that the server is known to answer.
     let exchange = token_request(
@@ -1154,8 +1166,17 @@ async fn connect_with_token(
     // 3. The server turns it into a session of its own, or asks for a local proof first.
     match crate::server_steps::frameleaf_exchange(client, &base, &exchange.access_token).await? {
         crate::server_steps::Step::Done(login) => {
-            keep_server_login(app, window, current, client, &base, login, &device_name)
-                .await
+            let kept = keep_server_login(
+                app,
+                window,
+                current,
+                client,
+                &base,
+                login,
+                &device_name,
+                add_library,
+            );
+            kept.await
                 .map(|connection| crate::SignInOutcome::Done { connection })
         }
         crate::server_steps::Step::Next(pending) => {
@@ -1165,6 +1186,7 @@ async fn connect_with_token(
 }
 
 /// A session from Sign in with Frameleaf becomes this computer's saved connection.
+#[allow(clippy::too_many_arguments)]
 async fn keep_server_login(
     app: &tauri::AppHandle,
     window: &WebviewWindow,
@@ -1173,6 +1195,7 @@ async fn keep_server_login(
     base: &Url,
     mut login: crate::LoginResponse,
     device_name: &str,
+    add_library: bool,
 ) -> Result<ConnectionView, String> {
     if login.name.trim().is_empty() {
         #[derive(Deserialize)]
@@ -1187,18 +1210,17 @@ async fn keep_server_login(
             .map_err(|_| "server_unreachable_or_certificate_invalid")?;
         login.name = transport::json::<User>(me).await?.name;
     }
-    let (saved, mut view) = crate::keep_login(client, base, login, device_name, |saved| {
-        credentials::confirm_new_sign_in("connection", saved, window)
-    })
-    .await?;
-    if view.state == "preparing"
-        && view.features.worker_session
-        && crate::start_worker_setup(app, &saved, false).await.is_err()
-    {
-        view.state = "worker-setup-failed".into();
-    }
-    *current = Some(saved);
-    Ok(view)
+    let kept = crate::keep_or_add(
+        app,
+        window,
+        current,
+        client,
+        base,
+        login,
+        device_name,
+        add_library,
+    );
+    kept.await
 }
 
 #[cfg(test)]

@@ -3,9 +3,11 @@
   // password prompts. Escape and the backdrop close it unless `busy`.
   import type { Snippet } from 'svelte';
   import mark from './mark.svg';
-  let { title, open = true, kind = 'plain', busy = false, wide = false, onclose, onsubmit, children, actions, labelledby = undefined }: {
-    title: string; open?: boolean; kind?: 'plain' | 'warning' | 'danger'; busy?: boolean; wide?: boolean;
-    onclose?: () => void; onsubmit?: () => void; children?: Snippet; actions?: Snippet; labelledby?: string | undefined;
+  // An open sheet covers the page's own banner, so a failure of its action is passed as `error` and shown here.
+  import ErrorText from './ErrorText.svelte';
+  let { title, kind = 'plain', busy = false, wide = false, error = '', onclose, onsubmit, children, actions }: {
+    title: string; kind?: 'plain' | 'warning' | 'danger'; busy?: boolean; wide?: boolean; error?: string;
+    onclose?: () => void; onsubmit?: () => void; children?: Snippet; actions?: Snippet;
   } = $props();
   const id = `sheet-${Math.random().toString(36).slice(2, 8)}`;
   let panel = $state<HTMLDialogElement | null>(null);
@@ -16,13 +18,14 @@
   }
   $effect(() => {
     const dialog = panel;
-    if (!open || !dialog) return;
+    if (!dialog) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialog.showModal();
     const focusable = controls(dialog);
     const input = focusable.find(item => item.matches('input:not([type="checkbox"]), select, textarea'));
     (input ?? focusable[0] ?? dialog).focus();
     return () => {
+      closing = true;
       dialog.close();
       if (opener?.isConnected) opener.focus();
     };
@@ -42,6 +45,12 @@
     event.preventDefault();
     if (!busy) onclose?.();
   }
+  // WebView2 closes a dialog on a second Escape even when the first was refused: keep the owner in step.
+  let closing = false;
+  function closed() {
+    if (closing || !panel?.isConnected) return;
+    if (busy) panel.showModal(); else onclose?.();
+  }
   function backdrop(event: PointerEvent) {
     if (!panel || event.target !== panel || busy) return;
     const box = panel.getBoundingClientRect();
@@ -50,8 +59,7 @@
   function submit(event: SubmitEvent) { event.preventDefault(); if (!busy) onsubmit?.(); }
 </script>
 
-{#if open}
-  <dialog class="sheet" class:wide aria-labelledby={labelledby ?? id} aria-busy={busy} bind:this={panel} oncancel={dismiss} onkeydown={keydown} onpointerdown={backdrop}>
+  <dialog class="sheet" class:wide aria-labelledby={id} aria-busy={busy} bind:this={panel} oncancel={dismiss} onclose={closed} onkeydown={keydown} onpointerdown={backdrop}>
     <form class="sheet-form" onsubmit={submit}>
       {#if kind !== 'plain'}
         <span class="warn" aria-hidden="true">
@@ -62,8 +70,8 @@
       <div class="sheet-body">
         <h2 id={id}>{title}</h2>
         {@render children?.()}
+        {#if error}<p class="error-text" role="alert"><ErrorText text={error} /></p>{/if}
         {#if actions}<div class="acts">{@render actions()}</div>{/if}
       </div>
     </form>
   </dialog>
-{/if}

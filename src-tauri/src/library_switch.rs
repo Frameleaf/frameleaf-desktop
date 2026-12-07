@@ -370,40 +370,20 @@ fn current_connection(
     credentials::load_interactive("connection", window, true)
 }
 
-/// Verify a new sign-in before saving a new or renewed approval and activating it.
-#[tauri::command]
-pub(crate) async fn add_approved_library(
-    window: WebviewWindow,
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-    server: String,
-    email: String,
-    password: String,
-    device_name: String,
+/// Verify a new sign-in (`target`, from any sign-in method) before saving a new or renewed
+/// approval and activating it. A failure before it is saved ends the session just minted.
+pub(crate) async fn approve(
+    window: &WebviewWindow,
+    app: &AppHandle,
+    active: &mut Option<SavedConnection>,
+    client: &reqwest::Client,
+    mut target: SavedConnection,
 ) -> Result<ConnectionView, String> {
-    crate::require_local(&window)?;
-    let mut active = state.0.lock().await;
-    if app
-        .state::<crate::host_setup::HostSetup>()
-        .background_active()
-    {
-        return Err("local_host_active".into());
-    }
-    let previous = current_connection(&active, &window)?;
-    let mut approved = index()?;
-    // Taken into use before its client is built: a plain-HTTP home name is held to the home
-    // network, and reached directly, from the first request (which carries the password).
-    let _ = crate::connection::normalize_server(&server);
-    let client = crate::transport::client()?;
-    let (base, login) =
-        crate::request_login(&client, &server, &email, password, &device_name, || {
-            credentials::foreground_identity(&window)
-        })
-        .await?;
-    let mut target = crate::saved_login(&base, login, &device_name);
     let mut target_parked = false;
     let result = async {
-        let caps = verify(&client, &target).await?;
+        let previous = current_connection(active, window)?;
+        let mut approved = index()?;
+        let caps = verify(client, &target).await?;
         target.server_id.clone_from(&caps.server_id);
         let id = library_id(&target);
         if previous
@@ -412,9 +392,9 @@ pub(crate) async fn add_approved_library(
         {
             return Err("library_already_approved".into());
         }
-        retry_cleanup(&app, &window, &mut approved, &id).await?;
+        retry_cleanup(app, window, &mut approved, &id).await?;
         let pending = if let Some(entry) = approved.iter().find(|entry| entry.id() == id) {
-            let replaced = stored_library(&window, &approved, &id).ok().flatten();
+            let replaced = stored_library(window, &approved, &id).ok().flatten();
             Some(PendingCleanup {
                 generation: entry.generation(),
                 scope: entry.cleanup_scope(replaced.as_ref())?,
@@ -424,27 +404,17 @@ pub(crate) async fn add_approved_library(
             None
         };
         if let Some(previous) = previous.as_ref() {
-            park(&window, &mut approved, previous, None)?;
+            park(window, &mut approved, previous, None)?;
         }
-        park(&window, &mut approved, &target, pending)?;
+        park(window, &mut approved, &target, pending)?;
         target_parked = true;
-        retry_cleanup(&app, &window, &mut approved, &id).await?;
-        activate(
-            &app,
-            &client,
-            &mut active,
-            previous.as_ref(),
-            target.clone(),
-            caps,
-        )
-        .await
+        retry_cleanup(app, window, &mut approved, &id).await?;
+        activate(app, client, active, previous.as_ref(), target.clone(), caps).await
     }
     .await;
     if result.is_err() && !target_parked {
         let _ = crate::revoke_photo_connection(&target).await;
     }
-    drop(active);
-    crate::tray::refresh(&app).await;
     result
 }
 

@@ -8,10 +8,9 @@ pub(crate) const MIN_PART: u64 = 8 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Network {
-    /// Wi-Fi or Ethernet. Desktop has no cheap metered-connection signal, so this is its default.
+    /// Wi-Fi or Ethernet, or a connection the system says nothing about.
     Unmetered,
-    /// Cellular, metered or unknown.
-    #[allow(dead_code)]
+    /// A connection the system reports as metered.
     Metered,
 }
 

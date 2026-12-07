@@ -445,9 +445,6 @@ impl InstalledFfmpeg {
     pub(crate) fn check(&self) -> Result<PathBuf, String> {
         self.ffmpeg.check()
     }
-    pub(crate) fn launch<T>(&self, start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        start()
-    }
 }
 impl InstalledRuntime {
     pub fn source_revision(&self) -> &str {

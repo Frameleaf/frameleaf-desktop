@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-import { workerStatus, safeMode, workloadReason } from '../src/mode-state.ts';
+import { workerStatus, workloadReason } from '../src/mode-state.ts';
 import { errorCopy } from '../src/errors.ts';
 
 test('local setup commands are registered and permitted only in the packaged main window', () => {
@@ -104,19 +104,13 @@ test('every invoke() in the Svelte front end names a registered, permitted comma
     'discover_servers', 'server_summary', 'cloud_status', 'wallet_status', 'update_wallet',
     'remote_status', 'update_remote', 'test_remote_access', 'open_external', 'tray_refresh',
     'cloud_sign_in', 'cloud_account', 'cloud_sign_out', 'cloud_servers', 'connect_cloud_server',
-    'offline_album_status', 'approved_libraries', 'add_approved_library',
+    'offline_album_status', 'approved_libraries',
     'activate_approved_library', 'remove_approved_library',
   ]) {
     assert.ok(commands.has(expected), `front end never calls ${expected}`);
   }
 });
 
-test('persisted modes reject unknown values without treating them as hosting', () => {
-  assert.equal(safeMode('local-server'), 'local-server');
-  assert.equal(safeMode('client-worker'), 'client-worker');
-  assert.equal(safeMode(''), null);
-  assert.equal(safeMode('host'), null);
-});
 test('enrollment never implies qualified inference', () => {
   assert.equal(workerStatus({ state:'preparing', workerSupported:false }), 'Your server needs an update before this computer can help');
   assert.equal(workerStatus({ state:'awaiting-approval', workerSupported:false }), 'Waiting for administrator approval');
