@@ -789,6 +789,12 @@ pub(crate) async fn transfer(
     );
     let mut finished = None;
     if let Some(max_parallel) = parallel {
+        // Asked off the async threads, as everywhere else: on Windows it starts and ends the
+        // system's runtime on the thread that asks. Tests leave the system out of it.
+        let metered = !cfg!(test)
+            && tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                .await
+                .is_ok_and(|status| status.unmetered == Some(false));
         // Never PATCH a resource once parts are in play; parts carry the same admission and signing.
         finished = put_parts(
             room,
@@ -799,9 +805,9 @@ pub(crate) async fn transfer(
             session.as_ref().unwrap(),
             // Smaller parts, fewer at once, where the person allowed a metered connection.
             PartPolicy::new(
-                match crate::resource_policy::sample().unmetered {
-                    Some(false) => Network::Metered,
-                    _ => Network::Unmetered,
+                match metered {
+                    true => Network::Metered,
+                    false => Network::Unmetered,
                 },
                 max_append,
                 max_parallel,

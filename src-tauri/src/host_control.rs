@@ -543,7 +543,9 @@ fn serve(
         #[cfg(windows)]
         &std::env::current_exe().map_err(|_| "host_agent_start_failed")?,
     )?;
-    match process.wait_ready_or_cancel(Duration::from_secs(240), &cancelled) {
+    // The agent's own stage limits add up to 450 s on a slow disk: 150 to make the database,
+    // 120 for it to answer, 180 for the application.
+    match process.wait_ready_or_cancel(Duration::from_secs(480), &cancelled) {
         Ok(true) => {}
         Ok(false) => {
             owner.clean_stop()?;

@@ -188,8 +188,12 @@
   }
   async function browse(next: string[]) {
     if (!chosen) { items = []; return; }
-    items = await invoke<Item[]>('computer_backup_browse', { backup: chosen, path: next });
-    path = next;
+    // A result for a date the person has since left is dropped: what is shown must be the
+    // backup the restore will use.
+    const backup = chosen;
+    const found = await invoke<Item[]>('computer_backup_browse', { backup, path: next });
+    if (backup !== chosen) return;
+    items = found; path = next;
   }
   async function restore() {
     await act(async () => {

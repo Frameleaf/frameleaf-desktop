@@ -761,15 +761,20 @@ export async function readHostDatabase(profile, supplied, pathBinding) {
     const root = join(profile, "restore-targets"), operation = join(root, reference.operationId),
       target = join(operation, reference.attemptId), database = join(target, "database");
     const paths = [profile, root, operation, target, database];
+    const current = [];
     for (let i = 0; i < paths.length; i++) {
       await checkpointIdentity(paths[i], true, pathBinding);
       const meta = await fs.lstat(paths[i], { bigint: true });
       // Match the controller's native identity namespace, including Windows' high/low file index.
       const identity = process.platform === "win32"
         ? `${meta.dev}:${meta.ino >> 32n}:${meta.ino & 0xffffffffn}` : `${meta.dev}:${meta.ino}`;
-      if (createHash("sha256").update(identity).digest("hex") !== reference.identities[i])
-        fail("host_database_reference_invalid");
+      current.push(createHash("sha256").update(identity).digest("hex"));
     }
+    // As the controller admits it: a library restored from a backup or moved to a new disk is a
+    // new folder and its folders moved with it, so they are found by name. Inside the folder
+    // that was recorded, every folder must still be the one recorded.
+    if (current[0] === reference.identities[0] && current.some((value, i) => value !== reference.identities[i]))
+      fail("host_database_reference_invalid");
     return database;
   } catch { fail("host_database_reference_invalid"); }
 }
@@ -985,7 +990,10 @@ export async function runHost(c, stopping, ready, restoreSession) {
         // Capture cleanup authority before canonical-path validation can fail.
         created = await fs.lstat(data, { bigint: true });
         await checkpointIdentity(data, true, c.statePathBinding);
-        await fs.writeFile(initializing, `${created.dev}:${created.ino}`, { mode: 0o600 });
+        // Durable before initdb writes anything, and durably gone before the database serves:
+        // a marker that outlived a finished init would clear a library on the next start.
+        await fs.writeFile(initializing, `${created.dev}:${created.ino}`, { mode: 0o600, flush: true });
+        await checkpointSyncDirectory(dirname(data));
         await command([
           executable("initdb"),
           "-D",
@@ -1000,6 +1008,7 @@ export async function runHost(c, stopping, ready, restoreSession) {
         // A slow disk takes longer than a command's usual half minute to write a new database.
         ], {}, false, { timeout: 150_000 });
         await fs.rm(initializing, { force: true });
+        await checkpointSyncDirectory(dirname(data));
       } catch (error) {
         try {
           if (created?.isDirectory() && !created.isSymbolicLink() && created.ino > 0n) {

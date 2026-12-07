@@ -2229,7 +2229,7 @@ async fn serve(
     }
     // Set once the models left for later are in: everything is then set up again with them.
     let fetched = Arc::new(AtomicBool::new(false));
-    let _fetching = (!later.is_empty()).then(|| {
+    let mut fetching = (!later.is_empty()).then(|| {
         let (root, client, progress, fetched) = (
             paths.data.join("models"),
             models_client.clone(),
@@ -2586,6 +2586,15 @@ async fn serve(
             progress.workload(workload, "ready", None);
         }
         if prepared.is_empty() {
+            // Nothing else can work, so the description models still downloading are the only
+            // ones left to try: wait for them here, then set up again with them.
+            if let Some(mut task) = fetching.take() {
+                progress.set("preparing-models", None);
+                let _ = (&mut task.0).await;
+                if fetched.load(Ordering::Acquire) {
+                    return Err("worker_models_changed".into());
+                }
+            }
             // The server offered work but none qualified here: say why (wrong answer, out of
             // memory, server refusal…), a fault Retry Setup can clear, not a server setting.
             let failure = first_failure(&progress.status.lock().unwrap().workloads);
@@ -2988,15 +2997,24 @@ async fn serve(
                 // claim. The tasks in hand are finished and handed back only when the models
                 // changed or the session is in trouble, for this loop to deal with.
                 let latest_limits = std::sync::Mutex::new(None);
+                // Set while a request that can change the server's token is in flight.
+                let renewing = AtomicBool::new(false);
                 let upkeep = async {
                     let mut wait = MODEL_RECHECK.saturating_sub(models_checked.elapsed());
                     loop {
                         tokio::time::sleep(wait).await;
                         wait = MODEL_RECHECK;
-                        if worker.maintain_session().await.is_err() {
+                        renewing.store(true, Ordering::Release);
+                        let kept = worker.maintain_session().await.is_ok();
+                        let latest = match kept {
+                            true => latest_inventory().await,
+                            false => None,
+                        };
+                        renewing.store(false, Ordering::Release);
+                        if !kept {
                             break;
                         }
-                        let Some(latest) = latest_inventory().await else {
+                        let Some(latest) = latest else {
                             continue;
                         };
                         if inventory_signature(&latest) != signature {
@@ -3035,9 +3053,21 @@ async fn serve(
                     &stop,
                     STOP_GRACE,
                 );
-                let completed = tokio::select! {
-                    completed = completed => completed,
-                    () = upkeep => unreachable!(),
+                let completed = {
+                    tokio::pin!(upkeep);
+                    let completed = tokio::select! {
+                        completed = completed => completed,
+                        () = &mut upkeep => unreachable!(),
+                    };
+                    // A renewal already sent may have changed the server's token: it is seen
+                    // through, so the new token is saved before anything else is asked.
+                    while renewing.load(Ordering::Acquire) {
+                        tokio::select! {
+                            () = &mut upkeep => unreachable!(),
+                            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        }
+                    }
+                    completed
                 };
                 if let Some((checked, allowed)) = latest_limits.into_inner().unwrap() {
                     (models_checked, limits) = (checked, allowed);

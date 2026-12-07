@@ -39,6 +39,7 @@
   let managerOnly = $state(false);
   let server = $state('');
   let busy = $state(false);
+  let signInBusy = $state(false);
   let discovering = $state(false);
   let cloudBusy = $state(false);
   let loadingServers = $state(false);
@@ -230,7 +231,7 @@
         {#if !addLibrary}<button class="btn" type="button" disabled={busy} onclick={() => { mode = 'local-server'; }}>Run Frameleaf on this {computer}</button>{/if}
       </div>
     {:else if step === 'server' && signIn}
-      <ServerSignIn options={signIn} {native} {computer} {cloudAccount} {onconnected} {onlocked} {addLibrary} autostart={resumeFrameleaf} bind:deviceName
+      <ServerSignIn options={signIn} {native} {computer} {cloudAccount} {onconnected} {onlocked} {addLibrary} autostart={resumeFrameleaf} bind:busy={signInBusy} bind:deviceName
         oncloudsignin={async () => !!(await cloudSignIn(false, true))}
         onback={() => { step = 'start'; signIn = null; resumeFrameleaf = false; failure = ''; }} />
     {:else if step === 'account'}
@@ -292,7 +293,7 @@
     {/if}
     <span class="sp"></span>
     {#if cloudDamaged}<button class="btn quiet" type="button" disabled={cloudBusy || !native} onclick={cloudSignOut}>Clear unreadable Cloud sign-in</button>{/if}
-    {#if oncanceladd}<button class="btn quiet" type="button" disabled={busy || cloudBusy} onclick={oncanceladd}>Cancel</button>{/if}
+    {#if oncanceladd}<button class="btn quiet" type="button" disabled={busy || cloudBusy || signInBusy} onclick={oncanceladd}>Cancel</button>{/if}
     {#if onlibraries}<button class="btn quiet" type="button" disabled={librariesBusy} onclick={onlibraries}>Your libraries…</button>{/if}
     Version {version}
   </footer>

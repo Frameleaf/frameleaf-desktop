@@ -824,3 +824,17 @@ test('canonical target validation never publishes proof for schema, helper, rece
     });
   }
 });
+
+test('a moved library finds its database by name; a swapped folder inside the recorded one is refused',{skip:process.platform==='win32'},async t=>{
+  const base=await realpath(await mkdtemp(join(tmpdir(),'fl-host-ref-')));t.after(()=>rm(base,{recursive:true,force:true}));
+  const op='11111111-1111-4111-8111-111111111111',attempt='22222222-2222-4222-8222-222222222222';
+  const make=async profile=>{const paths=[profile,join(profile,'restore-targets'),join(profile,'restore-targets',op),join(profile,'restore-targets',op,attempt),join(profile,'restore-targets',op,attempt,'database')];
+    for(const path of paths)await mkdir(path,{mode:0o700});
+    return paths.map(path=>{const meta=lstatSync(path,{bigint:true});return createHash('sha256').update(`${meta.dev}:${meta.ino}`).digest('hex');});};
+  const first=join(base,'a'),identities=await make(first),reference={operationId:op,attemptId:attempt,identities};
+  assert.equal(await owner.readHostDatabase(first,reference),join(first,'restore-targets',op,attempt,'database'));
+  const moved=join(base,'b');await make(moved);
+  assert.equal(await owner.readHostDatabase(moved,reference),join(moved,'restore-targets',op,attempt,'database'));
+  renameSync(join(first,'restore-targets',op,attempt,'database'),join(base,'away'));await mkdir(join(first,'restore-targets',op,attempt,'database'),{mode:0o700});
+  await assert.rejects(owner.readHostDatabase(first,reference),/host_database_reference_invalid/);
+});

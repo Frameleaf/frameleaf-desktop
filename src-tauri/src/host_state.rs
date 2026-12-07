@@ -316,18 +316,35 @@ impl Owner {
         // The journal's inode is the lease, so it is rewritten in place and cannot be renamed
         // over. Its next content is made whole first (`NEXT`); fsync completes before any host
         // effect.
+        // One whole copy exists at every step: a next journal left by a cut-short write may be
+        // the only one, so the journal is made whole from it before it is replaced.
+        self.repair()?;
         let mut options = options(true);
         options.truncate(true);
         self.root
             .open_with(NEXT, &options)
             .and_then(|mut file| file.write_all(&bytes).and_then(|_| file.sync_all()))
-            .and_then(|_| self.file.seek(SeekFrom::Start(0)))
-            .and_then(|_| self.file.set_len(0))
-            .and_then(|_| self.file.write_all(&bytes))
-            .and_then(|_| self.file.sync_all())
             .map_err(|_| "host_controller_state_write_failed")?;
+        // The new name must outlive a power cut before the journal is emptied.
+        activation::sync_directory(&self.root).map_err(|_| "host_controller_state_write_failed")?;
+        self.rewrite(&bytes)?;
         let _ = self.root.remove_file(NEXT);
+        let _ = activation::sync_directory(&self.root);
         Ok(())
+    }
+    fn repair(&mut self) -> Result<(), String> {
+        match self.root.read(NEXT) {
+            Ok(kept) if parse(&kept).is_some() => self.rewrite(&kept),
+            _ => Ok(()),
+        }
+    }
+    fn rewrite(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.file.set_len(0))
+            .and_then(|_| self.file.write_all(bytes))
+            .and_then(|_| self.file.sync_all())
+            .map_err(|_| "host_controller_state_write_failed".into())
     }
     pub fn activate(
         &mut self,
@@ -1362,6 +1379,13 @@ mod tests {
         fs::copy(fixture.0.join(NAME), fixture.0.join(NEXT)).unwrap();
         owner.file.set_len(0).unwrap();
         assert_eq!(owner.inspect(ID, &sha()).unwrap().phase, Phase::Stopped);
+        // The next write first makes the journal whole again, so the next journal is never the
+        // only copy while it is being replaced.
+        owner.repair().unwrap();
+        assert_eq!(
+            fs::read(fixture.0.join(NAME)).unwrap(),
+            fs::read(fixture.0.join(NEXT)).unwrap()
+        );
         // A next journal that was itself cut short is not read: the journal stands.
         let marker = owner.read().unwrap().unwrap();
         owner.write(&marker).unwrap();

@@ -408,7 +408,7 @@
         <PhotoDrop connected={!!connection} />
       {/key}
     {/if}
-    {#if kept.panel}
+    {#if kept.panel && !addingLibrary}
       <div class="welcome">
         <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf</h1></header>
         <div class="wrap" data-saved-sign-in={keptSignIn}>
