@@ -2243,7 +2243,9 @@ async fn serve(
             match fetch_later(&later, &root, &client, explicit_permission, &progress).await {
                 Ok(()) => fetched.store(true, Ordering::Release),
                 Err(code) => {
-                    *fetch_failed.lock().unwrap() = Some(code.clone());
+                    // Held across both, so the reason and its status change as one.
+                    let mut failed = fetch_failed.lock().unwrap();
+                    *failed = Some(code.clone());
                     progress.workload("description", "unavailable", Some(code))
                 }
             }
@@ -2292,12 +2294,14 @@ async fn serve(
                 let Some(cache) = caches[index].clone() else {
                     // Its model could not be prepared (above).
                     let mut code = unprepared.get(profile.model_key()).cloned();
-                    if code.as_deref() == Some("workload_model_downloading") {
-                        if let Some(failed) = fetch_failed.lock().unwrap().clone() {
-                            code = Some(failed);
-                        }
+                    // Read and shown under the same lock the download reports its failure
+                    // under, so "downloading" never replaces a reason that just arrived.
+                    let failed = fetch_failed.lock().unwrap();
+                    if code.as_deref() == Some("workload_model_downloading") && failed.is_some() {
+                        code = failed.clone();
                     }
                     progress.workload(workload, "unavailable", code);
+                    drop(failed);
                     continue 'workload;
                 };
                 group_caches.push(cache);

@@ -515,6 +515,12 @@ fn current(app: &AppHandle) -> Vec<WatchedFolder> {
 
 /// A folder's job published progress, or a folder changed: refresh the menu and the page.
 pub(crate) fn changed(app: &AppHandle) {
+    // One at a time from reading the list to sending it, so lists arrive in the order they
+    // were read and an older one never lands last.
+    static SENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _sending = SENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let list = current(app);
     crate::tray::set_folders(app, &summary(&list));
     let _ = app.emit_to("main", "folder-watch", &list);
