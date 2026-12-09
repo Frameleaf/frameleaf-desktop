@@ -6,26 +6,38 @@ pub(crate) use destination::start_export;
 use crate::{connection::SavedConnection, require_local, transport, DesktopState};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Write,
+    io::{BufWriter, Write},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 const TRANSFER: &str = "media_copy_download_failed";
 const CANCELLED: &str = "media_copy_cancelled";
 const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+const PROGRESS_EVENT: &str = "media-copy-progress";
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEvent {
+    package_id: String,
+    phase: &'static str,
+    bytes: u64,
+    total_bytes: u64,
+}
 
 #[derive(Default)]
 pub(crate) struct MediaCopy {
     active: Arc<tokio::sync::Mutex<()>>,
     cancelled: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     epoch: AtomicU64,
 }
 
@@ -43,6 +55,7 @@ impl MediaCopy {
 
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.wake.notify_waiters();
     }
 
     // The caller holds DesktopState. Never wait for the copy guard here: publication also needs DesktopState.
@@ -196,28 +209,32 @@ pub(crate) async fn save_preservation_copy(
         job.cancelled.store(false, Ordering::Release);
         (saved, active)
     };
+    let _active = active;
     let cancelled = job.cancelled.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _active = active;
-        if cancelled.load(Ordering::Acquire) {
-            return Err(CANCELLED.into());
-        }
-        let Some(path) = app
+    let wake = job.wake.clone();
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
+    let app_dialog = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_dialog
             .dialog()
             .file()
             .set_parent(&window)
             .set_title("Choose a folder for the verified media copy")
             .blocking_pick_folder()
-        else {
-            return Ok(None);
-        };
-        let path = path
-            .into_path()
-            .map_err(|_| "media_copy_destination_invalid")?;
-        tauri::async_runtime::block_on(copy(&app, &saved, package, path, &cancelled)).map(Some)
     })
     .await
-    .map_err(|_| TRANSFER)?
+    .map_err(|_| TRANSFER)?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| "media_copy_destination_invalid")?;
+    copy(&app, &saved, package, path, &cancelled, &wake)
+        .await
+        .map(Some)
 }
 
 #[tauri::command]
@@ -237,24 +254,34 @@ pub(crate) async fn cancel_preservation_copy(
 async fn chunk(
     response: &mut reqwest::Response,
     cancelled: &AtomicBool,
+    wake: &tokio::sync::Notify,
 ) -> Result<Option<impl AsRef<[u8]>>, &'static str> {
     tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancelled, wake) => Err(CANCELLED),
         value = response.chunk() => value.map_err(|_| TRANSFER),
-        _ = wait_for_cancel(cancelled) => Err(CANCELLED),
     }
 }
 
-async fn wait_for_cancel(cancelled: &AtomicBool) {
-    while !cancelled.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+async fn wait_for_cancel(cancelled: &AtomicBool, wake: &tokio::sync::Notify) {
+    loop {
+        let notified = wake.notified();
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        notified.await;
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
     }
 }
 
 async fn send(
     request: reqwest::RequestBuilder,
     cancelled: &AtomicBool,
+    wake: &tokio::sync::Notify,
 ) -> Result<reqwest::Response, &'static str> {
-    crate::copy_upload::send(request, cancelled)
+    crate::copy_upload::send_notified(request, cancelled, Some(wake))
         .await
         .map_err(|error| {
             if error == "source_copy_cancelled" {
@@ -270,7 +297,8 @@ async fn copy(
     saved: &SavedConnection,
     package: Uuid,
     path: PathBuf,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
+    wake: &tokio::sync::Notify,
 ) -> Result<SavedCopy, String> {
     let check = || {
         if cancelled.load(Ordering::Acquire) {
@@ -280,10 +308,13 @@ async fn copy(
         }
     };
     check()?;
-    let destination = destination::Destination::open(path)?;
+    let destination =
+        tauri::async_runtime::spawn_blocking(move || destination::Destination::open(path))
+            .await
+            .map_err(|_| TRANSFER)??;
     let (client, origin) = tokio::select! {
         biased;
-        _ = wait_for_cancel(cancelled) => return Err(CANCELLED.into()),
+        _ = wait_for_cancel(cancelled, wake) => return Err(CANCELLED.into()),
         result = client(saved) => result?,
     };
     let request = |suffix: &str| {
@@ -297,18 +328,18 @@ async fn copy(
     };
     let entry: Package = tokio::select! {
         biased;
-        _ = wait_for_cancel(cancelled) => return Err(CANCELLED.into()),
-        result = async { transport::json(send(request(""), cancelled).await?).await } => result?,
+        _ = wait_for_cancel(cancelled, wake) => return Err(CANCELLED.into()),
+        result = async { transport::json(send(request(""), cancelled, wake).await?).await } => result?,
     };
     if entry.id != package || !entry.eligible() {
         return Err("media_copy_package_unavailable".into());
     }
-    let mut response = send(request("/manifest"), cancelled).await?;
+    let mut response = send(request("/manifest"), cancelled, wake).await?;
     if !response.status().is_success() {
         return Err(TRANSFER.into());
     }
     let mut authoritative = Vec::new();
-    while let Some(chunk) = chunk(&mut response, cancelled).await? {
+    while let Some(chunk) = chunk(&mut response, cancelled, wake).await? {
         check()?;
         let chunk = chunk.as_ref();
         if authoritative.len() + chunk.len() > archive::MAX_MANIFEST {
@@ -318,20 +349,39 @@ async fn copy(
     }
     let manifest = archive::Manifest::parse(&authoritative, package)?;
     let limit = manifest.download_limit(authoritative.len())?;
-    destination.space(limit + SPACE_RESERVE)?;
-    let mut partial = destination.start(package)?;
+    let mut partial = tauri::async_runtime::spawn_blocking(move || {
+        destination.space(limit + SPACE_RESERVE)?;
+        destination.start(package)
+    })
+    .await
+    .map_err(|_| TRANSFER)??;
     let mut response = send(
         request("/download").timeout(Duration::from_secs(24 * 60 * 60)),
         cancelled,
+        wake,
     )
     .await?;
     if !response.status().is_success() || response.content_length().is_some_and(|size| size > limit)
     {
         return Err(TRANSFER.into());
     }
+    let total_download = response.content_length().unwrap_or(limit);
+    let package_text = package.to_string();
+    let _ = app.emit(
+        PROGRESS_EVENT,
+        ProgressEvent {
+            package_id: package_text.clone(),
+            phase: "downloading",
+            bytes: 0,
+            total_bytes: total_download,
+        },
+    );
+    let file = partial.file.take().ok_or(TRANSFER)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let mut received = 0_u64;
     let mut next_space_check = SPACE_RESERVE;
-    while let Some(chunk) = chunk(&mut response, cancelled).await? {
+    let mut last_emit = Instant::now();
+    while let Some(chunk) = chunk(&mut response, cancelled, wake).await? {
         check()?;
         let chunk = chunk.as_ref();
         let length = chunk.len() as u64;
@@ -342,36 +392,110 @@ async fn copy(
             partial.space(limit - received + SPACE_RESERVE)?;
             next_space_check = received + SPACE_RESERVE;
         }
-        partial
-            .file
-            .as_mut()
-            .ok_or(TRANSFER)?
+        writer
             .write_all(chunk)
             .map_err(|_| "media_copy_write_failed")?;
         received += length;
+        if last_emit.elapsed() >= PROGRESS_INTERVAL {
+            last_emit = Instant::now();
+            let _ = app.emit(
+                PROGRESS_EVENT,
+                ProgressEvent {
+                    package_id: package_text.clone(),
+                    phase: "downloading",
+                    bytes: received,
+                    total_bytes: total_download.max(received),
+                },
+            );
+        }
     }
-    let file = partial.file.as_ref().ok_or(TRANSFER)?;
-    file.sync_all().map_err(|_| "media_copy_write_failed")?;
-    let stamp = crate::copy_source::opened_stamp(file)?;
-    archive::verify(
-        file.try_clone().map_err(|_| TRANSFER)?,
-        &manifest,
-        &authoritative,
-        check,
-    )?;
-    if crate::copy_source::opened_stamp(file)? != stamp {
-        return Err("media_copy_archive_invalid".into());
-    }
+    let _ = app.emit(
+        PROGRESS_EVENT,
+        ProgressEvent {
+            package_id: package_text.clone(),
+            phase: "downloading",
+            bytes: received,
+            total_bytes: total_download.max(received),
+        },
+    );
+    let (file, stamp, originals) = {
+        let app_verify = app.clone();
+        let package_verify = package_text.clone();
+        let cancelled_verify = cancelled.clone();
+        let total_verify = received;
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            writer.flush().map_err(|_| "media_copy_write_failed")?;
+            let file = writer.into_inner().map_err(|_| "media_copy_write_failed")?;
+            file.sync_all().map_err(|_| "media_copy_write_failed")?;
+            let stamp = crate::copy_source::opened_stamp(&file)?;
+            let _ = app_verify.emit(
+                PROGRESS_EVENT,
+                ProgressEvent {
+                    package_id: package_verify.clone(),
+                    phase: "verifying",
+                    bytes: 0,
+                    total_bytes: total_verify,
+                },
+            );
+            let mut verified = 0_u64;
+            let mut last_verify_emit = Instant::now();
+            archive::verify_with_progress(
+                file.try_clone().map_err(|_| TRANSFER)?,
+                &manifest,
+                &authoritative,
+                || {
+                    if cancelled_verify.load(Ordering::Acquire) {
+                        Err(CANCELLED)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |delta| {
+                    verified = verified.saturating_add(delta);
+                    if last_verify_emit.elapsed() >= PROGRESS_INTERVAL {
+                        last_verify_emit = Instant::now();
+                        let _ = app_verify.emit(
+                            PROGRESS_EVENT,
+                            ProgressEvent {
+                                package_id: package_verify.clone(),
+                                phase: "verifying",
+                                bytes: verified.min(total_verify),
+                                total_bytes: total_verify,
+                            },
+                        );
+                    }
+                },
+            )?;
+            let _ = app_verify.emit(
+                PROGRESS_EVENT,
+                ProgressEvent {
+                    package_id: package_verify,
+                    phase: "verifying",
+                    bytes: total_verify,
+                    total_bytes: total_verify,
+                },
+            );
+            if crate::copy_source::opened_stamp(&file)? != stamp {
+                return Err("media_copy_archive_invalid".into());
+            }
+            Ok((file, stamp, manifest.item_count()))
+        })
+        .await
+        .map_err(|_| TRANSFER)??
+    };
+    partial.file = Some(file);
     let state = app.state::<DesktopState>();
     let current = state.0.lock().await;
     check()?;
     if !same_session(current.as_ref(), saved) {
         return Err("media_copy_session_changed".into());
     }
-    let path = partial.publish(&stamp)?;
+    let path = tauri::async_runtime::spawn_blocking(move || partial.publish(&stamp))
+        .await
+        .map_err(|_| TRANSFER)??;
     Ok(SavedCopy {
         path,
-        originals: manifest.item_count(),
+        originals,
         bytes: received,
     })
 }

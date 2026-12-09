@@ -1,4 +1,4 @@
-use crate::{credentials, manager, require_local, DesktopState};
+use crate::{credentials, manager, require_local, ManagerLock};
 use tauri::{Manager, WebviewWindow};
 
 #[tauri::command]
@@ -8,8 +8,8 @@ pub(crate) async fn manager_view(
     app: tauri::AppHandle,
 ) -> Result<Option<manager::View>, String> {
     require_local(&window)?;
-    let state = app.state::<DesktopState>();
-    let _lock = state.0.lock().await;
+    let lock = app.state::<ManagerLock>();
+    let _guard = lock.0.lock().await;
     let Some(saved) = credentials::load_interactive::<manager::SavedManager>(
         manager::CREDENTIAL,
         &window,
@@ -46,8 +46,8 @@ pub(crate) async fn pair_manager(
     if !allow_management {
         return Err("manager_approval_required".into());
     }
-    let state = app.state::<DesktopState>();
-    let _lock = state.0.lock().await;
+    let lock = app.state::<ManagerLock>();
+    let _guard = lock.0.lock().await;
     if credentials::load::<manager::SavedManager>(manager::CREDENTIAL)?.is_some() {
         return Err("manager_already_paired".into());
     }
@@ -80,8 +80,8 @@ pub(crate) async fn manager_request(
     command: manager::Command,
 ) -> Result<serde_json::Value, String> {
     require_local(&window)?;
-    let state = app.state::<DesktopState>();
-    let _lock = state.0.lock().await;
+    let lock = app.state::<ManagerLock>();
+    let _guard = lock.0.lock().await;
     let saved = credentials::load::<manager::SavedManager>(manager::CREDENTIAL)?
         .ok_or("manager_pairing_required")?;
     app.state::<crate::host_setup::HostSetup>()
@@ -95,8 +95,8 @@ pub(crate) async fn reauthenticate_manager(
     password: String,
 ) -> Result<(), String> {
     require_local(&window)?;
-    let state = app.state::<DesktopState>();
-    let _lock = state.0.lock().await;
+    let lock = app.state::<ManagerLock>();
+    let _guard = lock.0.lock().await;
     let saved = credentials::load::<manager::SavedManager>(manager::CREDENTIAL)?
         .ok_or("manager_pairing_required")?;
     saved.require_device(&credentials::identity()?)?;
@@ -111,8 +111,8 @@ pub(crate) async fn disconnect_manager(
     password: Option<String>,
 ) -> Result<bool, String> {
     require_local(&window)?;
-    let state = app.state::<DesktopState>();
-    let _lock = state.0.lock().await;
+    let lock = app.state::<ManagerLock>();
+    let _guard = lock.0.lock().await;
     // A record that can no longer be read is still removed.
     let saved = credentials::load::<manager::SavedManager>(manager::CREDENTIAL)
         .ok()

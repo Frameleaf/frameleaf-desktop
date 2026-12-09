@@ -534,6 +534,25 @@ async function portFree(port) {
     probe.close((error) => (error ? reject(error) : resolve())),
   );
 }
+function onceExit(child, includeDisconnect = false) {
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) {
+    return { promise: Promise.resolve("exit"), cancel: () => {} };
+  }
+  let done;
+  const promise = new Promise((resolve) => {
+    done = () => resolve("exit");
+    child.once("exit", done);
+    child.once("close", done);
+    if (includeDisconnect) child.once("disconnect", done);
+  });
+  const cancel = () => {
+    child.off("exit", done);
+    child.off("close", done);
+    if (includeDisconnect) child.off("disconnect", done);
+  };
+  return { promise, cancel };
+}
+const HOST_LOG_MAX_BYTES = 32 * 1024 * 1024;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function exited(child, ms) {
   const deadline = Date.now() + ms;
@@ -881,13 +900,10 @@ export async function runHost(c, stopping, ready, restoreSession) {
     const meta = await fs.lstat(logPath);
     if (!meta.isFile() || meta.isSymbolicLink())
       fail("host_state_file_invalid");
-    // ponytail: the log starts again once it passes 32 MB, so it cannot fill the disk. Keep the
-    // previous one beside it if its history is ever needed.
-    if (meta.size > 32 * 1024 * 1024) await fs.truncate(logPath, 0);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const log = await fs.open(
+  const logHandle = await fs.open(
     logPath,
     constants.O_WRONLY |
       constants.O_APPEND |
@@ -895,7 +911,26 @@ export async function runHost(c, stopping, ready, restoreSession) {
       constants.O_NOFOLLOW,
     0o600,
   );
-  let pg, app, appOwner, studio, checkpointWork;
+  let logStream;
+  try {
+    const logStat = await logHandle.stat();
+    // ponytail: the log starts again once it passes 32 MB, so it cannot fill the disk. Keep the
+    // previous one beside it if its history is ever needed.
+    if (logStat.size > HOST_LOG_MAX_BYTES) {
+      await logHandle.truncate(0);
+    }
+    logStream = logHandle.createWriteStream({ autoClose: true });
+    logStream.on("error", () => {});
+  } catch (error) {
+    await logHandle.close().catch(() => {});
+    throw error;
+  }
+  const writeLog = (chunk) => {
+    if (!logStream.destroyed && !logStream.writableEnded) {
+      logStream.write(chunk);
+    }
+  };
+  let pg, app, appOwner, studio, studioChild, checkpointWork;
   const children = new Set();
   let cancelled = false;
   stopping.then(() => {
@@ -912,8 +947,8 @@ export async function runHost(c, stopping, ready, restoreSession) {
     child.once("close", () => children.delete(child));
     child.on("error", () => {});
     if (logOutput) {
-      child.stdout.on("data", (chunk) => { void log.write(chunk).catch(() => {}); });
-      child.stderr.on("data", (chunk) => { void log.write(chunk).catch(() => {}); });
+      child.stdout.on("data", writeLog);
+      child.stderr.on("data", writeLog);
     }
     return child;
   }
@@ -1153,30 +1188,36 @@ export async function runHost(c, stopping, ready, restoreSession) {
       app.stdout.on("data", observe);
       app.stderr.on("data", observe);
       const startupDeadline = Date.now() + 180_000;
-      while (true) {
-        if (
-          cancelled ||
-          !app.pid ||
-          !pg.pid ||
-          app.exitCode !== null ||
-          app.signalCode !== null ||
-          pg.exitCode !== null ||
-          pg.signalCode !== null ||
-          Date.now() > startupDeadline
-        )
-          fail("host_application_not_ready");
-        if (appOwner.check() && api && microservices) {
-          try {
-            const response = await fetch(
-              `http://127.0.0.1:${c.apiPort}/api/server/ping`,
-              { signal: AbortSignal.timeout(2000), redirect: "error" },
-            );
-            if (response.ok && (await response.json()).res === "pong") break;
-          } catch {
-            /* Startup may have attached the listener before its first request succeeds. */
+      try {
+        while (true) {
+          if (
+            cancelled ||
+            !app.pid ||
+            !pg.pid ||
+            app.exitCode !== null ||
+            app.signalCode !== null ||
+            pg.exitCode !== null ||
+            pg.signalCode !== null ||
+            Date.now() > startupDeadline
+          )
+            fail("host_application_not_ready");
+          if (appOwner.check() && api && microservices) {
+            try {
+              const response = await fetch(
+                `http://127.0.0.1:${c.apiPort}/api/server/ping`,
+                { signal: AbortSignal.timeout(2000), redirect: "error" },
+              );
+              if (response.ok && (await response.json()).res === "pong") break;
+            } catch {
+              /* Startup may have attached the listener before its first request succeeds. */
+            }
           }
+          await sleep(100);
         }
-        await sleep(100);
+      } finally {
+        app.stdout.off("data", observe);
+        app.stderr.off("data", observe);
+        markers = "";
       }
       if (STUDIO_ENABLED && !cancelled) {
         const build = JSON.parse(
@@ -1187,17 +1228,15 @@ export async function runHost(c, stopping, ready, restoreSession) {
           !/^[a-f0-9]{40}$/.test(build.upstreamCommit)
         )
           fail("host_studio_engine_invalid");
-        studio = ownStudioWorker(
-          launch(
-            [executable("node"), executable("studio"), "--owner-pipe"],
-            {
-              FRAMELEAF_STUDIO_WORKER: "true",
-              FRAMELEAF_STUDIO_WORKER_SERVER_URL: `http://127.0.0.1:${c.apiPort}`,
-            },
-            ["pipe", "pipe", "pipe", "ipc"],
-          ),
-          build.upstreamCommit,
+        studioChild = launch(
+          [executable("node"), executable("studio"), "--owner-pipe"],
+          {
+            FRAMELEAF_STUDIO_WORKER: "true",
+            FRAMELEAF_STUDIO_WORKER_SERVER_URL: `http://127.0.0.1:${c.apiPort}`,
+          },
+          ["pipe", "pipe", "pipe", "ipc"],
         );
+        studio = ownStudioWorker(studioChild, build.upstreamCommit);
       }
     }
     if (validateOnly) {
@@ -1232,11 +1271,36 @@ export async function runHost(c, stopping, ready, restoreSession) {
       void work.finally(() => { if (checkpointWork === work) checkpointWork = undefined; }).catch(() => {});
       return work;
     });
-    while (!cancelled) {
-      if ((app && await exited(app, 100)) || (await exited(pg, 100)))
-        fail("host_process_exited");
-      appOwner?.check();
-      studio?.check();
+    const pgExit = onceExit(pg);
+    const appExit = app ? onceExit(app, true) : null;
+    const studioExit = studioChild ? onceExit(studioChild, true) : null;
+    try {
+      if (!cancelled) {
+        if (
+          (app && (!app.pid || app.exitCode !== null || app.signalCode !== null)) ||
+          !pg.pid ||
+          pg.exitCode !== null ||
+          pg.signalCode !== null
+        )
+          fail("host_process_exited");
+        appOwner?.check();
+        studio?.check();
+        const outcome = await Promise.race([
+          stopping.then(() => "stop"),
+          pgExit.promise,
+          ...(appExit ? [appExit.promise] : []),
+          ...(studioExit ? [studioExit.promise] : []),
+        ]);
+        if (outcome !== "stop" && !cancelled) {
+          appOwner?.check();
+          studio?.check();
+          fail("host_process_exited");
+        }
+      }
+    } finally {
+      pgExit.cancel();
+      appExit?.cancel();
+      studioExit?.cancel();
     }
   } finally {
     cancelled = true;
@@ -1290,7 +1354,12 @@ export async function runHost(c, stopping, ready, restoreSession) {
         child.kill("SIGKILL");
         await exited(child, 5000);
       }
-    await log.close();
+    await new Promise((resolve) => {
+      if (logStream.destroyed || logStream.closed) return resolve();
+      logStream.once("close", resolve);
+      logStream.once("error", resolve);
+      logStream.end();
+    });
     if ((restoreOnly || validateOnly || exportOnly) && pg && (!restoreStopped || pg.exitCode !== 0 || pg.signalCode !== null))
       stopError ??= new Error("host_restore_shutdown_unconfirmed");
     if (stopError) throw stopError;

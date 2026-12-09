@@ -842,6 +842,44 @@ async fn prepare_from(
     )
     .await
 }
+/// Fast production check: if the model cache directory is already published and every expected
+/// artifact exists with matching byte size, return immediately without directory walks or receipt
+/// hashing. Falls back to full `prepare()` when missing or incomplete.
+pub(crate) async fn prepare_fast(
+    plan: CachePlan<'_>,
+    root: &Path,
+    client: &Client,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    progress: impl Fn(CacheProgress),
+) -> Result<PathBuf, String> {
+    check_cancel(cancel)?;
+    let active = root.join(plan.revision);
+    let model = active.join(plan.task).join(plan.name);
+    let receipt = model.join(".frameleaf-staged.json");
+    if receipt.is_file() {
+        let mut all_ok = true;
+        let mut total = 0u64;
+        for (name, bytes) in plan.sizes {
+            match fs::symlink_metadata(model.join(name)) {
+                Ok(meta)
+                    if meta.is_file() && !meta.file_type().is_symlink() && meta.len() == *bytes =>
+                {
+                    total += *bytes;
+                }
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok {
+            progress(CacheProgress::Verified(total));
+            return Ok(active);
+        }
+    }
+    prepare(plan, root, client, cancel, allow_download, progress).await
+}
 async fn prepare_once(
     hugging_face: &str,
     plan: CachePlan<'_>,

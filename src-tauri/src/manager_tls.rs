@@ -62,6 +62,8 @@ fn hostname(id: &str, origin: &str) -> Result<String, String> {
 /// days ahead that it runs out. The same period is when a renewal is made.
 const EXPIRY_NOTICE_DAYS: i64 = 30;
 const DAY: i64 = 24 * 60 * 60;
+/// Cap retained expired pending identities so OS credential stores (notably Windows Credential Manager) stay bounded.
+const MAX_EARLIER_IDENTITIES: usize = 4;
 /// A renewed identity that Manager has not been seen to accept yet. It is saved before Manager
 /// is first shown it and stays until a start with it, or with the identity it replaces, has
 /// succeeded: Manager may already have accepted it when this app last stopped.
@@ -428,6 +430,10 @@ impl TlsIdentity {
                 {
                     earlier = older;
                     earlier.push(identity);
+                    if earlier.len() > MAX_EARLIER_IDENTITIES {
+                        let drop_count = earlier.len() - MAX_EARLIER_IDENTITIES;
+                        earlier.drain(..drop_count);
+                    }
                 }
                 let renewal = Pending {
                     schema_version: 1,

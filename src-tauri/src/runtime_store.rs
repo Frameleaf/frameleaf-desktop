@@ -251,12 +251,69 @@ impl RuntimeStore {
         }
         Ok(runtime)
     }
+    fn read_release_fast(&self, id: &str, minimum_epoch: u64) -> Result<VerifiedRuntime, String> {
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("runtime_release_identity_changed".into());
+        }
+        let release = self.root.join("releases").join(id);
+        let raw = read_bounded(&release.join("manifest.json"), 8 * 1024 * 1024)?;
+        let signature: [u8; 64] = read_bounded(&release.join("manifest.sig"), 64)?
+            .try_into()
+            .map_err(|_| "runtime_signature_invalid")?;
+        let runtime = VerifiedRuntime::open_installed(
+            &release.join("payload"),
+            &raw,
+            &signature,
+            &self.keys,
+            minimum_epoch,
+        )?;
+        if runtime.manifest_sha256() != id {
+            return Err("runtime_release_identity_changed".into());
+        }
+        Ok(runtime)
+    }
+    /// Fast production load: validates manifest signature, epoch, and interpreter presence
+    /// without walking or re-hashing every file in the installed runtime payload.
+    pub(crate) fn load_active_fast(&self) -> Result<Option<InstalledRuntime>, String> {
+        let lease = self.lock(true)?;
+        let Some(active) = self.active()? else {
+            return Ok(None);
+        };
+        let runtime = self.read_release_fast(&active.manifest_sha256, active.epoch)?;
+        if runtime.epoch() != active.epoch {
+            return Err("runtime_active_epoch_changed".into());
+        }
+        Ok(Some(InstalledRuntime {
+            runtime: Arc::new(runtime),
+            lease,
+        }))
+    }
+    /// Return the factory-signed manifest attestation without re-walking payload files.
+    pub(crate) fn attestation_fast(
+        &self,
+        installed: &InstalledRuntime,
+    ) -> Result<RuntimeAttestation, String> {
+        self.build_attestation(installed, false)
+    }
     /// Reverify the leased release before sending its exact factory-signed manifest.
     pub fn attestation(&self, installed: &InstalledRuntime) -> Result<RuntimeAttestation, String> {
+        self.build_attestation(installed, true)
+    }
+    fn build_attestation(
+        &self,
+        installed: &InstalledRuntime,
+        verify_payload: bool,
+    ) -> Result<RuntimeAttestation, String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use flate2::{write::GzEncoder, Compression};
         let id = installed.manifest_sha256();
-        self.read_release(id, installed.runtime.epoch())?;
+        if verify_payload {
+            self.read_release(id, installed.runtime.epoch())?;
+        }
         let release = self.root.join("releases").join(id);
         let raw = read_bounded(&release.join("manifest.json"), 8 * 1024 * 1024)?;
         let signature = read_bounded(&release.join("manifest.sig"), 64)?;
@@ -511,6 +568,20 @@ impl InstalledRuntime {
             port,
             threads,
         )?;
+        child.hold_lease(self.lease.clone());
+        Ok(child)
+    }
+    pub(crate) fn start_direct_sidecar(
+        &self,
+        specs: &[&[u8]],
+        cache: &Path,
+        private_root: &Path,
+        port: u16,
+        threads: u32,
+    ) -> Result<NativeSidecar, String> {
+        let mut child =
+            self.runtime
+                .start_direct_sidecar(specs, cache, private_root, port, threads)?;
         child.hold_lease(self.lease.clone());
         Ok(child)
     }

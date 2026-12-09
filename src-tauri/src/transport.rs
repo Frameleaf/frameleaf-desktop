@@ -176,7 +176,12 @@ pub(crate) async fn json_limit<T: DeserializeOwned>(
     if !response.status().is_success() {
         return Err(format!("server_http_{}", response.status().as_u16()));
     }
-    let mut bytes = Vec::new();
+    let capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(limit))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     while let Some(chunk) = response
         .chunk()
         .await

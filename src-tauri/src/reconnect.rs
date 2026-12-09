@@ -60,29 +60,47 @@ where
 
 /// The one retry loop, if any. A newer start or a cancel ends the loop before it.
 #[derive(Default)]
-pub(crate) struct Reconnect(AtomicU64);
+pub(crate) struct Reconnect {
+    generation: AtomicU64,
+    notify: tokio::sync::Notify,
+}
 
 impl Reconnect {
     /// Ends the retries: the person signed out, or an attempt of the window's own is deciding.
     pub(crate) fn cancel(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 
     /// After the window restored the saved sign-in: keep trying when the server did not answer.
     pub(crate) fn after_restore<T>(&self, app: &AppHandle, result: &Result<T, String>) {
-        let generation = self.0.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify.notify_waiters();
         if !retry_after(result) {
             return;
         }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let wanted = || app.state::<Reconnect>().0.load(Ordering::Acquire) == generation;
-            let settled = run(
-                || crate::restore_saved(&app, None, false),
-                tokio::time::sleep,
-                wanted,
-            )
-            .await;
+            let wanted =
+                || app.state::<Reconnect>().generation.load(Ordering::Acquire) == generation;
+            let sleep = |duration| {
+                let app = app.clone();
+                async move {
+                    let reconnect = app.state::<Reconnect>();
+                    let notified = reconnect.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if reconnect.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(duration) => {}
+                    }
+                }
+            };
+            let settled = run(|| crate::restore_saved(&app, None, false), sleep, wanted).await;
             let Some(result) = settled else { return };
             let restored = match result {
                 Ok(connection) => Restored {

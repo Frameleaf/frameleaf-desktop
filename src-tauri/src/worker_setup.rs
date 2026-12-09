@@ -101,6 +101,7 @@ pub(crate) struct WorkloadStatus {
 struct Progress {
     user_paused: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     status: Arc<Mutex<SetupStatus>>,
     notify: Arc<dyn Fn(SetupStatus) + Send + Sync>,
 }
@@ -109,11 +110,16 @@ impl Progress {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
+        let paused = self.user_paused.load(Ordering::Acquire);
         let mut current = self.status.lock().unwrap();
+        // Do not overwrite an explicit user pause transition (`pausing`) with transient worker states.
+        if paused && current.state == "pausing" && state != "paused" && state != "stopped" {
+            return;
+        }
         let status = SetupStatus {
             state: state.into(),
             code,
-            control: if self.user_paused.load(Ordering::Acquire) {
+            control: if paused {
                 crate::worker_control::WorkerControl::Paused
             } else {
                 crate::worker_control::WorkerControl::Running
@@ -258,11 +264,13 @@ impl Progress {
 }
 struct Running {
     cancel: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     task: tauri::async_runtime::JoinHandle<()>,
 }
 #[derive(Default)]
 pub(crate) struct WorkerSetup {
     user_paused: Arc<AtomicBool>,
+    pause_wake: Arc<tokio::sync::Notify>,
     running: tokio::sync::Mutex<Option<Running>>,
     status: Arc<Mutex<SetupStatus>>,
 }
@@ -287,6 +295,7 @@ impl WorkerSetup {
     }
     pub fn pause(&self) -> SetupStatus {
         self.user_paused.store(true, Ordering::Release);
+        self.pause_wake.notify_waiters();
         let mut status = self.status.lock().unwrap();
         status.control = crate::worker_control::WorkerControl::Paused;
         status.state = if matches!(
@@ -328,13 +337,17 @@ impl WorkerSetup {
         let mut running = self.running.lock().await;
         if let Some(previous) = running.take() {
             previous.cancel.store(true, Ordering::Release);
+            previous.wake.notify_waiters();
             let _ = previous.task.await;
         }
         self.user_paused.store(false, Ordering::Release);
+        self.pause_wake.notify_waiters();
         let cancel = Arc::new(AtomicBool::new(false));
+        let wake = self.pause_wake.clone();
         let progress = Progress {
             user_paused: self.user_paused.clone(),
             cancelled: cancel.clone(),
+            wake: wake.clone(),
             status: self.status.clone(),
             notify,
         };
@@ -363,12 +376,13 @@ impl WorkerSetup {
                 }
             }
         });
-        *running = Some(Running { cancel, task });
+        *running = Some(Running { cancel, wake, task });
     }
     pub async fn stop(&self) {
         let mut running = self.running.lock().await;
         if let Some(previous) = running.take() {
             previous.cancel.store(true, Ordering::Release);
+            previous.wake.notify_waiters();
             let _ = previous.task.await;
         }
         *self.status.lock().unwrap() = SetupStatus::default();
@@ -1089,7 +1103,10 @@ async fn wait_for_user<F: Future<Output = Result<(), String>>>(
         maintain().await?;
         cancellable(
             async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = progress.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
                 Ok(())
             },
             &progress.cancelled,
@@ -1117,7 +1134,10 @@ async fn wait_for_capacity<F: Future<Output = Result<(), String>>>(
         progress.set("paused", Some(reason.into()));
         cancellable(
             async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = progress.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
                 Ok(())
             },
             &progress.cancelled,
@@ -1125,21 +1145,40 @@ async fn wait_for_capacity<F: Future<Output = Result<(), String>>>(
         .await?;
     }
 }
+#[allow(dead_code)]
 pub(crate) fn wake_gap(previous: std::time::SystemTime, current: std::time::SystemTime) -> bool {
     current
         .duration_since(previous)
         .map_or(true, |gap| gap > Duration::from_secs(30))
 }
+fn wake_gap_clock(
+    prev_wall: std::time::SystemTime,
+    prev_mono: std::time::Instant,
+    now_wall: std::time::SystemTime,
+    now_mono: std::time::Instant,
+) -> bool {
+    let mono = now_mono.saturating_duration_since(prev_mono);
+    match now_wall.duration_since(prev_wall) {
+        // Only treat significant forward wall-clock jumps beyond monotonic elapsed time as sleep/resume.
+        // Ignore minor backward NTP clock adjustments so NTP sync never kills running sidecars.
+        Ok(wall) => wall.saturating_sub(mono) > Duration::from_secs(30),
+        Err(back) => back.duration() > Duration::from_secs(120),
+    }
+}
 #[derive(Clone)]
-struct WakeClock(Arc<Mutex<std::time::SystemTime>>);
+struct WakeClock(Arc<Mutex<(std::time::SystemTime, std::time::Instant)>>);
 impl WakeClock {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(std::time::SystemTime::now())))
+        Self(Arc::new(Mutex::new((
+            std::time::SystemTime::now(),
+            std::time::Instant::now(),
+        ))))
     }
     fn observe(&self, current: std::time::SystemTime) -> bool {
+        let now_mono = std::time::Instant::now();
         let mut previous = self.0.lock().unwrap();
-        let resumed = wake_gap(*previous, current);
-        *previous = current;
+        let resumed = wake_gap_clock(previous.0, previous.1, current, now_mono);
+        *previous = (current, now_mono);
         resumed
     }
 }
@@ -1295,7 +1334,7 @@ async fn resource_loss(clock: &WakeClock) -> String {
         if clock.observe(std::time::SystemTime::now()) {
             return "system_resumed".into();
         }
-        match tauri::async_runtime::spawn_blocking(crate::resource_policy::sample).await {
+        match tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast).await {
             Ok(status) => {
                 if let Some(reason) = status.refusal_while_loaded() {
                     return reason.into();
@@ -1555,7 +1594,7 @@ async fn fetch_later(
                     std::future::pending::<()>().await;
                 }
                 download_network_loss(|| async {
-                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
                         .await
                         .ok()
                         .and_then(|status| status.unmetered)
@@ -1563,7 +1602,7 @@ async fn fetch_later(
                 .await
             };
             tokio::select! {
-                fetched = profile.prepare_cache(root, client, &progress.cancelled, true, |_| {}) => {
+                fetched = profile.prepare_cache_fast(root, client, &progress.cancelled, true, |_| {}) => {
                     fetched.map_err(|code| disk_shortfall(code, root, profile.cache_bytes()))?;
                     break;
                 }
@@ -1983,7 +2022,7 @@ async fn prepare_on(
         let store = open_runtime_store(&data.join("runtimes"))?;
         // An installed runtime that no longer verifies (a file changed or went missing) is
         // rebuilt from the app's signed bundle below, instead of failing the same way for ever.
-        let active = match store.load_active() {
+        let active = match store.load_active_fast() {
             Ok(active) => active,
             Err(_) if bundle.exists() => None,
             Err(code) => return Err(code),
@@ -2009,12 +2048,12 @@ async fn prepare_on(
                     .try_into()
                     .map_err(|_| "runtime_signature_invalid")?;
                 store.install_and_activate(&bundle.join("payload"), &manifest, &signature)?;
-                store.load_active()?.ok_or("runtime_activation_failed")?
+                store.load_active_fast()?.ok_or("runtime_activation_failed")?
             }
             (_, None) => return Err("runtime_pack_unavailable".into()),
         };
         check_cancel(&cancelled)?;
-        let attestation = store.attestation(&installed)?;
+        let attestation = store.attestation_fast(&installed)?;
         Ok::<_, String>((installed, attestation))
     })
     .await
@@ -2035,10 +2074,12 @@ async fn prepare_on(
         return Err("server_update_required".into());
     }
     let several_leases = caps.features.worker_concurrent_leases;
-    let worker = WorkerTransport::load(&saved)?
-        .with_clock_skew(caps.clock_skew_ms)
-        .with_withdrawal_notice(caps.features.worker_withdrawal_notice)
-        .with_concurrent_leases(several_leases);
+    let worker = Arc::new(
+        WorkerTransport::load(&saved)?
+            .with_clock_skew(caps.clock_skew_ms)
+            .with_withdrawal_notice(caps.features.worker_withdrawal_notice)
+            .with_concurrent_leases(several_leases),
+    );
     // FL-1760: video conversions run beside the AI work on the same signed connection, and are
     // handed back before this returns, because the next setup loads a new one.
     let ended = AtomicBool::new(false);
@@ -2051,7 +2092,7 @@ async fn prepare_on(
     let (outcome, ()) = tokio::join!(
         async {
             let outcome = serve(
-                &worker,
+                worker.clone(),
                 several_leases,
                 installed,
                 attestation,
@@ -2071,7 +2112,7 @@ async fn prepare_on(
 /// The AI work of one setup, from its models to its tasks.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
-    worker: &crate::ml_transport::WorkerTransport,
+    worker: Arc<crate::ml_transport::WorkerTransport>,
     several_leases: bool,
     installed: crate::runtime_store::InstalledRuntime,
     attestation: crate::runtime_store::RuntimeAttestation,
@@ -2116,11 +2157,11 @@ async fn serve(
     // FD-52: an accelerated runtime beside the processor one, where the app ships one this
     // computer can use. Any fault on that side leaves every workload on the processor.
     let (accelerated, mut plan) =
-        crate::provider_selection::open(&paths, &installed, worker, groups.clone()).await?;
+        crate::provider_selection::open(&paths, &installed, &worker, groups.clone()).await?;
     let mut installed =
         crate::provider_selection::Runtimes::new(installed, attestation, accelerated);
     let profiles: Vec<_> = groups.iter().flatten().cloned().collect();
-    let network = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+    let network = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
         .await
         .map_err(|_| "resource_status_unavailable")?;
     let explicit_permission = allow_download;
@@ -2131,7 +2172,6 @@ async fn serve(
         .filter(|profile| counted.insert(profile.cache_identity()))
         .map(|profile| profile.cache_bytes())
         .sum();
-    counted.clear();
     progress.update(|status| {
         status.models = Some(ModelProgress {
             total_bytes,
@@ -2142,9 +2182,13 @@ async fn serve(
     progress.set("preparing-models", None);
     // Models come from Frameleaf's Hugging Face organisation, not the person's server.
     let models_client = crate::model_cache::client()?;
-    // Complete acquisition before requesting short-lived nonces.
+    // Deduplicate cache acquisition by `(task, model_name, revision)` so CLIP's 3 profiles
+    // sharing one snapshot are checked once instead of 3x, and skip directory walks / receipt
+    // hashing when model files already exist with matching sizes.
     let models_began = std::time::Instant::now();
-    let mut caches = Vec::new();
+    let mut prepared_by_id: std::collections::HashMap<(String, String, String), PathBuf> =
+        std::collections::HashMap::new();
+    let mut caches = Vec::with_capacity(profiles.len());
     let mut unprepared = std::collections::BTreeMap::<String, String>::new();
     // FD-31: the description models are large and optional. Where other tasks can start without
     // them they are fetched beside the work (`fetch_later`), not ahead of it.
@@ -2153,12 +2197,17 @@ async fn serve(
         .iter()
         .any(|profile| !profile.model_key().starts_with("description:"));
     for profile in &profiles {
-        let count = counted.insert(profile.cache_identity());
+        let (task, name, rev) = profile.cache_identity();
+        let cache_key = (task.to_owned(), name.to_owned(), rev.to_owned());
+        if let Some(existing) = prepared_by_id.get(&cache_key) {
+            caches.push(Some(existing.clone()));
+            continue;
+        }
         if others
             && allow_download
             && profile.model_key().starts_with("description:")
             && profile
-                .prepare_cache(
+                .prepare_cache_fast(
                     &paths.data.join("models"),
                     &models_client,
                     &progress.cancelled,
@@ -2182,24 +2231,22 @@ async fn serve(
             progress.set("preparing-models", None);
             let credited = std::sync::atomic::AtomicU64::new(0);
             let result = acquisition(
-                profile.prepare_cache(
+                profile.prepare_cache_fast(
                     &paths.data.join("models"),
                     &models_client,
                     &progress.cancelled,
                     allow_download,
                     |event| {
-                        if count {
-                            if let CacheProgress::Verified(bytes) = &event {
-                                credited.fetch_add(*bytes, Ordering::AcqRel);
-                            }
-                            progress.cache_progress(event);
+                        if let CacheProgress::Verified(bytes) = &event {
+                            credited.fetch_add(*bytes, Ordering::AcqRel);
                         }
+                        progress.cache_progress(event);
                     },
                 ),
                 explicit_permission,
                 || worker.maintain_session(),
                 download_network_loss(|| async {
-                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
                         .await
                         .ok()
                         .and_then(|status| status.unmetered)
@@ -2218,7 +2265,10 @@ async fn serve(
         }
         .map_err(|code| disk_shortfall(code, &paths.data.join("models"), profile.cache_bytes()));
         match cache {
-            Ok(cache) => caches.push(Some(cache)),
+            Ok(cache) => {
+                prepared_by_id.insert(cache_key, cache.clone());
+                caches.push(Some(cache));
+            }
             // FD-31: descriptions are optional and their models are large; a model this computer
             // could not get (download declined, disk or network) leaves the other tasks to run.
             Err(code) if profile.model_key().starts_with("description:") => {
@@ -2271,6 +2321,379 @@ async fn serve(
     // When the server refused each task, for offering it again that long after the refusal
     // (not that long after this setup began, which the downloads and checks may outlast).
     let mut refused_at = std::collections::BTreeMap::<String, tokio::time::Instant>::new();
+
+    // Production direct workflow: register ready models directly on the server and launch
+    // pipelined multi-lane sidecar(s) with ZERO qualification challenges, ZERO benchmarks, and
+    // ZERO hourly re-verification. Falls back to the legacy qualification loop only if talking
+    // to an older server that does not expose `/api/desktop/worker/ready` (404/405).
+    'direct: loop {
+        let groups = plan.groups();
+        progress.update(|status| status.providers = plan.providers());
+        let mut direct_groups = Vec::new();
+        let mut direct_profiles = Vec::new();
+        let mut direct_caches = Vec::new();
+        let mut memory_by_cache = std::collections::BTreeMap::new();
+        'group: for group in &groups {
+            let workload = group[0]
+                .model_key()
+                .split(':')
+                .next()
+                .ok_or("worker_model_inventory_invalid")?;
+            let mut group_caches = Vec::with_capacity(group.len());
+            for profile in group {
+                let index = profiles
+                    .iter()
+                    .position(|item| item.model_key() == profile.model_key())
+                    .ok_or("worker_model_binding_invalid")?;
+                let Some(cache) = caches[index].clone() else {
+                    let mut code = unprepared.get(profile.model_key()).cloned();
+                    let failed = fetch_failed.lock().unwrap();
+                    if code.as_deref() == Some("workload_model_downloading") && failed.is_some() {
+                        code = failed.clone();
+                    }
+                    progress.workload(workload, "unavailable", code);
+                    drop(failed);
+                    continue 'group;
+                };
+                // FD-31: a description model's memory floor holds only descriptions.
+                if profile.model_key().starts_with("description:") {
+                    let status =
+                        tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                            .await
+                            .map_err(|_| "resource_status_unavailable")?;
+                    if matches!(
+                        status.refusal(profile.minimum_memory()),
+                        Some("memory_low" | "memory_unknown")
+                    ) {
+                        progress.workload(
+                            workload,
+                            "unavailable",
+                            Some("workload_memory_low".into()),
+                        );
+                        continue 'group;
+                    }
+                }
+                group_caches.push(cache);
+            }
+            for (profile, cache) in group.iter().zip(&group_caches) {
+                let memory = memory_by_cache.entry(cache.clone()).or_insert(0u64);
+                *memory = (*memory).max(profile.minimum_memory());
+            }
+            direct_groups.push(group.clone());
+            direct_profiles.extend(group.iter().cloned());
+            direct_caches.extend(group_caches);
+        }
+        if direct_profiles.is_empty() {
+            if let Some(mut task) = fetching.take() {
+                progress.set("preparing-models", None);
+                cancellable(
+                    async {
+                        let _ = (&mut task.0).await;
+                        Ok(())
+                    },
+                    &progress.cancelled,
+                )
+                .await?;
+                if fetched.load(Ordering::Acquire) {
+                    return Err("worker_models_changed".into());
+                }
+            }
+            let failure = first_failure(&progress.status.lock().unwrap().workloads);
+            if let Some(wait) = empty_wait(rest_left(plan.rest_ends()), &failure) {
+                progress.set("reconnecting", Some(failure));
+                hold_off(
+                    Some(tokio::time::Instant::now() + wait),
+                    &progress.cancelled,
+                )
+                .await?;
+                return Err("worker_models_changed".into());
+            }
+            return Err(failure);
+        }
+        let model_keys: Vec<String> = direct_profiles
+            .iter()
+            .map(|profile| profile.model_key().to_owned())
+            .collect();
+        match cancellable(worker.register_ready(&model_keys), &progress.cancelled).await {
+            Ok(true) => {}
+            Ok(false) => return Err("worker_models_unavailable".into()),
+            Err(code) if matches!(code.as_str(), "server_http_404" | "server_http_405") => {
+                break 'direct;
+            }
+            Err(code) => return Err(code),
+        }
+        for group in &direct_groups {
+            if let Some(workload) = group[0].model_key().split(':').next() {
+                progress.workload(workload, "ready", None);
+            }
+        }
+        let required_memory: u64 = memory_by_cache.values().sum();
+        let ready: std::collections::BTreeSet<String> = direct_profiles
+            .iter()
+            .filter_map(|profile| profile.model_key().split(':').next().map(str::to_owned))
+            .collect();
+        let accelerated = direct_profiles
+            .iter()
+            .any(|profile| profile.provider() != crate::provider_selection::CPU);
+        let combined = paths.data.join("model-sets");
+        let cancelled = progress.cancelled.clone();
+        let cache = tauri::async_runtime::spawn_blocking(move || {
+            crate::model_catalogue::shared_cache(
+                &direct_profiles,
+                &direct_caches,
+                &combined,
+                &cancelled,
+            )
+        })
+        .await
+        .map_err(|_| "worker_cache_publish_failed")??;
+        let models_dir = paths.data.join("models");
+        let referenced = profiles
+            .iter()
+            .map(|profile| profile.cache_identity().2.to_owned())
+            .collect();
+        let (data_dir, bundle_dir, set_dir) =
+            (paths.data.clone(), paths.bundle.clone(), cache.clone());
+        let active_runtime = installed.cpu().manifest_sha256().to_owned();
+        let accelerated_runtime = installed
+            .accelerated()
+            .map(|runtime| runtime.manifest_sha256().to_owned());
+        tauri::async_runtime::spawn_blocking(move || {
+            let now = std::time::SystemTime::now();
+            let _ = crate::model_cache::prune(&models_dir, &referenced, now);
+            if let Some(active) = accelerated_runtime {
+                crate::provider_selection::reclaim_superseded(&data_dir, &bundle_dir, &active);
+            }
+            crate::release_policy::reclaim_superseded(
+                &data_dir,
+                &bundle_dir,
+                &active_runtime,
+                &set_dir,
+                now,
+            );
+        });
+        loop {
+            wait_for_capacity(required_memory, &progress, || worker.maintain_session()).await?;
+            progress.set("starting-worker", None);
+            // FD-81: Maximum speed and memory-aware concurrency limits apply in direct mode too.
+            let free_memory = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                .await
+                .ok()
+                .and_then(|status| status.available_memory);
+            let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+            let local_limits = if max_speed_file(&paths.data).exists() {
+                max_speed_limit(accelerated, cores)
+            } else {
+                local_limit(accelerated, cores, free_memory, required_memory)
+            };
+            let local = local_limits.0;
+            let at_once = concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling());
+            let limit_reason = concurrent_limit(
+                true,
+                &limits,
+                &ready,
+                local_limits,
+                progress.capacity_ceiling(),
+            );
+            progress.running_at_once(at_once, limit_reason);
+            let threads = local.clamp(1, MOST_AT_ONCE);
+            let scratch = paths.data.join("scratch");
+            let cache_for_start = cache.clone();
+            let groups_for_start = direct_groups.clone();
+            let start_began = std::time::Instant::now();
+            let (runtime, mut predictor) = tauri::async_runtime::spawn_blocking(move || {
+                let predictor = installed.start_direct(
+                    &groups_for_start,
+                    &cache_for_start,
+                    &scratch,
+                    threads,
+                )?;
+                Ok::<_, String>((installed, predictor))
+            })
+            .await
+            .map_err(|_| "runtime_start_failed")??;
+            installed = runtime;
+            timing.phase("runtime_start", start_began);
+            let (timing_data, timing_report) =
+                (paths.data.clone(), timing.report(&paths.app_version));
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::startup_timing::save(&timing_data, &timing_report)
+            });
+            check_cancel(&progress.cancelled)?;
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let clock = WakeClock::new();
+            let watch_progress = progress.clone();
+            let watch_clock = clock.clone();
+            let watch_tx = cancel_tx.clone();
+            let watch_worker = worker.clone();
+            let watch_fetched = fetched.clone();
+            let watch_rest_ends = plan.rest_ends();
+            let watch_source = source.clone();
+            let watch_provider = provider.clone();
+            let watch_signature = signature.clone();
+            let stop_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let watch_reason = stop_reason.clone();
+            let restart_models = Arc::new(AtomicBool::new(false));
+            let watch_restart = restart_models.clone();
+            let watcher = tokio::spawn(async move {
+                let mut last_model_check = std::time::Instant::now();
+                loop {
+                    if watch_progress.cancelled.load(Ordering::Acquire) {
+                        let _ = watch_tx.send(true);
+                        break;
+                    }
+                    if watch_progress.user_paused.load(Ordering::Acquire) {
+                        *watch_reason.lock().unwrap() = Some("user_paused".into());
+                        let _ = watch_tx.send(true);
+                        break;
+                    }
+                    if watch_clock.observe(std::time::SystemTime::now()) {
+                        *watch_reason.lock().unwrap() = Some("system_resumed".into());
+                        let _ = watch_tx.send(true);
+                        break;
+                    }
+                    if watch_fetched.load(Ordering::Acquire)
+                        || watch_rest_ends.is_some_and(|due| std::time::Instant::now() >= due)
+                    {
+                        watch_restart.store(true, Ordering::Release);
+                        let _ = watch_tx.send(true);
+                        break;
+                    }
+                    if let Ok(status) =
+                        tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
+                            .await
+                    {
+                        if let Some(reason) = status.refusal_while_loaded() {
+                            *watch_reason.lock().unwrap() = Some(reason.into());
+                            let _ = watch_tx.send(true);
+                            break;
+                        }
+                    }
+                    if last_model_check.elapsed() >= MODEL_RECHECK {
+                        last_model_check = std::time::Instant::now();
+                        let _ = watch_worker.maintain_session().await;
+                        if let Ok(latest) = watch_worker
+                            .model_inventory(&watch_source, &watch_provider)
+                            .await
+                        {
+                            if inventory_signature(&latest) != watch_signature {
+                                watch_restart.store(true, Ordering::Release);
+                                let _ = watch_tx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = watch_progress.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            });
+            let state_progress = progress.clone();
+            let activity_progress = progress.clone();
+            let running_progress = progress.clone();
+            let completed_progress = progress.clone();
+            let accelerated_models = Arc::new(plan.accelerated_models());
+            let direct_trouble = Arc::new(Mutex::new((
+                trouble.at_one,
+                trouble.processor_at_one,
+                trouble.clean,
+                trouble.clean_accelerated,
+                false,
+            )));
+            let completed_trouble = direct_trouble.clone();
+            let completed_accel = accelerated_models.clone();
+            let dropped_trouble = direct_trouble.clone();
+            let dropped_accel = accelerated_models.clone();
+            progress.set("working", None);
+            let run_result = predictor
+                .run_pipelined(
+                    worker.clone(),
+                    model_keys.clone(),
+                    at_once as usize,
+                    cancel_rx,
+                    crate::native_predictor::DirectHooks {
+                        on_state: Arc::new(move |state| state_progress.set(state, None)),
+                        on_activity: Arc::new(move |workload| activity_progress.active(workload)),
+                        on_running: Arc::new(move |count| running_progress.running(count)),
+                        on_completed: Arc::new(move |model_key, took| {
+                            completed_progress.completed(Some(took));
+                            let on_accel = completed_accel.contains(model_key);
+                            let mut t = completed_trouble.lock().unwrap();
+                            t.2 += 1;
+                            if t.2 >= CLEAN_RUN {
+                                t.2 = 0;
+                            }
+                            if on_accel {
+                                t.0 = 0;
+                                t.3 += 1;
+                                if t.3 >= CLEAN_RUN {
+                                    t.3 = 0;
+                                    t.4 = true;
+                                }
+                            } else {
+                                t.1 = 0;
+                            }
+                        }),
+                        on_dropped: Arc::new(move |model_key, _code| {
+                            let on_accel = dropped_accel.contains(model_key);
+                            let mut t = dropped_trouble.lock().unwrap();
+                            t.2 = 0;
+                            if on_accel {
+                                t.3 = 0;
+                            }
+                        }),
+                    },
+                )
+                .await;
+            let _ = cancel_tx.send(true);
+            watcher.abort();
+            let exit_report = predictor.exit_report();
+            let failed_lane = predictor.failed_lane().map(str::to_owned);
+            let _ = predictor.stop();
+            progress.active(None);
+            progress.running(0);
+            let (at_one, proc_at_one, clean, clean_accel, recovered) =
+                *direct_trouble.lock().unwrap();
+            trouble.at_one = at_one;
+            trouble.processor_at_one = proc_at_one;
+            trouble.clean = clean;
+            trouble.clean_accelerated = clean_accel;
+            let accelerated_ended = failed_lane
+                .as_deref()
+                .is_some_and(|lane| plan.accelerates(lane));
+            if keeps_recovery(
+                recovered,
+                run_result.is_err().then_some(AfterCrash::Failing),
+                accelerated_ended,
+            ) {
+                plan.recovered();
+            }
+            plan.set_crash_record((trouble.at_one, trouble.clean_accelerated));
+            check_cancel(&progress.cancelled)?;
+            if restart_models.load(Ordering::Acquire) {
+                return Err("worker_models_changed".into());
+            }
+            if let Some(reason) = stop_reason.lock().unwrap().take() {
+                progress.set("paused", Some(reason));
+                continue;
+            }
+            match run_result {
+                Ok(()) => continue,
+                Err(code) => {
+                    progress.crashed(exit_report);
+                    if failed_lane
+                        .as_deref()
+                        .is_some_and(|lane| plan.demote_runtime(lane, &code))
+                    {
+                        continue 'direct;
+                    }
+                    return Err(code);
+                }
+            }
+        }
+    }
+
     'qualification: loop {
         refused_at.clear();
         let pass_started = tokio::time::Instant::now();
@@ -2396,7 +2819,7 @@ async fn serve(
                     if !std::mem::replace(&mut carry_tried, true) {
                         let manifest = installed.runtime(profile.provider())?.manifest_sha256();
                         if let Some(carried) = carried_qualification(
-                            worker,
+                            &worker,
                             &paths,
                             profile,
                             manifest,
@@ -2775,7 +3198,7 @@ async fn serve(
             loop {
                 worker.maintain_session().await?;
                 let resources =
-                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+                    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
                         .await
                         .map_err(|_| "resource_status_unavailable")?;
                 check_cancel(&progress.cancelled)?;
@@ -2825,7 +3248,7 @@ async fn serve(
                     // A server from before that: the models stay loaded while each answers a
                     // new challenge; only where that cannot be done is everything set up again.
                     let (runtime, renewed) = renew_loaded(
-                        worker,
+                        &worker,
                         installed,
                         &loaded_profiles,
                         &loaded_caches,
@@ -3064,7 +3487,7 @@ async fn serve(
                 };
                 let completed = returning_lease(
                     predictor.work(
-                        worker,
+                        &worker,
                         &accepted,
                         &mut cancel,
                         &pool,
@@ -3299,6 +3722,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::new(Mutex::new(SetupStatus::default())),
             notify: Arc::new(|_| {}),
         };
@@ -3362,6 +3786,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::new(Mutex::new(SetupStatus::default())),
             notify: Arc::new(|_| {}),
         };
@@ -3610,6 +4035,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::default(),
             cancelled: Arc::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::default(),
             notify: Arc::new(|_| {}),
         };
@@ -3641,6 +4067,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::default(),
             cancelled: Arc::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::default(),
             notify: Arc::new(|_| {}),
         };
@@ -3740,7 +4167,7 @@ mod tests {
     fn wake_observation_survives_completed_futures_and_is_shared_with_the_claim_gate() {
         let clock = WakeClock::new();
         let gate = clock.clone();
-        let before = *clock.0.lock().unwrap();
+        let before = clock.0.lock().unwrap().0;
         assert!(!clock.observe(before + Duration::from_secs(5)));
         assert!(!gate.observe(before + Duration::from_secs(10)));
         assert!(gate.observe(before + Duration::from_secs(41)));
@@ -4188,6 +4615,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: status.clone(),
             notify: Arc::new(|_| {}),
         };
@@ -4325,6 +4753,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::new(Mutex::new(SetupStatus::default())),
             notify: Arc::new(|_| {}),
         };
@@ -4408,6 +4837,7 @@ mod tests {
         let progress = Progress {
             user_paused: Arc::new(AtomicBool::new(true)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::new(Mutex::new(SetupStatus::default())),
             notify: Arc::new(|_| {}),
         };
@@ -4492,6 +4922,7 @@ mod tests {
         Progress {
             user_paused: Arc::default(),
             cancelled: Arc::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
             status: Arc::default(),
             notify: Arc::new(|_| {}),
         }

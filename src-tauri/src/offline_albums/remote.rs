@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     error::Error as _,
+    future::Future,
     io::{self, ErrorKind},
     sync::Arc,
     time::Duration,
@@ -101,6 +102,37 @@ struct Asset {
     kind: String,
 }
 
+fn shared_client() -> Result<Client, Access> {
+    #[cfg(not(test))]
+    {
+        static SHARED: std::sync::Mutex<Option<(std::time::Instant, Client)>> =
+            std::sync::Mutex::new(None);
+        let mut shared = SHARED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, client)) = shared
+            .as_ref()
+            .filter(|(built, _)| built.elapsed() < Duration::from_secs(60))
+        {
+            return Ok(client.clone());
+        }
+        let client = transport::streaming_client_builder()
+            .dns_resolver(Arc::new(OfflineDns))
+            .connect_timeout(Duration::from_secs(3))
+            .pool_idle_timeout(Duration::from_secs(4))
+            .build()
+            .map_err(|_| Access::Invalid)?;
+        *shared = Some((std::time::Instant::now(), client.clone()));
+        Ok(client)
+    }
+    #[cfg(test)]
+    transport::streaming_client_builder()
+        .dns_resolver(Arc::new(OfflineDns))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|_| Access::Invalid)
+}
+
 pub(super) struct Library<'a> {
     client: Client,
     base: Url,
@@ -112,11 +144,7 @@ impl<'a> Library<'a> {
             return Err(Access::Denied);
         }
         let library = Self {
-            client: transport::streaming_client_builder()
-                .dns_resolver(Arc::new(OfflineDns))
-                .connect_timeout(Duration::from_secs(3))
-                .build()
-                .map_err(|_| Access::Invalid)?,
+            client: shared_client()?,
             base: crate::connection::normalize_server(&saved.server).map_err(|_| Access::Denied)?,
             saved,
         };
@@ -231,12 +259,30 @@ impl<'a> Library<'a> {
         Err(Access::Invalid)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn original(
         &self,
         item: &Media,
         limit: u64,
         mut write: impl FnMut(u64, Vec<u8>) -> Result<(), String>,
     ) -> Result<u64, String> {
+        self.original_async(item, limit, |block, plaintext| {
+            let result = write(block, plaintext);
+            async move { result }
+        })
+        .await
+    }
+
+    pub async fn original_async<F, Fut>(
+        &self,
+        item: &Media,
+        limit: u64,
+        mut write: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut(u64, Vec<u8>) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
         let mut response = self
             .request(
                 &format!("api/assets/{}/original", item.id),
@@ -271,7 +317,8 @@ impl<'a> Library<'a> {
                     write(
                         index,
                         std::mem::replace(&mut pending, Vec::with_capacity(CHUNK)),
-                    )?;
+                    )
+                    .await?;
                     index += 1;
                 }
             }
@@ -280,7 +327,7 @@ impl<'a> Library<'a> {
             return Err("offline_album_original_changed".into());
         }
         if !pending.is_empty() {
-            write(index, pending)?;
+            write(index, pending).await?;
         }
         Ok(bytes)
     }

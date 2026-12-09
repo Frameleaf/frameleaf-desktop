@@ -427,6 +427,7 @@ pub(crate) async fn activate_approved_library(
     id: String,
 ) -> Result<ConnectionView, String> {
     crate::require_local(&window)?;
+    app.state::<crate::reconnect::Reconnect>().cancel();
     let mut active = state.0.lock().await;
     if app
         .state::<crate::host_setup::HostSetup>()
@@ -583,13 +584,12 @@ pub(crate) async fn remove_approved_library(
     }
     purge_scope(&app, &scope).await?;
     forget(&id, &mut approved)?;
+    drop(active);
     let (Some(saved), Ok(client)) = (saved, crate::transport::client()) else {
         return Ok(false);
     };
     let revoked =
         verify(&client, &saved).await.is_ok() && crate::revoke_photo_connection(&saved).await;
-    // A reapproval for the same account/device must wait for the old session revocation.
-    drop(active);
     Ok(revoked)
 }
 

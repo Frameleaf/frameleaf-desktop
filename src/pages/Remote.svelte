@@ -135,7 +135,7 @@
           <div class="empty">{busy ? 'Reading this server’s addresses…' : 'This server has not reported any addresses yet.'}</div>
         {:else}
           <table class="table">
-            <thead><tr><th scope="col">Path</th><th scope="col">Address</th><th scope="col">Status</th><th scope="col" class="right"><span class="sr">Actions</span></th></tr></thead>
+            <thead><tr><th scope="col">Path</th><th scope="col">Address</th><th scope="col">Status</th><th scope="col" class="right"><span class="visually-hidden">Actions</span></th></tr></thead>
             <tbody>
               {#each entries as entry (entry.kind + entry.uri)}
                 {@const status = statusFor(entry)}
@@ -147,7 +147,7 @@
                     {#if entry.kind === 'custom' && remote?.customHostnameStatus !== 'verified' && remote?.customHostnameRecords?.length}
                       <button class="btn quiet" onclick={() => { dnsOpen = true; }}>Show DNS records</button>
                     {:else}
-                      <button class="btn quiet" aria-label="Copy address" onclick={() => copy(entry.uri)}><Icon name={copied === entry.uri ? 'check' : 'copy'} />{copied === entry.uri ? 'Copied' : 'Copy'}</button>
+                      <button class="btn quiet" aria-label={`Copy ${entry.label} address`} onclick={() => copy(entry.uri)}><Icon name={copied === entry.uri ? 'check' : 'copy'} />{copied === entry.uri ? 'Copied' : 'Copy'}</button>
                     {/if}
                   </td>
                 </tr>
@@ -218,8 +218,8 @@
   <Sheet title="DNS records for {remote.customHostname}" wide onclose={() => { dnsOpen = false; }}>
     <p>Add these records at your DNS provider. Frameleaf Cloud checks them every few minutes.{remote.customHostnameProblem ? ` ${remote.customHostnameProblem}` : ''}</p>
     <div class="list">
-      {#each remote.customHostnameRecords as record (record.name)}
-        <div class="row"><span class="l"><b>{record.type} <span class="url">{record.name}</span></b><small><span class="url">{record.value}</span> · {record.purpose}</small></span><button class="btn quiet" type="button" onclick={() => copy(record.value)}><Icon name="copy" />Copy</button></div>
+      {#each remote.customHostnameRecords as record (`${record.type}:${record.name}:${record.value}`)}
+        <div class="row"><span class="l"><b>{record.type} <span class="url">{record.name}</span></b><small><span class="url">{record.value}</span> · {record.purpose}</small></span><button class="btn quiet" type="button" aria-label={`Copy ${record.type} record value for ${record.name}`} onclick={() => copy(record.value)}><Icon name="copy" />Copy</button></div>
       {/each}
     </div>
     {#snippet actions()}<button class="btn" type="button" onclick={() => { dnsOpen = false; }}>Done</button>{/snippet}

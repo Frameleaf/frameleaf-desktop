@@ -5,7 +5,7 @@
   import { invoke as call } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
   import { connectionError, savedSignInNeedsRecovery } from './errors';
-  import { signInMethods } from './ui-state';
+  import { hostOf, signInMethods } from './ui-state';
   import TwoStepCode from './TwoStepCode.svelte';
   import { beginStep, chooseMethod, stepFailed, stepReady, type Step } from './sign-in-steps';
   import type { Connection, CloudAccount, SignInOptions, SignInOutcome } from './server-types';
@@ -30,7 +30,7 @@
   const passwordShown = $derived(methods.password && (!methods.frameleaf || ownPassword));
   let emailField = $state<HTMLInputElement>();
   function showPassword() { ownPassword = true; void tick().then(() => emailField?.focus()); }
-  const route = $derived(options.local ? `On this network · ${new URL(options.server).host}` : `Over the internet · ${new URL(options.server).host}`);
+  const route = $derived(options.local ? `On this network · ${hostOf(options.server)}` : `Over the internet · ${hostOf(options.server)}`);
 
   async function withFrameleaf() {
     if (!native || busy) return;

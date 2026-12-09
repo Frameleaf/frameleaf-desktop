@@ -209,9 +209,10 @@ int fl_gpu_end(uint64_t identifier) { @autoreleasepool {
     [state lock];
     if (!active || active.identifier != identifier) { [state unlock]; return -2; }
     if (!intact) active.invalid = YES;
-    FLScope *scope = active; scope.end = CACurrentMediaTime(); active = nil;
+    FLScope *scope = active; active = nil;
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
     while (scope.pending && [state waitUntilDate:deadline]) {}
+    scope.end = CACurrentMediaTime();
     if (scope.pending) scope.invalid = YES;
     [state unlock]; return scope.invalid ? -3 : 0;
 } }

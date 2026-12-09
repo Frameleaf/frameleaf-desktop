@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::store::{ByteRange, Store, StoredObject};
@@ -91,11 +93,67 @@ pub fn uri_encode(value: &str) -> String {
     out
 }
 
+fn unescape_xml(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(semi) = rest.find(';') {
+            let entity = &rest[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn tag(xml: &str, name: &str) -> Option<String> {
     let open = format!("<{name}>");
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find('<')? + start;
-    (xml[end..].starts_with(&format!("</{name}>"))).then(|| xml[start..end].to_string())
+    xml[end..]
+        .starts_with(&format!("</{name}>"))
+        .then(|| unescape_xml(&xml[start..end]))
+}
+
+fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
+    let secs = header?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(60)))
+}
+
+fn jitter_delay(base: Duration) -> Duration {
+    if base.is_zero() {
+        return base;
+    }
+    // Jitter within [0.75, 1.25] of the base delay to avoid synchronized retry storms.
+    let factor = 0.75 + (rand::thread_rng().next_u32() as f64 / u32::MAX as f64) * 0.5;
+    Duration::from_secs_f64(base.as_secs_f64() * factor)
 }
 
 /// `YYYYMMDDTHHMMSSZ`.
@@ -193,6 +251,35 @@ struct Answer {
     body: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct BodySlice {
+    data: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+    divisor: u64,
+}
+
+impl BodySlice {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let len = bytes.len();
+        BodySlice {
+            data: Arc::new(bytes.to_vec()),
+            start: 0,
+            end: len,
+            divisor: 1,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.data[self.start..self.end]
+    }
+}
+
+struct SendFailure {
+    error: Error,
+    retry_after: Option<Duration>,
+}
+
 pub struct S3Store {
     options: S3Options,
     origin: String,
@@ -209,10 +296,9 @@ impl S3Store {
             Some(port) => format!("{}:{port}", endpoint.host_str().unwrap_or_default()),
             None => endpoint.host_str().unwrap_or_default().to_string(),
         };
-        // ponytail: no idle timeout, only a connect timeout; a total timeout would cut off a slow 64 MiB pack.
         let client = reqwest::blocking::Client::builder()
-            .timeout(None)
             .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|error| crate::invalid(error.to_string()))?;
         Ok(S3Store {
@@ -231,8 +317,8 @@ impl S3Store {
         key: Option<&str>,
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
-        body: Option<&[u8]>,
-    ) -> Result<Answer> {
+        body: Option<&BodySlice>,
+    ) -> std::result::Result<Answer, SendFailure> {
         let object_path = key.map_or(String::new(), |key| {
             format!(
                 "/{}",
@@ -263,14 +349,17 @@ impl S3Store {
             .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join("&");
-        let credentials = (self.options.credentials)(renew)?;
+        let credentials = (self.options.credentials)(renew).map_err(|error| SendFailure {
+            error,
+            retry_after: None,
+        })?;
         let signed = sign_s3_request(&SignRequest {
             method,
             host: &self.host,
             canonical_uri: &canonical_uri,
             query: &query_string,
             headers,
-            body,
+            body: body.map(BodySlice::as_slice),
             region: &self.options.region,
             credentials: &credentials,
             now: SystemTime::now(),
@@ -290,19 +379,37 @@ impl S3Store {
             request = request.header(name, value);
         }
         if let Some(body) = body {
+            let len = (body.end - body.start) as u64;
+            let divisor = body.divisor.max(1);
+            if let Some(limit) = self
+                .options
+                .upload_limit
+                .as_ref()
+                .and_then(|limit| limit())
+                .filter(|limit| *limit > 0)
+            {
+                let per_stream = (limit / divisor).max(1);
+                let budget_secs = (len / per_stream).saturating_mul(2).clamp(120, 3600);
+                request = request.timeout(Duration::from_secs(budget_secs));
+            }
             let reader = Throttled {
-                body: body.to_vec(),
-                at: 0,
+                body: body.data.clone(),
+                at: body.start,
+                end: body.end,
                 started: Instant::now(),
                 allowance: Duration::ZERO,
                 limit: self.options.upload_limit.clone(),
+                divisor,
             };
-            request = request.body(reqwest::blocking::Body::sized(reader, body.len() as u64));
+            request = request.body(reqwest::blocking::Body::sized(reader, len));
         }
-        let unreachable = || Error::S3 {
-            message: format!("The storage provider could not be reached ({what})"),
-            status: None,
-            code: None,
+        let unreachable = || SendFailure {
+            error: Error::S3 {
+                message: format!("The storage provider could not be reached ({what})"),
+                status: None,
+                code: None,
+            },
+            retry_after: None,
         };
         let response = request.send().map_err(|_| unreachable())?;
         let status = response.status().as_u16();
@@ -315,6 +422,7 @@ impl S3Store {
         };
         let version_id = header("x-amz-version-id").filter(|value| value != "null");
         let etag = header("etag");
+        let retry_after = parse_retry_after(header("retry-after").as_deref());
         let body = response.bytes().map_err(|_| unreachable())?.to_vec();
         if !(200..300).contains(&status) {
             let code = tag(&String::from_utf8_lossy(&body), "Code");
@@ -327,13 +435,16 @@ impl S3Store {
                         .collect::<String>()
                 )
             });
-            return Err(Error::S3 {
-                message: format!(
-                    "The storage provider refused {what}: {status}{}",
-                    shown.unwrap_or_default()
-                ),
-                status: Some(status),
-                code,
+            return Err(SendFailure {
+                error: Error::S3 {
+                    message: format!(
+                        "The storage provider refused {what}: {status}{}",
+                        shown.unwrap_or_default()
+                    ),
+                    status: Some(status),
+                    code,
+                },
+                retry_after,
             });
         }
         Ok(Answer {
@@ -350,21 +461,29 @@ impl S3Store {
         key: Option<&str>,
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
-        body: Option<&[u8]>,
+        body: Option<BodySlice>,
     ) -> Result<Answer> {
         let mut renewed = false;
         let mut attempt = 0;
         loop {
-            match self.send_once(renewed, method, key, query, headers, body) {
+            match self.send_once(renewed, method, key, query, headers, body.as_ref()) {
                 Ok(answer) => return Ok(answer),
                 // Expired credentials are asked for again once; that doesn't count as a retry.
-                Err(Error::S3 {
-                    code: Some(code), ..
+                Err(SendFailure {
+                    error:
+                        Error::S3 {
+                            code: Some(code), ..
+                        },
+                    ..
                 }) if EXPIRED.contains(&code.as_str()) && !renewed => renewed = true,
-                Err(Error::S3 {
-                    status,
-                    message,
-                    code,
+                Err(SendFailure {
+                    error:
+                        Error::S3 {
+                            status,
+                            message,
+                            code,
+                        },
+                    retry_after,
                 }) => {
                     let transient = status.is_none_or(|status| status == 429 || status >= 500);
                     if !transient || attempt >= self.options.retry_delays.len() {
@@ -374,27 +493,31 @@ impl S3Store {
                             code,
                         });
                     }
-                    sleep(self.options.retry_delays[attempt]);
+                    let delay = jitter_delay(self.options.retry_delays[attempt]);
+                    sleep(retry_after.map_or(delay, |ra| ra.max(delay)));
                     attempt += 1;
                 }
-                Err(error) => return Err(error),
+                Err(SendFailure { error, .. }) => return Err(error),
             }
         }
     }
 }
 
-/// A body sent in slices, held back to the speed limit. Owned, as `reqwest` wants a `'static` body.
+/// A body sent in slices, held back to the speed limit. Backed by a shared `Arc<Vec<u8>>` slice so
+/// multipart uploads and retries avoid cloning the payload.
 struct Throttled {
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
     at: usize,
+    end: usize,
     started: Instant,
     allowance: Duration,
     limit: Option<UploadLimit>,
+    divisor: u64,
 }
 
 impl Read for Throttled {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let slice = (self.body.len() - self.at).min(SLICE).min(out.len());
+        let slice = (self.end - self.at).min(SLICE).min(out.len());
         out[..slice].copy_from_slice(&self.body[self.at..self.at + slice]);
         self.at += slice;
         match self
@@ -405,7 +528,8 @@ impl Read for Throttled {
         {
             // Each slice earns the time it should have taken; sleeping off the surplus holds the average.
             Some(limit) => {
-                self.allowance += Duration::from_secs_f64(slice as f64 / limit as f64);
+                let per_stream = (limit / self.divisor).max(1);
+                self.allowance += Duration::from_secs_f64(slice as f64 / per_stream as f64);
                 if let Some(ahead) =
                     (self.started + self.allowance).checked_duration_since(Instant::now())
                 {
@@ -422,7 +546,13 @@ impl Store for S3Store {
     fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>> {
         if body.len() <= self.options.part_size {
             return Ok(self
-                .send("PUT", Some(key), &[], &[], Some(body))?
+                .send(
+                    "PUT",
+                    Some(key),
+                    &[],
+                    &[],
+                    Some(BodySlice::from_bytes(body)),
+                )?
                 .version_id);
         }
         let started = self.send("POST", Some(key), &[("uploads", "")], &[], None)?;
@@ -433,22 +563,79 @@ impl Store for S3Store {
                 code: None,
             })?;
         let finished = (|| -> Result<Option<String>> {
-            let mut parts = Vec::new();
-            for (index, part) in body.chunks(self.options.part_size).enumerate() {
-                let number = (index + 1).to_string();
-                let answer = self.send(
-                    "PUT",
-                    Some(key),
-                    &[("partNumber", &number), ("uploadId", &upload_id)],
-                    &[],
-                    Some(part),
-                )?;
-                parts.push(answer.etag.ok_or_else(|| Error::S3 {
-                    message: "The storage provider did not confirm an upload".into(),
-                    status: Some(answer.status),
-                    code: None,
-                })?);
+            let part_size = self.options.part_size;
+            let part_count = body.len().div_ceil(part_size);
+            let shared = Arc::new(body.to_vec());
+            let next_part = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let etags: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; part_count]);
+            let first_error: Mutex<Option<Error>> = Mutex::new(None);
+            let workers = part_count.min(4);
+            let upload_id_ref = upload_id.as_str();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let shared = shared.clone();
+                    let next_part = &next_part;
+                    let failed = &failed;
+                    let etags = &etags;
+                    let first_error = &first_error;
+                    scope.spawn(move || loop {
+                        if failed.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let index = next_part.fetch_add(1, Ordering::Relaxed);
+                        if index >= part_count {
+                            return;
+                        }
+                        let start = index * part_size;
+                        let end = (start + part_size).min(shared.len());
+                        let number = (index + 1).to_string();
+                        let outcome = self
+                            .send(
+                                "PUT",
+                                Some(key),
+                                &[("partNumber", &number), ("uploadId", upload_id_ref)],
+                                &[],
+                                Some(BodySlice {
+                                    data: shared.clone(),
+                                    start,
+                                    end,
+                                    divisor: workers as u64,
+                                }),
+                            )
+                            .and_then(|answer| {
+                                answer.etag.ok_or_else(|| Error::S3 {
+                                    message: "The storage provider did not confirm an upload"
+                                        .into(),
+                                    status: Some(answer.status),
+                                    code: None,
+                                })
+                            });
+                        match outcome {
+                            Ok(etag) => {
+                                etags.lock().unwrap()[index] = Some(etag);
+                            }
+                            Err(err) => {
+                                failed.store(true, Ordering::Relaxed);
+                                let mut slot = first_error.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_error.into_inner().unwrap() {
+                return Err(err);
             }
+            let parts: Vec<String> = etags
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .map(|etag| etag.expect("every uploaded part produced an etag"))
+                .collect();
             let list: String = parts
                 .iter()
                 .enumerate()
@@ -459,14 +646,13 @@ impl Store for S3Store {
                     )
                 })
                 .collect();
+            let complete_xml = format!("<CompleteMultipartUpload>{list}</CompleteMultipartUpload>");
             let done = self.send(
                 "POST",
                 Some(key),
                 &[("uploadId", &upload_id)],
                 &[],
-                Some(
-                    format!("<CompleteMultipartUpload>{list}</CompleteMultipartUpload>").as_bytes(),
-                ),
+                Some(BodySlice::from_bytes(complete_xml.as_bytes())),
             )?;
             // S3 can answer 200 and still report a failure in the body.
             if let Some(code) = tag(&String::from_utf8_lossy(&done.body), "Code") {

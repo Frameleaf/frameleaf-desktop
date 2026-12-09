@@ -1,7 +1,7 @@
 use crate::{
     connection::{normalize_server, DeviceIdentity, SavedConnection},
     credentials, transport,
-    worker::{bind_renewal, reserve_proof_at, SavedWorker, SessionResponse},
+    worker::{bind_renewal, reserve_proof_batched_at, SavedWorker, SessionResponse},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, Method, Response};
@@ -473,6 +473,53 @@ impl ClaimedTask {
         Ok(())
     }
 }
+/// Fast-path task claimed directly without qualification ceremony or redundant payload hashing.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectTask {
+    pub id: String,
+    pub task_id: String,
+    pub model_key: String,
+    pub config_json: String,
+    pub input_kind: InputKind,
+    pub max_input_bytes: usize,
+    #[serde(default)]
+    pub input_base64: Option<String>,
+    #[serde(default)]
+    pub qualification_id: Option<String>,
+    #[serde(default)]
+    pub qualification_expires_at: Option<String>,
+    pub expires_at: String,
+    pub execution_deadline: String,
+}
+impl DirectTask {
+    pub fn decode_inline_input(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(encoded) = self.input_base64.as_deref() else {
+            return Ok(None);
+        };
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| "worker_input_invalid")?;
+        if bytes.is_empty() || bytes.len() > self.max_input_bytes {
+            return Err("worker_input_invalid".into());
+        }
+        Ok(Some(bytes))
+    }
+    pub fn renew_lease(&mut self, expires_at: &str, at: i64) -> Result<(), String> {
+        let expires = millis(expires_at)?;
+        if expires <= at || expires > millis(&self.execution_deadline)? {
+            return Err("worker_lease_invalid".into());
+        }
+        self.expires_at = expires_at.into();
+        Ok(())
+    }
+}
+#[derive(Deserialize)]
+struct DirectClaimResponse {
+    task: Option<DirectTask>,
+    #[serde(default)]
+    tasks: Vec<DirectTask>,
+}
 #[derive(Deserialize)]
 struct ClaimResponse {
     task: Option<ClaimedTask>,
@@ -517,15 +564,16 @@ fn renewed_worker(
     Ok(renewed)
 }
 
-/// Sequence numbers reserved in the credential store at a time.
-const SEQUENCE_BLOCK: u32 = 64;
 struct Connection {
     client: Client,
+    /// Optional longer-timeout client for streaming bodies (inputs/models); falls back to `client`.
+    streaming_client: Option<Client>,
     base: Url,
     worker: SavedWorker,
     /// The `next_sequence` the credential store holds. Numbers below it are already reserved, so
-    /// only every `SEQUENCE_BLOCK`th signed request reads and writes the store. The server takes
-    /// any higher number than the last, so the numbers a crash leaves unused are simply skipped.
+    /// only every `SEQUENCE_BLOCK_STRIDE`th signed request reads and writes the store. The server
+    /// takes any higher number than the last, so the numbers a crash leaves unused are simply
+    /// skipped.
     reserved: u32,
     identity: DeviceIdentity,
     /// Durable sequence and token checkpoints; tests keep them out of the OS credential store.
@@ -640,15 +688,89 @@ impl Connection {
         Ok(())
     }
     async fn renew(&mut self) -> Result<(), String> {
-        let response = self
-            .request(Method::POST, "api/desktop/worker/session", "renew", "{}")
+        let req = self
+            .build_request(
+                Method::POST,
+                "api/desktop/worker/session",
+                "renew",
+                "{}",
+                false,
+            )
             .await?;
+        let response = req
+            .send()
+            .await
+            .map_err(|_| "worker_request_interrupted".to_owned())?;
+        if let Some(skew) = transport::clock_skew(&response) {
+            self.clock.set(skew);
+        }
         let session: SessionResponse = worker_json(response, 65_536).await?;
         let worker = renewed_worker(&self.worker, &session, self.now()?)?;
-        (self.checkpoint)(&self.stored(), &worker)?;
+        let expected = self.stored();
+        let next = worker.clone();
+        let checkpoint = self.checkpoint;
+        tokio::task::spawn_blocking(move || checkpoint(&expected, &next))
+            .await
+            .map_err(|_| "worker_session_renewal_required")??;
         self.reserved = worker.next_sequence;
         self.worker = worker;
         Ok(())
+    }
+    async fn build_request(
+        &mut self,
+        method: Method,
+        path: &str,
+        operation: &str,
+        payload: &str,
+        streaming: bool,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let mut pending_persist: Option<(SavedWorker, SavedWorker)> = None;
+        let expected = self.stored();
+        let prev_sequence = self.worker.next_sequence;
+        let prev_reserved = self.reserved;
+        let proof = reserve_proof_batched_at(
+            &mut self.worker,
+            &mut self.reserved,
+            &self.identity,
+            operation,
+            payload,
+            self.clock.skew_ms(),
+            |next| {
+                pending_persist = Some((expected.clone(), next.clone()));
+                Ok(())
+            },
+        )?;
+        if let Some((expected, next)) = pending_persist {
+            let checkpoint = self.checkpoint;
+            if let Err(err) = tokio::task::spawn_blocking(move || checkpoint(&expected, &next))
+                .await
+                .map_err(|_| "worker_session_renewal_required".to_owned())
+                .and_then(|res| res)
+            {
+                // Roll back in-memory reservation on failed checkpoint persistence.
+                self.worker.next_sequence = prev_sequence;
+                self.reserved = prev_reserved;
+                return Err(err);
+            }
+        }
+        let header =
+            STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| "worker_proof_invalid")?);
+        let client = if streaming {
+            self.streaming_client.as_ref().unwrap_or(&self.client)
+        } else {
+            &self.client
+        };
+        let mut request = client
+            .request(
+                method.clone(),
+                self.base.join(path).map_err(|_| "worker_path_invalid")?,
+            )
+            .bearer_auth(&self.worker.worker_token)
+            .header("x-frameleaf-desktop-proof", header);
+        if method == Method::POST {
+            request = request.json(&serde_json::json!({"payload":payload}));
+        }
+        Ok(request)
     }
     async fn request(
         &mut self,
@@ -671,37 +793,9 @@ impl Connection {
         payload: &str,
         body_limit: Option<std::time::Duration>,
     ) -> Result<Response, String> {
-        if self.worker.next_sequence >= self.reserved {
-            // Reserve before sending so a crash can skip counters but can never replay one.
-            let mut block = self.worker.clone();
-            block.next_sequence = block
-                .next_sequence
-                .saturating_add(SEQUENCE_BLOCK)
-                .min(2_147_483_647);
-            (self.checkpoint)(&self.stored(), &block)?;
-            self.reserved = block.next_sequence;
-        }
-        let proof = reserve_proof_at(
-            &mut self.worker,
-            &self.identity,
-            operation,
-            payload,
-            self.clock.skew_ms(),
-            |_| Ok(()),
-        )?;
-        let header =
-            STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| "worker_proof_invalid")?);
-        let mut request = self
-            .client
-            .request(
-                method.clone(),
-                self.base.join(path).map_err(|_| "worker_path_invalid")?,
-            )
-            .bearer_auth(&self.worker.worker_token)
-            .header("x-frameleaf-desktop-proof", header);
-        if method == Method::POST {
-            request = request.json(&serde_json::json!({"payload":payload}));
-        }
+        let request = self
+            .build_request(method, path, operation, payload, false)
+            .await?;
         let response = match body_limit {
             None => request.send().await,
             Some(limit) => tokio::time::timeout(
@@ -1031,26 +1125,216 @@ fn bind_claim(
     Ok(index)
 }
 impl WorkerTransport {
+    /// Build a signed request while holding the connection lock only for sequence reservation,
+    /// releasing the lock before network I/O so claims, input downloads, and result uploads overlap.
+    async fn send_unlocked(
+        &self,
+        method: Method,
+        path: &str,
+        operation: &str,
+        payload: &str,
+        streaming: bool,
+        ensure_session: bool,
+    ) -> Result<Response, String> {
+        let req = {
+            let mut connection = self.0.lock().await;
+            if ensure_session {
+                connection.ensure_current().await?;
+            } else {
+                connection.resync().await?;
+            }
+            connection
+                .build_request(method, path, operation, payload, streaming)
+                .await?
+        };
+        let response = req
+            .send()
+            .await
+            .map_err(|_| "worker_request_interrupted".to_owned())?;
+        if let Some(skew) = transport::clock_skew(&response) {
+            self.1.set(skew);
+        }
+        Ok(response)
+    }
+    /// Register ready models directly on the server without running fixture qualification.
+    /// Returns `Ok(true)` when accepted, `Err("server_http_404" | "server_http_405")` on older servers.
+    pub(crate) async fn register_ready(&self, model_keys: &[String]) -> Result<bool, String> {
+        let payload = serde_json::json!({ "modelKeys": model_keys }).to_string();
+        let response = self
+            .send_unlocked(
+                Method::POST,
+                "api/desktop/worker/ready",
+                "ready",
+                &payload,
+                false,
+                true,
+            )
+            .await?;
+        Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+    }
+    /// Claim up to `max_tasks` tasks in one call, requesting inline input bytes up to
+    /// `inline_input_max_bytes` so thumbnails/text avoid an extra round trip.
+    pub(crate) async fn claim_batch(
+        &self,
+        model_keys: &[String],
+        max_tasks: usize,
+        inline_input_max_bytes: usize,
+    ) -> Result<Vec<DirectTask>, String> {
+        if model_keys.is_empty() {
+            return Err("worker_models_unavailable".into());
+        }
+        let payload = serde_json::json!({
+            "modelKeys": model_keys,
+            "waitMs": 20000,
+            "maxTasks": max_tasks.clamp(1, 16),
+            "inlineInputMaxBytes": inline_input_max_bytes,
+        })
+        .to_string();
+        let response = self
+            .send_unlocked(
+                Method::POST,
+                "api/desktop/worker/claim",
+                "claim",
+                &payload,
+                false,
+                true,
+            )
+            .await?;
+        let reply: DirectClaimResponse = worker_json(response, 16 * 1024 * 1024).await?;
+        if !reply.tasks.is_empty() {
+            return Ok(reply.tasks);
+        }
+        Ok(reply.task.into_iter().collect())
+    }
+    pub(crate) async fn input_direct(&self, task: &DirectTask) -> Result<Vec<u8>, String> {
+        if let Some(inline) = task.decode_inline_input()? {
+            return Ok(inline);
+        }
+        let mut response = self
+            .send_unlocked(
+                Method::GET,
+                &format!("api/desktop/tasks/{}/input", task.id),
+                &format!("input:{}", task.id),
+                "",
+                true,
+                false,
+            )
+            .await?;
+        if !response.status().is_success() {
+            let (status, message) = refused(response).await;
+            return Err(worker_refusal(status, &message));
+        }
+        let limit = task.max_input_bytes.min(MAX_INPUT);
+        let hint = response
+            .content_length()
+            .map(|len| {
+                if len > limit as u64 {
+                    Err("worker_input_too_large".to_owned())
+                } else {
+                    Ok(len as usize)
+                }
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(hint);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "worker_input_interrupted")?
+        {
+            if bytes.len() + chunk.len() > limit {
+                return Err("worker_input_too_large".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err("worker_input_invalid".into());
+        }
+        Ok(bytes)
+    }
+    pub(crate) async fn heartbeat_direct(&self, task: &mut DirectTask) -> Result<bool, String> {
+        let payload = serde_json::json!({ "id": task.id }).to_string();
+        let response = self
+            .send_unlocked(
+                Method::POST,
+                "api/desktop/worker/heartbeat",
+                "heartbeat",
+                &payload,
+                false,
+                false,
+            )
+            .await?;
+        let ack = worker_json::<Ack>(response, 65_536).await?;
+        if ack.accepted {
+            if let Some(expires_at) = ack.expires_at.as_deref() {
+                let _ = task.renew_lease(expires_at, self.now()?);
+            }
+        }
+        Ok(ack.accepted)
+    }
+    pub(crate) async fn complete_direct(
+        &self,
+        task: &DirectTask,
+        result: &serde_json::Value,
+    ) -> Result<bool, String> {
+        if !result.is_object() {
+            return Err("worker_result_invalid".into());
+        }
+        let payload = serde_json::json!({ "result": result }).to_string();
+        if payload.len() > 4 * 1024 * 1024 {
+            return Err("worker_result_too_large".into());
+        }
+        let response = self
+            .send_unlocked(
+                Method::POST,
+                &format!("api/desktop/tasks/{}/result", task.id),
+                &format!("result:{}", task.id),
+                &payload,
+                false,
+                false,
+            )
+            .await?;
+        Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+    }
+    pub(crate) async fn fail_direct(
+        &self,
+        task: &DirectTask,
+        code: WorkerFailure,
+    ) -> Result<bool, String> {
+        let payload = serde_json::json!({ "code": code }).to_string();
+        let response = self
+            .send_unlocked(
+                Method::POST,
+                &format!("api/desktop/tasks/{}/fail", task.id),
+                &format!("fail:{}", task.id),
+                &payload,
+                false,
+                false,
+            )
+            .await?;
+        Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+    }
     pub(crate) async fn model_inventory(
         &self,
         source: &str,
         provider: &str,
     ) -> Result<serde_json::Value, String> {
-        let mut connection = self.0.lock().await;
-        connection.ensure_current().await?;
+        let concurrent_leases = self.0.lock().await.concurrent_leases;
         // Protocol 2: the reply carries the server's catalogue profile of each model it selected.
         let mut payload = serde_json::json!({"runtimeSourceRevision":source,"provider":provider,"protocolVersion":2});
-        if connection.concurrent_leases {
+        if concurrent_leases {
             // The reply then says how many tasks of each kind may run at once here.
             payload["concurrentLeases"] = true.into();
         }
         let payload = payload.to_string();
-        let response = connection
-            .request(
+        let response = self
+            .send_unlocked(
                 Method::POST,
                 "api/desktop/worker/models",
                 "models",
                 &payload,
+                true,
+                true,
             )
             .await?;
         // Each profile carries its fixture (up to 2 MiB, base64): room for every task's profiles.
@@ -1140,8 +1424,18 @@ impl WorkerTransport {
             return Err("worker_association_changed".into());
         }
         let identity = credentials::load("installation")?.ok_or("installation_identity_missing")?;
+        #[cfg(not(test))]
+        let streaming_client = Some(
+            transport::streaming_client_builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(|_| "network_client_unavailable")?,
+        );
+        #[cfg(test)]
+        let streaming_client = None;
         Ok(Self::over(Connection {
             client: transport::client()?,
+            streaming_client,
             base: normalize_server(&saved.server)?,
             reserved: worker.next_sequence,
             worker,
@@ -1350,13 +1644,18 @@ impl WorkerTransport {
             let (status, message) = refused(response).await;
             return Err(worker_refusal(status, &message));
         }
-        if response
+        let hint = response
             .content_length()
-            .is_some_and(|len| len > task.max_input_bytes as u64)
-        {
-            return Err("worker_input_too_large".into());
-        }
-        let mut bytes = Vec::new();
+            .map(|len| {
+                if len > task.max_input_bytes as u64 {
+                    Err("worker_input_too_large".to_owned())
+                } else {
+                    Ok(len as usize)
+                }
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(hint);
         while let Some(chunk) = response
             .chunk()
             .await

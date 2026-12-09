@@ -1,3 +1,8 @@
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const POWER_CACHE_TTL: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Snapshot {
     pub external_power: Option<bool>,
@@ -30,28 +35,47 @@ impl Snapshot {
     }
 }
 
+/// Fast hot-path check for an already-loaded worker: reuses cached power/network state
+/// (sub-microsecond) and skips memory syscalls because `refusal_while_loaded()` ignores memory.
+pub(crate) fn sample_fast() -> Snapshot {
+    let (external_power, unmetered) = cached_power_and_network();
+    Snapshot {
+        external_power,
+        unmetered,
+        available_memory: None,
+    }
+}
+
+type PowerNetworkCache = (Instant, Option<bool>, Option<bool>);
+
+fn cached_power_and_network() -> (Option<bool>, Option<bool>) {
+    static CACHE: OnceLock<Mutex<Option<PowerNetworkCache>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mutex.lock() {
+        if let Some((at, power, unmetered)) = *guard {
+            if at.elapsed() < POWER_CACHE_TTL {
+                return (power, unmetered);
+            }
+        }
+    }
+    let power = sample_power();
+    let unmetered = sample_unmetered();
+    if let Ok(mut guard) = mutex.lock() {
+        *guard = Some((Instant::now(), power, unmetered));
+    }
+    (power, unmetered)
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) fn sample() -> Snapshot {
+fn sample_unmetered() -> Option<bool> {
     use block2::{Block, RcBlock};
-    use core_foundation::{
-        base::{CFType, TCFType},
-        string::CFString,
-    };
     use dispatch2::{DispatchQueue, DispatchRetained};
-    use std::{ffi::c_void, sync::mpsc, time::Duration};
-    unsafe extern "C" {
-        fn mach_host_self() -> libc::mach_port_t;
-        fn mach_port_deallocate(
-            task: libc::mach_port_t,
-            name: libc::mach_port_t,
-        ) -> libc::kern_return_t;
-        static mach_task_self_: libc::mach_port_t;
-    }
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
-        fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> *const c_void;
-    }
+    use std::ffi::c_void;
+    use std::sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    };
+
     #[link(name = "Network", kind = "framework")]
     unsafe extern "C" {
         fn nw_path_monitor_create() -> *mut c_void;
@@ -61,13 +85,64 @@ pub(crate) fn sample() -> Snapshot {
             handler: &Block<dyn Fn(*mut c_void)>,
         );
         fn nw_path_monitor_start(monitor: *mut c_void);
-        fn nw_path_monitor_cancel(monitor: *mut c_void);
         fn nw_path_get_status(path: *mut c_void) -> i32;
         fn nw_path_is_expensive(path: *mut c_void) -> bool;
         fn nw_path_is_constrained(path: *mut c_void) -> bool;
-        fn nw_release(object: *mut c_void);
     }
-    let power = unsafe {
+
+    // 0 = unknown, 1 = metered (false), 2 = unmetered (true)
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static MONITOR_STARTED: OnceLock<()> = OnceLock::new();
+
+    MONITOR_STARTED.get_or_init(|| unsafe {
+        let monitor = nw_path_monitor_create();
+        if monitor.is_null() {
+            return;
+        }
+        let queue = DispatchQueue::new("app.frameleaf.resource-policy", None);
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let handler = RcBlock::new(move |path: *mut c_void| {
+            let encoded = if nw_path_get_status(path) == 1 {
+                if !nw_path_is_expensive(path) && !nw_path_is_constrained(path) {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            STATE.store(encoded, Ordering::Release);
+            let _ = tx.try_send(());
+        });
+        nw_path_monitor_set_queue(monitor, DispatchRetained::as_ptr(&queue).as_ptr());
+        nw_path_monitor_set_update_handler(monitor, &handler);
+        nw_path_monitor_start(monitor);
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+        // Intentionally leak the single process-lifetime monitor, queue, and block so callbacks stay live.
+        std::mem::forget(queue);
+        std::mem::forget(handler);
+    });
+
+    match STATE.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_power() -> Option<bool> {
+    use core_foundation::{
+        base::{CFType, TCFType},
+        string::CFString,
+    };
+    use std::ffi::c_void;
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> *const c_void;
+    }
+    unsafe {
         let raw = IOPSCopyPowerSourcesInfo();
         if raw.is_null() {
             None
@@ -87,31 +162,20 @@ pub(crate) fn sample() -> Snapshot {
                 }
             }
         }
-    };
-    let unmetered = unsafe {
-        let monitor = nw_path_monitor_create();
-        if monitor.is_null() {
-            None
-        } else {
-            let queue = DispatchQueue::new("app.frameleaf.resource-policy", None);
-            let (tx, rx) = mpsc::sync_channel(1);
-            let handler = RcBlock::new(move |path: *mut c_void| {
-                let state = if nw_path_get_status(path) == 1 {
-                    Some(!nw_path_is_expensive(path) && !nw_path_is_constrained(path))
-                } else {
-                    None
-                };
-                let _ = tx.try_send(state);
-            });
-            nw_path_monitor_set_queue(monitor, DispatchRetained::as_ptr(&queue).as_ptr());
-            nw_path_monitor_set_update_handler(monitor, &handler);
-            nw_path_monitor_start(monitor);
-            let state = rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
-            nw_path_monitor_cancel(monitor);
-            nw_release(monitor);
-            state
-        }
-    };
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sample() -> Snapshot {
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        static mach_task_self_: libc::mach_port_t;
+    }
+    let (external_power, unmetered) = cached_power_and_network();
     let memory = unsafe {
         let host = mach_host_self();
         let mut stats: libc::vm_statistics64 = std::mem::zeroed();
@@ -137,7 +201,7 @@ pub(crate) fn sample() -> Snapshot {
     // it: take whichever is larger.
     let memory = larger(memory, macos_memory_free_by_pressure());
     Snapshot {
-        external_power: power,
+        external_power,
         unmetered,
         available_memory: memory,
     }
@@ -172,35 +236,42 @@ fn macos_memory_free_by_pressure() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn sample() -> Snapshot {
+fn sample_power() -> Option<bool> {
     use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
-    use std::{io::Read, time::Duration};
-    let bus = Connection::new_system().ok();
-    let power = bus.as_ref().and_then(|bus| {
-        bus.with_proxy(
-            "org.freedesktop.UPower",
-            "/org/freedesktop/UPower",
+    let bus = Connection::new_system().ok()?;
+    bus.with_proxy(
+        "org.freedesktop.UPower",
+        "/org/freedesktop/UPower",
+        Duration::from_secs(2),
+    )
+    .get::<bool>("org.freedesktop.UPower", "OnBattery")
+    .ok()
+    .map(|battery| !battery)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_unmetered() -> Option<bool> {
+    use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
+    let bus = Connection::new_system().ok()?;
+    let value = bus
+        .with_proxy(
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
             Duration::from_secs(2),
         )
-        .get::<bool>("org.freedesktop.UPower", "OnBattery")
-        .ok()
-        .map(|battery| !battery)
-    });
-    let unmetered = bus.as_ref().and_then(|bus| {
-        let value = bus
-            .with_proxy(
-                "org.freedesktop.NetworkManager",
-                "/org/freedesktop/NetworkManager",
-                Duration::from_secs(2),
-            )
-            .get::<u32>("org.freedesktop.NetworkManager", "Metered")
-            .ok()?;
-        match value {
-            1 | 3 => Some(false),
-            2 | 4 => Some(true),
-            _ => None,
-        }
-    });
+        .get::<u32>("org.freedesktop.NetworkManager", "Metered")
+        .ok()?;
+    match value {
+        1 | 3 => Some(false),
+        2 | 4 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sample() -> Snapshot {
+    use std::io::Read;
+    let (external_power, unmetered) = cached_power_and_network();
     let memory = (|| {
         let mut text = String::new();
         std::fs::File::open("/proc/meminfo")
@@ -218,21 +289,16 @@ pub(crate) fn sample() -> Snapshot {
             .checked_mul(1024)
     })();
     Snapshot {
-        external_power: power,
+        external_power,
         unmetered,
         available_memory: memory,
     }
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn sample() -> Snapshot {
-    use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-    use windows_sys::Win32::System::{
-        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-    };
-    let power = unsafe {
+fn sample_power() -> Option<bool> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    unsafe {
         let mut value: SYSTEM_POWER_STATUS = std::mem::zeroed();
         if GetSystemPowerStatus(&mut value) == 0 {
             None
@@ -243,7 +309,43 @@ pub(crate) fn sample() -> Snapshot {
                 _ => None,
             }
         }
-    };
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sample_unmetered() -> Option<bool> {
+    use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    struct Runtime;
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).ok()?;
+    }
+    let _runtime = Runtime;
+    let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
+    let cost = profile.GetConnectionCost().ok()?;
+    let kind = cost.NetworkCostType().ok()?;
+    if kind == NetworkCostType::Unknown {
+        return None;
+    }
+    Some(
+        kind == NetworkCostType::Unrestricted
+            && !cost.Roaming().ok()?
+            && !cost.OverDataLimit().ok()?
+            && !cost.ApproachingDataLimit().ok()?,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn sample() -> Snapshot {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let (external_power, unmetered) = cached_power_and_network();
     let memory = unsafe {
         let mut value: MEMORYSTATUSEX = std::mem::zeroed();
         value.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -253,34 +355,8 @@ pub(crate) fn sample() -> Snapshot {
             Some(value.ullAvailPhys)
         }
     };
-    let unmetered = (|| {
-        struct Runtime;
-        impl Drop for Runtime {
-            fn drop(&mut self) {
-                unsafe {
-                    RoUninitialize();
-                }
-            }
-        }
-        unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED).ok()?;
-        }
-        let _runtime = Runtime;
-        let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
-        let cost = profile.GetConnectionCost().ok()?;
-        let kind = cost.NetworkCostType().ok()?;
-        if kind == NetworkCostType::Unknown {
-            return None;
-        }
-        Some(
-            kind == NetworkCostType::Unrestricted
-                && !cost.Roaming().ok()?
-                && !cost.OverDataLimit().ok()?
-                && !cost.ApproachingDataLimit().ok()?,
-        )
-    })();
     Snapshot {
-        external_power: power,
+        external_power,
         unmetered,
         available_memory: memory,
     }

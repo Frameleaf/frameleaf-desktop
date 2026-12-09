@@ -87,6 +87,37 @@ impl ApprovedProfile {
             .stored_artifacts()
             .map_or(0, |(_, sizes)| sizes.values().copied().sum())
     }
+    pub(crate) fn spec_json(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&self.0.spec).map_err(|_| invalid())
+    }
+    pub(crate) async fn prepare_cache_fast(
+        &self,
+        root: &std::path::Path,
+        client: &reqwest::Client,
+        cancel: &std::sync::atomic::AtomicBool,
+        allow_download: bool,
+        progress: impl Fn(crate::model_cache::CacheProgress),
+    ) -> Result<std::path::PathBuf, String> {
+        let (hashes, sizes) = self.0.stored_artifacts()?;
+        crate::model_cache::prepare_fast(
+            crate::model_cache::CachePlan {
+                task: self.0.spec["models"][0]["task"]
+                    .as_str()
+                    .ok_or_else(invalid)?,
+                name: &self.0.model_name,
+                revision: &self.0.model_snapshot_revision,
+                hashes: &hashes,
+                sizes: &sizes,
+            },
+            root,
+            client,
+            cancel,
+            allow_download,
+            progress,
+        )
+        .await
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn prepare_cache(
         &self,
         root: &std::path::Path,

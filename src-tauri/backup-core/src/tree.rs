@@ -158,6 +158,66 @@ fn windows_own_link(_info: &fs::Metadata) -> bool {
     false
 }
 
+#[cfg(unix)]
+const fn o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")),
+        all(
+            target_os = "linux",
+            not(any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "mips",
+                target_arch = "mips64"
+            ))
+        )
+    )))]
+    {
+        0
+    }
+}
+
 fn under(root: &Path, path: &[String]) -> PathBuf {
     path.iter()
         .fold(root.to_path_buf(), |at, name| at.join(name))
@@ -262,7 +322,14 @@ impl Source for FsSource {
     }
 
     fn read<'a>(&'a self, path: &[String]) -> io::Result<Box<dyn Read + 'a>> {
-        Ok(Box::new(fs::File::open(under(&self.root, path))?))
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        if o_nofollow() != 0 {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(o_nofollow());
+        }
+        Ok(Box::new(options.open(under(&self.root, path))?))
     }
 }
 

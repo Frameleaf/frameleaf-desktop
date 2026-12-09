@@ -160,18 +160,69 @@ struct Attachment {
     error: Option<String>,
 }
 
-fn attachment_result(mut items: Vec<Attachment>, asset: &str) -> Result<(), String> {
-    if items.len() != 1 || items[0].id != asset {
+fn attachments_result(items: Vec<Attachment>, expected: &[&str]) -> Result<(), String> {
+    if items.len() != expected.len() {
         return Err("source_album_response_invalid".into());
     }
-    let item = items.pop().unwrap();
-    match (item.success, item.error.as_deref()) {
-        (true, None) | (false, Some("duplicate")) => Ok(()),
-        (false, Some("no_permission")) => Err("source_album_permission_required".into()),
-        (false, Some("not_found")) => Err("source_album_asset_missing".into()),
-        (false, _) => Err("source_album_attachment_failed".into()),
-        _ => Err("source_album_response_invalid".into()),
+    let mut seen = std::collections::HashSet::with_capacity(expected.len());
+    for item in items {
+        if !expected.contains(&item.id.as_str()) || !seen.insert(item.id) {
+            return Err("source_album_response_invalid".into());
+        }
+        match (item.success, item.error.as_deref()) {
+            (true, None) | (false, Some("duplicate")) => {}
+            (false, Some("no_permission")) => return Err("source_album_permission_required".into()),
+            (false, Some("not_found")) => return Err("source_album_asset_missing".into()),
+            (false, _) => return Err("source_album_attachment_failed".into()),
+            _ => return Err("source_album_response_invalid".into()),
+        }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn attachment_result(items: Vec<Attachment>, asset: &str) -> Result<(), String> {
+    attachments_result(items, &[asset])
+}
+
+#[allow(dead_code)]
+pub(crate) async fn attach_many(
+    client: &Client,
+    base: &Url,
+    saved: &SavedConnection,
+    destination: &Destination,
+    assets: &[&str],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if assets.is_empty() {
+        return Ok(());
+    }
+    if !uuid_v4(&destination.id) {
+        return Err("source_album_selection_invalid".into());
+    }
+    for asset in assets {
+        if !uuid_v4(asset) {
+            return Err("source_receipt_invalid".into());
+        }
+    }
+    for chunk in assets.chunks(100) {
+        let response = copy_upload::send(
+            client
+                .put(
+                    base.join(&format!("api/albums/{}/assets", destination.id))
+                        .unwrap(),
+                )
+                .bearer_auth(&saved.token)
+                .json(&serde_json::json!({ "ids": chunk })),
+            cancel,
+        )
+        .await?;
+        attachments_result(
+            transport::json(response).await.map_err(destination_error)?,
+            chunk,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn attach(
@@ -182,27 +233,7 @@ pub(crate) async fn attach(
     asset: &str,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    if !uuid_v4(&destination.id) {
-        return Err("source_album_selection_invalid".into());
-    }
-    if !uuid_v4(asset) {
-        return Err("source_receipt_invalid".into());
-    }
-    let response = copy_upload::send(
-        client
-            .put(
-                base.join(&format!("api/albums/{}/assets", destination.id))
-                    .unwrap(),
-            )
-            .bearer_auth(&saved.token)
-            .json(&serde_json::json!({ "ids": [asset] })),
-        cancel,
-    )
-    .await?;
-    attachment_result(
-        transport::json(response).await.map_err(destination_error)?,
-        asset,
-    )
+    attach_many(client, base, saved, destination, &[asset], cancel).await
 }
 
 #[tauri::command]

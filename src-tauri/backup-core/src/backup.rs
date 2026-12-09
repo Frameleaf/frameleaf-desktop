@@ -397,11 +397,12 @@ pub fn backup(
         .map(|key| repository.read_snapshot(key))
         .transpose()?;
     let target = options.pack_target.unwrap_or(PACK_TARGET);
+    let max_chunk = repository.config.chunker.max;
     let mut run = Run {
         repository,
         source,
         options,
-        data: PackWriter::new(target),
+        data: PackWriter::with_max_chunk(target, max_chunk),
         trees: PackWriter::new(target),
         problems: Vec::new(),
         lost: Vec::new(),
@@ -437,7 +438,15 @@ pub fn backup(
         .chain(&run.trees.written)
         .cloned()
         .collect();
-    run.repository.write_index(&written)?;
+    if run.repository.index_object_count + usize::from(!written.is_empty()) > 16 {
+        run.repository.rewrite_index()?;
+        run.repository.index_object_count = 1;
+    } else {
+        run.repository.write_index(&written)?;
+        if !written.is_empty() {
+            run.repository.index_object_count += 1;
+        }
+    }
     // A stop that arrives while the last packs and the index are written still stops.
     run.stopped()?;
     if let Some(on_lost) = options.on_lost {

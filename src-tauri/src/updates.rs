@@ -2,13 +2,14 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
 use crate::{host_setup::HostSetup, require_local, runtime_store};
@@ -230,6 +231,15 @@ pub(crate) async fn check_desktop_update(
         .map(|update| update.version))
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    version: String,
+    downloaded: u64,
+    total: Option<u64>,
+    finished: bool,
+}
+
 #[tauri::command]
 pub(crate) async fn install_desktop_update(
     window: WebviewWindow,
@@ -238,13 +248,19 @@ pub(crate) async fn install_desktop_update(
     beta: Option<bool>,
 ) -> Result<(), String> {
     require_local(&window)?;
-    let host = app.state::<HostSetup>();
     let copies = app.state::<crate::media_copy::MediaCopy>();
     // Fail fast, but hold neither lock while downloading: that can take a long time.
     // Windows stops the library itself, below, once the update is downloaded. Everywhere else
-    // the library must already be idle.
+    // pre-check that the library is idle off the async thread, then re-verify before install().
     #[cfg(not(windows))]
-    drop(host.lock_for_update()?);
+    {
+        let check_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            check_app.state::<HostSetup>().lock_for_update().map(|_| ())
+        })
+        .await
+        .map_err(|_| "update_install_failed")??;
+    }
     drop(copies.lock_for_update()?);
     let mut update = latest(&app, beta.unwrap_or(false))
         .await?
@@ -262,26 +278,78 @@ pub(crate) async fn install_desktop_update(
     }
     // Drop the inherited 15s check deadline; the client's read_timeout catches stalls.
     update.timeout = None;
+    let progress_state = Arc::new(Mutex::new((0u64, None::<u64>, None::<Instant>)));
+    let chunk_state = progress_state.clone();
+    let chunk_app = app.clone();
+    let chunk_version = version.clone();
+    let finish_state = progress_state;
+    let finish_app = app.clone();
+    let finish_version = version;
     // ponytail: the plugin buffers the package in memory; install() needs the bytes anyway.
-    let bytes = update.download(|_, _| {}, || {}).await.map_err(|error| {
-        eprintln!("Desktop update download failed: {error}");
-        "update_install_failed"
-    })?;
-    #[cfg(not(windows))]
-    let _owner = host.lock_for_update()?;
+    let bytes = update
+        .download(
+            move |chunk_length, content_length| {
+                let Ok(mut state) = chunk_state.lock() else {
+                    return;
+                };
+                state.0 = state.0.saturating_add(chunk_length as u64);
+                if content_length.is_some() {
+                    state.1 = content_length;
+                }
+                if state
+                    .2
+                    .is_none_or(|last| last.elapsed() >= Duration::from_millis(150))
+                {
+                    state.2 = Some(Instant::now());
+                    let _ = chunk_app.emit_to(
+                        "main",
+                        "desktop-update-progress",
+                        DownloadProgress {
+                            version: chunk_version.clone(),
+                            downloaded: state.0,
+                            total: state.1,
+                            finished: false,
+                        },
+                    );
+                }
+            },
+            move || {
+                let (downloaded, total) = finish_state
+                    .lock()
+                    .map(|state| (state.0, state.1))
+                    .unwrap_or((0, None));
+                let _ = finish_app.emit_to(
+                    "main",
+                    "desktop-update-progress",
+                    DownloadProgress {
+                        version: finish_version,
+                        downloaded,
+                        total,
+                        finished: true,
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|error| {
+            eprintln!("Desktop update download failed: {error}");
+            "update_install_failed"
+        })?;
     let media_copy = copies.lock_for_update()?;
     // Installing ends this app and, on Windows, everything in Manager's job. The photo server
     // and database are closed in order first; without the journal's proof that they are,
-    // nothing is installed and the reason is returned. The gate is then taken as everywhere
-    // else, and still refuses anything it cannot prove idle.
+    // nothing is installed and the reason is returned. The gate is then taken inside
+    // spawn_blocking (on all platforms) and held until exit.
     #[cfg(windows)]
-    let _owner = {
-        host.stop_for_update().await.map_err(stop_refused)?;
-        host.lock_for_update()?
-    };
+    app.state::<HostSetup>()
+        .stop_for_update()
+        .await
+        .map_err(stop_refused)?;
     let restart = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let _media_copy = media_copy;
+        let host = restart.state::<HostSetup>();
+        let _owner = host.lock_for_update()?;
         // Download verifies the signed version. Prepare the one-shot handoff before
         // installation because the Windows updater exits after launching its installer.
         let pending = prepare_restart(&restart, &update).ok();

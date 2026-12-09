@@ -1,6 +1,5 @@
-<script lang="ts">
+<script module lang="ts">
   // Line icons from the design mocks, 24-unit viewBox, stroked with currentColor by the surrounding class.
-  let { name, size = undefined }: { name: string; size?: number | undefined } = $props();
   const paths: Record<string, string> = {
     overview: '<rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/>',
     sources: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-8 8"/>',
@@ -34,6 +33,10 @@
     catalog: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/>',
     drive: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8h10l2 8M17 16.5h.01"/>',
   };
+</script>
+
+<script lang="ts">
+  let { name, size = undefined }: { name: string; size?: number | undefined } = $props();
 </script>
 
 <svg aria-hidden="true" viewBox="0 0 24 24" width={size} height={size} style={size ? `width:${size}px;height:${size}px` : undefined}>{@html paths[name] ?? ''}</svg>

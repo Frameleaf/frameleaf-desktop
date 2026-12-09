@@ -8,8 +8,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tauri::{State, WebviewWindow};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use tauri::{Emitter, State, WebviewWindow};
+
+const STATUS_EVENT: &str = "computer-backup-status";
+
+fn emit_status(window: &WebviewWindow) {
+    let _ = tauri::Manager::app_handle(window).emit(STATUS_EVENT, ());
+}
 
 #[derive(Default)]
 pub struct ComputerBackup {
@@ -83,9 +89,32 @@ pub struct View {
     restoring: Option<backup::Restoring>,
 }
 
+/// Bounded single-worker queue for measuring folder sizes before the first backup, preventing
+/// unbounded thread spawning and disk thrashing when multiple folders are listed at once.
+fn measure_queue() -> &'static mpsc::Sender<(String, tauri::AppHandle)> {
+    static QUEUE: OnceLock<mpsc::Sender<(String, tauri::AppHandle)>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, tauri::AppHandle)>();
+        let _ = std::thread::Builder::new()
+            .name("computer-backup-measure".into())
+            .spawn(move || {
+                while let Ok((path, app)) = rx.recv() {
+                    let source = frameleaf_backup_core::fs_source(path.clone());
+                    let (files, bytes) = frameleaf_backup_core::measure_source(&source, &[]);
+                    if let Ok(mut done) = MEASURED.lock() {
+                        done.push((path, Sizes { files, bytes }));
+                    }
+                    let _ = app.emit(STATUS_EVENT, ());
+                }
+            });
+        tx
+    })
+}
+
 /// Sizes come from the newest backup; before the first one, each folder is measured once in the background.
 fn sizes(
     state: &ComputerBackup,
+    app: &tauri::AppHandle,
     folder: &Folder,
     from_backup: &std::collections::BTreeMap<String, Sizes>,
 ) -> (Option<u64>, Option<u64>) {
@@ -100,15 +129,7 @@ fn sizes(
         Some(None) => (None, None),
         None => {
             measured.insert(folder.path.clone(), None);
-            let path = folder.path.clone();
-            std::thread::spawn(move || {
-                let source = frameleaf_backup_core::fs_source(path.clone());
-                let (files, bytes) = frameleaf_backup_core::measure_source(&source, &[]);
-                MEASURED
-                    .lock()
-                    .map(|mut done| done.push((path, Sizes { files, bytes })))
-                    .ok();
-            });
+            let _ = measure_queue().send((folder.path.clone(), app.clone()));
             (None, None)
         }
     }
@@ -116,7 +137,7 @@ fn sizes(
 
 static MEASURED: Mutex<Vec<(String, Sizes)>> = Mutex::new(Vec::new());
 
-fn view(state: &ComputerBackup) -> Result<View, String> {
+fn view(state: &ComputerBackup, app: &tauri::AppHandle) -> Result<View, String> {
     if let (Ok(mut done), Ok(mut measured)) = (MEASURED.lock(), state.measured.lock()) {
         for (path, sizes) in done.drain(..) {
             measured.insert(path, Some(sizes));
@@ -134,7 +155,7 @@ fn view(state: &ComputerBackup) -> Result<View, String> {
         .folders
         .iter()
         .map(|folder| {
-            let (size, files) = sizes(state, folder, &current.sizes);
+            let (size, files) = sizes(state, app, folder, &current.sizes);
             FolderView {
                 folder: folder.clone(),
                 size,
@@ -179,7 +200,7 @@ pub async fn computer_backup_status(
     state: State<'_, ComputerBackup>,
 ) -> Result<View, String> {
     crate::require_local(&window)?;
-    view(&state)
+    view(&state, tauri::Manager::app_handle(&window))
 }
 
 /// Usage, plan storage and any deletion hold, asked of Cloud when the page opens.
@@ -188,11 +209,13 @@ pub async fn computer_backup_refresh(window: WebviewWindow) -> Result<(), String
     crate::require_local(&window)?;
     blocking(|| {
         if let Some(link) = backup::link()? {
-            backup::refresh_cloud(&Cloud::new(link));
+            backup::refresh_cloud(&Cloud::try_new(link)?);
         }
         Ok(())
     })
-    .await
+    .await?;
+    emit_status(&window);
+    Ok(())
 }
 
 pub(crate) fn open(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
@@ -238,6 +261,7 @@ pub async fn computer_backup_connect(
     let code = pending.start.user_code.clone();
     open(&app, &pending.start.verification_uri_complete)?;
     *lock(&state.pending)? = Some(pending);
+    emit_status(&window);
     Ok(code)
 }
 
@@ -262,6 +286,7 @@ pub async fn computer_backup_cancel_connect(
 ) -> Result<(), String> {
     crate::require_local(&window)?;
     *lock(&state.pending)? = None;
+    emit_status(&window);
     Ok(())
 }
 
@@ -289,6 +314,7 @@ pub async fn computer_backup_connect_poll(
     };
     if expired {
         *lock(&state.pending)? = None;
+        emit_status(&window);
         return Err("expired_token".into());
     }
     let outcome = blocking(move || {
@@ -311,7 +337,7 @@ pub async fn computer_backup_connect_poll(
                 }
                 crate::credentials::save(backup::LINK_CREDENTIAL, &link)?;
                 // A restore grant provisions the bucket, and says whether the plan covers backups.
-                let plan = match Cloud::new(link).grant("restore", None) {
+                let plan = match Cloud::try_new(link)?.grant("restore", None) {
                     Ok(_) => Some(true),
                     Err(refusal) if refusal.code == "entitlement-missing" => Some(false),
                     Err(_) => None,
@@ -332,11 +358,13 @@ pub async fn computer_backup_connect_poll(
         Ok(None) => Ok("pending".into()),
         Ok(Some(done)) => {
             *lock(&state.pending)? = None;
+            emit_status(&window);
             Ok(done.into())
         }
         Err(code) => {
             if code != cloud::UNREACHABLE {
                 *lock(&state.pending)? = None;
+                emit_status(&window);
             }
             Err(code)
         }
@@ -363,6 +391,7 @@ pub async fn computer_backup_set_folders(
     }
     backup::save_settings(&settings)?;
     backup::update_state(|state| backup::forget_mounts(state, &settings));
+    emit_status(&window);
     Ok(())
 }
 
@@ -374,7 +403,7 @@ pub async fn computer_backup_add_folder(
 ) -> Result<bool, String> {
     use tauri_plugin_dialog::DialogExt;
     crate::require_local(&window)?;
-    blocking(move || {
+    let added = blocking(move || {
         let Some(folder) = app
             .dialog()
             .file()
@@ -390,7 +419,11 @@ pub async fn computer_backup_add_folder(
         backup::add_folder(&mut settings, &path)?;
         backup::save_settings(&settings).map(|_| true)
     })
-    .await
+    .await?;
+    if added {
+        emit_status(&window);
+    }
+    Ok(added)
 }
 
 /// The recovery key, shown openly only during set-up, before the person confirms saving it.
@@ -412,7 +445,9 @@ pub async fn computer_backup_key_saved(window: WebviewWindow) -> Result<(), Stri
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default()
     });
-    backup::save_settings(&settings)
+    backup::save_settings(&settings)?;
+    emit_status(&window);
+    Ok(())
 }
 
 fn confirmed_key() -> Result<String, String> {
@@ -498,7 +533,9 @@ pub async fn computer_backup_set_schedule(
     }
     let mut settings = backup::load_settings();
     settings.schedule = schedule;
-    backup::save_settings(&settings)
+    backup::save_settings(&settings)?;
+    emit_status(&window);
+    Ok(())
 }
 
 /// The end of set-up: backups on, the agent installed, and the first backup started.
@@ -520,19 +557,24 @@ pub async fn computer_backup_finish(window: WebviewWindow) -> Result<(), String>
         platform::install_agent()?;
         platform::start_agent_now()
     })
-    .await
+    .await?;
+    emit_status(&window);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn computer_backup_run_now(window: WebviewWindow) -> Result<(), String> {
     crate::require_local(&window)?;
-    platform::start_agent_now()
+    platform::start_agent_now()?;
+    emit_status(&window);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn computer_backup_stop(window: WebviewWindow) -> Result<(), String> {
     crate::require_local(&window)?;
     backup::ask_stop();
+    emit_status(&window);
     Ok(())
 }
 
@@ -668,10 +710,14 @@ pub async fn computer_backup_browse(
 ) -> Result<Vec<Item>, String> {
     crate::require_local(&window)?;
     no_restore()?;
-    lock(&state.browser)?
-        .as_ref()
-        .ok_or("computer_backup_not_open")?
-        .list(&backup, &path)
+    let browser = state.browser.clone();
+    blocking(move || {
+        lock(&browser)?
+            .as_ref()
+            .ok_or("computer_backup_not_open")?
+            .list(&backup, &path)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -717,7 +763,7 @@ pub async fn computer_backup_restore(
     let settings = backup::load_settings();
     let (folders, places) = settings.homes();
     let original = target.is_none();
-    run_restore(
+    let restored = run_restore(
         state.browser.clone(),
         backup,
         original,
@@ -726,7 +772,9 @@ pub async fn computer_backup_restore(
             browser.restore(backup, &items, target, &places, &folders, false)
         },
     )
-    .await
+    .await?;
+    emit_status(&window);
+    Ok(restored)
 }
 
 /// A copy of the recovery key in Cloud, locked with a passphrase first (or removed, with None).
@@ -738,7 +786,7 @@ pub async fn computer_backup_locked_copy(
     crate::require_local(&window)?;
     let on = passphrase.is_some();
     blocking(move || {
-        let cloud = Cloud::new(backup::link()?.ok_or("computer_backup_not_connected")?);
+        let cloud = Cloud::try_new(backup::link()?.ok_or("computer_backup_not_connected")?)?;
         match passphrase {
             Some(passphrase) => {
                 if frameleaf_backup_core::escrow::escrow_passphrase_problem(&passphrase).is_some() {
@@ -769,7 +817,9 @@ pub async fn computer_backup_locked_copy(
     .await?;
     let mut settings = backup::load_settings();
     settings.locked_copy = on;
-    backup::save_settings(&settings)
+    backup::save_settings(&settings)?;
+    emit_status(&window);
+    Ok(())
 }
 
 /// Stops backups and removes this computer from the account; Cloud keeps what's stored, read-only, for 30 days.
@@ -790,7 +840,7 @@ pub async fn computer_backup_disconnect(
             .restoring
             .is_some_and(|restoring| restoring.locked());
         if let Some(link) = backup::link()?.filter(|_| !locked) {
-            match Cloud::new(link).call(reqwest::Method::DELETE, "/v1/instance", None) {
+            match Cloud::try_new(link)?.call(reqwest::Method::DELETE, "/v1/instance", None) {
                 Ok(_) => {}
                 Err(refusal) if refusal.status == 401 || refusal.status == 404 => {}
                 Err(refusal) => return Err(refusal.code()),
@@ -812,6 +862,7 @@ pub async fn computer_backup_disconnect(
     })
     .await?;
     *lock(&state.browser)? = None;
+    emit_status(&window);
     Ok(())
 }
 
@@ -823,7 +874,7 @@ pub async fn computer_backup_delete(window: WebviewWindow) -> Result<(), String>
         if !platform::confirm_owner("delete this computer’s backups") {
             return Err("computer_backup_not_confirmed".into());
         }
-        let cloud = Cloud::new(backup::link()?.ok_or("computer_backup_not_connected")?);
+        let cloud = Cloud::try_new(backup::link()?.ok_or("computer_backup_not_connected")?)?;
         cloud
             .post("/v1/backup/purge", json!({}))
             .map_err(|r| r.code())?;
@@ -834,7 +885,9 @@ pub async fn computer_backup_delete(window: WebviewWindow) -> Result<(), String>
         backup::refresh_cloud(&cloud);
         Ok(())
     })
-    .await
+    .await?;
+    emit_status(&window);
+    Ok(())
 }
 
 /// Keep My Backups: calls off a held deletion and turns backups back on.
@@ -842,7 +895,7 @@ pub async fn computer_backup_delete(window: WebviewWindow) -> Result<(), String>
 pub async fn computer_backup_keep(window: WebviewWindow) -> Result<(), String> {
     crate::require_local(&window)?;
     blocking(|| {
-        let cloud = Cloud::new(backup::link()?.ok_or("computer_backup_not_connected")?);
+        let cloud = Cloud::try_new(backup::link()?.ok_or("computer_backup_not_connected")?)?;
         cloud
             .call(reqwest::Method::DELETE, "/v1/backup/purge", None)
             .map_err(|r| r.code())?;
@@ -852,5 +905,7 @@ pub async fn computer_backup_keep(window: WebviewWindow) -> Result<(), String> {
         backup::refresh_cloud(&cloud);
         Ok(())
     })
-    .await
+    .await?;
+    emit_status(&window);
+    Ok(())
 }

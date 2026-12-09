@@ -1,8 +1,8 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
-  import { formatBytes, formatWhen, platformFromUserAgent } from './ui-state';
-  import { cancelCopy, explainCopy, mediaCopy, saveCopy } from './media-copy';
+  import { formatBytes, formatWhen, percent, platformFromUserAgent } from './ui-state';
+  import { cancelCopy, explainCopy, mediaCopy, mediaCopyProgress, saveCopy } from './media-copy';
 
   type Package = { id: string; name: string; createdAt: string; manifest: { exported: number } };
   const native = isTauri();
@@ -13,6 +13,17 @@
   let message = $state('');
   // Leaving this page does not cancel a copy: its state is kept in media-copy.ts and shown again here.
   const copying = $derived($mediaCopy.copying);
+  const copyProgress = $derived($mediaCopyProgress);
+  const copyPercent = $derived(copyProgress ? (copyProgress.stage === 'verifying' || copyProgress.stage === 'publishing' ? 100 : copyProgress.totalBytes ? percent(copyProgress.receivedBytes, copyProgress.totalBytes) : null) : null);
+  const copyDetail = $derived.by(() => {
+    if ($mediaCopy.cancelling) return 'Cancelling the copy…';
+    if (!copyProgress) return 'Waiting for a destination or downloading and verifying the archive. Keep the drive connected. The copy continues if you leave this page.';
+    if (copyProgress.stage === 'verifying') return 'Verifying the archive on your external drive… Keep the drive connected.';
+    if (copyProgress.stage === 'publishing') return 'Finishing the verified copy… Keep the drive connected.';
+    if (copyProgress.totalBytes) return `Downloading and verifying · ${percent(copyProgress.receivedBytes, copyProgress.totalBytes)}% (${formatBytes(copyProgress.receivedBytes)} of ${formatBytes(copyProgress.totalBytes)}). Keep the drive connected.`;
+    if (copyProgress.receivedBytes > 0) return `Downloading and verifying · ${formatBytes(copyProgress.receivedBytes)} received. Keep the drive connected.`;
+    return 'Downloading and verifying the archive. Keep the drive connected.';
+  });
   const explain = (error: unknown) => explainCopy(error, platform);
   async function load() {
     loading = true;
@@ -57,7 +68,15 @@
       <div class="row"><span class="l"><small>No complete, verified packages are available for this account. Use Photos to manage packages that contain Locked items.</small></span></div>
     {/if}
     {#if copying}
-      <div class="row" role="status"><span class="l"><small>{$mediaCopy.cancelling ? 'Cancelling the copy…' : 'Waiting for a destination or downloading and verifying the archive. Keep the drive connected. The copy continues if you leave this page.'}</small></span><button class="btn quiet" disabled={$mediaCopy.cancelling} onclick={() => cancelCopy(invoke, platform)}>Cancel copy</button></div>
+      <div class="row" class:top={copyPercent !== null} role="status">
+        <span class="l">
+          <small style={copyPercent !== null ? 'margin-bottom:8px' : ''}>{copyDetail}</small>
+          {#if copyPercent !== null}
+            <span class="progress" role="progressbar" aria-valuenow={copyPercent} aria-valuemin="0" aria-valuemax="100" aria-label="Media copy progress"><span style="width:{copyPercent}%"></span></span>
+          {/if}
+        </span>
+        <button class="btn quiet" disabled={$mediaCopy.cancelling} onclick={() => cancelCopy(invoke, platform)}>Cancel copy</button>
+      </div>
     {/if}
     {#if message || $mediaCopy.message}<div class="row"><span class="l"><small role="status"><ErrorText text={message || $mediaCopy.message} /></small></span></div>{/if}
     {#if $mediaCopy.saved}

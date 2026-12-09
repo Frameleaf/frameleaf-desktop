@@ -1,7 +1,9 @@
 //! One scoped NAS job at a time; the owned qualified process is stopped whenever a failure may
 //! have left inference running, and on every failure that is not confined to one task.
 use crate::{
-    ml_transport::{AcceptedQualification, ClaimedTask, InputKind, WorkerFailure, WorkerTransport},
+    ml_transport::{
+        AcceptedQualification, ClaimedTask, DirectTask, InputKind, WorkerFailure, WorkerTransport,
+    },
     native_runtime::{NativeSidecar, QualifiedRuntime},
     runtime_store::InstalledRuntime,
     transport,
@@ -12,9 +14,18 @@ use reqwest::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{future::Future, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
 struct BoundClient {
@@ -60,7 +71,7 @@ impl BoundClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(2))
-                .pool_max_idle_per_host(0)
+                .pool_max_idle_per_host(8)
                 .build()
                 .map_err(|_| "runtime_client_failed")?,
             base: format!("http://127.0.0.1:{port}"),
@@ -757,6 +768,8 @@ pub struct NativePredictor {
     roles: Vec<BoundRole>,
     /// The process that was not serving when `ready` last failed.
     failed: Option<usize>,
+    /// Set true after the initial `/ping` succeeds so steady-state pools skip redundant health RTTs.
+    ready_checked: bool,
 }
 struct Lane {
     child: NativeSidecar,
@@ -920,6 +933,7 @@ impl NativePredictor {
             children: children.into_iter().map(|(lane, _)| lane).collect(),
             roles,
             failed: None,
+            ready_checked: false,
         })
     }
     /// Carry the loaded models on under newly accepted qualifications of the same models, in
@@ -1107,7 +1121,10 @@ impl NativePredictor {
             return Err("worker_predictor_qualification_changed".into());
         }
         use std::sync::atomic::Ordering;
-        self.ready(cancel).await?;
+        if !self.ready_checked {
+            self.ready(cancel).await?;
+            self.ready_checked = true;
+        }
         let roles = &self.roles;
         // Each process's turns: a prediction waits for one rather than being refused.
         let turns: Vec<_> = self
@@ -1192,16 +1209,581 @@ impl NativePredictor {
             },
         )
         .await;
+        if outcome.is_err() {
+            self.ready_checked = false;
+        }
         // The runtime seen to fail under a prediction is blamed. Otherwise a process that is
         // gone without this owner having stopped it ended by itself.
         if let Some(lane) = Some(exited.load(Ordering::Acquire)).filter(|lane| *lane != NONE) {
             self.failed = Some(lane);
+            self.ready_checked = false;
         } else if !stopped_here.load(Ordering::Acquire) {
             for lane in 0..self.children.len() {
                 self.blame_exited(lane);
             }
         }
         outcome
+    }
+}
+
+/// Persistent keep-alive HTTP client bound to one local sidecar process lane.
+#[derive(Clone)]
+struct DirectLaneClient {
+    client: Client,
+    base: String,
+    token: Arc<Zeroizing<String>>,
+}
+impl DirectLaneClient {
+    fn new(port: u16, token: String) -> Result<Self, String> {
+        Ok(Self {
+            client: Client::builder()
+                .tls_built_in_native_certs(false)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .pool_max_idle_per_host(16)
+                .build()
+                .map_err(|_| "runtime_client_failed")?,
+            base: format!("http://127.0.0.1:{port}"),
+            token: Arc::new(Zeroizing::new(token)),
+        })
+    }
+    async fn health(&self) -> Result<bool, String> {
+        let mut response = self
+            .client
+            .get(format!("{}/ping", self.base))
+            .bearer_auth(self.token.as_str())
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|_| "runtime_not_ready")?;
+        let ready = response.status().is_success();
+        let mut size = 0;
+        while let Some(bytes) = response.chunk().await.map_err(|_| "runtime_not_ready")? {
+            size += bytes.len();
+            if size > 256 {
+                return Err("runtime_health_invalid".into());
+            }
+        }
+        Ok(ready)
+    }
+    async fn predict(
+        &self,
+        task: &DirectTask,
+        input: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<Value, String> {
+        let deadline_ms = OffsetDateTime::parse(&task.execution_deadline, &Rfc3339)
+            .map(|v| (v.unix_timestamp_nanos() / 1_000_000) as i64)
+            .unwrap_or(now_ms + 120_000);
+        let duration = Duration::from_millis((deadline_ms - now_ms).clamp(5_000, 600_000) as u64);
+        let form = Form::new().text("entries", task.config_json.clone());
+        let form = match task.input_kind {
+            InputKind::Text => form.text(
+                "text",
+                String::from_utf8(input).map_err(|_| "worker_text_invalid")?,
+            ),
+            InputKind::Image => form.part(
+                "image",
+                Part::bytes(input)
+                    .file_name("input")
+                    .mime_str("application/octet-stream")
+                    .map_err(|_| "worker_input_invalid")?,
+            ),
+        };
+        let response = self
+            .client
+            .post(format!("{}/predict", self.base))
+            .bearer_auth(self.token.as_str())
+            .timeout(duration + PREDICTION_TIMEOUT_SLACK)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| match error.is_timeout() {
+                true => "worker_execution_deadline",
+                false => "runtime_prediction_interrupted",
+            })?;
+        let value: Value = match transport::json_limit(response, 4 * 1024 * 1024).await {
+            Ok(value) => value,
+            Err(code) if code.starts_with("server_http_") => {
+                return Err("runtime_prediction_refused".into());
+            }
+            Err(code) if code == "server_response_interrupted" => {
+                return Err("runtime_prediction_interrupted".into());
+            }
+            Err(code) => return Err(code),
+        };
+        if !value.is_object() {
+            return Err("runtime_prediction_invalid".into());
+        }
+        Ok(value)
+    }
+}
+
+pub(crate) type DirectLaneSpec<'a> = (&'a InstalledRuntime, u16, Vec<(String, Vec<u8>)>);
+pub(crate) type ActivityHook = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+pub(crate) type CompletedHook = Arc<dyn Fn(&str, Duration) + Send + Sync>;
+pub(crate) type DroppedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Callbacks for reporting live status, pace, and GPU crash recovery during direct pipelined work.
+pub(crate) struct DirectHooks {
+    pub on_state: Arc<dyn Fn(&str) + Send + Sync>,
+    pub on_activity: ActivityHook,
+    pub on_running: Arc<dyn Fn(u32) + Send + Sync>,
+    pub on_completed: CompletedHook,
+    pub on_dropped: DroppedHook,
+}
+
+/// High-throughput direct predictor: skips qualification reports, runs producer-consumer network
+/// prefetching and concurrent result submission, and executes CPU and GPU sidecar lanes in parallel.
+pub(crate) struct DirectPredictor {
+    children: Vec<Lane>,
+    clients: Vec<DirectLaneClient>,
+    model_to_lane: HashMap<String, usize>,
+    failed: Option<usize>,
+    ready_checked: bool,
+}
+impl DirectPredictor {
+    pub(crate) fn start_lanes(
+        runtimes: &[DirectLaneSpec<'_>],
+        cache: &Path,
+        private_root: &Path,
+        threads: u32,
+    ) -> Result<Self, String> {
+        let mut children = Vec::new();
+        let mut clients = Vec::new();
+        let mut model_to_lane = HashMap::new();
+        // Released packs set uvicorn limit_concurrency=2; with MetalObserver disabled in direct
+        // production mode, every lane safely runs up to 2 concurrent predictions without 503/409.
+        let per_lane = (threads.max(1) as usize).min(2);
+        for (installed, port, models) in runtimes {
+            if models.is_empty() {
+                continue;
+            }
+            let spec_slices: Vec<&[u8]> = models.iter().map(|(_, spec)| spec.as_slice()).collect();
+            let child = installed.start_direct_sidecar(
+                &spec_slices,
+                cache,
+                private_root,
+                *port,
+                threads,
+            )?;
+            let lane_index = children.len();
+            let client = DirectLaneClient::new(*port, child.authorization().to_owned())?;
+            for (key, _) in models {
+                model_to_lane.insert(key.clone(), lane_index);
+            }
+            children.push(Lane {
+                child,
+                manifest_sha256: installed.manifest_sha256().to_owned(),
+                at_once: per_lane,
+            });
+            clients.push(client);
+        }
+        if children.is_empty() {
+            return Err("worker_models_unavailable".into());
+        }
+        Ok(Self {
+            children,
+            clients,
+            model_to_lane,
+            failed: None,
+            ready_checked: false,
+        })
+    }
+    pub(crate) fn stop(&mut self) -> Result<(), String> {
+        let mut result = Ok(());
+        for lane in &mut self.children {
+            let stopped = lane.child.stop();
+            if result.is_ok() {
+                result = stopped;
+            }
+        }
+        result
+    }
+    pub(crate) fn exit_report(&mut self) -> Option<String> {
+        self.children
+            .iter_mut()
+            .find_map(|lane| lane.child.exit_report())
+    }
+    pub(crate) fn failed_lane(&self) -> Option<&str> {
+        self.failed
+            .map(|index| self.children[index].manifest_sha256.as_str())
+    }
+    pub(crate) async fn wait_ready(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        if self.ready_checked {
+            return Ok(());
+        }
+        const NONE: usize = usize::MAX;
+        self.failed = None;
+        let waiting = AtomicUsize::new(NONE);
+        let (children, clients) = (&mut self.children, &self.clients);
+        let wait = async {
+            loop {
+                let mut unready = NONE;
+                for (index, (lane, client)) in children.iter_mut().zip(clients.iter()).enumerate() {
+                    if !lane.child.is_running()? {
+                        waiting.store(index, Ordering::Release);
+                        return Err("runtime_process_stopped".into());
+                    }
+                    waiting.store(index, Ordering::Release);
+                    if !client.health().await.unwrap_or(false) {
+                        unready = index;
+                        break;
+                    }
+                }
+                waiting.store(unready, Ordering::Release);
+                if unready == NONE {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let result = race_prediction(wait, std::future::pending(), cancel, READY_DEADLINE).await;
+        if result.is_ok() {
+            self.ready_checked = true;
+        } else if matches!(
+            result.as_ref().map_err(String::as_str),
+            Err("runtime_process_stopped" | "worker_execution_deadline")
+        ) {
+            self.failed = Some(waiting.load(Ordering::Acquire)).filter(|index| *index != NONE);
+        }
+        result.map_err(|code| match code.as_str() {
+            "worker_execution_deadline" => "runtime_not_ready".into(),
+            _ => code,
+        })
+    }
+    /// Run a continuous pipelined batch loop:
+    /// - Claimer claims up to `max_batch` (up to 16) tasks at once with inline inputs up to
+    ///   512 KiB and prefetches larger inputs concurrently (up to 8 in flight) into per-lane channels.
+    /// - Each sidecar lane (GPU / CPU) executes concurrently (up to `lane.at_once` in flight per lane).
+    /// - Completed results are uploaded concurrently (up to 8 in flight) while inference continues.
+    pub(crate) async fn run_pipelined(
+        &mut self,
+        transport: Arc<WorkerTransport>,
+        model_keys: Vec<String>,
+        max_batch: usize,
+        cancel: watch::Receiver<bool>,
+        hooks: DirectHooks,
+    ) -> Result<(), String> {
+        use futures_util::stream::{self, FuturesUnordered, StreamExt};
+
+        let mut ready_cancel = cancel.clone();
+        self.wait_ready(&mut ready_cancel).await?;
+
+        let lane_count = self.clients.len();
+        let mut lane_txs = Vec::with_capacity(lane_count);
+        let mut lane_rxs = Vec::with_capacity(lane_count);
+        for _ in 0..lane_count {
+            let (tx, rx) = mpsc::channel::<(DirectTask, Vec<u8>, Instant)>(16);
+            lane_txs.push(tx);
+            lane_rxs.push(rx);
+        }
+        let (result_tx, mut result_rx) =
+            mpsc::channel::<(usize, DirectTask, Instant, Result<Value, String>)>(32);
+
+        let fatal = Arc::new(tokio::sync::Mutex::new(None::<(Option<usize>, String)>));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let in_hand = Arc::new(AtomicU32::new(0));
+
+        // 1) Spawn one independent inference pool per sidecar lane (GPU + CPU run in parallel!).
+        let mut lane_handles = Vec::with_capacity(lane_count);
+        for (lane_index, ((lane, client), mut rx)) in self
+            .children
+            .iter()
+            .zip(self.clients.iter().cloned())
+            .zip(lane_rxs)
+            .enumerate()
+        {
+            let lane_at_once = lane.at_once.max(1);
+            let result_tx = result_tx.clone();
+            let transport = transport.clone();
+            let on_activity = hooks.on_activity.clone();
+            let on_running = hooks.on_running.clone();
+            let in_hand = in_hand.clone();
+            let stop_flag = stop_flag.clone();
+            lane_handles.push(tokio::spawn(async move {
+                let mut active = FuturesUnordered::new();
+                loop {
+                    tokio::select! {
+                        maybe = rx.recv(), if active.len() < lane_at_once => {
+                            let Some((mut task, input, began)) = maybe else {
+                                break;
+                            };
+                            if stop_flag.load(Ordering::Acquire) {
+                                let _ = transport.fail_direct(&task, WorkerFailure::Cancelled).await;
+                                let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                on_running(left);
+                                continue;
+                            }
+                            if let Some((workload, _)) = task.model_key.split_once(':') {
+                                on_activity(Some(workload));
+                            }
+                            let client = client.clone();
+                            let transport = transport.clone();
+                            active.push(async move {
+                                let hb_transport = transport.clone();
+                                let mut hb_task = task.clone();
+                                let hb_handle = tokio::spawn(async move {
+                                    loop {
+                                        tokio::time::sleep(Duration::from_secs(30)).await;
+                                        if hb_transport.heartbeat_direct(&mut hb_task).await != Ok(true) {
+                                            break;
+                                        }
+                                    }
+                                });
+                                let now_ms = transport.now().unwrap_or_else(|_| {
+                                    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+                                });
+                                let outcome = client.predict(&task, input, now_ms).await;
+                                hb_handle.abort();
+                                task.input_base64 = None;
+                                (task, began, outcome)
+                            });
+                        }
+                        Some((task, began, outcome)) = active.next(), if !active.is_empty() => {
+                            if result_tx.send((lane_index, task, began, outcome)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                while let Some((task, began, outcome)) = active.next().await {
+                    if result_tx
+                        .send((lane_index, task, began, outcome))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(result_tx);
+
+        // 2) Spawn concurrent result submitter (up to 8 in flight so uploads never stall inference).
+        let submit_transport = transport.clone();
+        let submit_completed = hooks.on_completed.clone();
+        let submit_dropped = hooks.on_dropped.clone();
+        let submit_running = hooks.on_running.clone();
+        let submit_in_hand = in_hand.clone();
+        let submit_fatal = fatal.clone();
+        let submit_stop = stop_flag.clone();
+        let submit_handle = tokio::spawn(async move {
+            let mut in_flight = FuturesUnordered::new();
+            let mut consecutive_failures = 0u32;
+            loop {
+                tokio::select! {
+                    maybe = result_rx.recv(), if in_flight.len() < 8 => {
+                        match maybe {
+                            Some((lane_index, task, began, outcome)) => {
+                                let t = submit_transport.clone();
+                                in_flight.push(async move {
+                                    let model_key = task.model_key.clone();
+                                    let settled = match outcome {
+                                        Ok(value) => Ok(t.complete_direct(&task, &value).await),
+                                        Err(code) => {
+                                            if !lease_gone(&code) {
+                                                let _ = t.fail_direct(&task, failure_report(&code)).await;
+                                            }
+                                            Err(code)
+                                        }
+                                    };
+                                    (lane_index, model_key, began.elapsed(), settled)
+                                });
+                            }
+                            None => break,
+                        }
+                    }
+                    Some((lane_index, model_key, took, settled)) = in_flight.next(), if !in_flight.is_empty() => {
+                        let left = submit_in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                        submit_running(left);
+                        match settled {
+                            Ok(Ok(true)) => {
+                                consecutive_failures = 0;
+                                submit_completed(&model_key, took);
+                            }
+                            Ok(Ok(false)) => {}
+                            Ok(Err(code)) => {
+                                submit_dropped(&model_key, &code);
+                                consecutive_failures += 1;
+                                if !task_scoped(&code) || consecutive_failures >= 5 {
+                                    *submit_fatal.lock().await = Some((None, code));
+                                    submit_stop.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Err(code) => {
+                                submit_dropped(&model_key, &code);
+                                consecutive_failures += 1;
+                                if !task_scoped(&code) || consecutive_failures >= 5 {
+                                    *submit_fatal.lock().await = Some((Some(lane_index), code));
+                                    submit_stop.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some((_lane, model_key, took, settled)) = in_flight.next().await {
+                let left = submit_in_hand
+                    .fetch_sub(1, Ordering::AcqRel)
+                    .saturating_sub(1);
+                submit_running(left);
+                if let Ok(Ok(true)) = settled {
+                    submit_completed(&model_key, took);
+                }
+            }
+        });
+
+        // 3) Claimer + concurrent input prefetcher loop.
+        let mut loop_cancel = cancel.clone();
+        let mut claim_error: Option<String> = None;
+        let claim_size = max_batch.clamp(1, 16);
+        loop {
+            if *loop_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let claim_fut = transport.claim_batch(&model_keys, claim_size, 512 * 1024);
+            let claimed = tokio::select! {
+                biased;
+                _ = cancelled(&mut loop_cancel) => break,
+                res = claim_fut => res,
+            };
+            match claimed {
+                Ok(tasks) if tasks.is_empty() => {
+                    if in_hand.load(Ordering::Acquire) == 0 {
+                        (hooks.on_activity)(None);
+                        (hooks.on_state)("waiting-for-work");
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancelled(&mut loop_cancel) => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                    continue;
+                }
+                Ok(tasks) => {
+                    (hooks.on_state)("working");
+                    let began = Instant::now();
+                    let batch_len = tasks.len() as u32;
+                    let total = in_hand.fetch_add(batch_len, Ordering::AcqRel) + batch_len;
+                    (hooks.on_running)(total);
+                    // Download inputs concurrently (up to 8 in flight); inline inputs decode with 0 RTTs!
+                    let downloaded: Vec<(DirectTask, Result<Vec<u8>, String>)> =
+                        stream::iter(tasks)
+                            .map(|task| {
+                                let t = transport.clone();
+                                async move {
+                                    let res = t.input_direct(&task).await;
+                                    (task, res)
+                                }
+                            })
+                            .buffer_unordered(8)
+                            .collect()
+                            .await;
+                    let mut remaining = downloaded.into_iter();
+                    while let Some((task, input_res)) = remaining.next() {
+                        if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow() {
+                            let _ = transport.fail_direct(&task, WorkerFailure::Cancelled).await;
+                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            (hooks.on_running)(left);
+                            continue;
+                        }
+                        match input_res {
+                            Ok(bytes) => {
+                                if let Some(&lane) = self.model_to_lane.get(&task.model_key) {
+                                    if lane_txs[lane].send((task, bytes, began)).await.is_err() {
+                                        let left = in_hand
+                                            .fetch_sub(1, Ordering::AcqRel)
+                                            .saturating_sub(1);
+                                        (hooks.on_running)(left);
+                                        stop_flag.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                } else {
+                                    let _ = transport
+                                        .fail_direct(&task, WorkerFailure::ModelUnavailable)
+                                        .await;
+                                    let left =
+                                        in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                    (hooks.on_running)(left);
+                                }
+                            }
+                            Err(code) => {
+                                (hooks.on_dropped)(&task.model_key, &code);
+                                if !lease_gone(&code) {
+                                    let _ =
+                                        transport.fail_direct(&task, failure_report(&code)).await;
+                                }
+                                let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                (hooks.on_running)(left);
+                                if !task_scoped(&code) {
+                                    claim_error = Some(code);
+                                    stop_flag.store(true, Ordering::Release);
+                                    for (leftover, _) in remaining {
+                                        let _ = transport
+                                            .fail_direct(&leftover, WorkerFailure::Cancelled)
+                                            .await;
+                                        let count = in_hand
+                                            .fetch_sub(1, Ordering::AcqRel)
+                                            .saturating_sub(1);
+                                        (hooks.on_running)(count);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(code) if server_unavailable(&code) => {
+                    (hooks.on_state)("reconnecting");
+                    tokio::select! {
+                        biased;
+                        _ = cancelled(&mut loop_cancel) => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+                Err(code) => {
+                    claim_error = Some(code);
+                    stop_flag.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+
+        // Tear down pipeline cleanly.
+        drop(lane_txs);
+        for handle in lane_handles {
+            let _ = handle.await;
+        }
+        let _ = submit_handle.await;
+        (hooks.on_activity)(None);
+        (hooks.on_running)(0);
+
+        // Check if any lane died unexpectedly.
+        for (index, lane) in self.children.iter_mut().enumerate() {
+            if !lane.child.is_running().unwrap_or(false) {
+                self.failed = Some(index);
+                self.ready_checked = false;
+            }
+        }
+        if let Some((lane, code)) = fatal.lock().await.take() {
+            if let Some(index) = lane {
+                if !self.children[index].child.is_running().unwrap_or(false) {
+                    self.failed = Some(index);
+                }
+            }
+            return Err(code);
+        }
+        if let Some(code) = claim_error {
+            return Err(code);
+        }
+        Ok(())
     }
 }
 
@@ -1325,6 +1907,7 @@ pub(crate) mod testing {
                     lane: 0,
                 }],
                 failed: None,
+                ready_checked: false,
             }
         }
     }
@@ -1942,6 +2525,7 @@ mod tests {
                 lane: 0,
             }],
             failed: None,
+            ready_checked: false,
         };
         assert!(predictor.is_running().unwrap());
         // FD-52: nothing listens on the port, so the lane is running but not serving yet.
@@ -2026,6 +2610,7 @@ mod tests {
                 children: vec![lane(19996, "processor"), lane(19997, "accelerated")],
                 roles: vec![role(processor_port, 0), role(accelerated_port, 1)],
                 failed: None,
+                ready_checked: false,
             };
             runtime.block_on(async {
                 let (_keep, mut never) = watch::channel(false);

@@ -1,13 +1,12 @@
 <script lang="ts">
   import ErrorText from '../ErrorText.svelte';
   import AppBanners from '../AppBanners.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, type Component } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import mark from '../mark.svg';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
   import LocalHost from '../LocalHost.svelte';
-  import ManagerPanel from '../ManagerPanel.svelte';
   import ServerSignIn from '../ServerSignIn.svelte';
   import FrameleafAccount from '../FrameleafAccount.svelte';
   import { connectionError, savedSignInNeedsRecovery } from '../errors';
@@ -56,6 +55,29 @@
 
   let cloudLocked = $state(false);
   let cloudDamaged = $state(false);
+  let LazyManagerPanel = $state<Component<{ focus?: 'manager' | 'backups'; embedded?: boolean; onback?: (() => void) | undefined; onstate?: ((paired: boolean) => void) | undefined }> | null>(null);
+  $effect(() => {
+    if ((managerOnly || mode === 'local-server') && !LazyManagerPanel) {
+      void import('../ManagerPanel.svelte').then(mod => { LazyManagerPanel = mod.default; });
+    }
+  });
+  // One search of the network at a time, cached briefly so startup does not scan twice in a row.
+  let discovery: Promise<DiscoveredServer[]> | null = null;
+  let lastDiscoveryAt = 0;
+  function discover(force = false): Promise<DiscoveredServer[]> {
+    if (discovery) return discovery;
+    if (!force && lastDiscoveryAt > 0 && Date.now() - lastDiscoveryAt < 5000) return Promise.resolve(nearby);
+    const scan = invoke<DiscoveredServer[]>('discover_servers')
+      .then(value => {
+        const list = value ?? [];
+        nearby = list;
+        lastDiscoveryAt = Date.now();
+        return list;
+      })
+      .finally(() => { if (discovery === scan) discovery = null; });
+    discovery = scan;
+    return scan;
+  }
   async function restoreCloud(retry = false) {
     if (retry) failure = '';
     cloudBusy = true;
@@ -63,7 +85,7 @@
       const account = await invoke<CloudAccount | null>('cloud_account', { retry });
       cloudLocked = false; cloudDamaged = false;
       oncloudaccount(account);
-      if (account) await loadServers();
+      if (account) await loadServers(false);
     } catch (error) {
       cloudDamaged = String(error) === 'credential_record_invalid';
       cloudLocked = !cloudDamaged;
@@ -71,14 +93,9 @@
     } finally { cloudBusy = false; }
   }
   onMount(() => { if (native) { void restoreCloud(); void lookNearby(); } });
-  // One search of the network at a time: the page and the account's server list share its answer.
-  let discovery: Promise<DiscoveredServer[]> | null = null;
-  function discover() {
-    return discovery ??= invoke<DiscoveredServer[]>('discover_servers').then(value => value ?? []).finally(() => { discovery = null; });
-  }
   async function lookNearby() {
     looking = true;
-    try { nearby = await discover(); } catch { nearby = []; }
+    try { nearby = await discover(true); } catch { nearby = []; }
     finally { looking = false; }
   }
   /** Asks the server at `address` how one signs in, then shows its sign-in screen. Nothing secret is sent. */
@@ -93,16 +110,16 @@
   }
   function createAccount() { failure = ''; notice = ''; step = 'account'; }
   /** Signed in to the Frameleaf account: show the account's servers. */
-  function accountSignedIn(account: CloudAccount) { oncloudaccount(account); failure = ''; notice = ''; step = 'start'; void loadServers(); }
+  function accountSignedIn(account: CloudAccount) { oncloudaccount(account); failure = ''; notice = ''; step = 'start'; void loadServers(false); }
   /** The server's own sign-in, for a server that has no Frameleaf account behind it: its address comes first. */
   function ownSignIn() { step = 'address'; failure = ''; notice = ''; }
   function lookUp(event: SubmitEvent) { event.preventDefault(); void openServer(server); }
-  async function loadServers() {
+  async function loadServers(forceScan = true) {
     loadingServers = true; failure = '';
-    const [cloud, lan] = await Promise.allSettled([invoke<CloudServer[]>('cloud_servers'), discover()]);
+    const [cloud, lan] = await Promise.allSettled([invoke<CloudServer[]>('cloud_servers'), discover(forceScan)]);
     if (cloud.status === 'fulfilled') cloudServers = cloud.value ?? [];
     else { failure = explain(cloud.reason); if (String(cloud.reason) === 'cloud_sign_in_required') { oncloudaccount(null); cloudServers = []; } }
-    nearby = lan.status === 'fulfilled' ? lan.value ?? [] : [];
+    if (lan.status === 'fulfilled') nearby = lan.value;
     loadingServers = false;
   }
   // Sign in with Frameleaf, the standard way in: Frameleaf Cloud's own sign-in page in the browser, which
@@ -162,7 +179,7 @@
 </script>
 
 {#if managerOnly}
-  {#key managerRevision}<ManagerPanel onback={() => { managerOnly = false; }} onstate={onmanagerstate} />{/key}
+  {#if LazyManagerPanel}{@const ManagerPanelComponent = LazyManagerPanel}{#key managerRevision}<ManagerPanelComponent onback={() => { managerOnly = false; }} onstate={onmanagerstate} />{/key}{/if}
 {:else}
 <div class="welcome">
   <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf Setup</h1></header>
@@ -202,7 +219,7 @@
     {#if mode === 'local-server'}
       <div class="section">
         <LocalHost onactive={onhostactive} {onmanagerchange} />
-        {#key managerRevision}<ManagerPanel embedded onstate={onmanagerstate} />{/key}
+        {#if LazyManagerPanel}{@const ManagerPanelComponent = LazyManagerPanel}{#key managerRevision}<ManagerPanelComponent embedded onstate={onmanagerstate} />{/key}{/if}
       </div>
     {:else if showServers}
       <div class="list" role="list" aria-label="Your servers" aria-busy={loadingServers}>
@@ -226,7 +243,7 @@
       </div>
       <div class="wfoot wide">
         <p>Choose a server from your account or your local network.</p>
-        <button class="btn quiet" type="button" disabled={loadingServers} onclick={loadServers}>Refresh</button>
+        <button class="btn quiet" type="button" disabled={loadingServers} onclick={() => loadServers(true)}>Refresh</button>
         <button class="btn quiet" type="button" onclick={() => { step = 'address'; }}>Enter an address…</button>
         {#if !addLibrary}<button class="btn" type="button" disabled={busy} onclick={() => { mode = 'local-server'; }}>Run Frameleaf on this {computer}</button>{/if}
       </div>

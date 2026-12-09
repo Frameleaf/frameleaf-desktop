@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1117,7 +1117,7 @@ fn backup_once(
     let link = link()?.ok_or("computer_backup_not_connected")?;
     let key = recovery_key()?.ok_or("computer_backup_key_missing")?;
     any_there(settings)?;
-    let cloud = Arc::new(Cloud::new(link.clone()));
+    let cloud = Arc::new(Cloud::try_new(link.clone())?);
     let lease = load_state()
         .lease
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1147,6 +1147,7 @@ fn backup_once(
         let (schedule, offset, now) = (settings.schedule.clone(), options.offset_ms, options.now);
         std::thread::spawn(move || {
             let mut renewed = Instant::now();
+            let mut last_heartbeat = Instant::now();
             while !done.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
                 if stop_path().exists()
@@ -1163,11 +1164,14 @@ fn backup_once(
                         }
                     }
                 }
-                update_state(|state| {
-                    if let Some(running) = state.running.as_mut() {
-                        running.heartbeat = now_ms();
-                    }
-                });
+                if last_heartbeat.elapsed() >= Duration::from_secs(15) {
+                    last_heartbeat = Instant::now();
+                    update_state(|state| {
+                        if let Some(running) = state.running.as_mut() {
+                            running.heartbeat = now_ms();
+                        }
+                    });
+                }
             }
         })
     };
@@ -1205,8 +1209,9 @@ fn backup_once(
             ),
         ),
     }
-    cloud.release_lease(&lease);
-    update_state(|state| state.lease = None);
+    if cloud.release_lease(&lease) {
+        update_state(|state| state.lease = None);
+    }
     let _ = cloud.call(
         reqwest::Method::PUT,
         "/v1/backup/settings",
@@ -1286,22 +1291,37 @@ fn backup_with_lease(
         .map(|(folder, source)| (vec![folder.name.clone()], source as &dyn Source))
         .collect();
     let source = engine::mount_source(mounts).map_err(|e| engine_code(&e))?;
-    let (total_files, total_bytes) = engine::measure_source(&source, &[]);
+    // Reuse previous snapshot folder sizes when every chosen folder is already known, avoiding a
+    // full double filesystem walk on incremental backups.
+    let prior_sizes = load_state().sizes;
+    let (total_files, total_bytes) = if chosen
+        .iter()
+        .all(|folder| prior_sizes.contains_key(&folder.name))
+    {
+        chosen.iter().fold((0u64, 0u64), |(files, bytes), folder| {
+            let s = &prior_sizes[&folder.name];
+            (files + s.files, bytes + s.bytes)
+        })
+    } else {
+        engine::measure_source(&source, &[])
+    };
     update_state(|state| {
         if let Some(running) = state.running.as_mut() {
             running.total_files = total_files;
             running.total_bytes = total_bytes;
         }
     });
-    let last_write = Mutex::new(Instant::now() - Duration::from_secs(5));
+    let last_write: Mutex<Option<Instant>> = Mutex::new(None);
     let progress = |progress: engine::Progress| {
         if let Ok(mut last) = last_write.lock() {
-            if last.elapsed() >= Duration::from_millis(700) {
-                *last = Instant::now();
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(700)) {
+                *last = Some(Instant::now());
                 update_state(|state| {
                     if let Some(running) = state.running.as_mut() {
                         running.files = progress.files;
                         running.bytes = progress.bytes;
+                        running.total_files = running.total_files.max(progress.files);
+                        running.total_bytes = running.total_bytes.max(progress.bytes);
                         running.stored_bytes = progress.stored_bytes;
                     }
                 });
@@ -1530,24 +1550,80 @@ pub(crate) fn open_browser() -> Result<Browser, String> {
 }
 
 pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, String> {
-    let cloud = Arc::new(Cloud::new(link));
+    let cloud = Arc::new(Cloud::try_new(link)?);
     let (store, _) = store(cloud, "restore", None, None).map_err(|r| r.code())?;
     let mut repository = open_repository(store, key, false)?;
     repository.load_index().map_err(|e| engine_code(&e))?;
-    let mut snapshots = Vec::new();
-    for (key, _) in repository
+    let keys: Vec<String> = repository
         .list_snapshots()
         .map_err(|e| engine_code(&e))?
         .into_iter()
         .rev()
-    {
-        snapshots.push((
-            key.clone(),
-            repository
+        .map(|(key, _)| key)
+        .collect();
+    let count = keys.len();
+    let workers = count.min(6);
+    let snapshots = if workers <= 1 {
+        let mut out = Vec::with_capacity(count);
+        for key in keys {
+            let snap = repository
                 .read_snapshot(&key)
-                .map_err(|e| engine_code(&e))?,
-        ));
-    }
+                .map_err(|e| engine_code(&e))?;
+            out.push((key, snap));
+        }
+        out
+    } else {
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let results: Mutex<Vec<Option<(String, engine::Snapshot)>>> =
+            Mutex::new((0..count).map(|_| None).collect());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let repo = &repository;
+                let keys = &keys;
+                let next = &next;
+                let failed = &failed;
+                let results = &results;
+                let first_err = &first_err;
+                scope.spawn(move || loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= keys.len() {
+                        return;
+                    }
+                    let key = &keys[idx];
+                    match repo.read_snapshot(key).map_err(|e| engine_code(&e)) {
+                        Ok(snap) => {
+                            if let Ok(mut guard) = results.lock() {
+                                guard[idx] = Some((key.clone(), snap));
+                            }
+                        }
+                        Err(err) => {
+                            failed.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = first_err.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or(None) {
+            return Err(err);
+        }
+        results
+            .into_inner()
+            .map_err(|_| "computer_backup_failed".to_string())?
+            .into_iter()
+            .flatten()
+            .collect()
+    };
     Ok(Browser {
         repository,
         snapshots,
@@ -1648,6 +1724,9 @@ impl Browser {
         };
         for item in items {
             let Some(top) = item.first() else { continue };
+            if !item.iter().all(|segment| engine::tree::safe_name(segment)) {
+                return Err("computer_backup_restore_failed".into());
+            }
             // `restore` puts an item inside the folder it is given, under its own name.
             let result = match target {
                 Some(target) => restore(&self.repository, snapshot, item, target, Some(&aside))

@@ -1,5 +1,7 @@
 // FD-77: what the Computer backup page shows, worked out from `computer_backup_status`. Kept apart from
 // the page so it can be tested without a window.
+import { formatBytes } from './ui-state.ts';
+export { formatBytes };
 
 export type Folder = { id: string; name: string; path: string; on: boolean; photos: boolean; size: number | null; files: number | null };
 export type Schedule = { every: 'hour' | 'day'; at: number; stopBy: number | null; limitMbps: number | null; waitOnBattery: boolean; keep: 'recommended' | '30d' | '1y' | 'forever' };
@@ -39,11 +41,6 @@ export function restoredLine(result: Restored): string {
   return `Restored ${result.files.toLocaleString()} file${result.files === 1 ? '' : 's'}${result.renamed ? `. ${result.renamed} already there ${one ? 'was' : 'were'} kept and renamed with today’s date` : ''}.`
     + (result.links ? ` ${result.links.toLocaleString()} link${result.links === 1 ? '' : 's'} couldn’t be made on this computer.` : '')
     + (result.failed ? ` ${result.failed.toLocaleString()} item${result.failed === 1 ? '' : 's'} couldn’t be put back.` : '');
-}
-
-export function formatBytes(value: number): string {
-  const unit = Math.min(4, Math.max(0, Math.floor(Math.log(Math.max(value, 1)) / Math.log(1024))));
-  return `${Number((value / 1024 ** unit).toFixed(1)).toLocaleString()} ${['B', 'KB', 'MB', 'GB', 'TB'][unit]}`;
 }
 
 export function when(time: number | string, now = Date.now()): string {

@@ -8,18 +8,39 @@
   let hints = $state<Hint[]>([]);
 
   onMount(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      if (!document.hidden) {
-        const found = await invoke<Hint[]>('discover_camera_folders').catch(() => []);
-        if (stopped) return;
-        hints = found;
-      }
-      timer = setTimeout(refresh, 5000);
+    let alive = true;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    function schedule() {
+      if (!alive || document.hidden) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; void refresh(); }, 5000);
     }
-    void refresh();
-    return () => { stopped = true; clearTimeout(timer); };
+    async function refresh() {
+      if (!alive || inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        const found = await invoke<Hint[]>('discover_camera_folders').catch(() => []);
+        if (alive) hints = found;
+      } finally {
+        inFlight = false;
+        schedule();
+      }
+    }
+    function onVisibility() {
+      if (document.hidden) {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+      } else {
+        void refresh();
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    if (!document.hidden) void refresh();
+    return () => {
+      alive = false;
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   });
 </script>
 

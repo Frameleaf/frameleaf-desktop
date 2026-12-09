@@ -2,7 +2,13 @@ use super::{
     cache::{Authorized, Cache, MAX_RANGE},
     require_local_photos, OfflineAlbums,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 use tauri::{
     http::{self, header},
     AppHandle, Manager, UriSchemeContext, UriSchemeResponder,
@@ -17,8 +23,10 @@ pub(super) struct Playback {
     pub album: Uuid,
     pub item: Uuid,
     pub access: Authorized,
+    pub cache: Arc<Cache>,
     pub checked: Instant,
     pub touched: Instant,
+    pub refreshing: Arc<AtomicBool>,
 }
 
 pub(crate) fn serve(
@@ -63,13 +71,12 @@ async fn load(
     let _permit = native.operation.lock().await;
     let saved = native.saved()?;
     let mut playback = native.get_playback(id)?;
-    let base = crate::import_base(app)?;
-    let cache = Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?;
-    if playback.checked.elapsed() >= Duration::from_secs(15) || !playback.access.current() {
+    let mut auth_updated = false;
+    if !playback.access.current() {
         let verified = tokio::select! {
             biased;
             _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
-            verified = cache.authorize(&saved, playback.album, playback.item) => verified,
+            verified = playback.cache.authorize(&saved, playback.album, playback.item) => verified,
         };
         match verified {
             Ok(access) => playback.access = access,
@@ -79,6 +86,42 @@ async fn load(
             }
         }
         playback.checked = Instant::now();
+        auth_updated = true;
+    } else if playback.checked.elapsed() >= Duration::from_secs(15)
+        && playback
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let refresh_app = app.clone();
+        let refresh_cache = playback.cache.clone();
+        let refresh_saved = saved.clone();
+        let refresh_id = playback.id;
+        let refresh_album = playback.album;
+        let refresh_item = playback.item;
+        let refreshing = playback.refreshing.clone();
+        tauri::async_runtime::spawn(async move {
+            let verified = refresh_cache
+                .authorize(&refresh_saved, refresh_album, refresh_item)
+                .await;
+            let native = refresh_app.state::<OfflineAlbums>();
+            if let Ok(mut slot) = native.playback.lock() {
+                match verified {
+                    Ok(access) => {
+                        if let Some(active) = slot.as_mut().filter(|p| p.id == refresh_id) {
+                            active.access = access;
+                            active.checked = Instant::now();
+                        }
+                    }
+                    Err(_) => {
+                        if slot.as_ref().is_some_and(|p| p.id == refresh_id) {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            refreshing.store(false, Ordering::Release);
+        });
     }
     let access = &playback.access;
     let length = access.size;
@@ -92,8 +135,12 @@ async fn load(
         if cancelled.has_changed().unwrap_or(true) {
             return Err("offline_album_cancelled".into());
         }
-        playback.touched = Instant::now();
-        native.renew_playback(playback)?;
+        if auth_updated {
+            playback.touched = Instant::now();
+            native.renew_playback(playback)?;
+        } else {
+            native.touch_playback(id)?;
+        }
         return response
             .header(header::CONTENT_LENGTH, length)
             .body(Vec::new())
@@ -119,13 +166,13 @@ async fn load(
         None if length <= INLINE_LIMIT => (0, length, false),
         None => return Ok(empty(413)),
     };
-    let mut bytes = Vec::with_capacity((end - start) as usize);
-    let mut offset = start;
-    while offset < end {
-        let next = (offset + MAX_RANGE).min(end);
-        bytes.extend(cache.range(playback.album, playback.item, length, offset, next)?);
-        offset = next;
-    }
+    let read_cache = playback.cache.clone();
+    let album = playback.album;
+    let item = playback.item;
+    let bytes =
+        tokio::task::spawn_blocking(move || read_cache.read_span(album, item, length, start, end))
+            .await
+            .map_err(|_| "offline_album_storage_unavailable".to_string())??;
     if partial {
         response = response.status(206).header(
             header::CONTENT_RANGE,
@@ -136,8 +183,12 @@ async fn load(
     if cancelled.has_changed().unwrap_or(true) {
         return Err("offline_album_cancelled".into());
     }
-    playback.touched = Instant::now();
-    native.renew_playback(playback)?;
+    if auth_updated {
+        playback.touched = Instant::now();
+        native.renew_playback(playback)?;
+    } else {
+        native.touch_playback(id)?;
+    }
     response
         .header(header::CONTENT_LENGTH, end - start)
         .body(bytes)

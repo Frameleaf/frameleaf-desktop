@@ -1328,44 +1328,50 @@ impl HostOwner {
     }
 }
 #[cfg(unix)]
-fn owned_exit(child: &mut Child, owner: &HostOwner) -> Result<Option<ExitStatus>, String> {
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            child.id(),
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            return Ok(None);
+fn wait_owned_exit(child: &mut Child, owner: &HostOwner) -> Result<ExitStatus, String> {
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                *owner
+                    .terminated
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = true;
+            }
+            return Err("host_process_state_failed".into());
         }
-        if error.raw_os_error() == Some(libc::ECHILD) {
-            *owner
-                .terminated
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = true;
+        if unsafe { info.assume_init().si_pid() } == 0 {
+            continue;
         }
-        return Err("host_process_state_failed".into());
+        // Keep the owned leader unreaped until its group is terminated: the PID cannot be reused here.
+        owner.terminate();
+        return child.wait().map_err(|_| "host_process_state_failed".into());
     }
-    if unsafe { info.assume_init().si_pid() } == 0 {
-        return Ok(None);
-    }
-    // Keep the owned leader unreaped until its group is terminated: the PID cannot be reused here.
-    owner.terminate();
-    child
-        .wait()
-        .map(Some)
-        .map_err(|_| "host_process_state_failed".into())
 }
 #[cfg(windows)]
-fn owned_exit(child: &mut Child, _owner: &HostOwner) -> Result<Option<ExitStatus>, String> {
-    child
-        .try_wait()
-        .map_err(|_| "host_process_state_failed".into())
+fn wait_owned_exit(child: &mut Child, _owner: &HostOwner) -> Result<ExitStatus, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{WaitForSingleObject, INFINITE},
+    };
+    let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), INFINITE) };
+    if wait != WAIT_OBJECT_0 {
+        return Err("host_process_state_failed".into());
+    }
+    child.wait().map_err(|_| "host_process_state_failed".into())
 }
 pub struct HostProcess {
     owner: Arc<HostOwner>,
@@ -1680,28 +1686,25 @@ impl VerifiedHostRuntime {
         let (exit_sender, exited) = mpsc::channel();
         std::thread::spawn(move || {
             let _lease = lease;
-            let result = loop {
-                match owned_exit(&mut child, &monitor_owner) {
-                    Ok(Some(status)) => {
-                        break if status.success() {
-                            Ok(())
-                        } else {
-                            Err("host_process_exited".into())
+            let result = match wait_owned_exit(&mut child, &monitor_owner) {
+                Ok(status) => {
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err("host_process_exited".into())
+                    }
+                }
+                Err(_) => {
+                    monitor_owner.terminate();
+                    if reap::confirm(|| child.wait().map(|_| ())).is_err() {
+                        let _ = exit_sender.send(Err("host_process_state_failed".into()));
+                        // Ownership loss cannot authorize PID reuse or release either lease.
+                        // shortcut: retain leases until process-level recovery; automatic recovery needs identity-bound exit proof.
+                        loop {
+                            std::thread::park();
                         }
                     }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                    Err(_) => {
-                        monitor_owner.terminate();
-                        if reap::confirm(|| child.wait().map(|_| ())).is_err() {
-                            let _ = exit_sender.send(Err("host_process_state_failed".into()));
-                            // Ownership loss cannot authorize PID reuse or release either lease.
-                            // shortcut: retain leases until process-level recovery; automatic recovery needs identity-bound exit proof.
-                            loop {
-                                std::thread::park();
-                            }
-                        }
-                        break Err("host_process_state_failed".into());
-                    }
+                    Err("host_process_state_failed".into())
                 }
             };
             monitor_owner.terminate();

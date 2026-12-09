@@ -1,6 +1,16 @@
+<script module lang="ts">
+  // The other offline album codes take the shared copy in errors.ts; this window names what signing in is for.
+  const errorMessages: Record<string, string> = {
+    sign_in_required: 'Sign in to Frameleaf to open offline albums.',
+    // Each approved library has its own offline storage, which this window can clear.
+    offline_album_storage_unavailable: 'Frameleaf could not open this Library’s offline storage. You can clear it here and keep the albums again from Photos.',
+  };
+</script>
+
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
@@ -21,17 +31,15 @@
   let busy = $state(false);
   let message = $state('');
   let refreshSaid = '';
+  let hidden = $state(typeof document !== 'undefined' && document.hidden);
+  let alive = true;
+  let lastRefreshAt = 0;
   let generation = 0;
   // Removing copies is confirmed first: one album, or (`'all'`) everything kept offline for this Library.
   let confirming = $state<Album | 'all' | null>(null);
   let now = $state(Date.now());
   const album = $derived(albums.find(({ id }) => id === albumId));
-  // The other offline album codes take the shared copy in errors.ts; this window names what signing in is for.
-  const errorMessages: Record<string, string> = {
-    sign_in_required: 'Sign in to Frameleaf to open offline albums.',
-    // Each approved library has its own offline storage, which this window can clear.
-    offline_album_storage_unavailable: 'Frameleaf could not open this Library’s offline storage. You can clear it here and keep the albums again from Photos.',
-  };
+  const downloading = $derived(!!progress && !progress.error);
   const explain = (error: unknown) => errorMessages[String(error)] ?? explainError(error, 'Frameleaf could not verify or open this offline album.');
 
   function closeMedia() {
@@ -41,55 +49,113 @@
     selected = null;
   }
 
+  function pruneExpired() {
+    const nowMs = Date.now();
+    now = nowMs;
+    const live = albums.filter(({ expiresAt }) => expiresAt * 1000 > nowMs);
+    if (live.length !== albums.length) albums = live;
+    if (albumId && !live.some(({ id }) => id === albumId)) {
+      albumId = '';
+      closeMedia();
+    }
+  }
+
+  function applyStatus(value: Status) {
+    lastRefreshAt = Date.now();
+    now = lastRefreshAt;
+    if (value.busy) { if (value.progress) progress = value.progress; return; }
+    progress = value.progress;
+    albums = value.albums;
+    if (albumId && !albums.some(({ id }) => id === albumId)) {
+      albumId = '';
+      closeMedia();
+    }
+    // A refresh replaces only what a refresh said: a save or preview error stays until the next action.
+    const said = progress?.error ? explain(progress.error) : '';
+    if (said || message === refreshSaid) message = said;
+    refreshSaid = said;
+  }
+
   async function refresh(resetMedia = false) {
     if (resetMedia) closeMedia();
-    if (loading || busy) return;
+    if (!alive || loading || busy) return;
     loading = true;
     try {
       const value = await invoke<Status>('offline_album_status');
-      if (value.busy) { if (value.progress) progress = value.progress; return; }
-      progress = value.progress;
-      albums = value.albums;
-      if (albumId && !albums.some(({ id }) => id === albumId)) {
-        albumId = '';
-        closeMedia();
-      }
-      // A refresh replaces only what a refresh said: a save or preview error stays until the next action.
-      const said = progress?.error ? explain(progress.error) : '';
-      if (said || message === refreshSaid) message = said;
-      refreshSaid = said;
+      if (alive) applyStatus(value);
     } catch (error) {
-      albums = [];
-      closeMedia();
-      message = refreshSaid = explain(error);
+      if (alive) {
+        albums = [];
+        closeMedia();
+        message = refreshSaid = explain(error);
+      }
     } finally {
       loading = false;
     }
   }
 
-  onMount(() => {
-    const reconnect = () => { void refresh(true); };
-    const focus = () => { void refresh(); };
-    let ticks = 0;
+  // Schedule a single wake-up for the nearest album expiration instead of polling every second.
+  $effect(() => {
+    if (!albums.length) return;
+    let earliest = Infinity;
+    for (const item of albums) {
+      const ms = item.expiresAt * 1000;
+      if (ms < earliest) earliest = ms;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.min(86_400_000, Math.max(0, earliest - Date.now() + 50));
+    const timer = setTimeout(() => { pruneExpired(); }, delay);
+    return () => clearTimeout(timer);
+  });
+
+  // Gate polling on visibility: 1s while downloading, 30s when idle, stopped when hidden.
+  $effect(() => {
+    if (hidden) return;
+    const interval = downloading ? 1000 : 30_000;
     const timer = setInterval(() => {
       if (document.hidden) return;
-      ticks += 1;
-      if (ticks % 30 === 0) now = Date.now();
-      const live = albums.filter(({ expiresAt }) => expiresAt * 1000 > Date.now());
-      if (live.length !== albums.length) albums = live;
-      if (albumId && !live.some(({ id }) => id === albumId)) {
-        albumId = '';
-        closeMedia();
+      if (!downloading) now = Date.now();
+      void refresh();
+    }, interval);
+    return () => clearInterval(timer);
+  });
+
+  onMount(() => {
+    let unlisten: UnlistenFn | undefined;
+    const reconnect = () => { void refresh(true); };
+    const focus = () => {
+      if (document.hidden) return;
+      now = Date.now();
+      if (Date.now() - lastRefreshAt >= 15_000) void refresh();
+    };
+    const onVisibility = () => {
+      hidden = document.hidden;
+      if (!hidden) {
+        pruneExpired();
+        if (Date.now() - lastRefreshAt >= 15_000) void refresh();
       }
-      if ((progress && !progress.error) || ticks % 30 === 0) void refresh();
-    }, 1000);
+    };
+    void listen<Status | null>('offline-album-status', event => {
+      if (!alive) return;
+      const payload = event.payload;
+      if (payload && typeof payload === 'object' && payload.busy) {
+        if (payload.progress) progress = payload.progress;
+      } else if (payload && typeof payload === 'object' && Array.isArray(payload.albums) && payload.albums.length > 0) {
+        applyStatus(payload);
+      } else {
+        void refresh();
+      }
+    }).then(stop => { if (alive) unlisten = stop; else stop(); }).catch(() => {});
     window.addEventListener('online', reconnect);
     window.addEventListener('focus', focus);
+    document.addEventListener('visibilitychange', onVisibility);
     void refresh();
     return () => {
-      clearInterval(timer);
+      alive = false;
+      unlisten?.();
       window.removeEventListener('online', reconnect);
       window.removeEventListener('focus', focus);
+      document.removeEventListener('visibilitychange', onVisibility);
       closeMedia();
     };
   });

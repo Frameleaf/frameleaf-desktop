@@ -1,5 +1,6 @@
 use super::remote::{self, Library, Plan, CHUNK};
 use crate::{connection::SavedConnection, credentials, runtime_store};
+use futures_util::stream::{self, StreamExt};
 use rand::RngCore;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -68,7 +73,58 @@ impl CleanupScope {
 pub(super) struct Cache {
     base: PathBuf,
     root: PathBuf,
+    #[allow(dead_code)]
     key: Credential,
+    aead: Arc<LessSafeKey>,
+}
+
+fn seal_with(
+    aead: &LessSafeKey,
+    file: &mut File,
+    binding: &str,
+    mut plaintext: Vec<u8>,
+) -> Result<(), String> {
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    aead.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(binding),
+        &mut plaintext,
+    )
+    .map_err(|_| ERROR)?;
+    file.write_all(&nonce)
+        .and_then(|_| file.write_all(&plaintext))
+        .map_err(|_| ERROR.into())
+}
+
+fn open_chunk_with(
+    aead: &LessSafeKey,
+    binding: &str,
+    nonce: [u8; 12],
+    mut bytes: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let size = aead
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(binding),
+            &mut bytes,
+        )
+        .map_err(|_| ERROR)?
+        .len();
+    bytes.truncate(size);
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| ERROR.into())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,7 +136,7 @@ pub(super) struct Manifest {
     sizes: BTreeMap<Uuid, u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AlbumView {
     id: Uuid,
@@ -90,7 +146,7 @@ pub(super) struct AlbumView {
     items: Vec<ItemView>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ItemView {
     id: Uuid,
     name: String,
@@ -171,6 +227,18 @@ fn stored_bytes(root: &Path) -> Result<u64, String> {
 }
 
 impl Cache {
+    fn new(base: PathBuf, root: PathBuf, key: Credential) -> Result<Self, String> {
+        let aead = Arc::new(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &key.key).map_err(|_| ERROR)?,
+        ));
+        Ok(Self {
+            base,
+            root,
+            key,
+            aead,
+        })
+    }
+
     pub fn open(
         base: &Path,
         saved: &SavedConnection,
@@ -217,11 +285,7 @@ impl Cache {
         };
         runtime_store::private_directory(root.parent().ok_or(ERROR)?)?;
         runtime_store::private_directory(&root)?;
-        let cache = Self {
-            base: base.to_path_buf(),
-            root,
-            key,
-        };
+        let cache = Self::new(base.to_path_buf(), root, key)?;
         cache.clean_stages()?;
         Ok(Some(cache))
     }
@@ -332,35 +396,32 @@ impl Cache {
         Ok(manifest)
     }
 
-    fn write_manifest(&self, path: &Path, manifest: &Manifest) -> Result<(), String> {
+    fn write_manifest_with(
+        aead: &LessSafeKey,
+        path: &Path,
+        manifest: &Manifest,
+    ) -> Result<(), String> {
         let id = manifest.plan.id;
         let bytes = serde_json::to_vec(manifest).map_err(|_| ERROR)?;
         if bytes.len() as u64 > MAX_MANIFEST {
             return Err(ERROR.into());
         }
-        if self
-            .storage_used()?
-            .checked_add(bytes.len() as u64 + OVERHEAD)
-            .is_none_or(|used| used > CAP)
-        {
-            return Err("offline_album_storage_limit".into());
-        }
         let file = path.join(format!(".manifest-{}", Uuid::new_v4()));
-        let result = self
-            .write(&file, &format!("manifest:{id}"), bytes)
-            .and_then(|_| fs::rename(&file, path.join("album")).map_err(|_| ERROR.into()));
+        let result = (|| {
+            let mut handle = Self::create_file(&file)?;
+            seal_with(aead, &mut handle, &format!("manifest:{id}"), bytes)?;
+            handle.sync_all().map_err(|_| ERROR)?;
+            drop(handle);
+            fs::rename(&file, path.join("album")).map_err(|_| ERROR)?;
+            sync_directory(path)
+        })();
         if result.is_err() {
             let _ = fs::remove_file(file);
         }
         result
     }
 
-    fn aead(&self) -> Result<LessSafeKey, String> {
-        Ok(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, &self.key.key).map_err(|_| ERROR)?,
-        ))
-    }
-
+    #[cfg(test)]
     fn write(&self, path: &Path, binding: &str, plaintext: Vec<u8>) -> Result<(), String> {
         let mut file = Self::create_file(path)?;
         self.seal(&mut file, binding, plaintext)?;
@@ -378,19 +439,9 @@ impl Cache {
         options.open(path).map_err(|_| ERROR.into())
     }
 
-    fn seal(&self, file: &mut File, binding: &str, mut plaintext: Vec<u8>) -> Result<(), String> {
-        let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        self.aead()?
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(binding),
-                &mut plaintext,
-            )
-            .map_err(|_| ERROR)?;
-        file.write_all(&nonce)
-            .and_then(|_| file.write_all(&plaintext))
-            .map_err(|_| ERROR.into())
+    #[cfg(test)]
+    fn seal(&self, file: &mut File, binding: &str, plaintext: Vec<u8>) -> Result<(), String> {
+        seal_with(&self.aead, file, binding, plaintext)
     }
 
     fn read(&self, path: &Path, binding: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -404,33 +455,26 @@ impl Cache {
         let mut file = File::open(path).map_err(|_| ERROR)?;
         let mut nonce = [0u8; 12];
         file.read_exact(&mut nonce).map_err(|_| ERROR)?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(metadata.len().saturating_sub(12) as usize);
         file.take(limit + OVERHEAD + 1 - nonce.len() as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| ERROR)?;
         if bytes.len() as u64 > limit + 16 {
             return Err(ERROR.into());
         }
-        self.open_chunk(binding, nonce, bytes)
+        open_chunk_with(&self.aead, binding, nonce, bytes)
     }
 
-    fn open_chunk(
-        &self,
-        binding: &str,
-        nonce: [u8; 12],
-        mut bytes: Vec<u8>,
-    ) -> Result<Vec<u8>, String> {
-        let size = self
-            .aead()?
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(binding),
-                &mut bytes,
-            )
-            .map_err(|_| ERROR)?
-            .len();
-        bytes.truncate(size);
-        Ok(bytes)
+    fn reap_expired(&self) -> Result<(), String> {
+        let current = now()?;
+        for id in self.album_ids()? {
+            if let Ok(manifest) = self.manifest(id) {
+                if !manifest.valid_at(current) {
+                    let _ = self.remove(id);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn storage_used(&self) -> Result<u64, String> {
@@ -472,60 +516,120 @@ impl Cache {
     ) -> Result<(), String> {
         let destination = self.directory(plan.id);
         if destination.exists() {
-            let manifest = self.manifest(plan.id)?;
+            let mut manifest = self.manifest(plan.id)?;
             if manifest.plan == plan {
+                let count = plan.items.len();
+                manifest.checked_at = now()?;
+                let aead = self.aead.clone();
+                tokio::task::spawn_blocking(move || {
+                    Self::write_manifest_with(&aead, &destination, &manifest)
+                })
+                .await
+                .map_err(|_| ERROR.to_string())??;
+                progress(count, count);
                 return Ok(());
             }
             self.remove(plan.id)?;
         }
-        if self.album_ids()?.len() >= MAX_ALBUMS || plan.items.is_empty() {
-            return Err(if plan.items.is_empty() {
-                "offline_album_no_originals"
-            } else {
-                "offline_album_storage_limit"
-            }
-            .into());
+        if plan.items.is_empty() {
+            return Err("offline_album_no_originals".into());
         }
-        let mut remaining = self.download_budget(CAP)?;
+        self.reap_expired()?;
+        if self.album_ids()?.len() >= MAX_ALBUMS {
+            return Err("offline_album_storage_limit".into());
+        }
+        let remaining = Arc::new(AtomicU64::new(self.download_budget(CAP)?));
         let stage = Stage(self.root.join(format!(".stage-{}", Uuid::new_v4())));
         runtime_store::create_private_directory(&stage.0)?;
         let total = plan.items.len();
-        let mut bytes = 0;
+        progress(0, total);
+        let stage_dir = stage.0.clone();
+        let aead = self.aead.clone();
+        let plan_id = plan.id;
+        let mut bytes = 0u64;
         let mut sizes = BTreeMap::new();
-        for (index, item) in plan.items.iter().enumerate() {
-            progress(index, total);
-            let budget = remaining
-                .checked_sub(remaining.div_ceil(CHUNK as u64) * OVERHEAD)
-                .ok_or("offline_album_storage_limit")?;
-            let mut file = Self::create_file(&stage.0.join(item.id.to_string()))?;
-            let size = library
-                .original(item, budget, |block, plaintext| {
-                    self.seal(
-                        &mut file,
-                        &format!("media:{}:{}:{block}", plan.id, item.id),
-                        plaintext,
-                    )
-                })
-                .await?;
-            file.sync_all().map_err(|_| ERROR)?;
+        let mut completed = 0usize;
+        let mut downloads = stream::iter(plan.items.iter().cloned())
+            .map(|item| {
+                let stage_dir = stage_dir.clone();
+                let aead = aead.clone();
+                let remaining = remaining.clone();
+                async move {
+                    let available = remaining.load(Ordering::Acquire);
+                    let item_budget = available
+                        .checked_sub(available.div_ceil(CHUNK as u64) * OVERHEAD)
+                        .ok_or_else(|| "offline_album_storage_limit".to_string())?;
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(2);
+                    let path = stage_dir.join(item.id.to_string());
+                    let item_id = item.id;
+                    let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut file = Cache::create_file(&path)?;
+                        while let Some((block, plaintext)) = rx.blocking_recv() {
+                            seal_with(
+                                &aead,
+                                &mut file,
+                                &format!("media:{plan_id}:{item_id}:{block}"),
+                                plaintext,
+                            )?;
+                        }
+                        file.flush().map_err(|_| ERROR.into())
+                    });
+                    let download_res = library
+                        .original_async(&item, item_budget, |block, plaintext| {
+                            let disk_bytes = plaintext.len() as u64 + OVERHEAD;
+                            let tx = tx.clone();
+                            let remaining = remaining.clone();
+                            async move {
+                                remaining
+                                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                        cur.checked_sub(disk_bytes)
+                                    })
+                                    .map_err(|_| "offline_album_storage_limit".to_string())?;
+                                tx.send((block, plaintext))
+                                    .await
+                                    .map_err(|_| ERROR.to_string())
+                            }
+                        })
+                        .await;
+                    drop(tx);
+                    let write_res = writer
+                        .await
+                        .map_err(|_| ERROR.to_string())
+                        .and_then(|res| res);
+                    let size = download_res?;
+                    write_res?;
+                    Ok::<(Uuid, u64), String>((item.id, size))
+                }
+            })
+            .buffer_unordered(4);
+        while let Some(result) = downloads.next().await {
+            let (item_id, size) = result?;
             bytes += size;
-            remaining -= size + size.div_ceil(CHUNK as u64) * OVERHEAD;
-            sizes.insert(item.id, size);
+            sizes.insert(item_id, size);
+            completed += 1;
+            progress(completed, total);
         }
+        drop(downloads);
         // Recheck access and the complete membership after the last original was received.
         if library.plan(plan.id).await? != plan {
             return Err("offline_album_access_changed".into());
         }
-        self.write_manifest(
-            &stage.0,
-            &Manifest {
-                plan,
-                checked_at: now()?,
-                bytes,
-                sizes,
-            },
-        )?;
-        fs::rename(&stage.0, destination).map_err(|_| ERROR)?;
+        let manifest = Manifest {
+            plan,
+            checked_at: now()?,
+            bytes,
+            sizes,
+        };
+        let stage_path = stage.0.clone();
+        let root_path = self.root.clone();
+        let publish_aead = self.aead.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            Self::write_manifest_with(&publish_aead, &stage_path, &manifest)?;
+            fs::rename(&stage_path, destination).map_err(|_| ERROR)?;
+            sync_directory(&root_path)
+        })
+        .await
+        .map_err(|_| ERROR.to_string())??;
         progress(total, total);
         Ok(())
     }
@@ -545,7 +649,14 @@ impl Cache {
                 if checked.saturating_sub(manifest.checked_at) >= 60 || !manifest.valid_at(checked)
                 {
                     manifest.checked_at = checked;
-                    self.write_manifest(&self.directory(manifest.plan.id), &manifest)?;
+                    let dir = self.directory(manifest.plan.id);
+                    let aead = self.aead.clone();
+                    manifest = tokio::task::spawn_blocking(move || {
+                        Self::write_manifest_with(&aead, &dir, &manifest)?;
+                        Ok::<Manifest, String>(manifest)
+                    })
+                    .await
+                    .map_err(|_| ERROR.to_string())??;
                 }
                 Ok(Some(manifest))
             }
@@ -609,6 +720,20 @@ impl Cache {
         if start >= end || end > size || end - start > MAX_RANGE {
             return Err(ERROR.into());
         }
+        self.read_span(album, item, size, start, end)
+    }
+
+    pub fn read_span(
+        &self,
+        album: Uuid,
+        item: Uuid,
+        size: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, String> {
+        if start >= end || end > size {
+            return Err(ERROR.into());
+        }
         let dir = self.directory(album);
         crate::native_runtime::absolute_directory(&dir)?;
         let path = dir.join(item.to_string());
@@ -621,22 +746,57 @@ impl Cache {
             return Err(ERROR.into());
         }
         let mut file = File::open(path).map_err(|_| ERROR)?;
-        let mut result = Vec::with_capacity((end - start) as usize);
         let first = start / chunk;
+        let last = (end - 1) / chunk;
         file.seek(SeekFrom::Start(first * (chunk + OVERHEAD)))
             .map_err(|_| ERROR)?;
-        for block in first..=(end - 1) / chunk {
-            let offset = block * chunk;
+        if first == last {
+            let offset = first * chunk;
+            let chunk_plain_len = (size - offset).min(chunk) as usize;
             let mut nonce = [0u8; 12];
-            let mut bytes = vec![0u8; ((size - offset).min(chunk) + 16) as usize];
+            let mut bytes = vec![0u8; chunk_plain_len + 16];
             file.read_exact(&mut nonce)
                 .and_then(|_| file.read_exact(&mut bytes))
                 .map_err(|_| ERROR)?;
-            let plaintext =
-                self.open_chunk(&format!("media:{album}:{item}:{block}"), nonce, bytes)?;
+            let mut plaintext = open_chunk_with(
+                &self.aead,
+                &format!("media:{album}:{item}:{first}"),
+                nonce,
+                bytes,
+            )?;
             let lo = start.saturating_sub(offset) as usize;
             let hi = (end - offset).min(plaintext.len() as u64) as usize;
-            result.extend_from_slice(&plaintext[lo..hi]);
+            if lo == 0 && hi == plaintext.len() {
+                return Ok(plaintext);
+            }
+            if lo == 0 {
+                plaintext.truncate(hi);
+                return Ok(plaintext);
+            }
+            return Ok(plaintext[lo..hi].to_vec());
+        }
+        let mut result = Vec::with_capacity((end - start) as usize);
+        let mut buf = Vec::with_capacity(CHUNK + 16);
+        for block in first..=last {
+            let offset = block * chunk;
+            let cipher_len = ((size - offset).min(chunk) + 16) as usize;
+            let mut nonce = [0u8; 12];
+            buf.resize(cipher_len, 0);
+            file.read_exact(&mut nonce)
+                .and_then(|_| file.read_exact(&mut buf))
+                .map_err(|_| ERROR)?;
+            let plain_len = self
+                .aead
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(format!("media:{album}:{item}:{block}")),
+                    &mut buf,
+                )
+                .map_err(|_| ERROR)?
+                .len();
+            let lo = start.saturating_sub(offset) as usize;
+            let hi = (end - offset).min(plain_len as u64) as usize;
+            result.extend_from_slice(&buf[lo..hi]);
         }
         Ok(result)
     }
@@ -845,14 +1005,15 @@ mod tests {
             let (root, _) = Cache::location(&self.base, &self.saved);
             runtime_store::private_directory(root.parent().unwrap()).unwrap();
             runtime_store::private_directory(&root).unwrap();
-            Cache {
-                base: self.base.clone(),
+            Cache::new(
+                self.base.clone(),
                 root,
-                key: Credential {
+                Credential {
                     scope: scope(&self.saved).unwrap(),
                     key: [71; 32],
                 },
-            }
+            )
+            .unwrap()
         }
         fn stop(&mut self) {
             self.mode.store(255, Ordering::SeqCst);
@@ -922,11 +1083,7 @@ mod tests {
         let (_, scoped_account) = Cache::location(&fixture.base, saved);
         // Resume after interruption between writing the scoped key and renaming the directory.
         credentials::save(&scoped_account, &legacy_key).unwrap();
-        let old = Cache {
-            base: fixture.base.clone(),
-            root: legacy.clone(),
-            key: legacy_key,
-        };
+        let old = Cache::new(fixture.base.clone(), legacy.clone(), legacy_key).unwrap();
         let album = old.directory(fixture.album);
         runtime_store::private_directory(&album).unwrap();
         old.write(

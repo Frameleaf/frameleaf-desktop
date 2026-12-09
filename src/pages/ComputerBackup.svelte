@@ -1,9 +1,16 @@
+<script module lang="ts">
+  const TABS = [['overview', 'Overview'], ['folders', 'Folders'], ['schedule', 'Schedule'], ['restore', 'Restore'], ['key', 'Recovery key'], ['settings', 'Settings']] as const;
+  const STEPS = ['Connect Cloud', 'Choose folders', 'Save your key', 'Schedule'];
+  type Tab = typeof TABS[number][0];
+</script>
+
 <script lang="ts">
   // FD-77: Computer backup, as approved in the prototype (Frameleaf/frameleaf-prototype PR 78, FL-1714).
   // The backend does the work (src-tauri/src/computer_backup*.rs); this page shows its status and asks.
   import AppBanners from '../AppBanners.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
   import ErrorText from '../ErrorText.svelte';
@@ -15,9 +22,6 @@
   } from '../computer-backup';
 
   let { native = true }: { native?: boolean } = $props();
-  const TABS = [['overview', 'Overview'], ['folders', 'Folders'], ['schedule', 'Schedule'], ['restore', 'Restore'], ['key', 'Recovery key'], ['settings', 'Settings']] as const;
-  const STEPS = ['Connect Cloud', 'Choose folders', 'Save your key', 'Schedule'];
-  type Tab = typeof TABS[number][0];
 
   let view = $state<ComputerBackupView | null>(null);
   let tab = $state<Tab>('overview');
@@ -31,23 +35,75 @@
   let busy = $state(false);
   let failure = $state('');
   let notice = $state('');
+  let hidden = $state(typeof document !== 'undefined' && document.hidden);
+  let alive = true;
+  let loading = false;
+  let pollingConnect = false;
   const fail = (error: unknown) => { failure = explainError(error); };
 
   async function load() {
-    try { view = await invoke<ComputerBackupView>('computer_backup_status'); }
-    catch (error) { fail(error); }
+    if (!native || !alive || loading) return;
+    loading = true;
+    try {
+      const latest = await invoke<ComputerBackupView>('computer_backup_status');
+      if (alive) view = latest;
+    } catch (error) {
+      if (alive) fail(error);
+    } finally {
+      loading = false;
+    }
   }
   onMount(() => {
-    void load();
-    void invoke('computer_backup_refresh').then(load).catch(() => {});
-    // Progress and the browser approval come from elsewhere: asked for every second while they matter.
-    let ticks = 0;
-    const timer = setInterval(() => {
-      if (document.hidden) return;
-      ticks += 1;
-      if (view?.running || view?.connecting || ticks % 10 === 0) void load();
-      if (view?.connecting && ticks % 5 === 0) void poll();
-    }, 1000);
+    if (!native) return;
+    let unlisten: UnlistenFn | undefined;
+    const onVisibility = () => {
+      hidden = document.hidden;
+      if (!hidden && (view?.enabled || view?.running || view?.connecting || view?.restoring)) void load();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    void listen<ComputerBackupView | null>('computer-backup-status', event => {
+      if (!alive) return;
+      if (event.payload && typeof event.payload === 'object' && 'folders' in event.payload) view = event.payload;
+      else void load();
+    }).then(stop => { if (alive) unlisten = stop; else stop(); }).catch(() => {});
+    void (async () => {
+      await load();
+      if (alive && view?.connected) {
+        try {
+          await invoke('computer_backup_refresh');
+          if (alive) await load();
+        } catch { /* best-effort cloud usage refresh */ }
+      }
+    })();
+    return () => {
+      alive = false;
+      unlisten?.();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  });
+
+  const isRunning = $derived(!!view?.running);
+  const isConnecting = $derived(!!view?.connecting);
+  const isEnabled = $derived(!!view?.enabled);
+
+  // Progress while a backup runs: 1s poll only while running and visible.
+  $effect(() => {
+    if (!native || hidden || !isRunning) return;
+    const timer = setInterval(() => { if (!document.hidden) void load(); }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  // Browser approval poll: every 5s only while connecting and visible.
+  $effect(() => {
+    if (!native || hidden || !isConnecting) return;
+    const timer = setInterval(() => { if (!document.hidden) void poll(); }, 5000);
+    return () => clearInterval(timer);
+  });
+
+  // Periodic background refresh: every 10s only while enabled, idle, and visible.
+  $effect(() => {
+    if (!native || hidden || !isEnabled || isRunning) return;
+    const timer = setInterval(() => { if (!document.hidden) void load(); }, 10_000);
     return () => clearInterval(timer);
   });
 
@@ -87,12 +143,16 @@
     draft = view ? { ...view.schedule } : null;
   }
   async function poll() {
+    if (!alive || pollingConnect) return;
+    pollingConnect = true;
     const restoring = view?.connectingRestore;
     try {
       const answer = await invoke<string>('computer_backup_connect_poll');
+      if (!alive) return;
       if (answer === 'linked') { if (restoring) takeover = true; else step = 2; await load(); }
       if (answer === 'noplan') { step = 0; await load(); }
-    } catch (error) { fail(error); await load(); }
+    } catch (error) { if (alive) { fail(error); await load(); } }
+    finally { pollingConnect = false; }
   }
   async function next() {
     if (step === 1) { if (view?.connected) step = 2; else await act(() => invoke('computer_backup_connect')); return; }
@@ -108,13 +168,15 @@
   }
   const saveFolders = () => invoke('computer_backup_set_folders', { folders: Object.entries(on).map(([id, value]) => ({ id, on: value })) });
   async function addFolder() {
+    let added = false;
     await act(async () => {
-      if (await invoke<boolean>('computer_backup_add_folder')) {
-        await load();
-        on = { ...Object.fromEntries((view?.folders ?? []).map(folder => [folder.id, folder.on])), ...on };
-        for (const folder of view?.folders ?? []) if (!(folder.id in on) || folder.on) on[folder.id] = on[folder.id] || folder.on;
-      }
+      added = await invoke<boolean>('computer_backup_add_folder');
     });
+    if (added && view) {
+      const next = { ...Object.fromEntries(view.folders.map(folder => [folder.id, folder.on])), ...on };
+      for (const folder of view.folders) if (!(folder.id in next) || folder.on) next[folder.id] = next[folder.id] || folder.on;
+      on = next;
+    }
   }
   // Copy says so on its own button, for a moment.
   let copied = $state(false);
@@ -154,11 +216,14 @@
     if (tab === 'schedule') draft = view ? { ...view.schedule } : null;
   }
   function tabKey(event: KeyboardEvent) {
-    const move = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
-    if (!move) return;
-    event.preventDefault();
     const ids = TABS.map(([id]) => id);
-    const next = ids[(ids.indexOf(tab) + move + ids.length) % ids.length]!;
+    let next: Tab | null = null;
+    if (event.key === 'ArrowRight') next = ids[(ids.indexOf(tab) + 1) % ids.length]!;
+    else if (event.key === 'ArrowLeft') next = ids[(ids.indexOf(tab) - 1 + ids.length) % ids.length]!;
+    else if (event.key === 'Home') next = ids[0]!;
+    else if (event.key === 'End') next = ids[ids.length - 1]!;
+    if (!next) return;
+    event.preventDefault();
     // With unsaved changes the sheet asks first and the tab has not changed: focus stays where it is.
     const moveFocus = !dirty;
     choose(next);
@@ -578,7 +643,7 @@
         <div>
           <div class="group-head"><h2 class="group-title">Recent</h2></div>
           <div class="group">
-            {#each view.runs.slice(0, 6) as run (run.at)}
+            {#each view.runs.slice(0, 6) as run, i (`${run.at}:${run.kind}:${i}`)}
               {@const line = runRow(run, code => explainError(code))}
               <div class="row">{@render row(null, line.title, line.detail)}<span class="pill {line.tone}"><i aria-hidden="true"></i>{line.label}</span></div>
             {/each}

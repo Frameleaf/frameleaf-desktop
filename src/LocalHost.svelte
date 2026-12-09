@@ -1,3 +1,24 @@
+<script module lang="ts">
+  const outdatedCompanion = 'The server software on this computer was made for another version of Frameleaf. Install the Frameleaf Companion Server for this version, then choose Check installation. Your library has not been changed.';
+  const compatibilityCopy = {
+    checking: { label: 'Checking the server software…', detail: 'This can take a moment.' },
+    verified: { label: 'Server software is ready', detail: 'It passed the checks for this version of Frameleaf.' },
+    unknown: { label: 'Couldn’t check the server software', detail: 'Frameleaf could not finish checking it. Choose Check installation to try again.' },
+    refused: { label: 'This server software can’t be used', detail: 'It did not pass Frameleaf’s checks. Install the Frameleaf Companion Server for this version of Frameleaf, then choose Check installation.' },
+    outdated: { label: 'Server software needs an update', detail: outdatedCompanion },
+  };
+  // Which download is this computer's: shown under Details, since the page it opens lists every platform.
+  const companionInstructions = {
+    mac: 'Download and open the Frameleaf Companion Server PKG for Apple silicon.',
+    windows: 'Download and run the Frameleaf Companion Server EXE for Windows x64.',
+    linux: 'On Ubuntu 24.04 for Intel or AMD, install both Frameleaf Companion Server DEBs (bootstrap and runtime) together, with pkexec.',
+  };
+  const carrySteps = [['export', 'Copying your library’s database'], ['restore', 'Building the new database'], ['verify', 'Checking the new database against the original'], ['switch', 'Switching your library to the new database']] as const;
+  const gigabytes = (bytes: number | null) => bytes === null ? 'an unknown amount' : `${(bytes / 1e9).toFixed(1)} GB`;
+  const packageMoveUnavailable = 'This version of Frameleaf can’t move an existing library to another companion package on this computer. Your library has not been changed. Keep the companion your library last used installed, and choose Use my library’s package to go back to it. If that package says Server software needs an update, open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
+  const libraryStrandedCopy = 'Your library last ran with a companion made for another version of Frameleaf, and this version can’t move it to a newer companion on this computer. Your library has not been changed. Keep that companion installed, and open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
+</script>
+
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -8,25 +29,9 @@
   import ErrorText from './ErrorText.svelte';
   import Sheet from './Sheet.svelte';
   type Compatibility = 'checking' | 'verified' | 'unknown' | 'refused' | 'outdated';
-  const outdatedCompanion = 'The server software on this computer was made for another version of Frameleaf. Install the Frameleaf Companion Server for this version, then choose Check installation. Your library has not been changed.';
-  const compatibilityCopy = {
-    checking: { label: 'Checking the server software…', detail: 'This can take a moment.' },
-    verified: { label: 'Server software is ready', detail: 'It passed the checks for this version of Frameleaf.' },
-    unknown: { label: 'Couldn’t check the server software', detail: 'Frameleaf could not finish checking it. Choose Check installation to try again.' },
-    refused: { label: 'This server software can’t be used', detail: 'It did not pass Frameleaf’s checks. Install the Frameleaf Companion Server for this version of Frameleaf, then choose Check installation.' },
-    outdated: { label: 'Server software needs an update', detail: outdatedCompanion },
-  };
   type Installation = { manifestSha256: string; controllerSha256: string; version?: string | null; library?: boolean };
-  // Which download is this computer's: shown under Details, since the page it opens lists every platform.
-  const companionInstructions = {
-    mac: 'Download and open the Frameleaf Companion Server PKG for Apple silicon.',
-    windows: 'Download and run the Frameleaf Companion Server EXE for Windows x64.',
-    linux: 'On Ubuntu 24.04 for Intel or AMD, install both Frameleaf Companion Server DEBs (bootstrap and runtime) together, with pkexec.',
-  };
   // Moving a library to a companion whose database is newer: one copy made by the earlier companion, restored by the new one.
   type Carry = { available: boolean; code: string | null; stage: 'permitted' | 'exported' | 'restored' | 'switched' | 'confirmed' | null; previousPostgres: string | null; nextPostgres: string | null; requiredBytes: number | null; availableBytes: number | null; room: 'enough' | 'short' | 'unknown' | null; previousDatabase: string | null; keepUntil: number | null };
-  const carrySteps = [['export', 'Copying your library’s database'], ['restore', 'Building the new database'], ['verify', 'Checking the new database against the original'], ['switch', 'Switching your library to the new database']] as const;
-  const gigabytes = (bytes: number | null) => bytes === null ? 'an unknown amount' : `${(bytes / 1e9).toFixed(1)} GB`;
   type View = { carryStep?: string | null; packageChangeAvailable?: boolean | null; companionPlatform?: keyof typeof companionInstructions | null; state: string; code: string | null; backgroundActive: boolean; leaveAvailable?: boolean; certificateExpiresInDays?: number | null; certificateRenewable?: boolean; profileSetupAvailable: boolean; profileRequiresAuthorization: boolean; origin: string | null; installation: Installation | null };
   let { onactive, onmanagerchange }: { onactive: (active: boolean) => void; onmanagerchange: () => void } = $props();
   const native = isTauri();
@@ -70,11 +75,9 @@
   // Whether this computer can move an existing library to another package. The backend says so when it
   // knows (`packageChangeAvailable`); one that does not say can only do it on macOS and Linux.
   const canMovePackage = $derived(view?.packageChangeAvailable ?? (view?.companionPlatform === 'mac' || view?.companionPlatform === 'linux'));
-  const packageMoveUnavailable = 'This version of Frameleaf can’t move an existing library to another companion package on this computer. Your library has not been changed. Keep the companion your library last used installed, and choose Use my library’s package to go back to it. If that package says Server software needs an update, open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
   // The library's own package was built for another version of Frameleaf, and this computer cannot move
   // the library to a newer one: installing the companion for this version would lead nowhere.
   const libraryStranded = $derived(packageCheck === 'outdated' && !canMovePackage && !!libraryPackage && selected === libraryPackage.manifestSha256);
-  const libraryStrandedCopy = 'Your library last ran with a companion made for another version of Frameleaf, and this version can’t move it to a newer companion on this computer. Your library has not been changed. Keep that companion installed, and open your library with the version of Frameleaf it last ran with until a Frameleaf update can move it.';
   function useLibraryPackage() {
     if (busy || checking || !libraryPackage) return;
     selected = libraryPackage.manifestSha256;
@@ -131,22 +134,37 @@
     const result = await invoke<Carry>('local_host_carry_status', { manifestSha256 }).catch(() => null);
     if (!disposed && carryRequest === request && selected === manifestSha256) carry = result;
   }
+  let moveWatch: ReturnType<typeof setInterval> | null = null;
+  function stopMoveWatch() {
+    if (moveWatch !== null) { clearInterval(moveWatch); moveWatch = null; }
+  }
   async function moveLibrary() {
     if (busy || !native || !selectedPackage || !carry?.available) return;
     carryReview = false; busy = true; carrying = true; onactive(true); failure = ''; notice = '';
     const manifestSha256 = selected;
-    const watch = setInterval(() => { void invoke<View>('local_host_status').then(current => { if (carrying) show(current); }).catch(() => {}); }, 1000);
+    stopMoveWatch();
+    let watchInFlight = false;
+    moveWatch = setInterval(() => {
+      if (disposed || !carrying || document.hidden || watchInFlight) return;
+      watchInFlight = true;
+      void invoke<View>('local_host_status')
+        .then(current => { if (!disposed && carrying) show(current); })
+        .catch(() => {})
+        .finally(() => { watchInFlight = false; });
+    }, 1000);
     try {
       show(await invoke<View>('carry_local_host_library', { manifestSha256 }));
-      notice = 'Your library has been moved to the new database. Choose Start local management to carry on.';
+      if (!disposed) notice = 'Your library has been moved to the new database. Choose Start local management to carry on.';
     } catch (error) {
-      failure = explain(error);
+      if (!disposed) failure = explain(error);
       const current = await invoke<View>('local_host_status').catch(() => null); if (current) show(current);
     } finally {
-      clearInterval(watch); busy = false; carrying = false;
-      installations = await invoke<Installation[]>('installed_local_hosts').catch(() => installations);
-      await checkCarry(manifestSha256);
-      focusOn(() => title);
+      stopMoveWatch(); busy = false; carrying = false;
+      if (!disposed) {
+        installations = await invoke<Installation[]>('installed_local_hosts').catch(() => installations);
+        await checkCarry(manifestSha256);
+        focusOn(() => title);
+      }
     }
   }
   async function confirmCarry() {
@@ -175,9 +193,15 @@
   onMount(() => {
     if (!native) return;
     let unlisten: UnlistenFn | undefined;
+    let unlistenStatus: UnlistenFn | undefined;
     void listen('native-host-exit-blocked', () => { quitOffered = !profilePending; if (quitOffered) focusOn(() => quitButton); notice = profilePending ? profileCopy.quit : 'Local management is still running. Choose Stop and quit to close it and leave Frameleaf. Closing this window keeps local management running.'; }).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(() => { notice = 'Use Stop local management before quitting this app.'; });
+    void listen<View | null>('local-host-status', event => {
+      if (disposed) return;
+      if (event.payload && typeof event.payload === 'object' && 'state' in event.payload) show(event.payload);
+      else if (!busy && !checking) void refresh();
+    }).then(stop => { if (disposed) stop(); else unlistenStatus = stop; }).catch(() => {});
     void refresh();
-    return () => { disposed = true; unlisten?.(); };
+    return () => { disposed = true; stopMoveWatch(); unlisten?.(); unlistenStatus?.(); };
   });
   async function openDownloads() {
     failure = '';

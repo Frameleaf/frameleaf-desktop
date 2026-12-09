@@ -1,15 +1,5 @@
-<script lang="ts">
-  import AppBanners from './AppBanners.svelte';
-  import ErrorText from './ErrorText.svelte';
-  import { onMount } from 'svelte';
-  import { invoke, isTauri } from '@tauri-apps/api/core';
-  import { controlIntent, restoreIntent, intentKey, managerError, type Control, type Intent, type ManagerView, type ManagerStatus, type Operation, backupReviewIntent, restoreBackupReview, backupReviewKey, type BackupEntry, type BackupReviewIntent, type BackupReview, createBackupRestoreIntent, parseBackupRestoreIntent, backupRestoreKey, databaseRecoveryReady, type BackupRestoreIntent, type BackupRestoreOperation } from './manager-state';
-  import { countdown, formatWhen, formatDate, relativeTime, shortId, fingerprintShort, hostOf } from './ui-state';
-  import Icon from './Icon.svelte';
-  import MediaCopy from './MediaCopy.svelte';
-  import Sheet from './Sheet.svelte';
-  let { focus = 'manager', embedded = false, onback = undefined, onstate = undefined }: { focus?: 'manager' | 'backups'; embedded?: boolean; onback?: (() => void) | undefined; onstate?: ((paired: boolean) => void) | undefined } = $props();
-  const native = isTauri();
+<script module lang="ts">
+  import type { Control } from './manager-state';
   const labels: Record<Control | 'other', string> = { start: 'Start server', stop: 'Stop server', restart: 'Restart server', backup: 'Create database backup', other: 'Manager operation' };
   const outcomes: Record<Control | 'other', string> = { other: 'Manager operation completed.', start: 'Start operation completed. Check Photos to confirm it is ready.', stop: 'Server stop completed.', restart: 'Restart operation completed. Check Photos to confirm it is ready.', backup: 'Database backup completed. Photos and videos are not included.' };
   const steps: Record<string, string> = {
@@ -31,6 +21,20 @@
     'native-backup-stop-database': 'Confirming the backup database has stopped',
   };
   const backupSteps = ['native-backup-start-database', 'native-backup-start-cleanup', 'native-backup-checkpoint', 'native-backup-stage', 'native-backup-encrypt', 'native-backup-verified', 'native-backup-owner-cleaned', 'native-backup-stage-cleaned', 'native-backup-stop-database'];
+</script>
+
+<script lang="ts">
+  import AppBanners from './AppBanners.svelte';
+  import ErrorText from './ErrorText.svelte';
+  import { onMount } from 'svelte';
+  import { invoke, isTauri } from '@tauri-apps/api/core';
+  import { controlIntent, restoreIntent, intentKey, managerError, type Intent, type ManagerView, type ManagerStatus, type Operation, backupReviewIntent, restoreBackupReview, backupReviewKey, type BackupEntry, type BackupReviewIntent, type BackupReview, createBackupRestoreIntent, parseBackupRestoreIntent, backupRestoreKey, databaseRecoveryReady, type BackupRestoreIntent, type BackupRestoreOperation } from './manager-state';
+  import { countdown, formatWhen, formatDate, relativeTime, shortId, fingerprintShort, hostOf } from './ui-state';
+  import Icon from './Icon.svelte';
+  import MediaCopy from './MediaCopy.svelte';
+  import Sheet from './Sheet.svelte';
+  let { focus = 'manager', embedded = false, onback = undefined, onstate = undefined }: { focus?: 'manager' | 'backups'; embedded?: boolean; onback?: (() => void) | undefined; onstate?: ((paired: boolean) => void) | undefined } = $props();
+  const native = isTauri();
   let manager = $state<ManagerView | null>(null);
   let status = $state<ManagerStatus | null>(null);
   let pending = $state<Intent | null>(null);
@@ -71,11 +75,13 @@
   let deviceChanged = $state(false);
   let authorizedUntil = $state<number | null>(null);
   let now = $state(Date.now());
+  let hidden = $state(typeof document !== 'undefined' && document.hidden);
   let showCertificate = $state(false);
   const active = $derived(!!restorePending || !!pending || (!!operation && operation.state !== 'complete'));
   const expired = $derived(!!manager && manager.expiresAt <= now);
   const library = $derived(status?.installation.name || 'your server');
   const authorized = $derived(authorizedUntil !== null && authorizedUntil > now);
+  const fastClock = $derived(authorizedUntil !== null || recovery?.state === 'prepared');
   const lastKind = $derived.by(() => { const done = status?.operations.find(value => value.state === 'complete' && !value.error && value.kind !== 'backup' && value.kind !== 'other'); return done?.kind ?? null; });
   const serverPill = $derived(!manager ? { label: 'Not paired', tone: 'off' } : deviceChanged ? { label: 'Device changed', tone: 'bad' } : expired ? { label: 'Access expired', tone: 'off' } : !status ? { label: checkedAt === null && busy ? 'Checking' : 'Unreachable', tone: 'wait' } : active ? { label: 'Busy', tone: 'wait' } : lastKind === 'stop' ? { label: 'Stopped', tone: 'off' } : lastKind ? { label: 'Running', tone: 'ok' } : { label: 'Paired', tone: 'ok' });
   const operationProgress = $derived.by(() => {
@@ -84,10 +90,63 @@
     const index = backupSteps.indexOf(operation.step);
     return index < 0 ? null : { step: index + 1, total: backupSteps.length, percent: Math.round(((index + 1) / backupSteps.length) * 100) };
   });
+  const needsAutoPoll = $derived(
+    native && !!manager && !expired && !deviceChanged && !hidden && (
+      (!!pending?.id && (!operation || (operation.state !== 'complete' && operation.state !== 'failed' && operation.state !== 'interrupted'))) ||
+      (!!recoveryIntent && recovery?.state === 'preparing') ||
+      (!!restorePending?.id && (!restoreOperation || restoreOperation.state === 'running'))
+    )
+  );
   $effect(() => { onstate?.(!!manager); });
   $effect(() => {
-    const timer = setInterval(() => { if (document.hidden) return; now = Date.now(); if (authorizedUntil !== null && authorizedUntil <= now) authorizedUntil = null; }, 1000);
+    const onVisibility = () => {
+      hidden = document.hidden;
+      if (!hidden) {
+        now = Date.now();
+        if (authorizedUntil !== null && authorizedUntil <= now) authorizedUntil = null;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  });
+  $effect(() => {
+    if (hidden) return;
+    const interval = fastClock ? 1000 : 60_000;
+    const timer = setInterval(() => {
+      now = Date.now();
+      if (authorizedUntil !== null && authorizedUntil <= now) authorizedUntil = null;
+    }, interval);
     return () => clearInterval(timer);
+  });
+  $effect(() => {
+    if (!needsAutoPoll) return;
+    let alive = true;
+    let inFlight = false;
+    const pollActive = async () => {
+      if (!alive || inFlight || busy || document.hidden) return;
+      inFlight = true;
+      try {
+        if (pending?.id && (!operation || (operation.state !== 'complete' && operation.state !== 'failed' && operation.state !== 'interrupted'))) {
+          const latest = await invoke<Operation>('manager_request', { command: { kind: 'operation', id: pending.id } });
+          if (alive) showOperation(latest);
+        } else if (recoveryIntent && recovery?.state === 'preparing') {
+          const latest = await invoke<BackupReview>('manager_request', { command: { kind: 'restore-review', id: recoveryIntent.key, snapshot: recoveryIntent.snapshot } });
+          if (alive) recovery = latest;
+        } else if (restorePending?.id && (!restoreOperation || restoreOperation.state === 'running')) {
+          const latest = await invoke<BackupRestoreOperation>('manager_request', { command: { kind: 'restore-operation', id: restorePending.id } });
+          if (alive) {
+            restoreOperation = latest;
+            if (latest.error) failure = managerError(latest.error);
+          }
+        }
+      } catch {
+        // Keep current UI state on transient poll failure; manual Check button remains available.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => { void pollActive(); }, 3000);
+    return () => { alive = false; clearInterval(timer); };
   });
 
   async function perform(work: () => Promise<void>, recoveryAction = false, restoreAction: 'send' | 'resume' | null = null) {
@@ -122,7 +181,6 @@
     showOperation(await invoke<Operation>('manager_request', { command: { kind: 'operation', id: pending.id } }));
   }
   async function checkStatus() {
-    checkedAt = null; status = null;
     const latest = await invoke<ManagerStatus>('manager_request', { command: { kind: 'status' } });
     status = latest; checkedAt = Date.now(); deviceChanged = false;
     if (pending?.id) await pollOperation();
@@ -162,8 +220,15 @@
       if (!http && pem.trim() && (!certificateApproved || !fingerprint || pem !== fingerprintPem)) throw Error('manager_certificate_approval_required');
       manager = await invoke<ManagerView>('pair_manager', { origin, password: secret, certificate: !http && pem.trim() ? { pem, sha256: fingerprint } : null, allowManagement, allowRecovery });
       pem = ''; fingerprint = ''; fingerprintPem = ''; certificateApproved = false;
-      pending = restoreIntent(localStorage.getItem(intentKey(manager)), manager);
-      await restore(true);
+      origin = manager.origin;
+      try { pending = restoreIntent(localStorage.getItem(intentKey(manager)), manager); }
+      catch { throw Error('manager_local_state_unavailable'); }
+      try { recoveryIntent = restoreBackupReview(localStorage.getItem(backupReviewKey(manager)), manager); }
+      catch { throw Error('manager_local_state_unavailable'); }
+      if (recoveryIntent) selectedBackup = recoveryIntent.snapshot;
+      try { restorePending = parseBackupRestoreIntent(localStorage.getItem(backupRestoreKey(manager)), manager); }
+      catch { throw Error('manager_local_state_unavailable'); }
+      await checkStatus();
       notice = 'This computer is paired with Manager. Its access works independently of photo sign-in.';
     });
   }
@@ -408,7 +473,7 @@
             <div class="empty">No database backups were found.</div>
           {:else}
             <table class="table">
-              <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col" class="right"><span class="sr">Actions</span></th></tr></thead>
+              <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col" class="right"><span class="visually-hidden">Actions</span></th></tr></thead>
               <tbody>
                 {#each backups as backup (backup.id)}
                   {@const pill = reviewPill(backup.id)}

@@ -40,6 +40,10 @@ pub(crate) fn acquire() -> Result<Guard, String> {
 }
 #[cfg(unix)]
 pub(crate) fn directory() -> Result<std::path::PathBuf, String> {
+    static DIRECTORY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = DIRECTORY.get() {
+        return Ok(path.clone());
+    }
     let uid = unsafe { libc::geteuid() };
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buffer = vec![0u8; 65536];
@@ -62,7 +66,8 @@ pub(crate) fn directory() -> Result<std::path::PathBuf, String> {
     let home = std::path::Path::new(std::ffi::OsStr::from_bytes(
         unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_bytes(),
     ));
-    Ok(home.join(".frameleaf-desktop-security"))
+    let path = home.join(".frameleaf-desktop-security");
+    Ok(DIRECTORY.get_or_init(|| path).clone())
 }
 
 #[cfg(unix)]

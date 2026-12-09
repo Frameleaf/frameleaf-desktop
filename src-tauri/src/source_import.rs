@@ -409,9 +409,16 @@ use crate::{
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
+
+/// Bumped whenever consent or watch state is mutated so in-memory `gate()` caches invalidate immediately.
+static CONSENT_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn invalidate_consent_cache() {
+    CONSENT_CACHE_GEN.fetch_add(1, Ordering::Release);
+}
 use tauri::{Emitter, Manager};
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -570,21 +577,35 @@ fn make_manifest(
     scan: crate::photo_sources::FolderScan,
     previous: Option<&Manifest>,
 ) -> Result<Manifest, String> {
+    const MAX_BATCH_BYTES: u64 = 1u64 << 41;
     if scan.files.is_empty() {
         return Err("source_no_media".into());
     }
     let mut total_bytes = 0u64;
+    let mut admitted = 0usize;
+    let mut split_by_bytes = false;
     for file in &scan.files {
         // FL-1268: no per-file ceiling; the server's free-space limit and the run budget still apply.
         // The scan leaves empty files out and counts them as skipped.
         if file.bytes == 0 {
             return Err("source_item_invalid".into());
         }
-        total_bytes = total_bytes
-            .checked_add(file.bytes)
-            .filter(|n| *n <= (1u64 << 41))
-            .ok_or("source_copy_budget_exceeded")?;
+        // Cap each batch on the 2 TiB byte budget as well as BATCH_FILES, always admitting at least
+        // one file so a single huge file never stalls the import.
+        match total_bytes.checked_add(file.bytes) {
+            Some(next) if next <= MAX_BATCH_BYTES || admitted == 0 => {
+                total_bytes = next;
+                admitted += 1;
+            }
+            _ => {
+                split_by_bytes = true;
+                break;
+            }
+        }
     }
+    let mut files = scan.files;
+    files.truncate(admitted);
+    let more = scan.more || split_by_bytes;
     let id = uuid::Uuid::new_v4().to_string();
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -593,7 +614,7 @@ fn make_manifest(
     Ok(Manifest {
         // The first batch of a larger folder opens the import: the scan counted the whole
         // folder. Later batches take their totals from the batch before (`execute_all`).
-        import: (previous.is_none() && scan.more).then(|| ImportTotals {
+        import: (previous.is_none() && more).then(|| ImportTotals {
             id: id.clone(),
             created_at,
             files: scan.inventory.photos,
@@ -608,7 +629,7 @@ fn make_manifest(
         scope: approval.fingerprint(),
         created_at,
         destination: consent.destination.clone(),
-        files: scan.files,
+        files,
         total_bytes,
         // The folder-wide skips are reported once, with the first batch.
         skipped: if previous.is_none() {
@@ -629,7 +650,7 @@ fn make_manifest(
         } else {
             BTreeMap::new()
         },
-        more: scan.more,
+        more,
         continues: previous.map(digest).transpose()?,
     })
 }
@@ -743,8 +764,14 @@ fn reconnect_camera_at(
                 .as_ref()
                 .is_some_and(|active| active.receipt.is_some()),
         );
+    let mut verified_parents = std::collections::HashSet::new();
     for entry in &manifest.files[first..] {
-        approval.require_camera_file(&directory, volume, entry)?;
+        approval.require_camera_file_cached(
+            &directory,
+            volume,
+            entry,
+            Some(&mut verified_parents),
+        )?;
     }
     journal.write(
         CAMERA_LOCATION,
@@ -762,6 +789,7 @@ struct SourceApi<'a> {
     saved: &'a SavedConnection,
     source: &'a str,
     cancel: &'a AtomicBool,
+    wake: Option<&'a tokio::sync::Notify>,
     gate: &'a (dyn Fn() -> Result<(), String> + Sync),
 }
 /// The server cannot show this item to this key: one file put away, or the key's own access.
@@ -783,7 +811,7 @@ impl SourceApi<'_> {
             .bearer_auth(&self.saved.token)
             .timeout(source_request_timeout(path))
             .json(&body);
-        let response = copy_upload::send(request, self.cancel).await?;
+        let response = copy_upload::send_notified(request, self.cancel, self.wake).await?;
         if !response.status().is_success() {
             let (status, message) = transport::refused(response).await;
             if path.ends_with("/verify") && (status, message.as_str()) == UNREADABLE {
@@ -919,6 +947,7 @@ async fn attach_verified(
     journal.write("cursor.json", cursor, identity)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     client: &Client,
@@ -928,6 +957,25 @@ async fn execute(
     consent: &Consent,
     journal: &Journal,
     cancel: &AtomicBool,
+    gate: &(dyn Fn() -> Result<(), String> + Sync),
+    notify: &(dyn Fn(ImportView) + Sync),
+) -> Result<(), String> {
+    execute_with_wake(
+        client, base, saved, identity, consent, journal, cancel, None, gate, notify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_with_wake(
+    client: &Client,
+    base: &url::Url,
+    saved: &SavedConnection,
+    identity: &DeviceIdentity,
+    consent: &Consent,
+    journal: &Journal,
+    cancel: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
     gate: &(dyn Fn() -> Result<(), String> + Sync),
     notify: &(dyn Fn(ImportView) + Sync),
 ) -> Result<(), String> {
@@ -947,16 +995,19 @@ async fn execute(
         saved,
         source: &manifest.source_id,
         cancel,
+        wake,
         gate,
     };
+    let mut camera_cache = crate::copy_source::CameraVolumeCache::default();
     let result: Result<(), String> = async {
         gate()?;
         let caps: crate::connection::Capabilities = transport::json(
-            copy_upload::send(
+            copy_upload::send_notified(
                 client
                     .get(base.join("api/desktop/capabilities").unwrap())
                     .bearer_auth(&saved.token),
                 cancel,
+                wake,
             )
             .await?,
         )
@@ -1024,6 +1075,7 @@ async fn execute(
                 });
                 journal.write("cursor.json", &cursor, identity)?;
             }
+            let mut fresh_stage = false;
             if cursor.active.as_ref().unwrap().copy.is_none() {
                 let id = &cursor.active.as_ref().unwrap().stage_id;
                 let stage = journal.root.join("stage");
@@ -1032,7 +1084,7 @@ async fn execute(
                 } else {
                     // The signed intent owns this attempt; never remove an existing signed receipt as an incomplete copy.
                     crate::copy_source::release_stage(&stage, id)?;
-                    let staged = consent.approval(saved, identity)?.stage_to(
+                    let staged = consent.approval(saved, identity)?.stage_to_cached(
                         saved,
                         identity,
                         &entry.relative,
@@ -1043,6 +1095,7 @@ async fn execute(
                         reconnected.as_deref(),
                         cancel,
                         gate,
+                        Some(&mut camera_cache),
                     );
                     match staged {
                         Err(code)
@@ -1064,7 +1117,11 @@ async fn execute(
                             journal.write("cursor.json", &cursor, identity)?;
                             continue;
                         }
-                        other => other?,
+                        Ok(copy) => {
+                            fresh_stage = true;
+                            copy
+                        }
+                        Err(code) => return Err(code),
                     }
                 };
                 if !copy.matches_entry(&entry.relative, entry.bytes)
@@ -1118,8 +1175,10 @@ async fn execute(
                     )?;
                     let mut upload = cursor.active.as_ref().unwrap().upload.clone();
                     let (mut renewed, mut dropped, mut waits) = (false, false, 0);
+                    let mut last_cursor_flush: Option<std::time::Instant> = None;
+                    let mut last_progress_notify: Option<std::time::Instant> = None;
                     let asset_id = loop {
-                        let outcome = copy_upload::transfer(
+                        let outcome = copy_upload::transfer_with(
                             client,
                             base,
                             saved,
@@ -1141,13 +1200,36 @@ async fn execute(
                                             .total_bytes
                                             .saturating_mul(AUTOMATIC_ALLOWANCE_FACTOR),
                                     )?;
+                                let session_changed = cursor
+                                    .active
+                                    .as_ref()
+                                    .and_then(|active| active.upload.as_ref())
+                                    .is_none_or(|prev| prev.resource_id() != session.resource_id());
                                 cursor.active.as_mut().unwrap().upload = Some(session.clone());
-                                journal.write("cursor.json", &cursor, identity)?;
-                                notify(view(&manifest, &cursor, "copying", None));
+                                // Coalesce cursor.json fsyncs: persist immediately when an upload
+                                // session is first created, and periodically during multi-GB files,
+                                // instead of fsyncing on every 1 MiB chunk.
+                                if session_changed
+                                    || last_cursor_flush.is_none_or(|t| {
+                                        t.elapsed() >= std::time::Duration::from_secs(5)
+                                    })
+                                {
+                                    journal.write("cursor.json", &cursor, identity)?;
+                                    last_cursor_flush = Some(std::time::Instant::now());
+                                }
+                                if last_progress_notify.is_none_or(|t| {
+                                    t.elapsed() >= std::time::Duration::from_millis(250)
+                                }) {
+                                    notify(view(&manifest, &cursor, "copying", None));
+                                    last_progress_notify = Some(std::time::Instant::now());
+                                }
                                 Ok(())
                             },
                             cancel,
+                            wake,
                             gate,
+                            fresh_stage,
+                            true,
                         )
                         .await;
                         match outcome {
@@ -1155,7 +1237,7 @@ async fn execute(
                             // The server is still processing the bytes it has; ask again shortly.
                             Ok(UploadOutcome::Pending) if waits < PROCESSING_WAITS => {
                                 waits += 1;
-                                wait(PROCESSING_WAIT * waits.min(6), cancel).await?;
+                                wait(PROCESSING_WAIT * waits.min(6), cancel, wake).await?;
                             }
                             Ok(UploadOutcome::Pending) => {
                                 return Err("source_server_processing".into())
@@ -1267,10 +1349,14 @@ async fn execute(
     }
     .await;
     if let Err(error) = &result {
+        let mut write_err = None;
         if cursor.state != "complete" {
             cursor.state = "paused".into();
-            journal.write("cursor.json", &cursor, identity)?;
+            if let Err(err) = journal.write("cursor.json", &cursor, identity) {
+                write_err = Some(err);
+            }
         }
+        // Always notify the UI even if writing cursor.json failed (e.g. disk full).
         notify(view(
             &manifest,
             &cursor,
@@ -1281,6 +1367,9 @@ async fn execute(
             },
             Some(error.clone()),
         ));
+        if let Some(err) = write_err {
+            return Err(err);
+        }
     }
     result
 }
@@ -1291,22 +1380,59 @@ const PROCESSING_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(10)
 };
 const PROCESSING_WAITS: u32 = 12;
-async fn wait(delay: std::time::Duration, cancel: &AtomicBool) -> Result<(), String> {
-    let until = tokio::time::Instant::now() + delay;
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("source_copy_cancelled".into());
+async fn wait(
+    delay: std::time::Duration,
+    cancel: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("source_copy_cancelled".into());
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    if let Some(wake) = wake {
+        let wait_cancel = async {
+            loop {
+                let notified = wake.notified();
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancel => Err("source_copy_cancelled".into()),
+            _ = tokio::time::sleep(delay) => {
+                if cancel.load(Ordering::Acquire) {
+                    Err("source_copy_cancelled".into())
+                } else {
+                    Ok(())
+                }
+            }
         }
-        let left = until.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            return Ok(());
+    } else {
+        let until = tokio::time::Instant::now() + delay;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("source_copy_cancelled".into());
+            }
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
         }
-        tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
     }
 }
 
 /// Runs the stored batch and then each following batch of the same approved folder, so a folder
 /// larger than one manifest is copied to its end without holding its whole file list.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_all(
     client: &Client,
@@ -1321,11 +1447,32 @@ async fn execute_all(
     gate: &(dyn Fn() -> Result<(), String> + Sync),
     notify: &(dyn Fn(ImportView) + Sync),
 ) -> Result<(), String> {
+    execute_all_with_wake(
+        client, origin, saved, identity, consent, journal, base, kind, cancel, None, gate, notify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_all_with_wake(
+    client: &Client,
+    origin: &url::Url,
+    saved: &SavedConnection,
+    identity: &DeviceIdentity,
+    consent: &Consent,
+    journal: &Journal,
+    base: &Path,
+    kind: history::Kind,
+    cancel: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
+    gate: &(dyn Fn() -> Result<(), String> + Sync),
+    notify: &(dyn Fn(ImportView) + Sync),
+) -> Result<(), String> {
     loop {
         let (manifest, mut cursor) = load(journal, identity, consent, saved)?;
         if !continues(&manifest, &cursor) {
-            execute(
-                client, origin, saved, identity, consent, journal, cancel, gate, notify,
+            execute_with_wake(
+                client, origin, saved, identity, consent, journal, cancel, wake, gate, notify,
             )
             .await?;
             let (manifest, cursor) = load(journal, identity, consent, saved)?;
@@ -1516,9 +1663,10 @@ impl SourceJobs {
                 .is_ok_and(|status| matches!(status.state.as_str(), "copying" | "queued"))
     }
     pub async fn stop(&self) {
+        invalidate_consent_cache();
         if let Some(running) = self.running.lock().await.take() {
             running.cancel.store(true, Ordering::Release);
-            running.wake.notify_one();
+            running.wake.notify_waiters();
             let _ = running.task.await;
         }
     }
@@ -1668,9 +1816,29 @@ impl SourceJobs {
         // Network probes and journal I/O must not occupy an async worker.
         let task = tauri::async_runtime::spawn_blocking(move || {
             tauri::async_runtime::block_on(async move {
+                let emit_throttle: Mutex<(Option<std::time::Instant>, String)> =
+                    Mutex::new((None, String::new()));
                 let notify = |value: ImportView| {
                     if let Ok(mut current) = status.lock() {
                         *current = value.clone();
+                    }
+                    let should_emit = if let Ok(mut last) = emit_throttle.lock() {
+                        let state_changed = last.1 != value.state || value.code.is_some();
+                        if state_changed
+                            || last.0.is_none_or(|at| {
+                                at.elapsed() >= std::time::Duration::from_millis(250)
+                            })
+                        {
+                            *last = (Some(std::time::Instant::now()), value.state.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if !should_emit {
+                        return;
                     }
                     if first {
                         crate::tray::set_import_status(&app, Some(&value));
@@ -1695,11 +1863,13 @@ impl SourceJobs {
                     let source = credentials::load_source::<Consent>(credential, &saved)?
                         .ok_or("source_approval_required")?;
                     let journal = Journal::new(&base, source.source_id())?;
-                    // What the gate asks the system, at most once a second: the network, the
-                    // battery, and the folder's permission in the credential store (the gate is
-                    // called for every megabyte copied).
+                    // What the gate asks the system, at most once a second (and immediately on
+                    // consent/watch mutation): the network, the battery, and the folder's
+                    // permission in the credential store (the gate is called for every megabyte
+                    // copied).
                     let network = Mutex::new((
-                        std::time::Instant::now() - std::time::Duration::from_secs(2),
+                        None::<std::time::Instant>,
+                        0u64,
                         None,
                         None,
                         Ok::<_, String>((false, false)),
@@ -1708,10 +1878,16 @@ impl SourceJobs {
                         if stop.load(Ordering::Acquire) {
                             return Err("source_copy_cancelled".into());
                         }
+                        let generation = CONSENT_CACHE_GEN.load(Ordering::Acquire);
                         let mut snapshot = network.lock().map_err(|_| "network_unknown")?;
-                        if snapshot.0.elapsed() >= std::time::Duration::from_secs(1) {
+                        if snapshot
+                            .0
+                            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+                            || snapshot.1 != generation
+                        {
                             *snapshot = (
-                                std::time::Instant::now(),
+                                Some(std::time::Instant::now()),
+                                generation,
                                 crate::resource_policy::sample().unmetered,
                                 if watch {
                                     crate::resource_policy::battery_charge()
@@ -1722,15 +1898,15 @@ impl SourceJobs {
                                     .map(|permission| (permission.watch, permission.watch_paused)),
                             );
                         }
-                        let (watching, paused) = snapshot.3.clone()?;
+                        let (watching, paused) = snapshot.4.clone()?;
                         if watch && (!watching || paused) {
                             return Err("source_copy_cancelled".into());
                         }
-                        crate::folder_watch::battery_admission(snapshot.2, options.battery)?;
-                        if metered_allowed && snapshot.1 == Some(false) {
+                        crate::folder_watch::battery_admission(snapshot.3, options.battery)?;
+                        if metered_allowed && snapshot.2 == Some(false) {
                             return Ok(());
                         }
-                        network_admission(snapshot.1)
+                        network_admission(snapshot.2)
                     };
                     let client = transport::client()?;
                     let origin = crate::connection::normalize_server(&saved.server)?;
@@ -1751,7 +1927,7 @@ impl SourceJobs {
                             queued.state = "copying".into();
                             notify(queued);
                         }
-                        execute_all(
+                        execute_all_with_wake(
                             &client,
                             &origin,
                             &saved,
@@ -1761,6 +1937,7 @@ impl SourceJobs {
                             &base,
                             history::Kind::for_consent(credential, &source),
                             &stop,
+                            Some(&wake_task),
                             &gate,
                             &notify,
                         )
@@ -1828,6 +2005,7 @@ impl SourceJobs {
         }
         consent.watch_paused = true;
         let persisted = credentials::save(self.credential, &consent);
+        invalidate_consent_cache();
         self.stop().await;
         persisted?;
         let value = watch::status(base, saved, &consent, &identity)?;
@@ -1853,6 +2031,7 @@ impl SourceJobs {
         if consent.watch_paused {
             consent.watch_paused = false;
             credentials::save(self.credential, &consent)?;
+            invalidate_consent_cache();
         }
         self.start(app, base, saved).await
     }
@@ -1919,6 +2098,7 @@ impl SourceJobs {
             saved,
             source: consent.source_id(),
             cancel: &pending,
+            wake: None,
             gate: &control_gate,
         };
         let confirmed = if cursor.state == "complete" {

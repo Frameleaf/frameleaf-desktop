@@ -1,3 +1,17 @@
+<script module lang="ts">
+  // Wording for codes that mean something narrower on this page (a folder copy, a saved folder permission)
+  // than their shared copy in errors.ts says. Every other code takes the shared copy.
+  const errors: Record<string, string> = {
+    metered_network: 'Copying is paused on this metered connection. Resume on an unmetered network.',
+    network_unknown: 'Network cost could not be determined. Resume when an unmetered connection is available.',
+    server_http_409: 'The server refused this copy. Check its source permission and original-file health before resuming; staged data is kept.',
+    credential_store_unavailable: 'Your computer’s secure credential store is unavailable.',
+    credential_record_invalid: 'The saved folder permission could not be read. Remove it before continuing.',
+    server_http_404: 'Your server needs the desktop photo-source update before this folder can be registered.',
+    server_identity_changed: 'The server identity changed. Sign out before reconnecting.',
+  };
+</script>
+
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -33,17 +47,6 @@
   let detailsOpen = $state(false);
   const native = isTauri();
   const dropHint = getContext<{ content: Snippet | null } | undefined>('photo-drop-hint');
-  // Wording for codes that mean something narrower on this page (a folder copy, a saved folder permission)
-  // than their shared copy in errors.ts says. Every other code takes the shared copy.
-  const errors: Record<string, string> = {
-    metered_network: 'Copying is paused on this metered connection. Resume on an unmetered network.',
-    network_unknown: 'Network cost could not be determined. Resume when an unmetered connection is available.',
-    server_http_409: 'The server refused this copy. Check its source permission and original-file health before resuming; staged data is kept.',
-    credential_store_unavailable: 'Your computer’s secure credential store is unavailable.',
-    credential_record_invalid: 'The saved folder permission could not be read. Remove it before continuing.',
-    server_http_404: 'Your server needs the desktop photo-source update before this folder can be registered.',
-    server_identity_changed: 'The server identity changed. Sign out before reconnecting.',
-  };
   function explain(error: unknown) { return errors[String(error)] ?? explainError(error, 'This operation could not finish. Check the server connection and try again.'); }
   async function loadConsent() {
     try {

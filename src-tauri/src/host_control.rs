@@ -573,86 +573,102 @@ fn serve(
         owner.clean_stop()?;
         return Err("host_control_output_unavailable".into());
     }
+    let mut operation_active = false;
     while !cancelled.load(Ordering::Acquire) {
-        if let Ok(command) = command_receiver.try_recv() {
-            let finalizing = matches!(&command, CheckpointCommand::FinalizeRestore { .. });
-            let result = match command {
-                CheckpointCommand::Checkpoint { operation_id, .. } => {
-                    if matches!(
-                        config.mode,
-                        crate::host_runtime::HostMode::CheckpointCleanup
-                            | crate::host_runtime::HostMode::RestorePrepare
-                    ) {
-                        Err("host_checkpoint_unavailable".into())
-                    } else {
-                        process.request_checkpoint(&operation_id)
+        let wait = if operation_active {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        };
+        match command_receiver.recv_timeout(wait) {
+            Ok(command) => {
+                let finalizing = matches!(&command, CheckpointCommand::FinalizeRestore { .. });
+                let result = match command {
+                    CheckpointCommand::Checkpoint { operation_id, .. } => {
+                        if matches!(
+                            config.mode,
+                            crate::host_runtime::HostMode::CheckpointCleanup
+                                | crate::host_runtime::HostMode::RestorePrepare
+                        ) {
+                            Err("host_checkpoint_unavailable".into())
+                        } else {
+                            process.request_checkpoint(&operation_id)
+                        }
                     }
-                }
-                CheckpointCommand::CleanupCheckpoint { checkpoint, .. } => {
-                    if config.mode == crate::host_runtime::HostMode::RestorePrepare {
-                        Err("host_checkpoint_unavailable".into())
-                    } else {
-                        process.request_checkpoint_cleanup(&checkpoint)
+                    CheckpointCommand::CleanupCheckpoint { checkpoint, .. } => {
+                        if config.mode == crate::host_runtime::HostMode::RestorePrepare {
+                            Err("host_checkpoint_unavailable".into())
+                        } else {
+                            process.request_checkpoint_cleanup(&checkpoint)
+                        }
                     }
-                }
-                CheckpointCommand::PrepareRestore { binding, .. } => {
-                    if binding.installation_id != config.installation_id {
-                        Err("host_restore_request_invalid".into())
-                    } else {
-                        process.request_restore(&binding)
+                    CheckpointCommand::PrepareRestore { binding, .. } => {
+                        if binding.installation_id != config.installation_id {
+                            Err("host_restore_request_invalid".into())
+                        } else {
+                            process.request_restore(&binding)
+                        }
                     }
-                }
-                CheckpointCommand::VerifyRestore { prepared, .. } => {
-                    if prepared.binding.installation_id != config.installation_id {
-                        Err("host_restore_request_invalid".into())
-                    } else {
-                        process.request_verify_restore(&prepared)
+                    CheckpointCommand::VerifyRestore { prepared, .. } => {
+                        if prepared.binding.installation_id != config.installation_id {
+                            Err("host_restore_request_invalid".into())
+                        } else {
+                            process.request_verify_restore(&prepared)
+                        }
                     }
+                    CheckpointCommand::SelectRestore { .. }
+                    | CheckpointCommand::FinalizeRestore { .. }
+                        if config.mode != crate::host_runtime::HostMode::RestorePrepare =>
+                    {
+                        Err("host_restore_unavailable".into())
+                    }
+                    CheckpointCommand::SelectRestore {
+                        operation_id,
+                        verification_id,
+                        safety,
+                        ..
+                    }
+                    | CheckpointCommand::FinalizeRestore {
+                        operation_id,
+                        verification_id,
+                        safety,
+                        ..
+                    } => {
+                        process.stop()?;
+                        owner.clean_stop()?;
+                        let proof =
+                            process.take_verified_restore(&operation_id, &verification_id)?;
+                        let generation = if finalizing {
+                            owner.finalize_restore(proof, *safety)?
+                        } else {
+                            owner.select_restore(proof, *safety)?
+                        };
+                        let state = if finalizing {
+                            "restore-finalized"
+                        } else {
+                            "restore-activation-pending"
+                        };
+                        emit(
+                            json!({"protocolVersion":1,"state":state,"operationId":operation_id,"generation":generation}),
+                        )?;
+                        return stopped(&invalid);
+                    }
+                };
+                if result.is_err() {
+                    invalid.store(true, Ordering::Release);
+                    break;
                 }
-                CheckpointCommand::SelectRestore { .. }
-                | CheckpointCommand::FinalizeRestore { .. }
-                    if config.mode != crate::host_runtime::HostMode::RestorePrepare =>
-                {
-                    Err("host_restore_unavailable".into())
-                }
-                CheckpointCommand::SelectRestore {
-                    operation_id,
-                    verification_id,
-                    safety,
-                    ..
-                }
-                | CheckpointCommand::FinalizeRestore {
-                    operation_id,
-                    verification_id,
-                    safety,
-                    ..
-                } => {
-                    process.stop()?;
-                    owner.clean_stop()?;
-                    let proof = process.take_verified_restore(&operation_id, &verification_id)?;
-                    let generation = if finalizing {
-                        owner.finalize_restore(proof, *safety)?
-                    } else {
-                        owner.select_restore(proof, *safety)?
-                    };
-                    let state = if finalizing {
-                        "restore-finalized"
-                    } else {
-                        "restore-activation-pending"
-                    };
-                    emit(
-                        json!({"protocolVersion":1,"state":state,"operationId":operation_id,"generation":generation}),
-                    )?;
-                    return stopped(&invalid);
-                }
-            };
-            if result.is_err() {
-                invalid.store(true, Ordering::Release);
-                break;
+                operation_active = true;
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if cancelled.load(Ordering::Acquire) {
+            break;
         }
         match process.poll_checkpoint() {
             Ok(Some(mut receipt)) => {
+                operation_active = false;
                 receipt
                     .as_object_mut()
                     .ok_or("host_checkpoint_protocol_invalid")?
@@ -674,7 +690,6 @@ fn serve(
         if !process.is_running()? {
             return Err("host_process_exited".into());
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
     process.stop()?;
     owner.clean_stop()?;

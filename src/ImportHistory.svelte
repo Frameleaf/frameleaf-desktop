@@ -1,3 +1,10 @@
+<script module lang="ts">
+  type Kind = 'folder' | 'camera' | 'watch' | 'drop';
+  type Status = 'ready' | 'running' | 'interrupted' | 'complete' | 'cancelled';
+  const kinds: Record<Kind, string> = { folder: 'Folder import', camera: 'Camera import', watch: 'Watched folder', drop: 'One-time drop' };
+  const statuses: Record<Status, string> = { ready: 'Ready', running: 'In progress', interrupted: 'Interrupted', complete: 'Completed', cancelled: 'Cancelled' };
+</script>
+
 <script lang="ts">
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -5,11 +12,7 @@
   import { formatWhen, verifiedImportCount } from './ui-state';
   import { skipSummary } from './errors';
 
-  type Kind = 'folder' | 'camera' | 'watch' | 'drop';
-  type Status = 'ready' | 'running' | 'interrupted' | 'complete' | 'cancelled';
   type Entry = { runId: string; kind: Kind; status: Status; createdAt: number | null; album: string | null; verified: number; total: number; skipped: number; skippedReasons?: Record<string, number>; albumPending: boolean; canRetry: boolean };
-  const kinds: Record<Kind, string> = { folder: 'Folder import', camera: 'Camera import', watch: 'Watched folder', drop: 'One-time drop' };
-  const statuses: Record<Status, string> = { ready: 'Ready', running: 'In progress', interrupted: 'Interrupted', complete: 'Completed', cancelled: 'Cancelled' };
   const native = isTauri();
   let entries = $state<Entry[]>([]);
   const verifiedImports = $derived(verifiedImportCount(entries));

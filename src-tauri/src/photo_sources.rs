@@ -59,12 +59,12 @@ pub(crate) enum Pin<'a> {
 
 /// A bounded metadata preview, never a content read or a persistent source grant.
 pub fn inventory(root: &Path, limit: usize) -> Result<FolderInventory, String> {
-    walk(root, limit, Pin::Unpinned, false, &mut |_| Ok(())).map(|scan| scan.inventory)
+    walk(root, limit, Pin::Unpinned, false, &mut |_| Ok(true)).map(|scan| scan.inventory)
 }
 
 /// Bind a removable-media preview to the directory that was actually scanned.
 pub(crate) fn camera_inventory(root: &Path, limit: usize) -> Result<FolderInventory, String> {
-    walk(root, limit, Pin::Unpinned, true, &mut |_| Ok(())).map(|scan| scan.inventory)
+    walk(root, limit, Pin::Unpinned, true, &mut |_| Ok(true)).map(|scan| scan.inventory)
 }
 
 /// Visits every media file once without keeping the list, so memory does not grow with the folder.
@@ -72,6 +72,19 @@ pub(crate) fn scan_each(
     root: &Path,
     pin: Pin<'_>,
     each: &mut dyn FnMut(SourceFile) -> Result<(), String>,
+) -> Result<FolderScan, String> {
+    walk(root, MAX_ENTRIES, pin, false, &mut |file| {
+        each(file)?;
+        Ok(true)
+    })
+}
+
+/// Visits media files until the callback returns `Ok(false)` (stopping early without marking the
+/// inventory truncated) or the tree is exhausted.
+pub(crate) fn scan_until(
+    root: &Path,
+    pin: Pin<'_>,
+    each: &mut dyn FnMut(SourceFile) -> Result<bool, String>,
 ) -> Result<FolderScan, String> {
     walk(root, MAX_ENTRIES, pin, false, each)
 }
@@ -158,12 +171,18 @@ impl FolderScan {
     }
 }
 
+enum WalkStep {
+    Continue,
+    LimitReached,
+    StoppedEarly,
+}
+
 fn walk(
     root: &Path,
     limit: usize,
     pin: Pin<'_>,
     bind_identity: bool,
-    each: &mut dyn FnMut(SourceFile) -> Result<(), String>,
+    each: &mut dyn FnMut(SourceFile) -> Result<bool, String>,
 ) -> Result<FolderScan, String> {
     #[cfg(target_os = "macos")]
     let _policy = metadata_only::Guard::new()?;
@@ -252,7 +271,7 @@ fn walk(
     loop {
         if let Some((dir, relative)) = next.take() {
             let mut children = Vec::new();
-            let listed = list(
+            match list(
                 &dir,
                 &relative,
                 Listing {
@@ -266,10 +285,15 @@ fn walk(
                 &mut scan,
                 &mut children,
                 each,
-            )?;
-            if !listed {
-                scan.inventory.truncated = true;
-                return Ok(scan);
+            )? {
+                WalkStep::Continue => {}
+                WalkStep::LimitReached => {
+                    scan.inventory.truncated = true;
+                    return Ok(scan);
+                }
+                WalkStep::StoppedEarly => {
+                    return Ok(scan);
+                }
             }
             stack.push(Level {
                 dir,
@@ -317,7 +341,6 @@ struct Listing<'a> {
 }
 
 /// Lists one directory to its end, so no listing stays open while its subfolders are visited.
-/// Returns false when the entry limit was reached.
 fn list(
     dir: &cap_std::fs::Dir,
     relative: &Path,
@@ -325,18 +348,18 @@ fn list(
     visited: &mut usize,
     scan: &mut FolderScan,
     children: &mut Vec<String>,
-    each: &mut dyn FnMut(SourceFile) -> Result<(), String>,
-) -> Result<bool, String> {
+    each: &mut dyn FnMut(SourceFile) -> Result<bool, String>,
+) -> Result<WalkStep, String> {
     let entries = match dir.entries() {
         Ok(entries) => entries,
         Err(_) => {
             scan.skip_unreadable(listing.source, FOLDER_UNREADABLE)?;
-            return Ok(true);
+            return Ok(WalkStep::Continue);
         }
     };
     for entry in entries {
         if *visited == listing.limit {
-            return Ok(false);
+            return Ok(WalkStep::LimitReached);
         }
         *visited += 1;
         let entry = match entry {
@@ -433,7 +456,7 @@ fn list(
             .logical_bytes
             .checked_add(meta.len())
             .ok_or("source_inventory_size_invalid")?;
-        each(SourceFile {
+        if !each(SourceFile {
             relative: relative
                 .join(name)
                 .to_str()
@@ -441,9 +464,11 @@ fn list(
                 .into(),
             bytes: meta.len(),
             watch_version,
-        })?;
+        })? {
+            return Ok(WalkStep::StoppedEarly);
+        }
     }
-    Ok(true)
+    Ok(WalkStep::Continue)
 }
 
 #[derive(Debug, Serialize)]

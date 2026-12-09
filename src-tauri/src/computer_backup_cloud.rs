@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -118,12 +118,15 @@ fn dpop_proof(
     )
 }
 
-fn client() -> Client {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("HTTP client")
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("HTTP client")
+    })
 }
 
 /// Cloud's refusal, as its error envelope (`code`) or the token endpoint's OAuth `error`.
@@ -319,7 +322,9 @@ pub(crate) fn register(
             key: encode_key(key),
         };
         if answer["kind"] != "backup-machine" || answer["computer"] != true {
-            let _ = Cloud::new(link).call(Method::DELETE, "/v1/instance", None);
+            if let Ok(cloud) = Cloud::try_new(link) {
+                let _ = cloud.call(Method::DELETE, "/v1/instance", None);
+            }
             return Err("computer_backup_cloud_too_old".into());
         }
         return Ok(link);
@@ -342,10 +347,21 @@ impl Cloud {
         Cloud {
             link,
             key,
-            client: client(),
+            client: client().clone(),
             nonces: Mutex::default(),
             token: Mutex::default(),
         }
+    }
+
+    pub(crate) fn try_new(link: Link) -> Result<Self, String> {
+        let key = key_of(&link)?;
+        Ok(Cloud {
+            link,
+            key,
+            client: client().clone(),
+            nonces: Mutex::default(),
+            token: Mutex::default(),
+        })
     }
 
     pub(crate) fn jwk(&self) -> Ed25519Jwk {
@@ -669,11 +685,14 @@ impl Cloud {
             .map(drop)
     }
 
-    pub(crate) fn release_lease(&self, lease: &str) {
-        let _ = self.call(
+    pub(crate) fn release_lease(&self, lease: &str) -> bool {
+        match self.call(
             Method::DELETE,
             &format!("/v4/backup/lease?leaseId={lease}"),
             None,
-        );
+        ) {
+            Ok(_) => true,
+            Err(refusal) => refusal.status == 404 || refusal.status == 410,
+        }
     }
 }

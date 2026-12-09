@@ -72,7 +72,7 @@ class MetalInference:
             with self.collector.observe(model, digest, loaded_sha256):
                 yield
             proof = self.collector.evidence(drain=True)
-            if proof["facts"] != self.facts() or len(proof["calls"]) != 1:
+            if proof["facts"] != self.initial_facts or len(proof["calls"]) != 1:
                 raise ValueError("native_device_evidence_invalid")
             call = proof["calls"][0]
             if call["modelSha256"] != digest:

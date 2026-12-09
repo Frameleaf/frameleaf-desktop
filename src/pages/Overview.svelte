@@ -1,7 +1,6 @@
 <script lang="ts">
   import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
-  import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Icon from '../Icon.svelte';
@@ -33,8 +32,9 @@
   const connectionPill = $derived(connection.state === 'offline' ? { label: 'Server unavailable', tone: 'off' } : connection.state === 'identity-changed' ? { label: 'Identity changed', tone: 'bad' } : connection.state === 'awaiting-approval' ? { label: 'Awaiting approval', tone: 'wait' } : { label: 'Connected', tone: 'ok' });
   const control = $derived(setup?.control ?? 'running');
   const canControl = $derived(connection.mode === 'client-worker' && connection.features.workerSession);
+  const dismissedAttention = $derived(new Set(summary?.attention?.dismissed ?? []));
   const attention = $derived(summary?.me?.isAdmin === true
-    ? (summary.attention?.items ?? []).filter(item => !(summary?.attention?.dismissed ?? []).includes(item.id))
+    ? (summary.attention?.items ?? []).filter(item => !dismissedAttention.has(item.id))
     : []);
   const storage = $derived(libraryHeadroom(summary?.storage));
   const backup = $derived(backupHealth(summary));
@@ -50,7 +50,6 @@
   let pack = $state<AcceleratedPack | null>(null);
   let packBusy = $state(false);
   const packView = $derived(acceleratedPackView(pack, setup?.providers, formatBytes, code => explainError(code)));
-  let alive = true;
   // App keeps this one component across My computer and AI processing, so the offer follows
   // `section` rather than the mount: the app usually opens on My computer.
   $effect(() => {
@@ -59,25 +58,36 @@
     let unlistenPack: UnlistenFn | undefined;
     void (async () => {
       try {
-        unlistenPack = await listen<AcceleratedPack>('accelerated-pack', event => { if (shown) pack = event.payload; });
-        if (!shown) { unlistenPack(); return; }
+        const stop = await listen<AcceleratedPack>('accelerated-pack', event => { if (shown) pack = event.payload; });
+        if (!shown) { stop(); return; }
+        unlistenPack = stop;
         const status = await invoke<AcceleratedPack>('accelerated_pack_status');
         if (shown) pack = status;
       } catch { /* the offer is best-effort: AI processing does not depend on it */ }
     })();
     return () => { shown = false; unlistenPack?.(); };
   });
-  onMount(() => {
+  $effect(() => {
+    if (!native || section !== 'all') return;
+    let active = true;
     let unlisten: UnlistenFn | undefined;
-    if (native) void (async () => {
+    void (async () => {
       try {
-        unlisten = await listen<CopyJob>('photo-import', event => { if (alive && event.payload.sourceId === consent?.id) job = event.payload; });
-        if (!alive) { unlisten(); return; }
-        consent = await invoke<Consent | null>('photo_source_status').catch(() => null);
-        if (consent?.registered) job = await invoke<CopyJob | null>('photo_import_status').catch(() => null);
+        const stop = await listen<CopyJob>('photo-import', event => { if (active && event.payload.sourceId === consent?.id) job = event.payload; });
+        if (!active) { stop(); return; }
+        unlisten = stop;
+        const found = await invoke<Consent | null>('photo_source_status').catch(() => null);
+        if (!active) return;
+        consent = found;
+        if (found?.registered) {
+          const current = await invoke<CopyJob | null>('photo_import_status').catch(() => null);
+          if (active) job = current;
+        } else {
+          job = null;
+        }
       } catch { /* the summary is best-effort */ }
     })();
-    return () => { alive = false; unlisten?.(); };
+    return () => { active = false; unlisten?.(); };
   });
 
   async function packAction(action: 'download' | 'decline' | 'cancel' | 'retry-provider') {
@@ -287,7 +297,7 @@
               <small>{setup?.models ? `${formatBytes(setup.models.verifiedBytes)} verified on this computer · ${formatBytes(setup.models.totalBytes)} needed` : setup ? 'Not known yet' : 'Checking…'}</small>
               {#if setup?.models?.download}
                 {@const transfer = setup.models.download}
-                {@const downloaded = Math.min(100, Math.round(transfer.receivedBytes / transfer.totalBytes * 100))}
+                {@const downloaded = percent(transfer.receivedBytes, transfer.totalBytes)}
                 <small>Downloading a model file · {formatBytes(transfer.receivedBytes)} of {formatBytes(transfer.totalBytes)}</small>
                 <span class="progress" role="progressbar" aria-valuenow={downloaded} aria-valuemin="0" aria-valuemax="100" aria-label="Model file download"><span style="width:{downloaded}%"></span></span>
               {/if}
@@ -322,7 +332,7 @@
     </div>
 
     {#if section === 'ai'}
-      {#key JSON.stringify([connection.server, summary?.me?.id])}
+      {#key connection.server}
         <AiLibrary {native} server={connection.server} accountId={summary?.me?.id} admin={summary?.me?.isAdmin === true} connected={connection.state !== 'offline' && connection.state !== 'identity-changed'} />
       {/key}
     {/if}
