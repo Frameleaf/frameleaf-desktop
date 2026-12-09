@@ -337,7 +337,7 @@ impl S3Store {
             .filter(|limit| *limit > 0)
         {
             Some(limit) => (limit / divisor).clamp(1, MIN_PUT_RATE),
-            None => MIN_PUT_RATE,
+            None => (MIN_PUT_RATE / divisor).max(1),
         };
         // Allow 2x headroom on top of the nominal transfer duration for TCP/scheduler jitter.
         let transfer_ms = (u128::from(len) * 2000).div_ceil(u128::from(rate));
@@ -832,5 +832,76 @@ impl Store for S3Store {
     fn delete(&self, key: &str) -> Result<()> {
         self.send("DELETE", Some(key), &[], &[], None)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store(upload_limit: Option<UploadLimit>, part_timeout: Duration) -> S3Store {
+        let mut options = S3Options::new(
+            "http://127.0.0.1:9",
+            "us-east-1",
+            "bucket",
+            Box::new(|_| {
+                Ok(S3Credentials {
+                    access_key_id: "AKID".into(),
+                    secret_access_key: "secret".into(),
+                    session_token: None,
+                })
+            }),
+        );
+        options.upload_limit = upload_limit;
+        options.part_timeout = part_timeout;
+        S3Store::new(options).unwrap()
+    }
+
+    #[test]
+    fn put_timeout_divides_fallback_rate_across_multipart_workers() {
+        let base = Duration::from_secs(10);
+        let store = test_store(None, base);
+        let data = Arc::new(vec![0u8; MIN_PUT_RATE as usize]);
+
+        let single = BodySlice {
+            data: data.clone(),
+            start: 0,
+            end: data.len(),
+            divisor: 1,
+        };
+        let four_workers = BodySlice {
+            data: data.clone(),
+            start: 0,
+            end: data.len(),
+            divisor: 4,
+        };
+        let extreme_workers = BodySlice {
+            data: data.clone(),
+            start: 0,
+            end: data.len(),
+            divisor: MIN_PUT_RATE * 2,
+        };
+
+        // At 64 KiB/s with 2x headroom, 64 KiB adds 2s for 1 worker and 8s for 4 workers.
+        assert_eq!(
+            store.put_timeout(Some(&single)),
+            base + Duration::from_secs(2)
+        );
+        assert_eq!(
+            store.put_timeout(Some(&four_workers)),
+            base + Duration::from_secs(8)
+        );
+        // When divisor exceeds MIN_PUT_RATE, rate clamps to 1 B/s instead of dividing by zero.
+        assert_eq!(
+            store.put_timeout(Some(&extreme_workers)),
+            (base + Duration::from_secs(MIN_PUT_RATE * 2)).min(MAX_PUT_TIMEOUT)
+        );
+
+        // Zero upload limit behaves like None and still divides MIN_PUT_RATE by divisor.
+        let zero_limit = test_store(Some(Arc::new(|| Some(0))), base);
+        assert_eq!(
+            zero_limit.put_timeout(Some(&four_workers)),
+            base + Duration::from_secs(8)
+        );
     }
 }

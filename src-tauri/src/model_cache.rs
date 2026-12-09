@@ -908,16 +908,28 @@ pub(crate) async fn prepare_fast(
     let active = root.join(plan.revision);
     let model = active.join(plan.task).join(plan.name);
     let receipt = model.join(".frameleaf-staged.json");
-    let receipt_ok = crate::native_runtime::absolute_directory(&model).is_ok()
-        && fs::symlink_metadata(&receipt).is_ok_and(|meta| {
-            meta.len() <= 4 * 1024 * 1024 && check_file(&receipt, meta.len()).is_ok()
-        })
-        && fs::read(&receipt)
-            .ok()
-            .and_then(|raw| {
-                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
-            })
-            .is_some_and(|parsed| &parsed == plan.hashes);
+    let expected_receipt = serde_json::to_vec(plan.hashes).ok();
+    let receipt_ok = expected_receipt.as_deref().is_some_and(|expected| {
+        expected.len() <= 4 * 1024 * 1024
+            && crate::native_runtime::absolute_directory(&model).is_ok()
+            && check_file(&receipt, expected.len() as u64).is_ok()
+            && {
+                let mut options = OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW);
+                }
+                options.open(&receipt).ok().is_some_and(|file| {
+                    let mut raw = Vec::with_capacity(expected.len());
+                    file.take(expected.len() as u64 + 1)
+                        .read_to_end(&mut raw)
+                        .is_ok()
+                        && raw == expected
+                })
+            }
+    });
     if receipt_ok {
         let mut all_ok = true;
         let mut total = 0u64;
@@ -933,7 +945,9 @@ pub(crate) async fn prepare_fast(
         if all_ok {
             match check_inventory(&model, plan.sizes, cancel) {
                 Ok(()) => {
+                    check_cancel(cancel)?;
                     progress(CacheProgress::Verified(total));
+                    check_cancel(cancel)?;
                     return Ok(active);
                 }
                 Err(code) if code == "worker_setup_cancelled" => return Err(code),
@@ -2226,5 +2240,70 @@ mod tests {
         assert_ne!(err, "");
         // Ensure it did not take the fast path and did not return Ok.
         assert!(err.starts_with("runtime_") || err.starts_with("model_"));
+    }
+
+    #[tokio::test]
+    async fn prepare_fast_rejects_receipt_with_trailing_newline() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        let receipt = cache.join("clip/test/.frameleaf-staged.json");
+        let mut bytes = fs::read(&receipt).unwrap();
+        bytes.push(b'\n');
+        fs::write(&receipt, &bytes).unwrap();
+
+        let err = prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err, "model_download_permission_required");
+        assert!(!cache.exists());
+    }
+
+    #[tokio::test]
+    async fn prepare_fast_respects_cancellation_before_and_during_verified_progress() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        assert!(cache.exists());
+
+        // Cancelled before fast hit emits Verified.
+        let precancelled = AtomicBool::new(true);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = prepare_fast(
+            staged.plan(),
+            &root.0,
+            &client,
+            &precancelled,
+            false,
+            |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "worker_setup_cancelled");
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        // Cancelled inside the Verified progress callback must not return Ok(active).
+        let during = AtomicBool::new(false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = prepare_fast(staged.plan(), &root.0, &client, &during, false, |event| {
+            if matches!(event, CacheProgress::Verified(_)) {
+                calls.fetch_add(1, Ordering::AcqRel);
+                during.store(true, Ordering::Release);
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, "worker_setup_cancelled");
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 }

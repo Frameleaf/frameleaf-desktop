@@ -1287,6 +1287,19 @@ async fn wait_stop(
     }
 }
 
+async fn wait_stop_or_pause(
+    cancel: &mut watch::Receiver<bool>,
+    stop_claiming: &mut watch::Receiver<bool>,
+    stop_flag: &AtomicBool,
+    stop_notify: &Notify,
+) {
+    tokio::select! {
+        biased;
+        _ = wait_stop(cancel, stop_flag, stop_notify) => {}
+        _ = cancelled(stop_claiming) => {}
+    }
+}
+
 /// Result validation failures caught locally before any HTTP request is sent to the server.
 fn local_result_rejected(code: &str) -> bool {
     matches!(code, "worker_result_invalid" | "worker_result_too_large")
@@ -1297,15 +1310,18 @@ async fn bounded_fail_direct(
     task: &DirectTask,
     code: WorkerFailure,
     deadline: Option<tokio::time::Instant>,
-) {
+) -> Result<bool, String> {
     match deadline {
-        None => {
-            let _ = tokio::time::timeout(Duration::from_secs(5), transport.fail_direct(task, code))
-                .await;
-        }
+        None => tokio::time::timeout(Duration::from_secs(5), transport.fail_direct(task, code))
+            .await
+            .unwrap_or_else(|_| Err("worker_request_interrupted".to_owned())),
         Some(deadline) => {
             if tokio::time::Instant::now() < deadline {
-                let _ = tokio::time::timeout_at(deadline, transport.fail_direct(task, code)).await;
+                tokio::time::timeout_at(deadline, transport.fail_direct(task, code))
+                    .await
+                    .unwrap_or_else(|_| Err("worker_cancelled".to_owned()))
+            } else {
+                Err("worker_cancelled".to_owned())
             }
         }
     }
@@ -1362,23 +1378,26 @@ async fn fail_with_grace(
     stop_notify: &Notify,
     cleanup_deadline: &OnceLock<tokio::time::Instant>,
     already_stopping: bool,
-) {
+) -> Result<bool, String> {
     let shared_deadline =
         || *cleanup_deadline.get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
     if already_stopping || *cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
-        bounded_fail_direct(transport, task, code, Some(shared_deadline())).await;
-        return;
+        return bounded_fail_direct(transport, task, code, Some(shared_deadline())).await;
     }
     let fail = transport.fail_direct(task, code);
     tokio::pin!(fail);
     tokio::select! {
         biased;
-        _ = &mut fail => {}
-        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        res = &mut fail => res,
+        _ = tokio::time::sleep(Duration::from_secs(5)) => Err("worker_request_interrupted".to_owned()),
         _ = wait_stop(cancel, stop_flag, stop_notify) => {
             let limit = shared_deadline();
             if tokio::time::Instant::now() < limit {
-                let _ = tokio::time::timeout_at(limit, &mut fail).await;
+                tokio::time::timeout_at(limit, &mut fail)
+                    .await
+                    .unwrap_or_else(|_| Err("worker_cancelled".to_owned()))
+            } else {
+                Err("worker_cancelled".to_owned())
             }
         }
     }
@@ -1746,14 +1765,24 @@ impl DirectPredictor {
         model_keys: Vec<String>,
         max_batch: Arc<AtomicUsize>,
         cancel: watch::Receiver<bool>,
+        stop_claiming: watch::Receiver<bool>,
         hooks: DirectHooks,
     ) -> Result<(), String> {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
         self.failed = None;
         self.in_hand_at_crash = 0;
+        if *cancel.borrow() || *stop_claiming.borrow() {
+            return Ok(());
+        }
         let mut ready_cancel = cancel.clone();
-        self.wait_ready(&mut ready_cancel).await?;
+        let mut ready_pause = stop_claiming.clone();
+        let ready = tokio::select! {
+            biased;
+            _ = cancelled(&mut ready_pause) => return Ok(()),
+            res = self.wait_ready(&mut ready_cancel) => res,
+        };
+        ready?;
 
         let lane_count = self.clients.len();
         let mut lane_txs = Vec::with_capacity(lane_count);
@@ -1766,6 +1795,11 @@ impl DirectPredictor {
         let (result_tx, mut result_rx) = mpsc::channel::<LaneOutcome>(32);
 
         let fatal = Arc::new(tokio::sync::Mutex::new(None::<(Option<usize>, String)>));
+        let lane_crash_reported: Arc<Vec<tokio::sync::Mutex<bool>>> = Arc::new(
+            (0..lane_count)
+                .map(|_| tokio::sync::Mutex::new(false))
+                .collect(),
+        );
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
         let settled_notify = Arc::new(Notify::new());
@@ -1906,6 +1940,7 @@ impl DirectPredictor {
         let submit_in_hand = in_hand.clone();
         let submit_crash_in_hand = crash_in_hand.clone();
         let submit_fatal = fatal.clone();
+        let submit_lane_crash = lane_crash_reported.clone();
         let submit_stop = stop_flag.clone();
         let submit_stop_notify = stop_notify.clone();
         let submit_settled_notify = settled_notify.clone();
@@ -1935,6 +1970,7 @@ impl DirectPredictor {
                                 let task_stop = submit_stop.clone();
                                 let task_stop_notify = submit_stop_notify.clone();
                                 let task_deadline = submit_deadline.clone();
+                                let task_lane_crash = submit_lane_crash.clone();
                                 in_flight.push(async move {
                                     let model_key = task.model_key.clone();
                                     let settled = match outcome {
@@ -1963,7 +1999,7 @@ impl DirectPredictor {
                                                             .as_deref()
                                                             .is_some_and(lease_gone)
                                                     {
-                                                        fail_with_grace(
+                                                        let _ = fail_with_grace(
                                                             &t,
                                                             &task,
                                                             failure_report(code),
@@ -1981,10 +2017,28 @@ impl DirectPredictor {
                                         }
                                         Err(code) => {
                                             if !lease_gone(&code) {
-                                                fail_with_grace(
+                                                let mut report = failure_report(&code);
+                                                // Report one sidecar crash once per lane, first,
+                                                // and hand sibling leases back as `cancelled`.
+                                                let mut first_crash = None;
+                                                if matches!(report, WorkerFailure::ModelUnavailable)
+                                                {
+                                                    if let Some(lock) =
+                                                        task_lane_crash.get(lane_index)
+                                                    {
+                                                        let mut told = lock.lock().await;
+                                                        if *told {
+                                                            report = WorkerFailure::Cancelled;
+                                                        } else {
+                                                            *told = true;
+                                                            first_crash = Some(told);
+                                                        }
+                                                    }
+                                                }
+                                                let sent = fail_with_grace(
                                                     &t,
                                                     &task,
-                                                    failure_report(&code),
+                                                    report,
                                                     &mut task_cancel,
                                                     &task_stop,
                                                     &task_stop_notify,
@@ -1992,6 +2046,11 @@ impl DirectPredictor {
                                                     stopping,
                                                 )
                                                 .await;
+                                                if let Some(mut told) = first_crash {
+                                                    if sent.is_err() {
+                                                        *told = false;
+                                                    }
+                                                }
                                             }
                                             Err(code)
                                         }
@@ -2054,9 +2113,15 @@ impl DirectPredictor {
 
         // 3) Claimer + incremental input prefetcher loop.
         let mut loop_cancel = cancel.clone();
+        let mut loop_pause = stop_claiming.clone();
+        let guard_cancel = cancel.clone();
+        let guard_pause = stop_claiming.clone();
         let mut claim_error: Option<String> = None;
         loop {
-            if *loop_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+            if *loop_cancel.borrow_and_update()
+                || *loop_pause.borrow_and_update()
+                || stop_flag.load(Ordering::Acquire)
+            {
                 break;
             }
             if let Some((_, code)) = self.dead_lane() {
@@ -2076,19 +2141,38 @@ impl DirectPredictor {
                 if live_limit.saturating_sub(in_hand.load(Ordering::Acquire) as usize) == 0 {
                     tokio::select! {
                         biased;
-                        _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                        _ = wait_stop_or_pause(
+                            &mut loop_cancel,
+                            &mut loop_pause,
+                            &stop_flag,
+                            &stop_notify,
+                        ) => break,
                         _ = &mut notified => {}
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
                 }
                 continue;
             }
-            if *loop_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+            if *loop_cancel.borrow_and_update()
+                || *loop_pause.borrow_and_update()
+                || stop_flag.load(Ordering::Acquire)
+            {
                 break;
             }
             let claim_size = remaining.min(16);
             let wait_ms = if current_in_hand > 0 { 0 } else { 2_000 };
             let claim_dispatched = AtomicBool::new(false);
+            let live_remaining = || {
+                if *guard_cancel.borrow()
+                    || *guard_pause.borrow()
+                    || stop_flag.load(Ordering::Acquire)
+                {
+                    return 0;
+                }
+                let live_limit = max_batch.load(Ordering::Acquire).max(1);
+                let live_in_hand = in_hand.load(Ordering::Acquire) as usize;
+                live_limit.saturating_sub(live_in_hand)
+            };
             let claim_fut = transport.claim_batch_tracked(
                 &model_keys,
                 claim_size,
@@ -2096,22 +2180,43 @@ impl DirectPredictor {
                 wait_ms,
                 512 * 1024,
                 Some(&claim_dispatched),
+                Some(&live_remaining),
             );
             tokio::pin!(claim_fut);
             let claimed = tokio::select! {
                 biased;
-                _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => {
+                _ = wait_stop_or_pause(
+                    &mut loop_cancel,
+                    &mut loop_pause,
+                    &stop_flag,
+                    &stop_notify,
+                ) => {
                     if claim_dispatched.load(Ordering::Acquire) {
-                        let deadline = *cleanup_deadline
-                            .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                        let hard =
+                            *loop_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire);
+                        let deadline = if hard {
+                            *cleanup_deadline
+                                .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE)
+                        } else {
+                            tokio::time::Instant::now() + CLAIM_GRACE
+                        };
                         let grace = deadline.min(tokio::time::Instant::now() + CLAIM_GRACE);
                         if let Ok(Ok(tasks)) = tokio::time::timeout_at(grace, &mut claim_fut).await {
                             for task in tasks {
-                                bounded_fail_direct(
+                                let fail_deadline = if *loop_cancel.borrow_and_update()
+                                    || stop_flag.load(Ordering::Acquire)
+                                {
+                                    *cleanup_deadline.get_or_init(|| {
+                                        tokio::time::Instant::now() + HAND_BACK_GRACE
+                                    })
+                                } else {
+                                    deadline
+                                };
+                                let _ = bounded_fail_direct(
                                     &transport,
                                     &task,
                                     WorkerFailure::Cancelled,
-                                    Some(deadline),
+                                    Some(fail_deadline),
                                 )
                                 .await;
                             }
@@ -2123,6 +2228,9 @@ impl DirectPredictor {
             };
             match claimed {
                 Ok(tasks) if tasks.is_empty() => {
+                    if !claim_dispatched.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if let Some((_, code)) = self.dead_lane() {
                         claim_error = Some(code);
                         stop_flag.store(true, Ordering::Release);
@@ -2134,7 +2242,12 @@ impl DirectPredictor {
                         (hooks.on_state)("waiting-for-work");
                         tokio::select! {
                             biased;
-                            _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                            _ = wait_stop_or_pause(
+                                &mut loop_cancel,
+                                &mut loop_pause,
+                                &stop_flag,
+                                &stop_notify,
+                            ) => break,
                             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                         }
                     } else {
@@ -2144,7 +2257,12 @@ impl DirectPredictor {
                         if in_hand.load(Ordering::Acquire) > 0 {
                             tokio::select! {
                                 biased;
-                                _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                                _ = wait_stop_or_pause(
+                                    &mut loop_cancel,
+                                    &mut loop_pause,
+                                    &stop_flag,
+                                    &stop_notify,
+                                ) => break,
                                 _ = &mut notified => {}
                                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                             }
@@ -2196,7 +2314,7 @@ impl DirectPredictor {
                                     .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
                                 while let Some((task, lease)) = pending.pop_front() {
                                     if !lease.loss().as_deref().is_some_and(lease_gone) {
-                                        bounded_fail_direct(
+                                        let _ = bounded_fail_direct(
                                             &transport,
                                             &task,
                                             WorkerFailure::Cancelled,
@@ -2244,7 +2362,7 @@ impl DirectPredictor {
                             let deadline = *cleanup_deadline
                                 .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
                             if !lease.loss().as_deref().is_some_and(lease_gone) {
-                                bounded_fail_direct(
+                                let _ = bounded_fail_direct(
                                     &transport,
                                     &task,
                                     WorkerFailure::Cancelled,
@@ -2302,7 +2420,7 @@ impl DirectPredictor {
                                                     });
                                                 if !lease.loss().as_deref().is_some_and(lease_gone)
                                                 {
-                                                    bounded_fail_direct(
+                                                    let _ = bounded_fail_direct(
                                                         &transport,
                                                         &task,
                                                         WorkerFailure::Cancelled,
@@ -2313,7 +2431,7 @@ impl DirectPredictor {
                                             } else {
                                                 (hooks.on_dropped)(&task.model_key, &code);
                                                 if !lease_gone(&code) {
-                                                    bounded_fail_direct(
+                                                    let _ = bounded_fail_direct(
                                                         &transport,
                                                         &task,
                                                         failure_report(&code),
@@ -2337,7 +2455,7 @@ impl DirectPredictor {
                                     }
                                 } else {
                                     drop(lease);
-                                    bounded_fail_direct(
+                                    let _ = bounded_fail_direct(
                                         &transport,
                                         &task,
                                         WorkerFailure::ModelUnavailable,
@@ -2354,7 +2472,7 @@ impl DirectPredictor {
                                 let deadline = *cleanup_deadline
                                     .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
                                 if !lease.loss().as_deref().is_some_and(lease_gone) {
-                                    bounded_fail_direct(
+                                    let _ = bounded_fail_direct(
                                         &transport,
                                         &task,
                                         WorkerFailure::Cancelled,
@@ -2371,7 +2489,7 @@ impl DirectPredictor {
                                 drop(lease);
                                 (hooks.on_dropped)(&task.model_key, &code);
                                 if !lease_gone(&code) {
-                                    bounded_fail_direct(
+                                    let _ = bounded_fail_direct(
                                         &transport,
                                         &task,
                                         failure_report(&code),
@@ -2401,7 +2519,12 @@ impl DirectPredictor {
                     (hooks.on_state)("reconnecting");
                     tokio::select! {
                         biased;
-                        _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                        _ = wait_stop_or_pause(
+                            &mut loop_cancel,
+                            &mut loop_pause,
+                            &stop_flag,
+                            &stop_notify,
+                        ) => break,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
                 }
@@ -2414,10 +2537,17 @@ impl DirectPredictor {
             }
         }
 
-        // Tear down pipeline cleanly: wake lanes so any in-flight predictions stop promptly,
-        // close lane channels, and wait for lanes and submitter to drain every buffered task.
-        stop_flag.store(true, Ordering::Release);
-        stop_notify.notify_waiters();
+        // Tear down pipeline cleanly:
+        // - On hard cancel / fatal error: wake lanes & submitter so in-flight work stops promptly
+        //   under the bounded hand-back deadline.
+        // - On user Pause (`stop_claiming` only): leave `stop_flag` unset and close `lane_txs` so
+        //   already-admitted predictions and their result submissions finish normally (while still
+        //   escalating immediately if hard `cancel` arrives during the drain).
+        let hard_stop = *loop_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire);
+        if hard_stop {
+            stop_flag.store(true, Ordering::Release);
+            stop_notify.notify_waiters();
+        }
         drop(lane_txs);
         for handle in lane_handles {
             let _ = handle.await;
@@ -3593,12 +3723,14 @@ mod direct_tests {
             true,
         ));
         let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
         let result = predictor
             .run_pipelined(
                 transport,
                 vec!["clip:test".to_owned()],
                 Arc::new(AtomicUsize::new(1)),
                 cancel_rx,
+                pause_rx,
                 noop_hooks(),
             )
             .await;
@@ -3653,6 +3785,7 @@ mod direct_tests {
             true,
         ));
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
         let mut ready_cancel = cancel_rx.clone();
         predictor.wait_ready(&mut ready_cancel).await.unwrap();
         cancel_tx.send(true).unwrap();
@@ -3662,6 +3795,7 @@ mod direct_tests {
                 vec!["clip:test".to_owned()],
                 Arc::new(AtomicUsize::new(2)),
                 cancel_rx,
+                pause_rx,
                 noop_hooks(),
             )
             .await
@@ -3685,6 +3819,7 @@ mod direct_tests {
                 0,
                 512 * 1024,
                 Some(&dispatched),
+                None,
             );
             let _ = tokio::time::timeout(Duration::from_millis(40), claim_fut).await;
         }
@@ -3731,6 +3866,7 @@ mod direct_tests {
             true,
         ));
         let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
         let states = Arc::new(Mutex::new(Vec::<String>::new()));
         let states_hook = states.clone();
         let runtime_killer = runtime.clone();
@@ -3750,6 +3886,7 @@ mod direct_tests {
                 vec!["clip:test".to_owned()],
                 Arc::new(AtomicUsize::new(2)),
                 cancel_rx,
+                pause_rx,
                 DirectHooks {
                     on_state: Arc::new(move |s| states_hook.lock().unwrap().push(s.to_owned())),
                     ..noop_hooks()
@@ -3848,6 +3985,7 @@ mod direct_tests {
             true,
         ));
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
         let live_limit = Arc::new(AtomicUsize::new(4));
         let drop_limit = live_limit.clone();
         let refused_count = Arc::new(AtomicUsize::new(0));
@@ -3861,6 +3999,7 @@ mod direct_tests {
                 vec!["clip:test".to_owned()],
                 live_limit.clone(),
                 cancel_rx,
+                pause_rx,
                 DirectHooks {
                     on_completed: Arc::new(move |_, _| {
                         if completed_for_hook.fetch_add(1, Ordering::AcqRel) + 1 >= 4 {
@@ -3894,5 +4033,363 @@ mod direct_tests {
                 "claimer exceeded lowered capacity 2: {claims:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_crash_on_one_lane_reports_model_unavailable_once_and_cancels_sibling() {
+        let runtime = Arc::new(testing::DyingRuntime::build());
+        let sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_port = sidecar.local_addr().unwrap().port();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let runtime_crash = runtime.clone();
+        std::thread::spawn(move || {
+            for socket in sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let barrier = barrier.clone();
+                let runtime_crash = runtime_crash.clone();
+                std::thread::spawn(move || {
+                    let Some((_, path, _)) = read_http_request(&mut stream) else {
+                        return;
+                    };
+                    if path == "/ping" {
+                        write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+                    } else {
+                        // Hold until both concurrent predictions on this lane are in flight,
+                        // then crash the sidecar and drop both connections simultaneously.
+                        if barrier.wait().is_leader() {
+                            runtime_crash.kill_now();
+                        }
+                    }
+                });
+            }
+        });
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+        let failures_server = failures.clone();
+        std::thread::spawn(move || {
+            let mut handed = false;
+            for socket in server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, body)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let envelope: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let payload: Value = envelope["payload"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                if path.ends_with("/worker/claim") {
+                    if !handed {
+                        handed = true;
+                        let tasks: Vec<Value> = ["crash-1", "crash-2"]
+                            .into_iter()
+                            .map(|id| {
+                                let task = sample_direct_task(id);
+                                json!({
+                                    "id": task.id,
+                                    "taskId": task.task_id,
+                                    "modelKey": task.model_key,
+                                    "configJson": task.config_json,
+                                    "inputKind": "image",
+                                    "maxInputBytes": task.max_input_bytes,
+                                    "inputBase64": task.input_base64,
+                                    "expiresAt": task.expires_at,
+                                    "executionDeadline": task.execution_deadline,
+                                })
+                            })
+                            .collect();
+                        write_json(&mut stream, 200, &json!({ "tasks": tasks }).to_string());
+                    } else {
+                        write_json(&mut stream, 200, r#"{"tasks":[]}"#);
+                    }
+                } else if path.ends_with("/fail") {
+                    if let Some(code) = payload["code"].as_str() {
+                        failures_server.lock().unwrap().push(code.to_owned());
+                    }
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                }
+            }
+        });
+
+        let mut predictor = runtime.start_direct_on("clip:test", sidecar_port, 2);
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{server_addr}/"),
+            true,
+        ));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            predictor.run_pipelined(
+                transport,
+                vec!["clip:test".to_owned()],
+                Arc::new(AtomicUsize::new(2)),
+                cancel_rx,
+                pause_rx,
+                noop_hooks(),
+            ),
+        )
+        .await
+        .expect("pipeline did not finish after crash");
+        let _ = predictor.stop();
+        assert_eq!(result.unwrap_err(), "runtime_prediction_interrupted");
+        assert_eq!(predictor.failed_lane(), Some(runtime.manifest()));
+        assert_eq!(
+            *failures.lock().unwrap(),
+            vec!["model-unavailable".to_owned(), "cancelled".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_drains_admitted_prediction_cleanly_without_claiming_more_and_escalates_on_cancel(
+    ) {
+        // Case A: User Pause stops claiming new work while letting an admitted prediction finish
+        // and submit its result cleanly.
+        let sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_port = sidecar.local_addr().unwrap().port();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let finish_rx = Arc::new(Mutex::new(finish_rx));
+        std::thread::spawn(move || {
+            for socket in sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path == "/ping" {
+                    write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+                } else {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = finish_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    write_json(&mut stream, 200, r#"{"ok":true}"#);
+                }
+            }
+        });
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let events_server = events.clone();
+        std::thread::spawn(move || {
+            let mut seq = 0usize;
+            for socket in server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, body)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let envelope: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let payload: Value = envelope["payload"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                if path.ends_with("/worker/claim") {
+                    seq += 1;
+                    events_server
+                        .lock()
+                        .unwrap()
+                        .push(("claim".to_owned(), Some(seq.to_string())));
+                    let task = sample_direct_task(&format!("pause-{seq}"));
+                    let reply = json!({
+                        "tasks": [{
+                            "id": task.id,
+                            "taskId": task.task_id,
+                            "modelKey": task.model_key,
+                            "configJson": task.config_json,
+                            "inputKind": "image",
+                            "maxInputBytes": task.max_input_bytes,
+                            "inputBase64": task.input_base64,
+                            "expiresAt": task.expires_at,
+                            "executionDeadline": task.execution_deadline,
+                        }]
+                    });
+                    write_json(&mut stream, 200, &reply.to_string());
+                } else if path.ends_with("/result") {
+                    events_server
+                        .lock()
+                        .unwrap()
+                        .push(("result".to_owned(), None));
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                } else if path.ends_with("/fail") {
+                    let code = payload["code"].as_str().map(str::to_owned);
+                    events_server
+                        .lock()
+                        .unwrap()
+                        .push(("fail".to_owned(), code));
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                }
+            }
+        });
+
+        let runtime = testing::DyingRuntime::build();
+        let mut predictor = runtime.start_direct_on("clip:test", sidecar_port, 1);
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{server_addr}/"),
+            true,
+        ));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (pause_tx, pause_rx) = watch::channel(false);
+        let completed = Arc::new(AtomicUsize::new(0));
+        let completed_hook = completed.clone();
+        let pipeline = tokio::spawn(async move {
+            let res = predictor
+                .run_pipelined(
+                    transport,
+                    vec!["clip:test".to_owned()],
+                    Arc::new(AtomicUsize::new(1)),
+                    cancel_rx,
+                    pause_rx,
+                    DirectHooks {
+                        on_completed: Arc::new(move |_, _| {
+                            completed_hook.fetch_add(1, Ordering::AcqRel);
+                        }),
+                        ..noop_hooks()
+                    },
+                )
+                .await;
+            let _ = predictor.stop();
+            res
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("prediction did not start")
+            .unwrap();
+        // Pause while the prediction is in flight: must wait for it instead of cancelling.
+        pause_tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !pipeline.is_finished(),
+            "pause interrupted in-flight prediction instead of draining it"
+        );
+        finish_tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), pipeline)
+            .await
+            .expect("paused pipeline did not drain")
+            .unwrap();
+        assert_eq!(res, Ok(()));
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("claim".to_owned(), Some("1".to_owned())),
+                ("result".to_owned(), None),
+            ]
+        );
+
+        // Case B: Hard cancel arriving after Pause immediately escalates and hands the task back.
+        let slow_sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_sidecar.local_addr().unwrap().port();
+        let (slow_started_tx, slow_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let slow_started_tx = Arc::new(Mutex::new(Some(slow_started_tx)));
+        std::thread::spawn(move || {
+            for socket in slow_sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path == "/ping" {
+                    write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+                } else {
+                    if let Some(tx) = slow_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(Duration::from_secs(10));
+                    write_json(&mut stream, 200, r#"{"ok":true}"#);
+                }
+            }
+        });
+
+        let esc_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let esc_addr = esc_server.local_addr().unwrap();
+        let esc_fails = Arc::new(Mutex::new(Vec::<String>::new()));
+        let esc_fails_server = esc_fails.clone();
+        std::thread::spawn(move || {
+            let mut handed = false;
+            for socket in esc_server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, body)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let envelope: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let payload: Value = envelope["payload"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                if path.ends_with("/worker/claim") && !handed {
+                    handed = true;
+                    let task = sample_direct_task("pause-esc-1");
+                    let reply = json!({
+                        "tasks": [{
+                            "id": task.id,
+                            "taskId": task.task_id,
+                            "modelKey": task.model_key,
+                            "configJson": task.config_json,
+                            "inputKind": "image",
+                            "maxInputBytes": task.max_input_bytes,
+                            "inputBase64": task.input_base64,
+                            "expiresAt": task.expires_at,
+                            "executionDeadline": task.execution_deadline,
+                        }]
+                    });
+                    write_json(&mut stream, 200, &reply.to_string());
+                } else if path.ends_with("/fail") {
+                    if let Some(code) = payload["code"].as_str() {
+                        esc_fails_server.lock().unwrap().push(code.to_owned());
+                    }
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"tasks":[]}"#);
+                }
+            }
+        });
+
+        let mut predictor2 = runtime.start_direct_on("clip:test", slow_port, 1);
+        let transport2 = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{esc_addr}/"),
+            true,
+        ));
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        let (pause_tx2, pause_rx2) = watch::channel(false);
+        let pipeline2 = tokio::spawn(async move {
+            let res = predictor2
+                .run_pipelined(
+                    transport2,
+                    vec!["clip:test".to_owned()],
+                    Arc::new(AtomicUsize::new(1)),
+                    cancel_rx2,
+                    pause_rx2,
+                    noop_hooks(),
+                )
+                .await;
+            let _ = predictor2.stop();
+            res
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), slow_started_rx)
+            .await
+            .expect("slow prediction did not start")
+            .unwrap();
+        pause_tx2.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pipeline2.is_finished());
+        cancel_tx2.send(true).unwrap();
+        let res2 = tokio::time::timeout(Duration::from_secs(3), pipeline2)
+            .await
+            .expect("hard cancel did not escalate during pause drain")
+            .unwrap();
+        assert_eq!(res2, Ok(()));
+        assert_eq!(*esc_fails.lock().unwrap(), vec!["cancelled".to_owned()]);
     }
 }

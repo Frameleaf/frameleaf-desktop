@@ -1212,36 +1212,43 @@ impl WorkerTransport {
             method,
             path,
             operation,
-            payload,
+            |_| Some(payload.to_owned()),
             streaming,
             ensure_session,
             None,
         )
-        .await
+        .await?
+        .ok_or_else(|| "worker_request_interrupted".to_owned())
     }
     #[allow(clippy::too_many_arguments)]
-    async fn send_serialized_tracked(
+    async fn send_serialized_tracked<F>(
         &self,
         method: Method,
         path: &str,
         operation: &str,
-        payload: &str,
+        build_payload: F,
         streaming: bool,
         ensure_session: bool,
         dispatched: Option<&AtomicBool>,
-    ) -> Result<Response, String> {
+    ) -> Result<Option<Response>, String>
+    where
+        F: FnOnce(bool) -> Option<String>,
+    {
         let mut connection = self.0.lock_owned().await;
         if ensure_session {
             connection = ensure_current_owned(connection).await?;
         } else {
             connection.resync().await?;
         }
+        let Some(payload) = build_payload(connection.concurrent_leases) else {
+            return Ok(None);
+        };
         let (connection, request) = build_request_owned(
             connection,
             method,
             path.to_owned(),
             operation.to_owned(),
-            payload.to_owned(),
+            payload,
             streaming,
         )
         .await?;
@@ -1260,7 +1267,7 @@ impl WorkerTransport {
             connection.clock.set(skew);
         }
         drop(connection);
-        Ok(response)
+        Ok(Some(response))
     }
     /// Register ready models directly on the server without running fixture qualification.
     /// Returns `Ok(true)` when accepted, `Err("server_http_404" | "server_http_405")` on older servers.
@@ -1298,9 +1305,11 @@ impl WorkerTransport {
             wait_ms,
             inline_input_max_bytes,
             None,
+            None,
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn claim_batch_tracked(
         &self,
         model_keys: &[String],
@@ -1309,37 +1318,51 @@ impl WorkerTransport {
         wait_ms: u64,
         inline_input_max_bytes: usize,
         dispatched: Option<&AtomicBool>,
+        live_capacity: Option<&(dyn Fn() -> usize + Send + Sync)>,
     ) -> Result<Vec<DirectTask>, String> {
         if model_keys.is_empty() {
             return Err("worker_models_unavailable".into());
         }
-        let concurrent_leases = self.0.lock().await.concurrent_leases;
-        let effective_max_tasks = if concurrent_leases {
-            max_tasks.clamp(1, 16)
-        } else {
-            1
-        };
-        let mut payload = serde_json::json!({
-            "modelKeys": model_keys,
-            "waitMs": wait_ms.min(20_000),
-            "maxTasks": effective_max_tasks,
-            "inlineInputMaxBytes": inline_input_max_bytes,
-        });
-        if let Some(slots) = slots.filter(|_| concurrent_leases) {
-            payload["slots"] = slots.clamp(1, 64).into();
-        }
-        let payload = payload.to_string();
-        let response = self
+        let Some(response) = self
             .send_serialized_tracked(
                 Method::POST,
                 "api/desktop/worker/claim",
                 "claim",
-                &payload,
+                |concurrent_leases| {
+                    let (req_max, req_slots) = match live_capacity {
+                        Some(check) => {
+                            let remaining = check();
+                            if remaining == 0 {
+                                return None;
+                            }
+                            (remaining.min(16), Some(remaining))
+                        }
+                        None => (max_tasks, slots),
+                    };
+                    let effective_max_tasks = if concurrent_leases {
+                        req_max.clamp(1, 16)
+                    } else {
+                        1
+                    };
+                    let mut payload = serde_json::json!({
+                        "modelKeys": model_keys,
+                        "waitMs": wait_ms.min(20_000),
+                        "maxTasks": effective_max_tasks,
+                        "inlineInputMaxBytes": inline_input_max_bytes,
+                    });
+                    if let Some(slots) = req_slots.filter(|_| concurrent_leases) {
+                        payload["slots"] = slots.clamp(1, 64).into();
+                    }
+                    Some(payload.to_string())
+                },
                 false,
                 true,
                 dispatched,
             )
-            .await?;
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
         let reply: DirectClaimResponse = worker_json(response, 16 * 1024 * 1024).await?;
         if !reply.tasks.is_empty() {
             return Ok(reply.tasks);
@@ -1561,6 +1584,10 @@ impl WorkerTransport {
     fn over(connection: Connection) -> Self {
         let clock = connection.clock.clone();
         Self(ConnectionLock::new(connection), clock)
+    }
+    #[cfg(test)]
+    pub(crate) async fn next_sequence(&self) -> u32 {
+        self.0.lock().await.worker.next_sequence
     }
     #[cfg(test)]
     pub(crate) fn test_direct(base: &str, concurrent_leases: bool) -> Self {
@@ -2139,6 +2166,165 @@ mod renewal_tests {
         // With workerConcurrentLeases: include `slots` and requested `maxTasks`.
         assert_eq!(payloads[1]["slots"], 4);
         assert_eq!(payloads[1]["maxTasks"], 4);
+    }
+
+    #[tokio::test]
+    async fn queued_claim_aborts_before_dispatch_when_live_capacity_drops_to_in_hand() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Mutex as StdMutex,
+            },
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_claims: Arc<StdMutex<Vec<serde_json::Value>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let claims_server = recorded_claims.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut stream) = socket else { break };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let Some(end) = (loop {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(read) = stream.read(&mut chunk) else {
+                        break None;
+                    };
+                    if read == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .map_or(0, |v| v.trim().parse().unwrap_or(0));
+                        if raw.len() >= pos + 4 + len {
+                            break Some(pos);
+                        }
+                    }
+                }) else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split(' ').nth(1))
+                    .unwrap_or("");
+                let envelope: serde_json::Value =
+                    serde_json::from_slice(&raw[end + 4..]).unwrap_or(serde_json::Value::Null);
+                let payload: serde_json::Value = envelope["payload"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let reply = if path.ends_with("/worker/ready") {
+                    // Hold the transport lock open while a claim queues behind it.
+                    std::thread::sleep(Duration::from_millis(200));
+                    r#"{"accepted":true}"#
+                } else if path.ends_with("/worker/claim") {
+                    claims_server.lock().unwrap().push(payload);
+                    r#"{"tasks":[]}"#
+                } else {
+                    r#"{"accepted":true}"#
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+            }
+        });
+
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{addr}/"),
+            true,
+        ));
+        let models = vec!["clip:test".to_owned()];
+
+        // 1) Capacity drops from 4 -> 2 while in_hand drops from 3 -> 2 (`live_limit <= in_hand`):
+        //    queued claim must abort pre-dispatch without sending or bumping `next_sequence`.
+        let max_batch = Arc::new(AtomicUsize::new(4));
+        let in_hand = Arc::new(AtomicUsize::new(3));
+        let holder = {
+            let t = transport.clone();
+            let m = models.clone();
+            tokio::spawn(async move { t.register_ready(&m).await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let claimer = {
+            let t = transport.clone();
+            let m = models.clone();
+            let d = dispatched.clone();
+            let max_b = max_batch.clone();
+            let hand = in_hand.clone();
+            tokio::spawn(async move {
+                let check = || {
+                    max_b
+                        .load(Ordering::Acquire)
+                        .saturating_sub(hand.load(Ordering::Acquire))
+                };
+                t.claim_batch_tracked(&m, 1, Some(1), 0, 512 * 1024, Some(&d), Some(&check))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        max_batch.store(2, Ordering::Release);
+        in_hand.store(2, Ordering::Release);
+
+        assert!(holder.await.unwrap().unwrap());
+        assert!(claimer.await.unwrap().unwrap().is_empty());
+        assert!(!dispatched.load(Ordering::Acquire));
+        assert!(recorded_claims.lock().unwrap().is_empty());
+        // Sequence 1 was used by `register_ready`; the aborted claim must not burn sequence 2.
+        assert_eq!(transport.next_sequence().await, 2);
+
+        // 2) Capacity drops partially from 4 -> 2 while in_hand stays 1 (`remaining` shrinks 3 -> 1):
+        //    queued claim recomputes its payload under the lock and requests only 1 slot.
+        max_batch.store(4, Ordering::Release);
+        in_hand.store(1, Ordering::Release);
+        let holder2 = {
+            let t = transport.clone();
+            let m = models.clone();
+            tokio::spawn(async move { t.register_ready(&m).await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let dispatched2 = Arc::new(AtomicBool::new(false));
+        let claimer2 = {
+            let t = transport.clone();
+            let m = models.clone();
+            let d = dispatched2.clone();
+            let max_b = max_batch.clone();
+            let hand = in_hand.clone();
+            tokio::spawn(async move {
+                let check = || {
+                    max_b
+                        .load(Ordering::Acquire)
+                        .saturating_sub(hand.load(Ordering::Acquire))
+                };
+                t.claim_batch_tracked(&m, 3, Some(3), 0, 512 * 1024, Some(&d), Some(&check))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        max_batch.store(2, Ordering::Release);
+
+        assert!(holder2.await.unwrap().unwrap());
+        assert!(claimer2.await.unwrap().unwrap().is_empty());
+        assert!(dispatched2.load(Ordering::Acquire));
+        let claims = recorded_claims.lock().unwrap().clone();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0]["maxTasks"], 1);
+        assert_eq!(claims[0]["slots"], 1);
     }
 }
 

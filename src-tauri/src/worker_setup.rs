@@ -1634,6 +1634,244 @@ async fn flag_set(flag: &AtomicBool) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+async fn wait_cancelled(progress: &Progress) {
+    loop {
+        let notified = progress.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if progress.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+struct DirectWatchConfig {
+    progress: Progress,
+    worker: Arc<crate::ml_transport::WorkerTransport>,
+    fetched: Arc<AtomicBool>,
+    rest_ends: Option<std::time::Instant>,
+    source: String,
+    provider: String,
+    signature: Vec<(String, String, Vec<String>)>,
+    deferred_description_memory: Option<u64>,
+    model_recheck: Duration,
+    sample_fast: fn() -> crate::resource_policy::Snapshot,
+}
+struct DirectWatch {
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    pause_rx: tokio::sync::watch::Receiver<bool>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    watcher_stop_tx: tokio::sync::watch::Sender<bool>,
+    stop_reason: Arc<Mutex<Option<String>>>,
+    restart_models: Arc<AtomicBool>,
+    monitor: tokio::task::JoinHandle<()>,
+    watcher: tokio::task::JoinHandle<()>,
+}
+impl DirectWatch {
+    fn spawn(config: DirectWatchConfig) -> Self {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+        let (watcher_stop_tx, watcher_stop_rx) = tokio::sync::watch::channel(false);
+        let stop_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let restart_models = Arc::new(AtomicBool::new(false));
+
+        // Dedicated stop/pause monitor: completely independent of inventory refresh,
+        // token renewal, or resource sampling so sign-out/shutdown/pause wake the
+        // predictor immediately even if `/models` or renewal is in flight.
+        let mon_progress = config.progress.clone();
+        let mon_cancel_tx = cancel_tx.clone();
+        let mon_pause_tx = pause_tx.clone();
+        let mon_reason = stop_reason.clone();
+        let mut mon_stop_rx = watcher_stop_rx.clone();
+        let monitor = tokio::spawn(async move {
+            let mut pause_sent = false;
+            loop {
+                let notified = mon_progress.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if *mon_stop_rx.borrow_and_update() {
+                    break;
+                }
+                if mon_progress.cancelled.load(Ordering::Acquire) {
+                    let _ = mon_cancel_tx.send(true);
+                    break;
+                }
+                if !pause_sent && mon_progress.user_paused.load(Ordering::Acquire) {
+                    mon_reason
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| "user_paused".into());
+                    let _ = mon_pause_tx.send(true);
+                    pause_sent = true;
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut mon_stop_rx) => break,
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        });
+
+        let watch_progress = config.progress;
+        let watch_clock = WakeClock::new();
+        let watch_tx = cancel_tx.clone();
+        let watch_worker = config.worker;
+        let watch_fetched = config.fetched;
+        let watch_rest_ends = config.rest_ends;
+        let watch_source = config.source;
+        let watch_provider = config.provider;
+        let watch_signature = config.signature;
+        let watch_deferred_description_memory = config.deferred_description_memory;
+        let watch_reason = stop_reason.clone();
+        let watch_restart = restart_models.clone();
+        let model_recheck = config.model_recheck;
+        let sample_fast = config.sample_fast;
+        let mut watch_stop_rx = watcher_stop_rx;
+        let watcher = tokio::spawn(async move {
+            let mut last_model_check = std::time::Instant::now();
+            loop {
+                if *watch_stop_rx.borrow_and_update()
+                    || watch_progress.cancelled.load(Ordering::Acquire)
+                {
+                    if watch_progress.cancelled.load(Ordering::Acquire) {
+                        let _ = watch_tx.send(true);
+                    }
+                    break;
+                }
+                if watch_clock.observe(std::time::SystemTime::now()) {
+                    watch_reason
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| "system_resumed".into());
+                    let _ = watch_tx.send(true);
+                    break;
+                }
+                let paused = watch_progress.user_paused.load(Ordering::Acquire);
+                if !paused
+                    && (watch_fetched.load(Ordering::Acquire)
+                        || watch_rest_ends.is_some_and(|due| std::time::Instant::now() >= due))
+                {
+                    watch_restart.store(true, Ordering::Release);
+                    let _ = watch_tx.send(true);
+                    break;
+                }
+                if let Ok(status) = tokio::task::spawn_blocking(sample_fast).await {
+                    if let Some(reason) = status.refusal_while_loaded() {
+                        watch_reason
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| reason.into());
+                        let _ = watch_tx.send(true);
+                        break;
+                    }
+                }
+                if *watch_stop_rx.borrow_and_update()
+                    || watch_progress.cancelled.load(Ordering::Acquire)
+                {
+                    if watch_progress.cancelled.load(Ordering::Acquire) {
+                        let _ = watch_tx.send(true);
+                    }
+                    break;
+                }
+                if !watch_progress.user_paused.load(Ordering::Acquire)
+                    && last_model_check.elapsed() >= model_recheck
+                {
+                    let check_elapsed = last_model_check.elapsed();
+                    last_model_check = std::time::Instant::now();
+                    // Always let an in-progress session renewal finish its cancel-safe
+                    // OwnedMutexGuard checkpoint; the independent `monitor` task still
+                    // delivers stop signals to the predictor immediately.
+                    let _ = watch_worker.maintain_session().await;
+                    if *watch_stop_rx.borrow_and_update()
+                        || watch_progress.cancelled.load(Ordering::Acquire)
+                    {
+                        if watch_progress.cancelled.load(Ordering::Acquire) {
+                            let _ = watch_tx.send(true);
+                        }
+                        break;
+                    }
+                    let inventory = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut watch_stop_rx) => break,
+                        _ = wait_cancelled(&watch_progress) => {
+                            let _ = watch_tx.send(true);
+                            break;
+                        }
+                        res = watch_worker.model_inventory(&watch_source, &watch_provider) => res,
+                    };
+                    if let Ok(latest) = inventory {
+                        if inventory_signature(&latest) != watch_signature {
+                            watch_restart.store(true, Ordering::Release);
+                            let _ = watch_tx.send(true);
+                            break;
+                        }
+                    }
+                    if watch_deferred_description_memory.is_some()
+                        && !watch_progress.user_paused.load(Ordering::Acquire)
+                    {
+                        let sampled = tokio::task::spawn_blocking(crate::resource_policy::sample)
+                            .await
+                            .ok();
+                        if deferred_description_ready(
+                            watch_deferred_description_memory,
+                            check_elapsed,
+                            || sampled,
+                        ) {
+                            watch_restart.store(true, Ordering::Release);
+                            let _ = watch_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut watch_stop_rx) => break,
+                    _ = wait_cancelled(&watch_progress) => {
+                        let _ = watch_tx.send(true);
+                        break;
+                    }
+                    _ = watch_progress.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+        });
+
+        Self {
+            cancel_rx,
+            pause_rx,
+            cancel_tx,
+            watcher_stop_tx,
+            stop_reason,
+            restart_models,
+            monitor,
+            watcher,
+        }
+    }
+
+    async fn finish(self) -> (Option<String>, bool) {
+        let _ = self.cancel_tx.send(true);
+        let _ = self.watcher_stop_tx.send(true);
+        let _ = self.monitor.await;
+        let _ = self.watcher.await;
+        let reason = self.stop_reason.lock().unwrap().take();
+        let restart = self.restart_models.load(Ordering::Acquire);
+        (reason, restart)
+    }
+}
 /// Why work that holds a lease must stop now: Stop, sign-out or quit; a pause for power or
 /// network; the computer waking from sleep.
 async fn lease_interruption(progress: &Progress, clock: &WakeClock) -> String {
@@ -2549,116 +2787,17 @@ async fn serve(
                 crate::startup_timing::save(&timing_data, &timing_report)
             });
             check_cancel(&progress.cancelled)?;
-            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            let (watcher_stop_tx, mut watcher_stop_rx) = tokio::sync::watch::channel(false);
-            let clock = WakeClock::new();
-            let watch_progress = progress.clone();
-            let watch_clock = clock.clone();
-            let watch_tx = cancel_tx.clone();
-            let watch_worker = worker.clone();
-            let watch_fetched = fetched.clone();
-            let watch_rest_ends = plan.rest_ends();
-            let watch_source = source.clone();
-            let watch_provider = provider.clone();
-            let watch_signature = signature.clone();
-            let watch_deferred_description_memory = deferred_description_memory;
-            let stop_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let watch_reason = stop_reason.clone();
-            let restart_models = Arc::new(AtomicBool::new(false));
-            let watch_restart = restart_models.clone();
-            let watcher = tokio::spawn(async move {
-                let mut last_model_check = std::time::Instant::now();
-                loop {
-                    if *watcher_stop_rx.borrow_and_update() {
-                        break;
-                    }
-                    if watch_progress.cancelled.load(Ordering::Acquire) {
-                        let _ = watch_tx.send(true);
-                        break;
-                    }
-                    if watch_progress.user_paused.load(Ordering::Acquire) {
-                        *watch_reason.lock().unwrap() = Some("user_paused".into());
-                        let _ = watch_tx.send(true);
-                        break;
-                    }
-                    if watch_clock.observe(std::time::SystemTime::now()) {
-                        *watch_reason.lock().unwrap() = Some("system_resumed".into());
-                        let _ = watch_tx.send(true);
-                        break;
-                    }
-                    if watch_fetched.load(Ordering::Acquire)
-                        || watch_rest_ends.is_some_and(|due| std::time::Instant::now() >= due)
-                    {
-                        watch_restart.store(true, Ordering::Release);
-                        let _ = watch_tx.send(true);
-                        break;
-                    }
-                    if let Ok(status) =
-                        tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
-                            .await
-                    {
-                        if let Some(reason) = status.refusal_while_loaded() {
-                            *watch_reason.lock().unwrap() = Some(reason.into());
-                            let _ = watch_tx.send(true);
-                            break;
-                        }
-                    }
-                    if *watcher_stop_rx.borrow_and_update() {
-                        break;
-                    }
-                    if last_model_check.elapsed() >= MODEL_RECHECK {
-                        let check_elapsed = last_model_check.elapsed();
-                        last_model_check = std::time::Instant::now();
-                        // Always let session renewal finish so a rotated token is persisted.
-                        let _ = watch_worker.maintain_session().await;
-                        if *watcher_stop_rx.borrow_and_update() {
-                            break;
-                        }
-                        let inventory = tokio::select! {
-                            biased;
-                            _ = watcher_stop_rx.changed() => {
-                                if *watcher_stop_rx.borrow_and_update() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            res = watch_worker.model_inventory(&watch_source, &watch_provider) => res,
-                        };
-                        if let Ok(latest) = inventory {
-                            if inventory_signature(&latest) != watch_signature {
-                                watch_restart.store(true, Ordering::Release);
-                                let _ = watch_tx.send(true);
-                                break;
-                            }
-                        }
-                        if watch_deferred_description_memory.is_some() {
-                            let sampled = tauri::async_runtime::spawn_blocking(
-                                crate::resource_policy::sample,
-                            )
-                            .await
-                            .ok();
-                            if deferred_description_ready(
-                                watch_deferred_description_memory,
-                                check_elapsed,
-                                || sampled,
-                            ) {
-                                watch_restart.store(true, Ordering::Release);
-                                let _ = watch_tx.send(true);
-                                break;
-                            }
-                        }
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = watcher_stop_rx.changed() => {
-                            if *watcher_stop_rx.borrow_and_update() {
-                                break;
-                            }
-                        }
-                        _ = watch_progress.wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                }
+            let watch = DirectWatch::spawn(DirectWatchConfig {
+                progress: progress.clone(),
+                worker: worker.clone(),
+                fetched: fetched.clone(),
+                rest_ends: plan.rest_ends(),
+                source: source.clone(),
+                provider: provider.clone(),
+                signature: signature.clone(),
+                deferred_description_memory,
+                model_recheck: MODEL_RECHECK,
+                sample_fast: crate::resource_policy::sample_fast,
             });
             struct DirectTroubleState {
                 trouble: RuntimeTrouble,
@@ -2698,7 +2837,8 @@ async fn serve(
                     worker.clone(),
                     model_keys.clone(),
                     live_at_once,
-                    cancel_rx,
+                    watch.cancel_rx.clone(),
+                    watch.pause_rx.clone(),
                     crate::native_predictor::DirectHooks {
                         on_state: Arc::new(move |state| state_progress.set(state, None)),
                         on_activity: Arc::new(move |workload| activity_progress.active(workload)),
@@ -2754,9 +2894,7 @@ async fn serve(
                     },
                 )
                 .await;
-            let _ = cancel_tx.send(true);
-            let _ = watcher_stop_tx.send(true);
-            let _ = watcher.await;
+            let (stop_reason, restart_models) = watch.finish().await;
             let exit_report = predictor.exit_report();
             let failed_lane = predictor.failed_lane().map(str::to_owned);
             let in_hand_at_crash = predictor.in_hand_at_crash();
@@ -2788,10 +2926,10 @@ async fn serve(
             }
             plan.set_crash_record((trouble.at_one, trouble.clean_accelerated));
             check_cancel(&progress.cancelled)?;
-            if restart_models.load(Ordering::Acquire) {
+            if restart_models {
                 return Err("worker_models_changed".into());
             }
-            if let Some(reason) = stop_reason.lock().unwrap().take() {
+            if let Some(reason) = stop_reason {
                 progress.set("paused", Some(reason));
                 continue;
             }
@@ -6895,5 +7033,126 @@ mod tests {
                 })
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn stalled_models_inventory_does_not_delay_cancel_or_watcher_exit() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let stalled_tx = Arc::new(Mutex::new(Some(stalled_tx)));
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                // Send headers + partial body, then stall mid-body to simulate a hung `/models` read.
+                let partial = r#"{"workloads":["#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{partial}"
+                );
+                let _ = stream.flush();
+                if let Some(tx) = stalled_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            }
+        });
+
+        let ok_resources = || crate::resource_policy::Snapshot {
+            external_power: Some(true),
+            unmetered: Some(true),
+            available_memory: None,
+        };
+
+        // 1) Sign-out while `/models` is stalled mid-body wakes predictor and exits watcher promptly.
+        let progress = quiet();
+        let worker = Arc::new(crate::ml_transport::WorkerTransport::test_direct(
+            &format!("http://{addr}/"),
+            true,
+        ));
+        let watch = DirectWatch::spawn(DirectWatchConfig {
+            progress: progress.clone(),
+            worker,
+            fetched: Arc::new(AtomicBool::new(false)),
+            rest_ends: None,
+            source: "a".repeat(40),
+            provider: "CPUExecutionProvider".into(),
+            signature: Vec::new(),
+            deferred_description_memory: None,
+            model_recheck: Duration::ZERO,
+            sample_fast: ok_resources,
+        });
+        let mut cancel_rx = watch.cancel_rx.clone();
+        tokio::time::timeout(Duration::from_secs(5), stalled_rx)
+            .await
+            .expect("/models request never reached mock server")
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        progress.cancelled.store(true, Ordering::Release);
+        progress.wake.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(1), wait_watch_true(&mut cancel_rx))
+            .await
+            .expect("predictor cancel was delayed by stalled /models");
+        tokio::time::timeout(Duration::from_secs(1), watch.finish())
+            .await
+            .expect("watcher exit was delayed by stalled /models");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
+
+        // 2) User Pause signals `pause_rx` without hard-cancelling, and sign-out escalates immediately.
+        let progress2 = quiet();
+        let worker2 = Arc::new(crate::ml_transport::WorkerTransport::test_direct(
+            &format!("http://{addr}/"),
+            true,
+        ));
+        let watch2 = DirectWatch::spawn(DirectWatchConfig {
+            progress: progress2.clone(),
+            worker: worker2,
+            fetched: Arc::new(AtomicBool::new(false)),
+            rest_ends: None,
+            source: "a".repeat(40),
+            provider: "CPUExecutionProvider".into(),
+            signature: Vec::new(),
+            deferred_description_memory: None,
+            model_recheck: Duration::from_secs(3600),
+            sample_fast: ok_resources,
+        });
+        let mut pause_rx2 = watch2.pause_rx.clone();
+        let mut cancel_rx2 = watch2.cancel_rx.clone();
+
+        progress2.user_paused.store(true, Ordering::Release);
+        progress2.wake.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), wait_watch_true(&mut pause_rx2))
+            .await
+            .expect("pause_rx did not fire on user pause");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !*cancel_rx2.borrow(),
+            "user pause must not hard-cancel in-flight predictions"
+        );
+
+        progress2.cancelled.store(true, Ordering::Release);
+        progress2.wake.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), wait_watch_true(&mut cancel_rx2))
+            .await
+            .expect("sign-out during pause did not escalate to hard cancel");
+        let (reason, restart) = tokio::time::timeout(Duration::from_secs(1), watch2.finish())
+            .await
+            .expect("watcher did not exit cleanly");
+        assert_eq!(reason.as_deref(), Some("user_paused"));
+        assert!(!restart);
     }
 }

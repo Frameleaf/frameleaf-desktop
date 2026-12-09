@@ -700,6 +700,18 @@ impl Cache {
         self.manifest(album).is_ok()
     }
 
+    async fn check_remote_plan(library: &Library<'_>, album: Uuid) -> RemoteCheck {
+        match library.plan(album).await {
+            Ok(plan) => match now() {
+                Ok(verified_at) => RemoteCheck::Verified { plan, verified_at },
+                Err(_) => RemoteCheck::StorageUnavailable,
+            },
+            Err(remote::Access::Offline) => RemoteCheck::Offline,
+            Err(remote::Access::Denied) => RemoteCheck::AlbumDenied,
+            Err(remote::Access::Invalid) => RemoteCheck::Invalid,
+        }
+    }
+
     pub async fn check_remote(saved: &SavedConnection, album: Uuid) -> RemoteCheck {
         let library = match Library::connect(saved).await {
             Ok(library) => library,
@@ -707,12 +719,7 @@ impl Cache {
             Err(remote::Access::Denied) => return RemoteCheck::SessionDenied,
             Err(remote::Access::Invalid) => return RemoteCheck::Invalid,
         };
-        match library.plan(album).await {
-            Ok(plan) => RemoteCheck::Plan(plan),
-            Err(remote::Access::Offline) => RemoteCheck::Offline,
-            Err(remote::Access::Denied) => RemoteCheck::AlbumDenied,
-            Err(remote::Access::Invalid) => RemoteCheck::Invalid,
-        }
+        Self::check_remote_plan(&library, album).await
     }
 
     pub async fn apply_authorization(
@@ -729,6 +736,7 @@ impl Cache {
                 return Err(remote::Access::Denied.into());
             }
             RemoteCheck::Invalid => return Err(remote::Access::Invalid.into()),
+            RemoteCheck::StorageUnavailable => return Err(ERROR.into()),
             RemoteCheck::Offline => {
                 let manifest = self.manifest(album)?;
                 manifest
@@ -741,13 +749,13 @@ impl Cache {
                 self.remove(album)?;
                 return Err("offline_album_access_changed".into());
             }
-            RemoteCheck::Plan(plan) => {
+            RemoteCheck::Verified { plan, verified_at } => {
                 let mut manifest = self.manifest(album)?;
                 if plan != manifest.plan {
                     self.remove(album)?;
                     return Err("offline_album_access_changed".into());
                 }
-                let checked = now()?;
+                let checked = manifest.checked_at.max(verified_at);
                 // Limit rewrites without allowing a reconnect to use unverified media.
                 if checked.saturating_sub(manifest.checked_at) >= 60 || !manifest.valid_at(checked)
                 {
@@ -784,7 +792,12 @@ impl Cache {
         album: Uuid,
         item: Uuid,
     ) -> Result<Authorized, String> {
-        let check = Self::check_remote(saved, album).await;
+        let library = self.connect(saved).await?;
+        let _ = self.manifest(album)?;
+        let check = match library {
+            Some(library) => Self::check_remote_plan(&library, album).await,
+            None => RemoteCheck::Offline,
+        };
         self.apply_authorization(album, item, check).await
     }
 
@@ -954,11 +967,12 @@ impl Cache {
 }
 
 pub(super) enum RemoteCheck {
-    Plan(Plan),
+    Verified { plan: Plan, verified_at: u64 },
     Offline,
     AlbumDenied,
     SessionDenied,
     Invalid,
+    StorageUnavailable,
 }
 
 #[derive(Clone)]
@@ -1002,6 +1016,7 @@ mod tests {
         album: Uuid,
         item: Uuid,
         mode: Arc<AtomicU8>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
         server: Option<JoinHandle<()>>,
     }
     impl Fixture {
@@ -1027,6 +1042,8 @@ mod tests {
             let owner = saved.account_id.clone();
             let mode = Arc::new(AtomicU8::new(0));
             let server_mode = mode.clone();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let server_requests = requests.clone();
             listener.set_nonblocking(true).unwrap();
             let server = std::thread::spawn(move || {
                 while server_mode.load(Ordering::SeqCst) != 255 {
@@ -1061,9 +1078,14 @@ mod tests {
                         .to_ascii_lowercase()
                         .contains("authorization: bearer synthetic"));
                     let path = request.split_whitespace().nth(1).unwrap();
+                    server_requests.lock().unwrap().push(path.to_owned());
                     let state = server_mode.load(Ordering::SeqCst);
                     let mut status = 200;
                     let body = match path {
+                        "/api/users/me" if state == 6 => {
+                            status = 401;
+                            Vec::new()
+                        }
                         "/api/users/me" => serde_json::json!({"id":owner}).to_string().into_bytes(),
                         "/api/desktop/capabilities" if matches!(state, 3 | 4) => {
                             status = if state == 3 { 401 } else { 503 };
@@ -1105,6 +1127,7 @@ mod tests {
                 album,
                 item,
                 mode,
+                requests,
                 server: Some(server),
             }
         }
@@ -1437,5 +1460,110 @@ mod tests {
         let mut other = fixture.saved.clone();
         other.token = "changed".into();
         assert_ne!(scope(&fixture.saved).unwrap(), scope(&other).unwrap());
+    }
+
+    #[tokio::test]
+    async fn apply_authorization_uses_verified_at_and_never_regresses_checked_at() {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let library = Library::connect(&fixture.saved).await.ok().unwrap();
+        let plan = library.plan(fixture.album).await.ok().unwrap();
+        cache
+            .download(&library, plan.clone(), |_, _| {})
+            .await
+            .unwrap();
+
+        let current = now().unwrap();
+        let initial_checked = current - 1000;
+        let verified_at = current - 300;
+        let stale_verified_at = current - 600;
+
+        let mut manifest = cache.manifest(fixture.album).unwrap();
+        manifest.checked_at = initial_checked;
+        Cache::write_manifest_with(&cache.aead, &cache.directory(fixture.album), &manifest)
+            .unwrap();
+
+        // Grace period must start at `verified_at`, not at `now()` when applying the check.
+        let access = cache
+            .apply_authorization(
+                fixture.album,
+                fixture.item,
+                RemoteCheck::Verified {
+                    plan: plan.clone(),
+                    verified_at,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(access.expires_at, verified_at.saturating_add(GRACE_SECONDS));
+        assert_eq!(
+            cache.manifest(fixture.album).unwrap().checked_at,
+            verified_at
+        );
+
+        // An older `verified_at` must never regress a newer `manifest.checked_at`.
+        let stale = cache
+            .apply_authorization(
+                fixture.album,
+                fixture.item,
+                RemoteCheck::Verified {
+                    plan,
+                    verified_at: stale_verified_at,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.expires_at, verified_at.saturating_add(GRACE_SECONDS));
+        assert_eq!(
+            cache.manifest(fixture.album).unwrap().checked_at,
+            verified_at
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_rejects_missing_local_album_before_fetching_plan_while_session_denial_clears_cache(
+    ) {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let library = Library::connect(&fixture.saved).await.ok().unwrap();
+        let plan = library.plan(fixture.album).await.ok().unwrap();
+        cache.download(&library, plan, |_, _| {}).await.unwrap();
+        assert_eq!(cache.album_ids().unwrap(), vec![fixture.album]);
+
+        let missing_album = Uuid::new_v4();
+        fixture.requests.lock().unwrap().clear();
+        let err = cache
+            .authorize(&fixture.saved, missing_album, fixture.item)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "runtime_file_unavailable");
+        {
+            let seen = fixture.requests.lock().unwrap();
+            assert!(seen.iter().any(|p| p == "/api/desktop/capabilities"));
+            assert!(seen.iter().any(|p| p == "/api/users/me"));
+            assert!(
+                !seen.iter().any(|p| p.starts_with("/api/albums/")),
+                "must not fetch remote album plan when local manifest is missing: {seen:?}"
+            );
+        }
+        assert_eq!(cache.album_ids().unwrap(), vec![fixture.album]);
+
+        // Session denial must still clear the entire local cache even for a missing album.
+        fixture.mode.store(6, Ordering::SeqCst);
+        fixture.requests.lock().unwrap().clear();
+        let err = cache
+            .authorize(&fixture.saved, missing_album, fixture.item)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "offline_album_access_changed");
+        assert!(cache.album_ids().unwrap().is_empty());
+        assert!(!fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/api/albums/")));
     }
 }

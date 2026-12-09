@@ -44,6 +44,17 @@ fn playback_matches(native: &OfflineAlbums, id: Uuid, album: Uuid, item: Uuid) -
     })
 }
 
+fn clear_matching_playback(native: &OfflineAlbums, id: Uuid, album: Uuid, item: Uuid) {
+    if let Ok(mut slot) = native.playback.lock() {
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.album == album && p.item == item)
+        {
+            *slot = None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_background_refresh(
     native: &OfflineAlbums,
@@ -63,10 +74,13 @@ async fn run_background_refresh(
             _ = cancelled.changed() => return,
             permit = native.operation.lock() => permit,
         };
-        if cancelled.has_changed().unwrap_or(true)
-            || !playback_matches(native, id, album, item)
-            || !cache.has_manifest(album)
-        {
+        if cancelled.has_changed().unwrap_or(true) || !playback_matches(native, id, album, item) {
+            return;
+        }
+        if !cache.has_manifest(album) {
+            if !cancelled.has_changed().unwrap_or(true) {
+                clear_matching_playback(native, id, album, item);
+            }
             return;
         }
     }
@@ -628,6 +642,128 @@ mod tests {
         assert!(!refreshing2.load(Ordering::Acquire));
         assert!(native.playback.lock().unwrap().is_none());
         assert!(cache.cached_album_ids().is_empty());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn background_refresh_invalidates_matching_grant_when_manifest_is_unreadable_or_missing()
+    {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-playback-missing-{}", Uuid::new_v4()));
+        crate::runtime_store::create_private_directory(&base).unwrap();
+        let server = StallingServer::new();
+        let cache = Arc::new(Cache::new_for_test(&base, &server.saved));
+        let library = Library::connect(&server.saved).await.ok().unwrap();
+        let plan = library.plan(server.album).await.ok().unwrap();
+        cache.download(&library, plan, |_, _| {}).await.unwrap();
+        let access = cache
+            .authorize(&server.saved, server.album, server.item)
+            .await
+            .unwrap();
+
+        // Corrupt the cached manifest so `has_manifest` fails without touching the network.
+        let manifest_path = base
+            .join("offline-albums-by-session")
+            .join(crate::connection::photo_session_scope(&server.saved))
+            .join(server.album.to_string())
+            .join("album");
+        assert!(manifest_path.is_file());
+        std::fs::write(&manifest_path, b"corrupted").unwrap();
+        assert!(!cache.has_manifest(server.album));
+
+        // 1. Matching active grant is invalidated when the manifest cannot be read.
+        let native = Arc::new(OfflineAlbums::default());
+        let grant_id = Uuid::new_v4();
+        let refreshing = Arc::new(AtomicBool::new(true));
+        *native.playback.lock().unwrap() = Some(Playback {
+            id: grant_id,
+            album: server.album,
+            item: server.item,
+            access: access.clone(),
+            cache: cache.clone(),
+            checked: Instant::now() - Duration::from_secs(20),
+            touched: Instant::now(),
+            refreshing: refreshing.clone(),
+        });
+        run_background_refresh(
+            &native,
+            cache.clone(),
+            server.saved.clone(),
+            grant_id,
+            server.album,
+            server.item,
+            native.cancelled.subscribe(),
+            RefreshGuard(refreshing.clone()),
+        )
+        .await;
+        assert!(!refreshing.load(Ordering::Acquire));
+        assert!(native.playback.lock().unwrap().is_none());
+
+        // 2. Replaced grant is left untouched when a stale refresh sees a missing/unreadable manifest.
+        let replaced_grant = Uuid::new_v4();
+        let stale_grant = Uuid::new_v4();
+        *native.playback.lock().unwrap() = Some(Playback {
+            id: replaced_grant,
+            album: server.album,
+            item: server.item,
+            access: access.clone(),
+            cache: cache.clone(),
+            checked: Instant::now(),
+            touched: Instant::now(),
+            refreshing: Arc::new(AtomicBool::new(false)),
+        });
+        let stale_refreshing = Arc::new(AtomicBool::new(true));
+        run_background_refresh(
+            &native,
+            cache.clone(),
+            server.saved.clone(),
+            stale_grant,
+            server.album,
+            server.item,
+            native.cancelled.subscribe(),
+            RefreshGuard(stale_refreshing.clone()),
+        )
+        .await;
+        assert!(!stale_refreshing.load(Ordering::Acquire));
+        assert_eq!(
+            native.playback.lock().unwrap().as_ref().unwrap().id,
+            replaced_grant
+        );
+
+        // 3. Cancelled refresh leaves the grant untouched even if the manifest is missing.
+        let missing_album = Uuid::new_v4();
+        *native.playback.lock().unwrap() = Some(Playback {
+            id: replaced_grant,
+            album: missing_album,
+            item: server.item,
+            access,
+            cache: cache.clone(),
+            checked: Instant::now(),
+            touched: Instant::now(),
+            refreshing: Arc::new(AtomicBool::new(false)),
+        });
+        let cancelled = native.cancelled.subscribe();
+        native.cancelled.send_replace(());
+        let cancelled_refreshing = Arc::new(AtomicBool::new(true));
+        run_background_refresh(
+            &native,
+            cache,
+            server.saved.clone(),
+            replaced_grant,
+            missing_album,
+            server.item,
+            cancelled,
+            RefreshGuard(cancelled_refreshing.clone()),
+        )
+        .await;
+        assert!(!cancelled_refreshing.load(Ordering::Acquire));
+        assert_eq!(
+            native.playback.lock().unwrap().as_ref().unwrap().id,
+            replaced_grant
+        );
 
         let _ = std::fs::remove_dir_all(base);
     }
