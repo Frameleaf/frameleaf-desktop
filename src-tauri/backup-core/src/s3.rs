@@ -339,7 +339,8 @@ impl S3Store {
             Some(limit) => (limit / divisor).clamp(1, MIN_PUT_RATE),
             None => MIN_PUT_RATE,
         };
-        let transfer_ms = (u128::from(len) * 1000).div_ceil(u128::from(rate));
+        // Allow 2x headroom on top of the nominal transfer duration for TCP/scheduler jitter.
+        let transfer_ms = (u128::from(len) * 2000).div_ceil(u128::from(rate));
         let transfer = Duration::from_millis(transfer_ms.min(MAX_PUT_TIMEOUT.as_millis()) as u64);
         base.saturating_add(transfer).min(MAX_PUT_TIMEOUT)
     }

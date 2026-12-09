@@ -228,7 +228,9 @@ fn stand_in() -> (String, Arc<Mutex<State>>) {
                             .get("content-length")
                             .map_or(0, |length| length.parse().unwrap())
                     ];
-                    reader.read_exact(&mut body).unwrap();
+                    if reader.read_exact(&mut body).is_err() {
+                        break;
+                    }
                     let (path, query_text) = target.split_once('?').unwrap_or((&target, ""));
                     let query: BTreeMap<String, String> = query_text
                         .split('&')
