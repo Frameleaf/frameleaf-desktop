@@ -580,11 +580,23 @@ impl Cache {
                             let tx = tx.clone();
                             let remaining = remaining.clone();
                             async move {
-                                remaining
-                                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                                        cur.checked_sub(disk_bytes)
-                                    })
-                                    .map_err(|_| "offline_album_storage_limit".to_string())?;
+                                loop {
+                                    let cur = remaining.load(Ordering::Acquire);
+                                    let Some(next) = cur.checked_sub(disk_bytes) else {
+                                        return Err("offline_album_storage_limit".to_string());
+                                    };
+                                    if remaining
+                                        .compare_exchange_weak(
+                                            cur,
+                                            next,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        break;
+                                    }
+                                }
                                 tx.send((block, plaintext))
                                     .await
                                     .map_err(|_| ERROR.to_string())

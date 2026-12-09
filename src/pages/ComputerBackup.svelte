@@ -103,11 +103,12 @@
     return () => clearInterval(timer);
   });
 
-  // Browser approval poll: every 5s only while connecting and visible.
+  // Browser approval poll: refresh status every 1s and poll Cloud every 5s while connecting and visible.
   $effect(() => {
     if (!native || hidden || !isConnecting) return;
-    const timer = setInterval(() => { if (!document.hidden) void poll(); }, 5000);
-    return () => clearInterval(timer);
+    const statusTimer = setInterval(() => { if (!document.hidden) void load(); }, 1000);
+    const connectTimer = setInterval(() => { if (!document.hidden) void poll(); }, 5000);
+    return () => { clearInterval(statusTimer); clearInterval(connectTimer); };
   });
 
   // Periodic background refresh: every 10s only while enabled, idle, and visible.
