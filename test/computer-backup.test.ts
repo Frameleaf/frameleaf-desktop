@@ -26,13 +26,13 @@ test('the next daily backup is today until it has run, then tomorrow', () => {
 });
 
 test('recent runs and totals read as the prototype does', () => {
-  const run: Run = { at: Date.now(), kind: 'backup', ok: true, files: 26_556, bytes: 1.1e9, tookMs: 9 * 60_000, problem: null, from: null, original: null };
+  const run: Run = { at: Date.now(), kind: 'backup', ok: true, files: 26_556, bytes: 1.1 * 1024 ** 3, tookMs: 9 * 60_000, problem: null, from: null, original: null };
   assert.match(runRow(run, () => '').detail, /1\.1 GB new · 26,556 files · took 9 minutes$/);
   const failed = runRow({ ...run, ok: false, problem: 'computer_backup_cloud_unreachable' }, () => 'Frameleaf Cloud couldn’t be reached.');
   assert.equal(failed.title, 'Didn’t finish');
   assert.match(failed.detail, /couldn’t be reached\. The next backup carried on/);
   assert.equal(runRow({ ...run, kind: 'restore', files: 2, original: true }, () => '').title, 'Restored 2 files');
-  assert.equal(formatBytes(62.2e9), '62.2 GB');
+  assert.equal(formatBytes(62.2 * 1024 ** 3), '62.2 GB');
   const folder = { id: 'a', name: 'A', path: '/a', photos: false };
   assert.deepEqual(protectedTotals([{ ...folder, on: true, size: 10, files: 2 }, { ...folder, on: false, size: 99, files: 9 }]), { bytes: 10, files: 2, count: 1 });
 });

@@ -37,31 +37,47 @@
   let notice = $state('');
   let hidden = $state(typeof document !== 'undefined' && document.hidden);
   let alive = true;
-  let loadPromise: Promise<void> | null = null;
-  let loadQueued = false;
+  let inFlightLoad: Promise<void> | null = null;
+  let nextLoadPromise: Promise<void> | null = null;
+  let resolveNextLoad: (() => void) | null = null;
   let pollingConnect = false;
   const fail = (error: unknown) => { failure = explainError(error); };
 
+  function runSingleLoad(): Promise<void> {
+    const promise = (async () => {
+      try {
+        const latest = await invoke<ComputerBackupView>('computer_backup_status');
+        if (alive) view = latest;
+      } catch (error) {
+        if (alive) fail(error);
+      }
+    })().finally(() => {
+      inFlightLoad = null;
+      const resolveQueued = resolveNextLoad;
+      nextLoadPromise = null;
+      resolveNextLoad = null;
+      if (resolveQueued) {
+        if (alive && native) {
+          void runSingleLoad().finally(resolveQueued);
+        } else {
+          resolveQueued();
+        }
+      }
+    });
+    inFlightLoad = promise;
+    return promise;
+  }
+
   function load(): Promise<void> {
     if (!native || !alive) return Promise.resolve();
-    if (loadPromise) {
-      loadQueued = true;
-      return loadPromise;
+    if (!inFlightLoad) return runSingleLoad();
+    // Return a promise bounded to the single follow-up fetch, so future polling ticks cannot extend it.
+    if (!nextLoadPromise) {
+      nextLoadPromise = new Promise<void>(resolve => {
+        resolveNextLoad = resolve;
+      });
     }
-    loadPromise = (async () => {
-      do {
-        loadQueued = false;
-        try {
-          const latest = await invoke<ComputerBackupView>('computer_backup_status');
-          if (alive) view = latest;
-        } catch (error) {
-          if (alive) fail(error);
-        }
-      } while (alive && loadQueued);
-    })().finally(() => {
-      loadPromise = null;
-    });
-    return loadPromise;
+    return nextLoadPromise;
   }
   onMount(() => {
     if (!native) return;
@@ -111,9 +127,9 @@
     return () => { clearInterval(statusTimer); clearInterval(connectTimer); };
   });
 
-  // Periodic background refresh: every 10s only while enabled, idle, and visible.
+  // Periodic background refresh: every 10s while enabled and idle, or retrying after initial load failure (view === null).
   $effect(() => {
-    if (!native || hidden || !isEnabled || isRunning) return;
+    if (!native || hidden || isRunning || (view !== null && !isEnabled)) return;
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 10_000);
     return () => clearInterval(timer);
   });
@@ -299,7 +315,13 @@
     if (sheet === 'restore') return restore();
     if (sheet === 'passphrase') return act(async () => { await invoke('computer_backup_locked_copy', { passphrase }); sheet = null; });
     if (sheet === 'delete') return act(async () => { await invoke('computer_backup_delete'); sheet = null; });
-    if (sheet === 'disconnect') return act(async () => { await invoke('computer_backup_disconnect'); sheet = null; takeover = false; tab = 'overview'; });
+    if (sheet === 'disconnect') return act(async () => {
+      const outcome = await invoke<string | undefined>('computer_backup_disconnect');
+      sheet = null; takeover = false; tab = 'overview';
+      if (outcome === 'local_only') {
+        notice = 'This computer’s local backup link was cleared, but its saved key was damaged so Frameleaf Cloud could not be contacted to remove it from your account.';
+      }
+    });
   }
   const sheetTitle = $derived(sheet === 'unsaved' ? 'Save your changes?' : sheet === 'restore' ? 'Where should they go?' : sheet === 'delete' ? `Delete “${view?.computer}” backups?` : sheet === 'passphrase' ? 'Lock the copy with a passphrase' : `Disconnect “${view?.computer}”?`);
   const until = (iso: string) => new Date(iso).toLocaleDateString([], { day: 'numeric', month: 'long' });

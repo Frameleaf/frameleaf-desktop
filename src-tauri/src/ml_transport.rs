@@ -8,7 +8,7 @@ use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
     Arc,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1208,6 +1208,28 @@ impl WorkerTransport {
         streaming: bool,
         ensure_session: bool,
     ) -> Result<Response, String> {
+        self.send_serialized_tracked(
+            method,
+            path,
+            operation,
+            payload,
+            streaming,
+            ensure_session,
+            None,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn send_serialized_tracked(
+        &self,
+        method: Method,
+        path: &str,
+        operation: &str,
+        payload: &str,
+        streaming: bool,
+        ensure_session: bool,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<Response, String> {
         let mut connection = self.0.lock_owned().await;
         if ensure_session {
             connection = ensure_current_owned(connection).await?;
@@ -1223,6 +1245,9 @@ impl WorkerTransport {
             streaming,
         )
         .await?;
+        if let Some(flag) = dispatched {
+            flag.store(true, Ordering::Release);
+        }
         let response = if streaming {
             tokio::time::timeout(std::time::Duration::from_secs(30), request.send())
                 .await
@@ -1257,6 +1282,7 @@ impl WorkerTransport {
     /// `inline_input_max_bytes` so thumbnails/text avoid an extra round trip.
     /// `wait_ms` should be `0` while tasks are in hand so a long-poll never stalls heartbeats,
     /// inputs, results, or video transcodes on the serialized connection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn claim_batch(
         &self,
         model_keys: &[String],
@@ -1265,27 +1291,53 @@ impl WorkerTransport {
         wait_ms: u64,
         inline_input_max_bytes: usize,
     ) -> Result<Vec<DirectTask>, String> {
+        self.claim_batch_tracked(
+            model_keys,
+            max_tasks,
+            slots,
+            wait_ms,
+            inline_input_max_bytes,
+            None,
+        )
+        .await
+    }
+    pub(crate) async fn claim_batch_tracked(
+        &self,
+        model_keys: &[String],
+        max_tasks: usize,
+        slots: Option<usize>,
+        wait_ms: u64,
+        inline_input_max_bytes: usize,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<Vec<DirectTask>, String> {
         if model_keys.is_empty() {
             return Err("worker_models_unavailable".into());
         }
+        let concurrent_leases = self.0.lock().await.concurrent_leases;
+        let effective_max_tasks = if concurrent_leases {
+            max_tasks.clamp(1, 16)
+        } else {
+            1
+        };
         let mut payload = serde_json::json!({
             "modelKeys": model_keys,
             "waitMs": wait_ms.min(20_000),
-            "maxTasks": max_tasks.clamp(1, 16),
+            "maxTasks": effective_max_tasks,
             "inlineInputMaxBytes": inline_input_max_bytes,
         });
-        if let Some(slots) = slots {
+        if let Some(slots) = slots.filter(|_| concurrent_leases) {
             payload["slots"] = slots.clamp(1, 64).into();
         }
         let payload = payload.to_string();
         let response = self
-            .send_serialized(
+            .send_serialized_tracked(
                 Method::POST,
                 "api/desktop/worker/claim",
                 "claim",
                 &payload,
                 false,
                 true,
+                dispatched,
             )
             .await?;
         let reply: DirectClaimResponse = worker_json(response, 16 * 1024 * 1024).await?;
@@ -1509,6 +1561,36 @@ impl WorkerTransport {
     fn over(connection: Connection) -> Self {
         let clock = connection.clock.clone();
         Self(ConnectionLock::new(connection), clock)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_direct(base: &str, concurrent_leases: bool) -> Self {
+        let mut worker: SavedWorker = serde_json::from_value(serde_json::json!({
+            "serverId": "server",
+            "accountId": "account",
+            "deviceId": "device",
+            "sessionId": "1117c1ca-0495-46e9-b579-f321520c2b1a",
+            "authorizationEpoch": 2,
+            "workerToken": "a".repeat(64),
+            "expiresAt": (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .format(&Rfc3339)
+                .unwrap(),
+            "nextSequence": 1
+        }))
+        .unwrap();
+        worker.next_sequence = 1;
+        Self::over(Connection {
+            client: transport::client().unwrap(),
+            streaming_client: None,
+            base: Url::parse(base).unwrap(),
+            reserved: worker.next_sequence,
+            worker,
+            identity: DeviceIdentity::generate(),
+            checkpoint: |_, _| Ok(()),
+            clock: Arc::default(),
+            report_withdrawn: false,
+            concurrent_leases: false,
+        })
+        .with_concurrent_leases(concurrent_leases)
     }
     pub fn load(saved: &SavedConnection) -> Result<Self, String> {
         let worker: SavedWorker =
@@ -1963,6 +2045,100 @@ mod renewal_tests {
                 "{field}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_claim_gates_slots_and_max_tasks_on_concurrent_leases_capability() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut payloads = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let end = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0);
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .map_or(0, |v| v.trim().parse().unwrap());
+                        if raw.len() >= pos + 4 + len {
+                            break pos;
+                        }
+                    }
+                };
+                let envelope: serde_json::Value = serde_json::from_slice(&raw[end + 4..]).unwrap();
+                let payload: serde_json::Value =
+                    serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+                payloads.push(payload);
+                let reply = r#"{"tasks":[]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                )
+                .unwrap();
+            }
+            payloads
+        });
+
+        let make_transport = |concurrent: bool| {
+            let mut w = worker();
+            w.expires_at = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .format(&Rfc3339)
+                .unwrap();
+            let identity = DeviceIdentity::generate();
+            WorkerTransport::over(Connection {
+                client: transport::client().unwrap(),
+                streaming_client: None,
+                base: Url::parse(&format!("http://{addr}/")).unwrap(),
+                reserved: w.next_sequence,
+                worker: w,
+                identity,
+                checkpoint: |_, _| Ok(()),
+                clock: Arc::default(),
+                report_withdrawn: false,
+                concurrent_leases: false,
+            })
+            .with_concurrent_leases(concurrent)
+        };
+
+        let models = vec!["clip:test".to_owned()];
+        let single = make_transport(false);
+        assert!(single
+            .claim_batch(&models, 4, Some(4), 0, 512 * 1024)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let multi = make_transport(true);
+        assert!(multi
+            .claim_batch(&models, 4, Some(4), 0, 512 * 1024)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let payloads = server.join().unwrap();
+        assert_eq!(payloads.len(), 2);
+        // Without workerConcurrentLeases: omit `slots` and clamp `maxTasks` to 1.
+        assert!(payloads[0].get("slots").is_none());
+        assert_eq!(payloads[0]["maxTasks"], 1);
+        // With workerConcurrentLeases: include `slots` and requested `maxTasks`.
+        assert_eq!(payloads[1]["slots"], 4);
+        assert_eq!(payloads[1]["maxTasks"], 4);
     }
 }
 

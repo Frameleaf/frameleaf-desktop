@@ -7,7 +7,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -110,8 +110,8 @@ impl Progress {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        let paused = self.user_paused.load(Ordering::Acquire);
         let mut current = self.status.lock().unwrap();
+        let paused = self.user_paused.load(Ordering::Acquire);
         // Do not overwrite an explicit user pause transition (`pausing`) with transient worker states.
         if paused && current.state == "pausing" && state != "paused" && state != "stopped" {
             return;
@@ -448,6 +448,22 @@ fn session_saved(saved: &SavedConnection) -> bool {
 const NO_WORK_RECHECK: Duration = Duration::from_secs(5 * 60);
 /// How often a working computer asks the server which models its tasks use now.
 const MODEL_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// Whether a description workload skipped for `workload_memory_low` can now be retried.
+/// Only returns `true` after `MODEL_RECHECK` has elapsed and a fresh resource sample passes the
+/// description memory floor, so other workloads keep serving uninterrupted while memory stays low.
+fn deferred_description_ready(
+    deferred_memory: Option<u64>,
+    elapsed: Duration,
+    sample: impl FnOnce() -> Option<crate::resource_policy::Snapshot>,
+) -> bool {
+    let Some(floor) = deferred_memory else {
+        return false;
+    };
+    if elapsed < MODEL_RECHECK {
+        return false;
+    }
+    sample().is_some_and(|status| status.refusal(floor).is_none())
+}
 /// How long until a task the server refused here (not the model: the library's index, say) is
 /// offered again. While an administrator's change of the search model is still being applied
 /// on the server the wait is short; a library built with another model is a long one.
@@ -2333,6 +2349,7 @@ async fn serve(
         let mut direct_profiles = Vec::new();
         let mut direct_caches = Vec::new();
         let mut memory_by_cache = std::collections::BTreeMap::new();
+        let mut deferred_description_memory: Option<u64> = None;
         'group: for group in &groups {
             let workload = group[0]
                 .model_key()
@@ -2365,6 +2382,12 @@ async fn serve(
                         status.refusal(profile.minimum_memory()),
                         Some("memory_low" | "memory_unknown")
                     ) {
+                        refused_at.insert(workload.to_owned(), tokio::time::Instant::now());
+                        deferred_description_memory = Some(
+                            deferred_description_memory.map_or(profile.minimum_memory(), |floor| {
+                                floor.max(profile.minimum_memory())
+                            }),
+                        );
                         progress.workload(
                             workload,
                             "unavailable",
@@ -2487,16 +2510,22 @@ async fn serve(
                 local_limit(accelerated, cores, free_memory, required_memory)
             };
             let local = local_limits.0;
-            let at_once = concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling());
+            let at_once = match several_leases {
+                true => concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling()),
+                false => 1,
+            };
             let limit_reason = concurrent_limit(
-                true,
+                several_leases,
                 &limits,
                 &ready,
                 local_limits,
                 progress.capacity_ceiling(),
             );
             progress.running_at_once(at_once, limit_reason);
-            let threads = local.clamp(1, MOST_AT_ONCE);
+            let threads = match several_leases {
+                true => local.clamp(1, MOST_AT_ONCE),
+                false => 1,
+            };
             let scratch = paths.data.join("scratch");
             let cache_for_start = cache.clone();
             let groups_for_start = direct_groups.clone();
@@ -2532,6 +2561,7 @@ async fn serve(
             let watch_source = source.clone();
             let watch_provider = provider.clone();
             let watch_signature = signature.clone();
+            let watch_deferred_description_memory = deferred_description_memory;
             let stop_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let watch_reason = stop_reason.clone();
             let restart_models = Arc::new(AtomicBool::new(false));
@@ -2577,6 +2607,7 @@ async fn serve(
                         break;
                     }
                     if last_model_check.elapsed() >= MODEL_RECHECK {
+                        let check_elapsed = last_model_check.elapsed();
                         last_model_check = std::time::Instant::now();
                         // Always let session renewal finish so a rotated token is persisted.
                         let _ = watch_worker.maintain_session().await;
@@ -2595,6 +2626,22 @@ async fn serve(
                         };
                         if let Ok(latest) = inventory {
                             if inventory_signature(&latest) != watch_signature {
+                                watch_restart.store(true, Ordering::Release);
+                                let _ = watch_tx.send(true);
+                                break;
+                            }
+                        }
+                        if watch_deferred_description_memory.is_some() {
+                            let sampled = tauri::async_runtime::spawn_blocking(
+                                crate::resource_policy::sample,
+                            )
+                            .await
+                            .ok();
+                            if deferred_description_ready(
+                                watch_deferred_description_memory,
+                                check_elapsed,
+                                || sampled,
+                            ) {
                                 watch_restart.store(true, Ordering::Release);
                                 let _ = watch_tx.send(true);
                                 break;
@@ -2636,6 +2683,11 @@ async fn serve(
                 dropped: None,
                 refused_in_a_row: 0,
             }));
+            let live_at_once = Arc::new(AtomicUsize::new(at_once.max(1) as usize));
+            let completed_at_once = live_at_once.clone();
+            let dropped_at_once = live_at_once.clone();
+            let completed_limits = limits.clone();
+            let completed_ready = ready.clone();
             let completed_trouble = direct_trouble.clone();
             let completed_accel = accelerated_models.clone();
             let dropped_trouble = direct_trouble.clone();
@@ -2645,7 +2697,7 @@ async fn serve(
                 .run_pipelined(
                     worker.clone(),
                     model_keys.clone(),
-                    at_once as usize,
+                    live_at_once,
                     cancel_rx,
                     crate::native_predictor::DirectHooks {
                         on_state: Arc::new(move |state| state_progress.set(state, None)),
@@ -2660,6 +2712,26 @@ async fn serve(
                             state.recovered |= well;
                             if clean && completed_progress.capacity_ceiling().is_some() {
                                 completed_progress.raise_capacity();
+                                let more = match several_leases {
+                                    true => concurrent_tasks(
+                                        &completed_limits,
+                                        &completed_ready,
+                                        local,
+                                        completed_progress.capacity_ceiling(),
+                                    ),
+                                    false => 1,
+                                };
+                                completed_at_once.store(more as usize, Ordering::Release);
+                                completed_progress.running_at_once(
+                                    more,
+                                    concurrent_limit(
+                                        several_leases,
+                                        &completed_limits,
+                                        &completed_ready,
+                                        local_limits,
+                                        completed_progress.capacity_ceiling(),
+                                    ),
+                                );
                             }
                         }),
                         on_dropped: Arc::new(move |model_key, code| {
@@ -2671,9 +2743,12 @@ async fn serve(
                                 "runtime_prediction_refused" => state.refused_in_a_row + 1,
                                 _ => 0,
                             };
-                            if state.refused_in_a_row >= 2 && at_once > 1 {
+                            let current = dropped_at_once.load(Ordering::Acquire) as u32;
+                            if state.refused_in_a_row >= 2 && current > 1 {
                                 state.refused_in_a_row = 0;
-                                dropped_progress.lower_capacity((at_once / 2).max(1));
+                                let fewer = (current / 2).max(1);
+                                dropped_at_once.store(fewer as usize, Ordering::Release);
+                                dropped_progress.lower_capacity(fewer);
                             }
                         }),
                     },
@@ -6710,5 +6785,115 @@ mod tests {
             Some(std::net::IpAddr::from([127, 0, 0, 1]))
         );
         assert_eq!(network_route("not a server"), None);
+    }
+
+    #[test]
+    fn progress_set_reads_user_paused_under_the_status_lock() {
+        let setup = WorkerSetup::default();
+        let progress = Progress {
+            user_paused: setup.user_paused.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            wake: setup.pause_wake.clone(),
+            status: setup.status.clone(),
+            notify: Arc::new(|_| {}),
+        };
+        progress.set("working", None);
+        assert_eq!(setup.status().state, "working");
+
+        // Hold the status lock while a concurrent `progress.set("waiting-for-work", None)` starts
+        // before `user_paused` flips; once `pause()` finishes under the lock, the waiting `set()`
+        // must observe `user_paused == true` and keep `pausing` + `Paused`.
+        let guard = setup.status.lock().unwrap();
+        let bg = progress.clone();
+        let writer = std::thread::spawn(move || {
+            bg.set("waiting-for-work", None);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        setup.user_paused.store(true, Ordering::Release);
+        let mut status = guard;
+        status.state = "pausing".into();
+        status.control = crate::worker_control::WorkerControl::Paused;
+        status.code = Some("user_paused".into());
+        drop(status);
+        writer.join().unwrap();
+
+        let after = setup.status();
+        assert_eq!(after.state, "pausing");
+        assert_eq!(after.control, crate::worker_control::WorkerControl::Paused);
+
+        // Explicit transition to `paused` is still allowed.
+        progress.set("paused", Some("user_paused".into()));
+        let paused = setup.status();
+        assert_eq!(paused.state, "paused");
+        assert_eq!(paused.control, crate::worker_control::WorkerControl::Paused);
+    }
+
+    #[test]
+    fn deferred_description_recheck_only_restarts_when_memory_floor_is_met() {
+        use crate::resource_policy::Snapshot;
+        let floor = 6 * 1024 * 1024 * 1024u64;
+        let sampled = AtomicUsize::new(0);
+
+        // Not deferred: never samples.
+        assert!(!deferred_description_ready(None, MODEL_RECHECK, || {
+            sampled.fetch_add(1, Ordering::AcqRel);
+            Some(Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: Some(floor * 2),
+            })
+        }));
+        // Before bounded recheck interval: never samples.
+        assert!(!deferred_description_ready(
+            Some(floor),
+            MODEL_RECHECK - Duration::from_secs(1),
+            || {
+                sampled.fetch_add(1, Ordering::AcqRel);
+                Some(Snapshot {
+                    external_power: Some(true),
+                    unmetered: Some(true),
+                    available_memory: Some(floor * 2),
+                })
+            }
+        ));
+        assert_eq!(sampled.load(Ordering::Acquire), 0);
+
+        // Still short of memory / unknown / on battery: keep CLIP serving without restarting.
+        for snapshot in [
+            Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: Some(floor - 1),
+            },
+            Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: None,
+            },
+            Snapshot {
+                external_power: Some(false),
+                unmetered: Some(true),
+                available_memory: Some(floor * 2),
+            },
+        ] {
+            assert!(!deferred_description_ready(
+                Some(floor),
+                MODEL_RECHECK,
+                || Some(snapshot)
+            ));
+        }
+
+        // Memory recovered and power/network ok: trigger restart to load descriptions.
+        assert!(deferred_description_ready(
+            Some(floor),
+            MODEL_RECHECK,
+            || {
+                Some(Snapshot {
+                    external_power: Some(true),
+                    unmetered: Some(true),
+                    available_memory: Some(floor),
+                })
+            }
+        ));
     }
 }

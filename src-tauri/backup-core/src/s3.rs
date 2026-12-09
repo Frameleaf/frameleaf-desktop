@@ -38,6 +38,8 @@ pub struct S3Options {
     pub retry_delays: Vec<Duration>,
     /// Objects larger than this are sent as multipart uploads in parts of this size.
     pub part_size: usize,
+    /// Base deadline for a PUT request, extended for payload size and any upload rate limit.
+    pub part_timeout: Duration,
 }
 
 impl S3Options {
@@ -56,6 +58,7 @@ impl S3Options {
             upload_limit: None,
             retry_delays: vec![Duration::from_secs(1), Duration::from_secs(4)],
             part_size: 8 * 1024 * 1024,
+            part_timeout: CONTROL_TIMEOUT,
         }
     }
 }
@@ -64,6 +67,10 @@ pub type UploadLimit = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 const SLICE: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Assumed floor transfer speed (64 KiB/s) when sizing PUT deadlines without a lower upload limit.
+const MIN_PUT_RATE: u64 = 64 * 1024;
+/// Upper bound on computed PUT deadlines so extreme rate limits cannot overflow `Duration`.
+const MAX_PUT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const EXPIRED: [&str; 4] = [
     "ExpiredToken",
     "InvalidToken",
@@ -312,6 +319,32 @@ impl S3Store {
         })
     }
 
+    fn put_timeout(&self, body: Option<&BodySlice>) -> Duration {
+        let base = self.options.part_timeout;
+        let Some(body) = body else {
+            return base;
+        };
+        let len = (body.end - body.start) as u64;
+        if len == 0 {
+            return base;
+        }
+        let divisor = body.divisor.max(1);
+        let rate = match self
+            .options
+            .upload_limit
+            .as_ref()
+            .and_then(|limit| limit())
+            .filter(|limit| *limit > 0)
+        {
+            Some(limit) => (limit / divisor).clamp(1, MIN_PUT_RATE),
+            None => MIN_PUT_RATE,
+        };
+        let transfer_ms = (u128::from(len) * 1000).div_ceil(u128::from(rate));
+        let transfer = Duration::from_millis(transfer_ms.min(MAX_PUT_TIMEOUT.as_millis()) as u64);
+        base.saturating_add(transfer).min(MAX_PUT_TIMEOUT)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn send_once(
         &self,
         renew: bool,
@@ -320,6 +353,7 @@ impl S3Store {
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
         body: Option<&BodySlice>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> std::result::Result<Answer, SendFailure> {
         let object_path = key.map_or(String::new(), |key| {
             format!(
@@ -377,7 +411,9 @@ impl S3Store {
             }
         );
         let mut request = self.client.request(method.parse().expect("a method"), url);
-        if method == "POST" || method == "DELETE" || (method == "GET" && key.is_none()) {
+        if method == "PUT" {
+            request = request.timeout(self.put_timeout(body));
+        } else if method == "POST" || method == "DELETE" || (method == "GET" && key.is_none()) {
             request = request.timeout(CONTROL_TIMEOUT);
         }
         for (name, value) in &signed {
@@ -394,6 +430,7 @@ impl S3Store {
                 allowance: Duration::ZERO,
                 limit: self.options.upload_limit.clone(),
                 divisor,
+                cancel: cancel.cloned(),
             };
             request = request.body(reqwest::blocking::Body::sized(reader, len));
         }
@@ -457,11 +494,35 @@ impl S3Store {
         headers: &[(&str, &str)],
         body: Option<BodySlice>,
     ) -> Result<Answer> {
+        self.send_cancelable(method, key, query, headers, body, None)
+    }
+
+    fn send_cancelable(
+        &self,
+        method: &str,
+        key: Option<&str>,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: Option<BodySlice>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Answer> {
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
         let mut renewed = false;
         let mut attempt = 0;
         loop {
-            match self.send_once(renewed, method, key, query, headers, body.as_ref()) {
+            if cancelled() {
+                return Err(Error::S3 {
+                    message: format!(
+                        "Upload cancelled ({method} {})",
+                        key.unwrap_or("the bucket")
+                    ),
+                    status: None,
+                    code: None,
+                });
+            }
+            match self.send_once(renewed, method, key, query, headers, body.as_ref(), cancel) {
                 Ok(answer) => return Ok(answer),
+                Err(SendFailure { error, .. }) if cancelled() => return Err(error),
                 // Expired credentials are asked for again once; that doesn't count as a retry.
                 Err(SendFailure {
                     error:
@@ -488,12 +549,36 @@ impl S3Store {
                         });
                     }
                     let delay = jitter_delay(self.options.retry_delays[attempt]);
-                    sleep(retry_after.map_or(delay, |ra| ra.max(delay)));
+                    let wait = retry_after.map_or(delay, |ra| ra.max(delay));
+                    if sleep_or_cancel(wait, cancel.map(Arc::as_ref)) {
+                        return Err(Error::S3 {
+                            status,
+                            message,
+                            code,
+                        });
+                    }
                     attempt += 1;
                 }
                 Err(SendFailure { error, .. }) => return Err(error),
             }
         }
+    }
+}
+
+fn sleep_or_cancel(duration: Duration, cancel: Option<&AtomicBool>) -> bool {
+    let Some(cancel) = cancel else {
+        sleep(duration);
+        return false;
+    };
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -507,10 +592,21 @@ struct Throttled {
     allowance: Duration,
     limit: Option<UploadLimit>,
     divisor: u64,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Read for Throttled {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ));
+        }
         let slice = (self.end - self.at).min(SLICE).min(out.len());
         out[..slice].copy_from_slice(&self.body[self.at..self.at + slice]);
         self.at += slice;
@@ -527,7 +623,12 @@ impl Read for Throttled {
                 if let Some(ahead) =
                     (self.started + self.allowance).checked_duration_since(Instant::now())
                 {
-                    sleep(ahead);
+                    if sleep_or_cancel(ahead, self.cancel.as_deref()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "upload cancelled",
+                        ));
+                    }
                 }
             }
             None => self.allowance = self.started.elapsed(),
@@ -561,7 +662,7 @@ impl Store for S3Store {
             let part_count = body.len().div_ceil(part_size);
             let shared = Arc::new(body.to_vec());
             let next_part = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
+            let failed = Arc::new(AtomicBool::new(false));
             let etags: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; part_count]);
             let first_error: Mutex<Option<Error>> = Mutex::new(None);
             let workers = part_count.min(4);
@@ -570,11 +671,11 @@ impl Store for S3Store {
                 for _ in 0..workers {
                     let shared = shared.clone();
                     let next_part = &next_part;
-                    let failed = &failed;
+                    let failed = failed.clone();
                     let etags = &etags;
                     let first_error = &first_error;
                     scope.spawn(move || loop {
-                        if failed.load(Ordering::Relaxed) {
+                        if failed.load(Ordering::Acquire) {
                             return;
                         }
                         let index = next_part.fetch_add(1, Ordering::Relaxed);
@@ -585,7 +686,7 @@ impl Store for S3Store {
                         let end = (start + part_size).min(shared.len());
                         let number = (index + 1).to_string();
                         let outcome = self
-                            .send(
+                            .send_cancelable(
                                 "PUT",
                                 Some(key),
                                 &[("partNumber", &number), ("uploadId", upload_id_ref)],
@@ -596,6 +697,7 @@ impl Store for S3Store {
                                     end,
                                     divisor: workers as u64,
                                 }),
+                                Some(&failed),
                             )
                             .and_then(|answer| {
                                 answer.etag.ok_or_else(|| Error::S3 {
@@ -610,10 +712,12 @@ impl Store for S3Store {
                                 etags.lock().unwrap()[index] = Some(etag);
                             }
                             Err(err) => {
-                                failed.store(true, Ordering::Relaxed);
-                                let mut slot = first_error.lock().unwrap();
-                                if slot.is_none() {
-                                    *slot = Some(err);
+                                if !failed.load(Ordering::Acquire) {
+                                    let mut slot = first_error.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    failed.store(true, Ordering::Release);
                                 }
                                 return;
                             }

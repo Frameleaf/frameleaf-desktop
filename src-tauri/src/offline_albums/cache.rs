@@ -696,17 +696,74 @@ impl Cache {
         Ok(albums)
     }
 
-    pub async fn authorize(
+    pub(super) fn has_manifest(&self, album: Uuid) -> bool {
+        self.manifest(album).is_ok()
+    }
+
+    pub async fn check_remote(saved: &SavedConnection, album: Uuid) -> RemoteCheck {
+        let library = match Library::connect(saved).await {
+            Ok(library) => library,
+            Err(remote::Access::Offline) => return RemoteCheck::Offline,
+            Err(remote::Access::Denied) => return RemoteCheck::SessionDenied,
+            Err(remote::Access::Invalid) => return RemoteCheck::Invalid,
+        };
+        match library.plan(album).await {
+            Ok(plan) => RemoteCheck::Plan(plan),
+            Err(remote::Access::Offline) => RemoteCheck::Offline,
+            Err(remote::Access::Denied) => RemoteCheck::AlbumDenied,
+            Err(remote::Access::Invalid) => RemoteCheck::Invalid,
+        }
+    }
+
+    pub async fn apply_authorization(
         &self,
-        saved: &SavedConnection,
         album: Uuid,
         item: Uuid,
+        check: RemoteCheck,
     ) -> Result<Authorized, String> {
-        let library = self.connect(saved).await?;
-        let manifest = self
-            .validated(library.as_ref(), self.manifest(album)?)
-            .await?
-            .ok_or("offline_album_access_changed")?;
+        let manifest = match check {
+            RemoteCheck::SessionDenied => {
+                for id in self.album_ids()? {
+                    self.remove(id)?;
+                }
+                return Err(remote::Access::Denied.into());
+            }
+            RemoteCheck::Invalid => return Err(remote::Access::Invalid.into()),
+            RemoteCheck::Offline => {
+                let manifest = self.manifest(album)?;
+                manifest
+                    .valid_at(now()?)
+                    .then_some(manifest)
+                    .ok_or("offline_album_access_changed")?
+            }
+            RemoteCheck::AlbumDenied => {
+                let _ = self.manifest(album)?;
+                self.remove(album)?;
+                return Err("offline_album_access_changed".into());
+            }
+            RemoteCheck::Plan(plan) => {
+                let mut manifest = self.manifest(album)?;
+                if plan != manifest.plan {
+                    self.remove(album)?;
+                    return Err("offline_album_access_changed".into());
+                }
+                let checked = now()?;
+                // Limit rewrites without allowing a reconnect to use unverified media.
+                if checked.saturating_sub(manifest.checked_at) >= 60 || !manifest.valid_at(checked)
+                {
+                    manifest.checked_at = checked;
+                    let dir = self.directory(manifest.plan.id);
+                    let aead = self.aead.clone();
+                    manifest = tokio::task::spawn_blocking(move || {
+                        Self::write_manifest_with(&aead, &dir, &manifest)?;
+                        Ok::<Manifest, String>(manifest)
+                    })
+                    .await
+                    .map_err(|_| ERROR.to_string())??;
+                }
+                manifest
+            }
+        };
         let media = manifest
             .plan
             .items
@@ -719,6 +776,16 @@ impl Cache {
             name: media.name.clone(),
             expires_at: manifest.checked_at.saturating_add(GRACE_SECONDS),
         })
+    }
+
+    pub async fn authorize(
+        &self,
+        saved: &SavedConnection,
+        album: Uuid,
+        item: Uuid,
+    ) -> Result<Authorized, String> {
+        let check = Self::check_remote(saved, album).await;
+        self.apply_authorization(album, item, check).await
     }
 
     pub fn range(
@@ -864,6 +931,34 @@ impl Cache {
             Err(error) => Err(error.into()),
         }
     }
+    #[cfg(test)]
+    pub(super) fn new_for_test(base: &Path, saved: &SavedConnection) -> Self {
+        let (root, _) = Self::location(base, saved);
+        runtime_store::private_directory(root.parent().unwrap()).unwrap();
+        runtime_store::private_directory(&root).unwrap();
+        Self::new(
+            base.to_path_buf(),
+            root,
+            Credential {
+                scope: scope(saved).unwrap(),
+                key: [71; 32],
+            },
+        )
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_album_ids(&self) -> Vec<Uuid> {
+        self.album_ids().unwrap()
+    }
+}
+
+pub(super) enum RemoteCheck {
+    Plan(Plan),
+    Offline,
+    AlbumDenied,
+    SessionDenied,
+    Invalid,
 }
 
 #[derive(Clone)]

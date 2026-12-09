@@ -269,6 +269,21 @@ fn check_location(base: &Path, approval: &crate::copy_source::CopyApproval) -> R
     Ok(())
 }
 
+fn watch_manifest(
+    consent: &Consent,
+    approval: &crate::copy_source::CopyApproval,
+    scan: crate::photo_sources::FolderScan,
+) -> Result<Manifest, String> {
+    let mut manifest = make_manifest(consent, approval, scan, None)?;
+    // Availability from the full scan is not a summary of this incremental batch.
+    manifest.availability = None;
+    // Incremental watch batches stand on their own: any files deferred by the batch cap are
+    // picked up under a new batch id on the next scan rather than continued as one import.
+    manifest.import = None;
+    manifest.more = false;
+    Ok(manifest)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_batch(
     journal: &Journal,
@@ -315,9 +330,7 @@ fn prepare_batch(
     }
     new.sort_by(|a, b| a.relative.cmp(&b.relative));
     scan.files = new;
-    let mut manifest = make_manifest(consent, approval, scan, None)?;
-    // Availability from the full scan is not a summary of this incremental batch.
-    manifest.availability = None;
+    let manifest = watch_manifest(consent, approval, scan)?;
     // With no committed batch, these slots may contain a completed batch or a pre-launch
     // checkpoint. Both have empty staging. The active id is durable before any server call.
     if fs::read_dir(batch.root.join("stage"))
@@ -934,5 +947,70 @@ mod tests {
         assert!(watch.verified.contains("verified"));
         assert!(!watch.verified.contains("changed"));
         assert!(!watch.verified.contains("pending"));
+    }
+
+    #[test]
+    fn byte_capped_watch_batches_do_not_retain_whole_import_totals() {
+        let (base, saved, identity, consent) = watched();
+        let approval = consent.approval(&saved, &identity).unwrap();
+        let size = 800 * (1u64 << 30); // 800 GiB each: two fit under the 2 TiB batch cap, third spills over.
+        let make_scan = || crate::photo_sources::FolderScan {
+            inventory: crate::photo_sources::FolderInventory {
+                path: approval.root().display().to_string(),
+                photos: 3,
+                logical_bytes: size * 3,
+                skipped: 0,
+                truncated: false,
+                availability: crate::source_metadata::AvailabilitySummary::default(),
+                root_identity: None,
+                media_identity: None,
+                empty: 0,
+            },
+            files: ["a.mov", "b.mov", "c.mov"]
+                .into_iter()
+                .map(|name| SourceFile {
+                    relative: name.into(),
+                    bytes: size,
+                    watch_version: Some(format!("v-{name}")),
+                })
+                .collect(),
+            unreadable: BTreeMap::new(),
+            more: false,
+        };
+
+        // Ordinary imports preserve continuation metadata (`import` and `more`).
+        let ordinary = make_manifest(&consent, approval, make_scan(), None).unwrap();
+        assert_eq!(ordinary.files.len(), 2);
+        assert!(ordinary.more);
+        let totals = ordinary
+            .import
+            .as_ref()
+            .expect("ordinary import tracks whole-import totals");
+        assert_eq!(totals.files, 3);
+        assert_eq!(totals.bytes, size * 3);
+
+        // Incremental watch batches stand on their own without whole-import continuation totals.
+        let watched_manifest = watch_manifest(&consent, approval, make_scan()).unwrap();
+        assert_eq!(watched_manifest.files.len(), 2);
+        assert_eq!(watched_manifest.total_bytes, size * 2);
+        assert!(watched_manifest.import.is_none());
+        assert!(!watched_manifest.more);
+        assert!(watched_manifest.availability.is_none());
+
+        let mut cursor = Cursor::new(&watched_manifest).unwrap();
+        cursor.position = 2;
+        cursor.state = "complete".into();
+        let entry = serde_json::to_value(history::Entry::from_run(
+            history::Kind::Watch,
+            &watched_manifest,
+            &cursor,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(entry["status"], "complete");
+        assert_eq!(entry["verified"], 2);
+        assert_eq!(entry["total"], 2);
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

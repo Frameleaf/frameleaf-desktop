@@ -823,15 +823,17 @@ pub async fn computer_backup_locked_copy(
 }
 
 /// Stops backups and removes this computer from the account; Cloud keeps what's stored, read-only, for 30 days.
+/// Returns `"local_only"` when the local backup key was damaged so only local state could be cleared,
+/// or `"disconnected"` when remote removal succeeded (or was not required).
 #[tauri::command]
 pub async fn computer_backup_disconnect(
     window: WebviewWindow,
     state: State<'_, ComputerBackup>,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     crate::require_local(&window)?;
     no_restore()?;
     lock(&state.picked)?.clear();
-    blocking(|| {
+    let outcome = blocking(|| {
         // The takeover's steps save the older link and `taken` together under this lock.
         let _step = crate::computer_backup_takeover::one_at_a_time();
         // Taken over but not yet opened: the link is the older computer's, and removing it would
@@ -839,6 +841,7 @@ pub async fn computer_backup_disconnect(
         let locked = backup::load_settings()
             .restoring
             .is_some_and(|restoring| restoring.locked());
+        let mut outcome = "disconnected";
         if let Some(link) = backup::link()?.filter(|_| !locked) {
             match Cloud::try_new(link) {
                 Ok(cloud) => match cloud.call(reqwest::Method::DELETE, "/v1/instance", None) {
@@ -846,7 +849,9 @@ pub async fn computer_backup_disconnect(
                     Err(refusal) if refusal.status == 401 || refusal.status == 404 => {}
                     Err(refusal) => return Err(refusal.code()),
                 },
-                Err(code) if code == "computer_backup_key_damaged" => {}
+                Err(code) if code == "computer_backup_key_damaged" => {
+                    outcome = "local_only";
+                }
                 Err(code) => return Err(code),
             }
         }
@@ -862,12 +867,12 @@ pub async fn computer_backup_disconnect(
         backup::save_settings(&settings)?;
         backup::update_state(|current| *current = backup::State::default());
         backup::forget_lost();
-        Ok(())
+        Ok(outcome)
     })
     .await?;
     *lock(&state.browser)? = None;
     emit_status(&window);
-    Ok(())
+    Ok(outcome)
 }
 
 /// Deletes this computer's backups after the 30-day hold, once the owner confirms it's them.
