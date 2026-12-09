@@ -840,10 +840,14 @@ pub async fn computer_backup_disconnect(
             .restoring
             .is_some_and(|restoring| restoring.locked());
         if let Some(link) = backup::link()?.filter(|_| !locked) {
-            match Cloud::try_new(link)?.call(reqwest::Method::DELETE, "/v1/instance", None) {
-                Ok(_) => {}
-                Err(refusal) if refusal.status == 401 || refusal.status == 404 => {}
-                Err(refusal) => return Err(refusal.code()),
+            match Cloud::try_new(link) {
+                Ok(cloud) => match cloud.call(reqwest::Method::DELETE, "/v1/instance", None) {
+                    Ok(_) => {}
+                    Err(refusal) if refusal.status == 401 || refusal.status == 404 => {}
+                    Err(refusal) => return Err(refusal.code()),
+                },
+                Err(code) if code == "computer_backup_key_damaged" => {}
+                Err(code) => return Err(code),
             }
         }
         backup::ask_stop();

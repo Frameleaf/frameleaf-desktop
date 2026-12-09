@@ -162,8 +162,6 @@ pub struct Repository {
     pub index: HashMap<Id, Location>,
     /// Index objects the last `load_index` could not open.
     pub damaged_indexes: Vec<String>,
-    /// Number of index objects seen by the last `load_index`.
-    pub(crate) index_object_count: usize,
 }
 
 impl Repository {
@@ -177,7 +175,6 @@ impl Repository {
             gear,
             index: HashMap::new(),
             damaged_indexes: Vec::new(),
-            index_object_count: 0,
         })
     }
 
@@ -246,9 +243,7 @@ impl Repository {
             .map(|object| object.key)
             .collect();
         let mut indexed: HashSet<String> = HashSet::new();
-        let index_objects = self.store.list("i/")?;
-        self.index_object_count = index_objects.len();
-        for object in index_objects {
+        for object in self.store.list("i/")? {
             let sealed = self.store.get(&object.key, None)?;
             // The index is only a faster copy of what packs say about themselves. One that fails its seal is
             // left out; the packs it listed are read from their own trailers below.

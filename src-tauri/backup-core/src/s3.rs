@@ -63,6 +63,7 @@ impl S3Options {
 pub type UploadLimit = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 const SLICE: usize = 64 * 1024;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const EXPIRED: [&str; 4] = [
     "ExpiredToken",
     "InvalidToken",
@@ -298,7 +299,8 @@ impl S3Store {
         };
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(120))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .timeout(None)
             .build()
             .map_err(|error| crate::invalid(error.to_string()))?;
         Ok(S3Store {
@@ -375,23 +377,15 @@ impl S3Store {
             }
         );
         let mut request = self.client.request(method.parse().expect("a method"), url);
+        if method == "POST" || method == "DELETE" || (method == "GET" && key.is_none()) {
+            request = request.timeout(CONTROL_TIMEOUT);
+        }
         for (name, value) in &signed {
             request = request.header(name, value);
         }
         if let Some(body) = body {
             let len = (body.end - body.start) as u64;
             let divisor = body.divisor.max(1);
-            if let Some(limit) = self
-                .options
-                .upload_limit
-                .as_ref()
-                .and_then(|limit| limit())
-                .filter(|limit| *limit > 0)
-            {
-                let per_stream = (limit / divisor).max(1);
-                let budget_secs = (len / per_stream).saturating_mul(2).clamp(120, 3600);
-                request = request.timeout(Duration::from_secs(budget_secs));
-            }
             let reader = Throttled {
                 body: body.data.clone(),
                 at: body.start,

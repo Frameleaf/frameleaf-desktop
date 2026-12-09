@@ -2521,6 +2521,7 @@ async fn serve(
             });
             check_cancel(&progress.cancelled)?;
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let (watcher_stop_tx, mut watcher_stop_rx) = tokio::sync::watch::channel(false);
             let clock = WakeClock::new();
             let watch_progress = progress.clone();
             let watch_clock = clock.clone();
@@ -2538,6 +2539,9 @@ async fn serve(
             let watcher = tokio::spawn(async move {
                 let mut last_model_check = std::time::Instant::now();
                 loop {
+                    if *watcher_stop_rx.borrow_and_update() {
+                        break;
+                    }
                     if watch_progress.cancelled.load(Ordering::Acquire) {
                         let _ = watch_tx.send(true);
                         break;
@@ -2569,13 +2573,27 @@ async fn serve(
                             break;
                         }
                     }
+                    if *watcher_stop_rx.borrow_and_update() {
+                        break;
+                    }
                     if last_model_check.elapsed() >= MODEL_RECHECK {
                         last_model_check = std::time::Instant::now();
+                        // Always let session renewal finish so a rotated token is persisted.
                         let _ = watch_worker.maintain_session().await;
-                        if let Ok(latest) = watch_worker
-                            .model_inventory(&watch_source, &watch_provider)
-                            .await
-                        {
+                        if *watcher_stop_rx.borrow_and_update() {
+                            break;
+                        }
+                        let inventory = tokio::select! {
+                            biased;
+                            _ = watcher_stop_rx.changed() => {
+                                if *watcher_stop_rx.borrow_and_update() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = watch_worker.model_inventory(&watch_source, &watch_provider) => res,
+                        };
+                        if let Ok(latest) = inventory {
                             if inventory_signature(&latest) != watch_signature {
                                 watch_restart.store(true, Ordering::Release);
                                 let _ = watch_tx.send(true);
@@ -2584,23 +2602,40 @@ async fn serve(
                         }
                     }
                     tokio::select! {
+                        biased;
+                        _ = watcher_stop_rx.changed() => {
+                            if *watcher_stop_rx.borrow_and_update() {
+                                break;
+                            }
+                        }
                         _ = watch_progress.wake.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     }
                 }
             });
+            struct DirectTroubleState {
+                trouble: RuntimeTrouble,
+                recovered: bool,
+                dropped: Option<String>,
+                refused_in_a_row: u32,
+            }
             let state_progress = progress.clone();
             let activity_progress = progress.clone();
             let running_progress = progress.clone();
             let completed_progress = progress.clone();
+            let dropped_progress = progress.clone();
             let accelerated_models = Arc::new(plan.accelerated_models());
-            let direct_trouble = Arc::new(Mutex::new((
-                trouble.at_one,
-                trouble.processor_at_one,
-                trouble.clean,
-                trouble.clean_accelerated,
-                false,
-            )));
+            let direct_trouble = Arc::new(Mutex::new(DirectTroubleState {
+                trouble: RuntimeTrouble {
+                    at_one: trouble.at_one,
+                    processor_at_one: trouble.processor_at_one,
+                    clean: trouble.clean,
+                    clean_accelerated: trouble.clean_accelerated,
+                },
+                recovered: false,
+                dropped: None,
+                refused_in_a_row: 0,
+            }));
             let completed_trouble = direct_trouble.clone();
             let completed_accel = accelerated_models.clone();
             let dropped_trouble = direct_trouble.clone();
@@ -2619,54 +2654,61 @@ async fn serve(
                         on_completed: Arc::new(move |model_key, took| {
                             completed_progress.completed(Some(took));
                             let on_accel = completed_accel.contains(model_key);
-                            let mut t = completed_trouble.lock().unwrap();
-                            t.2 += 1;
-                            if t.2 >= CLEAN_RUN {
-                                t.2 = 0;
-                            }
-                            if on_accel {
-                                t.0 = 0;
-                                t.3 += 1;
-                                if t.3 >= CLEAN_RUN {
-                                    t.3 = 0;
-                                    t.4 = true;
-                                }
-                            } else {
-                                t.1 = 0;
+                            let mut state = completed_trouble.lock().unwrap();
+                            state.refused_in_a_row = 0;
+                            let (clean, well) = state.trouble.completed(on_accel);
+                            state.recovered |= well;
+                            if clean && completed_progress.capacity_ceiling().is_some() {
+                                completed_progress.raise_capacity();
                             }
                         }),
-                        on_dropped: Arc::new(move |model_key, _code| {
+                        on_dropped: Arc::new(move |model_key, code| {
                             let on_accel = dropped_accel.contains(model_key);
-                            let mut t = dropped_trouble.lock().unwrap();
-                            t.2 = 0;
-                            if on_accel {
-                                t.3 = 0;
+                            let mut state = dropped_trouble.lock().unwrap();
+                            state.trouble.refused(on_accel);
+                            state.dropped = Some(code.to_owned());
+                            state.refused_in_a_row = match code {
+                                "runtime_prediction_refused" => state.refused_in_a_row + 1,
+                                _ => 0,
+                            };
+                            if state.refused_in_a_row >= 2 && at_once > 1 {
+                                state.refused_in_a_row = 0;
+                                dropped_progress.lower_capacity((at_once / 2).max(1));
                             }
                         }),
                     },
                 )
                 .await;
             let _ = cancel_tx.send(true);
-            watcher.abort();
+            let _ = watcher_stop_tx.send(true);
+            let _ = watcher.await;
             let exit_report = predictor.exit_report();
             let failed_lane = predictor.failed_lane().map(str::to_owned);
+            let in_hand_at_crash = predictor.in_hand_at_crash();
             let _ = predictor.stop();
             progress.active(None);
             progress.running(0);
-            let (at_one, proc_at_one, clean, clean_accel, recovered) =
-                *direct_trouble.lock().unwrap();
-            trouble.at_one = at_one;
-            trouble.processor_at_one = proc_at_one;
-            trouble.clean = clean;
-            trouble.clean_accelerated = clean_accel;
+            let (recovered, last_dropped) = {
+                let mut state = direct_trouble.lock().unwrap();
+                trouble.at_one = state.trouble.at_one;
+                trouble.processor_at_one = state.trouble.processor_at_one;
+                trouble.clean = state.trouble.clean;
+                trouble.clean_accelerated = state.trouble.clean_accelerated;
+                (state.recovered, state.dropped.take())
+            };
             let accelerated_ended = failed_lane
                 .as_deref()
                 .is_some_and(|lane| plan.accelerates(lane));
-            if keeps_recovery(
-                recovered,
-                run_result.is_err().then_some(AfterCrash::Failing),
-                accelerated_ended,
-            ) {
+            let crash = judge(
+                &mut trouble,
+                &progress,
+                &plan,
+                &run_result,
+                last_dropped.as_deref(),
+                in_hand_at_crash,
+                failed_lane.as_deref(),
+            );
+            if keeps_recovery(recovered, crash, accelerated_ended) {
                 plan.recovered();
             }
             plan.set_crash_record((trouble.at_one, trouble.clean_accelerated));
@@ -2679,9 +2721,42 @@ async fn serve(
                 continue;
             }
             match run_result {
-                Ok(()) => continue,
+                Ok(()) => {
+                    if let Some(AfterCrash::Again(_) | AfterCrash::Fewer(_)) = crash {
+                        progress.crashed(exit_report);
+                        if let Some(AfterCrash::Again(crashes)) = crash {
+                            restart_wait(crashes, &progress.cancelled).await?;
+                        }
+                        continue;
+                    }
+                    if let (Some(AfterCrash::Failing), Some(lane)) = (crash, failed_lane.as_deref())
+                    {
+                        let code = crashed_out(
+                            crash,
+                            last_dropped.unwrap_or_else(|| "runtime_process_stopped".into()),
+                        );
+                        if plan.demote_runtime(lane, &code) {
+                            progress.crashed(exit_report);
+                            continue 'direct;
+                        }
+                    }
+                    continue;
+                }
+                Err(_)
+                    if matches!(
+                        crash,
+                        Some(AfterCrash::Fewer(_) | AfterCrash::Again(_) | AfterCrash::Once)
+                    ) =>
+                {
+                    progress.crashed(exit_report);
+                    if let Some(AfterCrash::Again(crashes)) = crash {
+                        restart_wait(crashes, &progress.cancelled).await?;
+                    }
+                    continue;
+                }
                 Err(code) => {
                     progress.crashed(exit_report);
+                    let code = crashed_out(crash, code);
                     if failed_lane
                         .as_deref()
                         .is_some_and(|lane| plan.demote_runtime(lane, &code))

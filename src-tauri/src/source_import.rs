@@ -1175,7 +1175,6 @@ async fn execute_with_wake(
                     )?;
                     let mut upload = cursor.active.as_ref().unwrap().upload.clone();
                     let (mut renewed, mut dropped, mut waits) = (false, false, 0);
-                    let mut last_cursor_flush: Option<std::time::Instant> = None;
                     let mut last_progress_notify: Option<std::time::Instant> = None;
                     let asset_id = loop {
                         let outcome = copy_upload::transfer_with(
@@ -1206,16 +1205,11 @@ async fn execute_with_wake(
                                     .and_then(|active| active.upload.as_ref())
                                     .is_none_or(|prev| prev.resource_id() != session.resource_id());
                                 cursor.active.as_mut().unwrap().upload = Some(session.clone());
-                                // Coalesce cursor.json fsyncs: persist immediately when an upload
-                                // session is first created, and periodically during multi-GB files,
-                                // instead of fsyncing on every 1 MiB chunk.
-                                if session_changed
-                                    || last_cursor_flush.is_none_or(|t| {
-                                        t.elapsed() >= std::time::Duration::from_secs(5)
-                                    })
-                                {
+                                // Every admitted upload byte and new session must be durable
+                                // before payload bytes are sent, so a crash/restart cannot
+                                // exceed the run's upload budget.
+                                if session_changed || bytes > 0 {
                                     journal.write("cursor.json", &cursor, identity)?;
-                                    last_cursor_flush = Some(std::time::Instant::now());
                                 }
                                 if last_progress_notify.is_none_or(|t| {
                                     t.elapsed() >= std::time::Duration::from_millis(250)
@@ -1380,6 +1374,23 @@ const PROCESSING_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(10)
 };
 const PROCESSING_WAITS: u32 = 12;
+/// Waits until `cancel` becomes true, waking immediately via `wake` without missing a
+/// `notify_waiters()` call that races with entering the wait.
+async fn wait_cancelled(cancel: &AtomicBool, wake: &tokio::sync::Notify) {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 async fn wait(
     delay: std::time::Duration,
     cancel: &AtomicBool,
@@ -1392,21 +1403,9 @@ async fn wait(
         return Ok(());
     }
     if let Some(wake) = wake {
-        let wait_cancel = async {
-            loop {
-                let notified = wake.notified();
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                notified.await;
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        };
         tokio::select! {
             biased;
-            _ = wait_cancel => Err("source_copy_cancelled".into()),
+            _ = wait_cancelled(cancel, wake) => Err("source_copy_cancelled".into()),
             _ = tokio::time::sleep(delay) => {
                 if cancel.load(Ordering::Acquire) {
                     Err("source_copy_cancelled".into())
@@ -1535,11 +1534,14 @@ impl ImportTransfer {
         cancelled: &AtomicBool,
         wake: &tokio::sync::Notify,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("source_copy_cancelled".into());
+        }
         tokio::select! {
             biased;
-            _ = wake.notified() => Err("source_copy_cancelled".into()),
+            _ = wait_cancelled(cancelled, wake) => Err("source_copy_cancelled".into()),
             guard = self.0.lock() => {
-                if cancelled.load(Ordering::Acquire) {
+                if cancelled.load(Ordering::SeqCst) {
                     Err("source_copy_cancelled".into())
                 } else {
                     Ok(guard)
@@ -1665,7 +1667,7 @@ impl SourceJobs {
     pub async fn stop(&self) {
         invalidate_consent_cache();
         if let Some(running) = self.running.lock().await.take() {
-            running.cancel.store(true, Ordering::Release);
+            running.cancel.store(true, Ordering::SeqCst);
             running.wake.notify_waiters();
             let _ = running.task.await;
         }

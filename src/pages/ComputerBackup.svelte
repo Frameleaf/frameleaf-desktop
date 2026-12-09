@@ -37,28 +37,38 @@
   let notice = $state('');
   let hidden = $state(typeof document !== 'undefined' && document.hidden);
   let alive = true;
-  let loading = false;
+  let loadPromise: Promise<void> | null = null;
+  let loadQueued = false;
   let pollingConnect = false;
   const fail = (error: unknown) => { failure = explainError(error); };
 
-  async function load() {
-    if (!native || !alive || loading) return;
-    loading = true;
-    try {
-      const latest = await invoke<ComputerBackupView>('computer_backup_status');
-      if (alive) view = latest;
-    } catch (error) {
-      if (alive) fail(error);
-    } finally {
-      loading = false;
+  function load(): Promise<void> {
+    if (!native || !alive) return Promise.resolve();
+    if (loadPromise) {
+      loadQueued = true;
+      return loadPromise;
     }
+    loadPromise = (async () => {
+      do {
+        loadQueued = false;
+        try {
+          const latest = await invoke<ComputerBackupView>('computer_backup_status');
+          if (alive) view = latest;
+        } catch (error) {
+          if (alive) fail(error);
+        }
+      } while (alive && loadQueued);
+    })().finally(() => {
+      loadPromise = null;
+    });
+    return loadPromise;
   }
   onMount(() => {
     if (!native) return;
     let unlisten: UnlistenFn | undefined;
     const onVisibility = () => {
       hidden = document.hidden;
-      if (!hidden && (view?.enabled || view?.running || view?.connecting || view?.restoring)) void load();
+      if (!hidden) void load();
     };
     document.addEventListener('visibilitychange', onVisibility);
     void listen<ComputerBackupView | null>('computer-backup-status', event => {

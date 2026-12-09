@@ -13,7 +13,7 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use url::Url;
 use uuid::Uuid;
 
@@ -772,51 +772,119 @@ impl Connection {
         }
         Ok(request)
     }
-    async fn request(
-        &mut self,
-        method: Method,
-        path: &str,
-        operation: &str,
-        payload: &str,
-    ) -> Result<Response, String> {
-        self.request_with_body_limit(method, path, operation, payload, None)
-            .await
+}
+
+/// Owned connection lock wrapper: exposes `lock_owned()` so sequence checkpoint persistence and
+/// session token renewal can run inside non-cancellable tasks while holding the guard, without
+/// breaking test helpers that inspect or unwrap the inner `Connection`.
+struct ConnectionLock(Arc<Mutex<Connection>>);
+impl ConnectionLock {
+    fn new(connection: Connection) -> Self {
+        Self(Arc::new(Mutex::new(connection)))
     }
-    /// `body_limit`: for a response whose body is read after the lock is released, which may take
-    /// far longer than the client's own limit. Its headers must still arrive promptly, because
-    /// the lock is held until they do.
-    async fn request_with_body_limit(
-        &mut self,
-        method: Method,
-        path: &str,
-        operation: &str,
-        payload: &str,
-        body_limit: Option<std::time::Duration>,
-    ) -> Result<Response, String> {
-        let request = self
-            .build_request(method, path, operation, payload, false)
-            .await?;
-        let response = match body_limit {
-            None => request.send().await,
-            Some(limit) => tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                request.timeout(limit).send(),
-            )
-            .await
-            .map_err(|_| "worker_request_interrupted")?,
-        }
-        .map_err(|_| "worker_request_interrupted")?;
-        if let Some(skew) = transport::clock_skew(&response) {
-            self.clock.set(skew);
-        }
-        Ok(response)
+    async fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().await
+    }
+    async fn lock_owned(&self) -> OwnedMutexGuard<Connection> {
+        self.0.clone().lock_owned().await
+    }
+    fn get_mut(&mut self) -> &mut Connection {
+        Arc::get_mut(&mut self.0)
+            .expect("connection lock shared during configuration")
+            .get_mut()
+    }
+    #[cfg(test)]
+    fn blocking_lock(&self) -> MutexGuard<'_, Connection> {
+        self.0.blocking_lock()
+    }
+    #[cfg(test)]
+    fn into_inner(self) -> Connection {
+        Arc::try_unwrap(self.0)
+            .ok()
+            .expect("connection lock still shared")
+            .into_inner()
     }
 }
 
+/// Run `ensure_current` inside a non-cancellable task holding `OwnedMutexGuard<Connection>` so
+/// dropping a caller mid-renewal cannot release the lock before the rotated token is persisted.
+async fn ensure_current_owned(
+    connection: OwnedMutexGuard<Connection>,
+) -> Result<OwnedMutexGuard<Connection>, String> {
+    tokio::spawn(async move {
+        let mut connection = connection;
+        connection.ensure_current().await?;
+        Ok(connection)
+    })
+    .await
+    .map_err(|_| "worker_session_renewal_required".to_owned())?
+}
+
+/// Reserve a sequence proof (including durable checkpoint write and rollback on failure) inside
+/// a non-cancellable task holding `OwnedMutexGuard<Connection>` so dropping the caller future
+/// cannot release the lock while an unpersisted sequence reservation is in flight.
+async fn build_request_owned(
+    connection: OwnedMutexGuard<Connection>,
+    method: Method,
+    path: String,
+    operation: String,
+    payload: String,
+    streaming: bool,
+) -> Result<(OwnedMutexGuard<Connection>, reqwest::RequestBuilder), String> {
+    tokio::spawn(async move {
+        let mut connection = connection;
+        let request = connection
+            .build_request(method, &path, &operation, &payload, streaming)
+            .await?;
+        Ok((connection, request))
+    })
+    .await
+    .map_err(|_| "worker_session_renewal_required".to_owned())?
+}
+
+/// `body_limit`: for a response whose body is read after the lock is released, which may take
+/// far longer than the client's own limit. Its headers must still arrive promptly, because
+/// the lock is held until they do.
+async fn request_with_body_limit_owned(
+    connection: OwnedMutexGuard<Connection>,
+    method: Method,
+    path: String,
+    operation: String,
+    payload: String,
+    body_limit: Option<std::time::Duration>,
+) -> Result<(OwnedMutexGuard<Connection>, Response), String> {
+    let (connection, request) =
+        build_request_owned(connection, method, path, operation, payload, false).await?;
+    let response = match body_limit {
+        None => request.send().await,
+        Some(limit) => tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            request.timeout(limit).send(),
+        )
+        .await
+        .map_err(|_| "worker_request_interrupted")?,
+    }
+    .map_err(|_| "worker_request_interrupted")?;
+    if let Some(skew) = transport::clock_skew(&response) {
+        connection.clock.set(skew);
+    }
+    Ok((connection, response))
+}
+
+async fn request_owned(
+    connection: OwnedMutexGuard<Connection>,
+    method: Method,
+    path: String,
+    operation: String,
+    payload: String,
+) -> Result<(OwnedMutexGuard<Connection>, Response), String> {
+    request_with_body_limit_owned(connection, method, path, operation, payload, None).await
+}
+
 /// One signed request at a time, in sequence order: the lock is held from the moment a sequence
-/// number is reserved until that request's response has arrived, so a heartbeat and a result can
-/// never reach the server out of order (it refuses the lower sequence).
-pub struct WorkerTransport(Mutex<Connection>, Arc<ServerClock>);
+/// number is reserved until that request's response headers have arrived, so concurrent callers
+/// (claims, heartbeats, inputs, results, and transcodes) never reach the server out of sequence.
+pub struct WorkerTransport(ConnectionLock, Arc<ServerClock>);
 
 /// A refusal of one task's model, by name. The others carry on.
 fn qualification_refusal(message: &str) -> Option<String> {
@@ -1125,9 +1193,13 @@ fn bind_claim(
     Ok(index)
 }
 impl WorkerTransport {
-    /// Build a signed request while holding the connection lock only for sequence reservation,
-    /// releasing the lock before network I/O so claims, input downloads, and result uploads overlap.
-    async fn send_unlocked(
+    /// Serialize every signed HTTP request through the connection lock in strict sequence order.
+    /// Session renewal and sequence checkpoint persistence run inside non-cancellable tasks
+    /// holding the owned mutex guard, and the lock stays held until response headers arrive so
+    /// sequence `N` always reaches the server before `N+1` is signed and sent. Once response
+    /// headers arrive, the lock is dropped so streaming bodies (such as task inputs) can read
+    /// concurrently.
+    async fn send_serialized(
         &self,
         method: Method,
         path: &str,
@@ -1136,24 +1208,33 @@ impl WorkerTransport {
         streaming: bool,
         ensure_session: bool,
     ) -> Result<Response, String> {
-        let req = {
-            let mut connection = self.0.lock().await;
-            if ensure_session {
-                connection.ensure_current().await?;
-            } else {
-                connection.resync().await?;
-            }
-            connection
-                .build_request(method, path, operation, payload, streaming)
-                .await?
-        };
-        let response = req
-            .send()
-            .await
-            .map_err(|_| "worker_request_interrupted".to_owned())?;
-        if let Some(skew) = transport::clock_skew(&response) {
-            self.1.set(skew);
+        let mut connection = self.0.lock_owned().await;
+        if ensure_session {
+            connection = ensure_current_owned(connection).await?;
+        } else {
+            connection.resync().await?;
         }
+        let (connection, request) = build_request_owned(
+            connection,
+            method,
+            path.to_owned(),
+            operation.to_owned(),
+            payload.to_owned(),
+            streaming,
+        )
+        .await?;
+        let response = if streaming {
+            tokio::time::timeout(std::time::Duration::from_secs(30), request.send())
+                .await
+                .map_err(|_| "worker_request_interrupted".to_owned())?
+        } else {
+            request.send().await
+        }
+        .map_err(|_| "worker_request_interrupted".to_owned())?;
+        if let Some(skew) = transport::clock_skew(&response) {
+            connection.clock.set(skew);
+        }
+        drop(connection);
         Ok(response)
     }
     /// Register ready models directly on the server without running fixture qualification.
@@ -1161,7 +1242,7 @@ impl WorkerTransport {
     pub(crate) async fn register_ready(&self, model_keys: &[String]) -> Result<bool, String> {
         let payload = serde_json::json!({ "modelKeys": model_keys }).to_string();
         let response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::POST,
                 "api/desktop/worker/ready",
                 "ready",
@@ -1174,24 +1255,31 @@ impl WorkerTransport {
     }
     /// Claim up to `max_tasks` tasks in one call, requesting inline input bytes up to
     /// `inline_input_max_bytes` so thumbnails/text avoid an extra round trip.
+    /// `wait_ms` should be `0` while tasks are in hand so a long-poll never stalls heartbeats,
+    /// inputs, results, or video transcodes on the serialized connection.
     pub(crate) async fn claim_batch(
         &self,
         model_keys: &[String],
         max_tasks: usize,
+        slots: Option<usize>,
+        wait_ms: u64,
         inline_input_max_bytes: usize,
     ) -> Result<Vec<DirectTask>, String> {
         if model_keys.is_empty() {
             return Err("worker_models_unavailable".into());
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "modelKeys": model_keys,
-            "waitMs": 20000,
+            "waitMs": wait_ms.min(20_000),
             "maxTasks": max_tasks.clamp(1, 16),
             "inlineInputMaxBytes": inline_input_max_bytes,
-        })
-        .to_string();
+        });
+        if let Some(slots) = slots {
+            payload["slots"] = slots.clamp(1, 64).into();
+        }
+        let payload = payload.to_string();
         let response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::POST,
                 "api/desktop/worker/claim",
                 "claim",
@@ -1211,7 +1299,7 @@ impl WorkerTransport {
             return Ok(inline);
         }
         let mut response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::GET,
                 &format!("api/desktop/tasks/{}/input", task.id),
                 &format!("input:{}", task.id),
@@ -1255,7 +1343,7 @@ impl WorkerTransport {
     pub(crate) async fn heartbeat_direct(&self, task: &mut DirectTask) -> Result<bool, String> {
         let payload = serde_json::json!({ "id": task.id }).to_string();
         let response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::POST,
                 "api/desktop/worker/heartbeat",
                 "heartbeat",
@@ -1285,7 +1373,7 @@ impl WorkerTransport {
             return Err("worker_result_too_large".into());
         }
         let response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::POST,
                 &format!("api/desktop/tasks/{}/result", task.id),
                 &format!("result:{}", task.id),
@@ -1303,7 +1391,7 @@ impl WorkerTransport {
     ) -> Result<bool, String> {
         let payload = serde_json::json!({ "code": code }).to_string();
         let response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::POST,
                 &format!("api/desktop/tasks/{}/fail", task.id),
                 &format!("fail:{}", task.id),
@@ -1328,7 +1416,7 @@ impl WorkerTransport {
         }
         let payload = payload.to_string();
         let response = self
-            .send_unlocked(
+            .send_serialized(
                 Method::POST,
                 "api/desktop/worker/models",
                 "models",
@@ -1352,11 +1440,18 @@ impl WorkerTransport {
         payload: &str,
         body_limit: Option<std::time::Duration>,
     ) -> Result<Response, String> {
-        let mut connection = self.0.lock().await;
+        let mut connection = self.0.lock_owned().await;
         connection.resync().await?;
-        connection
-            .request_with_body_limit(method, path, operation, payload, body_limit)
-            .await
+        let (_connection, response) = request_with_body_limit_owned(
+            connection,
+            method,
+            path.to_owned(),
+            operation.to_owned(),
+            payload.to_owned(),
+            body_limit,
+        )
+        .await?;
+        Ok(response)
     }
     pub(crate) async fn transcode_json<T: serde::de::DeserializeOwned>(
         &self,
@@ -1382,7 +1477,9 @@ impl WorkerTransport {
         Ok((connection.client.clone(), url))
     }
     pub(crate) async fn maintain_session(&self) -> Result<(), String> {
-        self.0.lock().await.ensure_current().await
+        let connection = self.0.lock_owned().await;
+        let _ = ensure_current_owned(connection).await?;
+        Ok(())
     }
     /// The server's time now, in milliseconds: this computer's clock corrected by what the
     /// server's own responses say (`transport::clock_skew`).
@@ -1411,7 +1508,7 @@ impl WorkerTransport {
     }
     fn over(connection: Connection) -> Self {
         let clock = connection.clock.clone();
-        Self(Mutex::new(connection), clock)
+        Self(ConnectionLock::new(connection), clock)
     }
     pub fn load(saved: &SavedConnection) -> Result<Self, String> {
         let worker: SavedWorker =
@@ -1461,16 +1558,15 @@ impl WorkerTransport {
         if payload.len() > 4 * 1024 * 1024 {
             return Err("worker_payload_invalid".into());
         }
-        let mut connection = self.0.lock().await;
-        connection.ensure_current().await?;
-        let response = connection
-            .request(
-                Method::POST,
-                "api/desktop/worker/challenges",
-                "challenge",
-                &payload,
-            )
-            .await?;
+        let connection = ensure_current_owned(self.0.lock_owned().await).await?;
+        let (connection, response) = request_owned(
+            connection,
+            Method::POST,
+            "api/desktop/worker/challenges".to_owned(),
+            "challenge".to_owned(),
+            payload,
+        )
+        .await?;
         let value: serde_json::Value = qualification_json(response, 4 * 1024 * 1024).await?;
         let raw = serde_json::to_vec(&value).map_err(|_| "worker_challenge_invalid")?;
         QualificationChallenge::bind(
@@ -1486,21 +1582,21 @@ impl WorkerTransport {
         challenge: &QualificationChallenge,
         qualified: &QualifiedRuntime,
     ) -> Result<bool, String> {
-        let mut connection = self.0.lock().await;
+        let mut connection = self.0.lock_owned().await;
         connection.resync().await?;
         challenge.validate_submission(&connection.worker, qualified, connection.now()?)?;
         let payload = serde_json::json!({"report":qualified.report()}).to_string();
         if payload.len() > 4 * 1024 * 1024 {
             return Err("worker_payload_invalid".into());
         }
-        let response = connection
-            .request(
-                Method::POST,
-                &format!("api/desktop/worker/challenges/{}/report", challenge.id()),
-                &format!("qualification:{}", challenge.id()),
-                &payload,
-            )
-            .await?;
+        let (_connection, response) = request_owned(
+            connection,
+            Method::POST,
+            format!("api/desktop/worker/challenges/{}/report", challenge.id()),
+            format!("qualification:{}", challenge.id()),
+            payload,
+        )
+        .await?;
         Ok(qualification_json::<Ack>(response, 65_536).await?.accepted)
     }
 
@@ -1511,15 +1607,15 @@ impl WorkerTransport {
         id: &str,
     ) -> Result<AcceptedQualification, String> {
         profile.challenge(id)?;
-        let mut connection = self.0.lock().await;
-        let response = connection
-            .request(
-                Method::GET,
-                &format!("api/desktop/worker/qualifications/{id}"),
-                &format!("accepted-qualification:{id}"),
-                "",
-            )
-            .await?;
+        let connection = self.0.lock_owned().await;
+        let (connection, response) = request_owned(
+            connection,
+            Method::GET,
+            format!("api/desktop/worker/qualifications/{id}"),
+            format!("accepted-qualification:{id}"),
+            String::new(),
+        )
+        .await?;
         let value: serde_json::Value = qualification_json(response, 65_536).await?;
         let raw = serde_json::to_vec(&value).map_err(|_| "worker_qualification_invalid")?;
         let accepted = AcceptedQualification::bind(
@@ -1546,15 +1642,15 @@ impl WorkerTransport {
         id: &str,
     ) -> Result<AcceptedQualification, String> {
         profile.challenge(id)?;
-        let mut connection = self.0.lock().await;
-        let response = connection
-            .request(
-                Method::POST,
-                &format!("api/desktop/worker/qualifications/{id}/renew"),
-                &format!("renew-qualification:{id}"),
-                "{}",
-            )
-            .await?;
+        let connection = self.0.lock_owned().await;
+        let (connection, response) = request_owned(
+            connection,
+            Method::POST,
+            format!("api/desktop/worker/qualifications/{id}/renew"),
+            format!("renew-qualification:{id}"),
+            "{}".to_owned(),
+        )
+        .await?;
         let value: serde_json::Value = qualification_json(response, 65_536).await?;
         let raw = serde_json::to_vec(&value).map_err(|_| "worker_qualification_invalid")?;
         let accepted = AcceptedQualification::bind(
@@ -1587,11 +1683,11 @@ impl WorkerTransport {
         slots: Option<u32>,
         wait_ms: u32,
     ) -> Result<Option<(usize, ClaimedTask)>, String> {
-        let mut connection = self.0.lock().await;
+        let mut connection = self.0.lock_owned().await;
         connection.resync().await?;
         let at = connection.now()?;
         let keys = claim_models(qualifications, &connection.worker, at)?;
-        connection.ensure_current().await?;
+        let connection = ensure_current_owned(connection).await?;
         claim_models(qualifications, &connection.worker, connection.now()?)?;
         let mut payload = serde_json::json!({"modelKeys":keys,"waitMs":wait_ms.min(20_000)});
         if let Some(slots) = slots.filter(|_| connection.concurrent_leases) {
@@ -1601,9 +1697,14 @@ impl WorkerTransport {
             payload["reportWithdrawn"] = true.into();
         }
         let payload = payload.to_string();
-        let response = connection
-            .request(Method::POST, "api/desktop/worker/claim", "claim", &payload)
-            .await?;
+        let (connection, response) = request_owned(
+            connection,
+            Method::POST,
+            "api/desktop/worker/claim".to_owned(),
+            "claim".to_owned(),
+            payload,
+        )
+        .await?;
         let claim: ClaimResponse = worker_json(response, 256 * 1024).await?;
         claim
             .task
@@ -1623,7 +1724,7 @@ impl WorkerTransport {
         // The request goes in its turn; the body is then read without holding the line, so
         // the inputs of several tasks arrive side by side and heartbeats are not kept waiting.
         let mut response = {
-            let mut connection = self.0.lock().await;
+            let mut connection = self.0.lock_owned().await;
             connection.resync().await?;
             qualification.validate_task(&connection.worker, task, connection.now()?)?;
             task.validate_at(
@@ -1631,14 +1732,15 @@ impl WorkerTransport {
                 std::slice::from_ref(&task.model_key),
                 connection.now()?,
             )?;
-            connection
-                .request(
-                    Method::GET,
-                    &format!("api/desktop/tasks/{}/input", task.id),
-                    &format!("input:{}", task.id),
-                    "",
-                )
-                .await?
+            let (_connection, response) = request_owned(
+                connection,
+                Method::GET,
+                format!("api/desktop/tasks/{}/input", task.id),
+                format!("input:{}", task.id),
+                String::new(),
+            )
+            .await?;
+            response
         };
         if !response.status().is_success() {
             let (status, message) = refused(response).await;
@@ -1680,7 +1782,7 @@ impl WorkerTransport {
         if payload.len() > 4 * 1024 * 1024 {
             return Err("worker_result_too_large".into());
         }
-        let mut connection = self.0.lock().await;
+        let mut connection = self.0.lock_owned().await;
         connection.resync().await?;
         qualification.validate_task(&connection.worker, task, connection.now()?)?;
         task.validate_result_at(
@@ -1688,9 +1790,14 @@ impl WorkerTransport {
             std::slice::from_ref(&task.model_key),
             connection.now()?,
         )?;
-        let response = connection
-            .request(Method::POST, path, operation, &payload)
-            .await?;
+        let (_connection, response) = request_owned(
+            connection,
+            Method::POST,
+            path.to_owned(),
+            operation.to_owned(),
+            payload,
+        )
+        .await?;
         worker_json::<Ack>(response, 65_536).await
     }
     pub async fn heartbeat(

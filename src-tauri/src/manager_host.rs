@@ -132,9 +132,18 @@ pub struct Programs<'a> {
 impl Programs<'_> {
     pub(crate) fn check(&self) -> Result<(), String> {
         let mut checked = BTreeSet::new();
-        protect(&self.root, &mut checked)?;
-        protect(&self.node, &mut checked)?;
-        protect(&self.main, &mut checked)?;
+        let mut pending = vec![self.root.clone()];
+        while let Some(path) = pending.pop() {
+            protect(&path, &mut checked)?;
+            if fs::symlink_metadata(&path)
+                .map_err(|_| "native_manager_unprotected")?
+                .is_dir()
+            {
+                for entry in fs::read_dir(&path).map_err(|_| "native_manager_unprotected")? {
+                    pending.push(entry.map_err(|_| "native_manager_unprotected")?.path());
+                }
+            }
+        }
         self.runtime.check_files()
     }
 }

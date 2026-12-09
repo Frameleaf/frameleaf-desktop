@@ -572,7 +572,7 @@ impl Cache {
                                 plaintext,
                             )?;
                         }
-                        file.flush().map_err(|_| ERROR.into())
+                        file.sync_all().map_err(|_| ERROR.into())
                     });
                     let download_res = library
                         .original_async(&item, item_budget, |block, plaintext| {

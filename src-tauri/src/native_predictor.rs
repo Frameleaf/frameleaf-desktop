@@ -15,17 +15,17 @@ use reqwest::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use zeroize::Zeroizing;
 
 struct BoundClient {
@@ -1121,7 +1121,23 @@ impl NativePredictor {
             return Err("worker_predictor_qualification_changed".into());
         }
         use std::sync::atomic::Ordering;
-        if !self.ready_checked {
+        if self.ready_checked {
+            for (index, lane) in self.children.iter_mut().enumerate() {
+                match lane.child.is_running() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.ready_checked = false;
+                        self.failed = Some(index);
+                        return Err("runtime_process_stopped".into());
+                    }
+                    Err(err) => {
+                        self.ready_checked = false;
+                        self.failed = Some(index);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
             self.ready(cancel).await?;
             self.ready_checked = true;
         }
@@ -1226,6 +1242,153 @@ impl NativePredictor {
     }
 }
 
+/// Maximum total time spent handing back cancelled direct tasks on shutdown/sign-out.
+const HAND_BACK_GRACE: Duration = Duration::from_secs(3);
+
+/// Compute the remaining execution budget for a direct task against the server-corrected clock.
+/// Immediately returns `Err("worker_execution_deadline")` if already expired instead of sending
+/// an expired task to the sidecar.
+fn direct_execution_duration(task: &DirectTask, now_ms: i64) -> Result<Duration, String> {
+    let parse = |value: &str| -> Result<i128, String> {
+        OffsetDateTime::parse(value, &Rfc3339)
+            .map(|date| date.unix_timestamp_nanos())
+            .map_err(|_| "worker_deadline_invalid".into())
+    };
+    let now = i128::from(now_ms) * 1_000_000;
+    let mut deadline = parse(&task.execution_deadline)?;
+    if let Some(qual_expires) = task.qualification_expires_at.as_deref() {
+        deadline = deadline.min(parse(qual_expires)?);
+    }
+    let remaining = deadline - now;
+    if remaining <= 0 {
+        return Err("worker_execution_deadline".into());
+    }
+    Ok(Duration::from_nanos(
+        (remaining as u64).min(600_000_000_000),
+    ))
+}
+
+async fn wait_stop(
+    cancel: &mut watch::Receiver<bool>,
+    stop_flag: &AtomicBool,
+    stop_notify: &Notify,
+) {
+    loop {
+        let notified = stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if *cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        tokio::select! {
+            _ = cancel.changed() => {}
+            _ = &mut notified => {}
+        }
+    }
+}
+
+async fn bounded_fail_direct(
+    transport: &WorkerTransport,
+    task: &DirectTask,
+    code: WorkerFailure,
+    deadline: Option<tokio::time::Instant>,
+) {
+    match deadline {
+        None => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), transport.fail_direct(task, code))
+                .await;
+        }
+        Some(deadline) => {
+            if tokio::time::Instant::now() < deadline {
+                let _ = tokio::time::timeout_at(deadline, transport.fail_direct(task, code)).await;
+            }
+        }
+    }
+}
+
+/// Per-task lease keeper started immediately on claim: heartbeats across download, queueing, and
+/// inference, retrying transient failures while the lease is still valid and signalling
+/// immediate cancellation if the server refuses or loses the lease.
+struct DirectLease {
+    lost: watch::Receiver<Option<String>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+impl DirectLease {
+    fn start(transport: Arc<WorkerTransport>, mut task: DirectTask) -> Self {
+        let (lost_tx, lost_rx) = watch::channel(None);
+        let handle = tokio::spawn(async move {
+            let expired = |task: &DirectTask| -> bool {
+                let expires = OffsetDateTime::parse(&task.expires_at, &Rfc3339)
+                    .map(|v| v.unix_timestamp_nanos() / 1_000_000);
+                match (expires, transport.now()) {
+                    (Ok(expires), Ok(now)) => expires <= i128::from(now),
+                    _ => true,
+                }
+            };
+            loop {
+                tokio::time::sleep(HEARTBEAT).await;
+                loop {
+                    match transport.heartbeat_direct(&mut task).await {
+                        Ok(true) => break,
+                        Ok(false) => {
+                            let _ = lost_tx.send(Some("worker_lease_lost".to_owned()));
+                            return;
+                        }
+                        Err(code) if heartbeat_undelivered(&code) && !expired(&task) => {
+                            tokio::time::sleep(HEARTBEAT_RETRY).await;
+                        }
+                        Err(code) if heartbeat_undelivered(&code) => {
+                            let _ = lost_tx.send(Some("worker_lease_lost".to_owned()));
+                            return;
+                        }
+                        Err(code) => {
+                            let _ = lost_tx.send(Some(code));
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            lost: lost_rx,
+            handle,
+        }
+    }
+    fn loss(&self) -> Option<String> {
+        self.lost.borrow().clone()
+    }
+    async fn wait_lost(&mut self) -> String {
+        loop {
+            if let Some(code) = self.lost.borrow_and_update().clone() {
+                return code;
+            }
+            if self.lost.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+impl Drop for DirectLease {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+struct LaneItem {
+    task: DirectTask,
+    lease: DirectLease,
+    input: Vec<u8>,
+    began: Instant,
+}
+
+struct LaneOutcome {
+    lane_index: usize,
+    task: DirectTask,
+    lease: Option<DirectLease>,
+    began: Instant,
+    outcome: Result<Value, String>,
+}
+
 /// Persistent keep-alive HTTP client bound to one local sidecar process lane.
 #[derive(Clone)]
 struct DirectLaneClient {
@@ -1271,12 +1434,8 @@ impl DirectLaneClient {
         &self,
         task: &DirectTask,
         input: Vec<u8>,
-        now_ms: i64,
+        duration: Duration,
     ) -> Result<Value, String> {
-        let deadline_ms = OffsetDateTime::parse(&task.execution_deadline, &Rfc3339)
-            .map(|v| (v.unix_timestamp_nanos() / 1_000_000) as i64)
-            .unwrap_or(now_ms + 120_000);
-        let duration = Duration::from_millis((deadline_ms - now_ms).clamp(5_000, 600_000) as u64);
         let form = Form::new().text("entries", task.config_json.clone());
         let form = match task.input_kind {
             InputKind::Text => form.text(
@@ -1295,6 +1454,7 @@ impl DirectLaneClient {
             .client
             .post(format!("{}/predict", self.base))
             .bearer_auth(self.token.as_str())
+            // Transport backstop only: the caller enforces the exact `duration` deadline first.
             .timeout(duration + PREDICTION_TIMEOUT_SLACK)
             .multipart(form)
             .send()
@@ -1341,6 +1501,7 @@ pub(crate) struct DirectPredictor {
     clients: Vec<DirectLaneClient>,
     model_to_lane: HashMap<String, usize>,
     failed: Option<usize>,
+    in_hand_at_crash: u32,
     ready_checked: bool,
 }
 impl DirectPredictor {
@@ -1388,6 +1549,7 @@ impl DirectPredictor {
             clients,
             model_to_lane,
             failed: None,
+            in_hand_at_crash: 0,
             ready_checked: false,
         })
     }
@@ -1410,11 +1572,29 @@ impl DirectPredictor {
         self.failed
             .map(|index| self.children[index].manifest_sha256.as_str())
     }
+    pub(crate) fn in_hand_at_crash(&self) -> u32 {
+        self.in_hand_at_crash
+    }
     pub(crate) async fn wait_ready(
         &mut self,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), String> {
         if self.ready_checked {
+            for (index, lane) in self.children.iter_mut().enumerate() {
+                match lane.child.is_running() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.ready_checked = false;
+                        self.failed = Some(index);
+                        return Err("runtime_process_stopped".into());
+                    }
+                    Err(err) => {
+                        self.ready_checked = false;
+                        self.failed = Some(index);
+                        return Err(err);
+                    }
+                }
+            }
             return Ok(());
         }
         const NONE: usize = usize::MAX;
@@ -1457,10 +1637,13 @@ impl DirectPredictor {
         })
     }
     /// Run a continuous pipelined batch loop:
-    /// - Claimer claims up to `max_batch` (up to 16) tasks at once with inline inputs up to
-    ///   512 KiB and prefetches larger inputs concurrently (up to 8 in flight) into per-lane channels.
-    /// - Each sidecar lane (GPU / CPU) executes concurrently (up to `lane.at_once` in flight per lane).
-    /// - Completed results are uploaded concurrently (up to 8 in flight) while inference continues.
+    /// - Claimer enforces the desktop's `max_batch` in-hand budget, claims with `wait_ms = 0`
+    ///   while tasks are in hand (`2_000` when idle), starts per-task lease heartbeating on claim,
+    ///   dispatches inline inputs immediately, and streams non-inline downloads incrementally.
+    /// - Each sidecar lane (GPU / CPU) executes concurrently (up to `lane.at_once` in flight per
+    ///   lane), racing every prediction against cancellation, lease loss, and exact deadline.
+    /// - Result submitter uploads results concurrently (up to 8 in flight) and drains all
+    ///   buffered tasks cleanly on fatal error or shutdown under a bounded hand-back deadline.
     pub(crate) async fn run_pipelined(
         &mut self,
         transport: Arc<WorkerTransport>,
@@ -1469,8 +1652,9 @@ impl DirectPredictor {
         cancel: watch::Receiver<bool>,
         hooks: DirectHooks,
     ) -> Result<(), String> {
-        use futures_util::stream::{self, FuturesUnordered, StreamExt};
+        use futures_util::stream::{FuturesUnordered, StreamExt};
 
+        self.in_hand_at_crash = 0;
         let mut ready_cancel = cancel.clone();
         self.wait_ready(&mut ready_cancel).await?;
 
@@ -1478,16 +1662,19 @@ impl DirectPredictor {
         let mut lane_txs = Vec::with_capacity(lane_count);
         let mut lane_rxs = Vec::with_capacity(lane_count);
         for _ in 0..lane_count {
-            let (tx, rx) = mpsc::channel::<(DirectTask, Vec<u8>, Instant)>(16);
+            let (tx, rx) = mpsc::channel::<LaneItem>(16);
             lane_txs.push(tx);
             lane_rxs.push(rx);
         }
-        let (result_tx, mut result_rx) =
-            mpsc::channel::<(usize, DirectTask, Instant, Result<Value, String>)>(32);
+        let (result_tx, mut result_rx) = mpsc::channel::<LaneOutcome>(32);
 
         let fatal = Arc::new(tokio::sync::Mutex::new(None::<(Option<usize>, String)>));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let settled_notify = Arc::new(Notify::new());
         let in_hand = Arc::new(AtomicU32::new(0));
+        let crash_in_hand = Arc::new(AtomicU32::new(0));
+        let cleanup_deadline = Arc::new(OnceLock::<tokio::time::Instant>::new());
 
         // 1) Spawn one independent inference pool per sidecar lane (GPU + CPU run in parallel!).
         let mut lane_handles = Vec::with_capacity(lane_count);
@@ -1502,21 +1689,61 @@ impl DirectPredictor {
             let result_tx = result_tx.clone();
             let transport = transport.clone();
             let on_activity = hooks.on_activity.clone();
-            let on_running = hooks.on_running.clone();
-            let in_hand = in_hand.clone();
+            let mut lane_cancel = cancel.clone();
             let stop_flag = stop_flag.clone();
+            let stop_notify = stop_notify.clone();
             lane_handles.push(tokio::spawn(async move {
                 let mut active = FuturesUnordered::new();
                 loop {
+                    let stopping =
+                        *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire);
                     tokio::select! {
-                        maybe = rx.recv(), if active.len() < lane_at_once => {
-                            let Some((mut task, input, began)) = maybe else {
+                        biased;
+                        Some(done) = active.next(), if !active.is_empty() => {
+                            if result_tx.send(done).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe = rx.recv(), if active.len() < lane_at_once || stopping => {
+                            let Some(LaneItem {
+                                mut task,
+                                mut lease,
+                                input,
+                                began,
+                            }) = maybe else {
                                 break;
                             };
-                            if stop_flag.load(Ordering::Acquire) {
-                                let _ = transport.fail_direct(&task, WorkerFailure::Cancelled).await;
-                                let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-                                on_running(left);
+                            task.input_base64 = None;
+                            // Do not start queued predictions once cancellation/stop is signalled.
+                            if *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+                                let code = lease
+                                    .loss()
+                                    .unwrap_or_else(|| "worker_cancelled".to_owned());
+                                drop(lease);
+                                let done = LaneOutcome {
+                                    lane_index,
+                                    task,
+                                    lease: None,
+                                    began,
+                                    outcome: Err(code),
+                                };
+                                if result_tx.send(done).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(code) = lease.loss() {
+                                drop(lease);
+                                let done = LaneOutcome {
+                                    lane_index,
+                                    task,
+                                    lease: None,
+                                    began,
+                                    outcome: Err(code),
+                                };
+                                if result_tx.send(done).await.is_err() {
+                                    break;
+                                }
                                 continue;
                             }
                             if let Some((workload, _)) = task.model_key.split_once(':') {
@@ -1524,39 +1751,47 @@ impl DirectPredictor {
                             }
                             let client = client.clone();
                             let transport = transport.clone();
+                            let mut task_cancel = lane_cancel.clone();
+                            let task_stop_flag = stop_flag.clone();
+                            let task_stop_notify = stop_notify.clone();
                             active.push(async move {
-                                let hb_transport = transport.clone();
-                                let mut hb_task = task.clone();
-                                let hb_handle = tokio::spawn(async move {
-                                    loop {
-                                        tokio::time::sleep(Duration::from_secs(30)).await;
-                                        if hb_transport.heartbeat_direct(&mut hb_task).await != Ok(true) {
-                                            break;
+                                let outcome = match transport
+                                    .now()
+                                    .and_then(|now_ms| direct_execution_duration(&task, now_ms))
+                                {
+                                    Err(code) => Err(code),
+                                    Ok(duration) => {
+                                        let pred = client.predict(&task, input, duration);
+                                        tokio::pin!(pred);
+                                        tokio::select! {
+                                            biased;
+                                            _ = wait_stop(
+                                                &mut task_cancel,
+                                                &task_stop_flag,
+                                                &task_stop_notify,
+                                            ) => Err("worker_cancelled".to_owned()),
+                                            code = lease.wait_lost() => Err(code),
+                                            _ = tokio::time::sleep(duration) => {
+                                                Err("worker_execution_deadline".to_owned())
+                                            }
+                                            res = &mut pred => res,
                                         }
                                     }
-                                });
-                                let now_ms = transport.now().unwrap_or_else(|_| {
-                                    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
-                                });
-                                let outcome = client.predict(&task, input, now_ms).await;
-                                hb_handle.abort();
-                                task.input_base64 = None;
-                                (task, began, outcome)
+                                };
+                                let kept_lease = if outcome.is_ok() { Some(lease) } else { None };
+                                LaneOutcome {
+                                    lane_index,
+                                    task,
+                                    lease: kept_lease,
+                                    began,
+                                    outcome,
+                                }
                             });
-                        }
-                        Some((task, began, outcome)) = active.next(), if !active.is_empty() => {
-                            if result_tx.send((lane_index, task, began, outcome)).await.is_err() {
-                                break;
-                            }
                         }
                     }
                 }
-                while let Some((task, began, outcome)) = active.next().await {
-                    if result_tx
-                        .send((lane_index, task, began, outcome))
-                        .await
-                        .is_err()
-                    {
+                while let Some(done) = active.next().await {
+                    if result_tx.send(done).await.is_err() {
                         break;
                     }
                 }
@@ -1565,105 +1800,216 @@ impl DirectPredictor {
         drop(result_tx);
 
         // 2) Spawn concurrent result submitter (up to 8 in flight so uploads never stall inference).
+        // On a fatal error, signal stop to the claimer and lanes, then KEEP draining `result_rx`
+        // until every lane sender closes so every buffered task gets a proper disposition.
         let submit_transport = transport.clone();
         let submit_completed = hooks.on_completed.clone();
         let submit_dropped = hooks.on_dropped.clone();
         let submit_running = hooks.on_running.clone();
         let submit_in_hand = in_hand.clone();
+        let submit_crash_in_hand = crash_in_hand.clone();
         let submit_fatal = fatal.clone();
         let submit_stop = stop_flag.clone();
+        let submit_stop_notify = stop_notify.clone();
+        let submit_settled_notify = settled_notify.clone();
+        let submit_cancel = cancel.clone();
+        let submit_deadline = cleanup_deadline.clone();
         let submit_handle = tokio::spawn(async move {
             let mut in_flight = FuturesUnordered::new();
             let mut consecutive_failures = 0u32;
-            loop {
+            let mut fatal_seen = false;
+            let mut rx_open = true;
+            while rx_open || !in_flight.is_empty() {
                 tokio::select! {
-                    maybe = result_rx.recv(), if in_flight.len() < 8 => {
+                    maybe = result_rx.recv(), if rx_open && in_flight.len() < 8 => {
                         match maybe {
-                            Some((lane_index, task, began, outcome)) => {
+                            Some(LaneOutcome {
+                                lane_index,
+                                task,
+                                lease,
+                                began,
+                                outcome,
+                            }) => {
                                 let t = submit_transport.clone();
+                                let stopping = fatal_seen
+                                    || submit_stop.load(Ordering::Acquire)
+                                    || *submit_cancel.borrow();
+                                let deadline = stopping.then(|| {
+                                    *submit_deadline
+                                        .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE)
+                                });
                                 in_flight.push(async move {
                                     let model_key = task.model_key.clone();
                                     let settled = match outcome {
-                                        Ok(value) => Ok(t.complete_direct(&task, &value).await),
+                                        Ok(value) => {
+                                            if let Some(code) = lease.as_ref().and_then(DirectLease::loss) {
+                                                Err(code)
+                                            } else {
+                                                let sent = match deadline {
+                                                    Some(limit) => {
+                                                        if tokio::time::Instant::now() < limit {
+                                                            tokio::time::timeout_at(
+                                                                limit,
+                                                                t.complete_direct(&task, &value),
+                                                            )
+                                                            .await
+                                                            .unwrap_or_else(|_| {
+                                                                Err("worker_cancelled".to_owned())
+                                                            })
+                                                        } else {
+                                                            Err("worker_cancelled".to_owned())
+                                                        }
+                                                    }
+                                                    None => t.complete_direct(&task, &value).await,
+                                                };
+                                                Ok(sent)
+                                            }
+                                        }
                                         Err(code) => {
                                             if !lease_gone(&code) {
-                                                let _ = t.fail_direct(&task, failure_report(&code)).await;
+                                                bounded_fail_direct(
+                                                    &t,
+                                                    &task,
+                                                    failure_report(&code),
+                                                    deadline,
+                                                )
+                                                .await;
                                             }
                                             Err(code)
                                         }
                                     };
+                                    drop(lease);
                                     (lane_index, model_key, began.elapsed(), settled)
                                 });
                             }
-                            None => break,
+                            None => rx_open = false,
                         }
                     }
                     Some((lane_index, model_key, took, settled)) = in_flight.next(), if !in_flight.is_empty() => {
-                        let left = submit_in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                        let before = submit_in_hand.fetch_sub(1, Ordering::AcqRel);
+                        let left = before.saturating_sub(1);
                         submit_running(left);
+                        submit_settled_notify.notify_waiters();
                         match settled {
                             Ok(Ok(true)) => {
                                 consecutive_failures = 0;
                                 submit_completed(&model_key, took);
                             }
                             Ok(Ok(false)) => {}
+                            Ok(Err(code)) if code == "worker_cancelled" => {}
                             Ok(Err(code)) => {
                                 submit_dropped(&model_key, &code);
                                 consecutive_failures += 1;
-                                if !task_scoped(&code) || consecutive_failures >= 5 {
-                                    *submit_fatal.lock().await = Some((None, code));
+                                if !fatal_seen && (!task_scoped(&code) || consecutive_failures >= 5) {
+                                    fatal_seen = true;
+                                    submit_crash_in_hand.fetch_max(before, Ordering::AcqRel);
+                                    let mut guard = submit_fatal.lock().await;
+                                    if guard.is_none() {
+                                        *guard = Some((None, code));
+                                    }
+                                    drop(guard);
                                     submit_stop.store(true, Ordering::Release);
-                                    break;
+                                    submit_stop_notify.notify_waiters();
                                 }
                             }
+                            Err(code) if code == "worker_cancelled" => {}
                             Err(code) => {
                                 submit_dropped(&model_key, &code);
                                 consecutive_failures += 1;
-                                if !task_scoped(&code) || consecutive_failures >= 5 {
-                                    *submit_fatal.lock().await = Some((Some(lane_index), code));
+                                if !fatal_seen && (!task_scoped(&code) || consecutive_failures >= 5) {
+                                    fatal_seen = true;
+                                    submit_crash_in_hand.fetch_max(before, Ordering::AcqRel);
+                                    let mut guard = submit_fatal.lock().await;
+                                    if guard.is_none() {
+                                        *guard = Some((Some(lane_index), code));
+                                    }
+                                    drop(guard);
                                     submit_stop.store(true, Ordering::Release);
-                                    break;
+                                    submit_stop_notify.notify_waiters();
                                 }
                             }
                         }
                     }
                 }
             }
-            while let Some((_lane, model_key, took, settled)) = in_flight.next().await {
-                let left = submit_in_hand
-                    .fetch_sub(1, Ordering::AcqRel)
-                    .saturating_sub(1);
-                submit_running(left);
-                if let Ok(Ok(true)) = settled {
-                    submit_completed(&model_key, took);
-                }
-            }
         });
 
-        // 3) Claimer + concurrent input prefetcher loop.
+        // 3) Claimer + incremental input prefetcher loop.
         let mut loop_cancel = cancel.clone();
         let mut claim_error: Option<String> = None;
-        let claim_size = max_batch.clamp(1, 16);
+        let max_in_hand = max_batch.max(1);
         loop {
             if *loop_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            let claim_fut = transport.claim_batch(&model_keys, claim_size, 512 * 1024);
+            let current_in_hand = in_hand.load(Ordering::Acquire) as usize;
+            let remaining = max_in_hand.saturating_sub(current_in_hand);
+            if remaining == 0 {
+                let notified = settled_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if max_in_hand.saturating_sub(in_hand.load(Ordering::Acquire) as usize) == 0 {
+                    tokio::select! {
+                        biased;
+                        _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                        _ = &mut notified => {}
+                    }
+                }
+                continue;
+            }
+            let claim_size = remaining.min(16);
+            let wait_ms = if current_in_hand > 0 { 0 } else { 2_000 };
+            let claim_fut = transport.claim_batch(
+                &model_keys,
+                claim_size,
+                Some(remaining),
+                wait_ms,
+                512 * 1024,
+            );
+            tokio::pin!(claim_fut);
             let claimed = tokio::select! {
                 biased;
-                _ = cancelled(&mut loop_cancel) => break,
-                res = claim_fut => res,
+                _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => {
+                    let deadline = *cleanup_deadline
+                        .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                    let grace = deadline.min(tokio::time::Instant::now() + CLAIM_GRACE);
+                    if let Ok(Ok(tasks)) = tokio::time::timeout_at(grace, &mut claim_fut).await {
+                        for task in tasks {
+                            bounded_fail_direct(
+                                &transport,
+                                &task,
+                                WorkerFailure::Cancelled,
+                                Some(deadline),
+                            )
+                            .await;
+                        }
+                    }
+                    break;
+                }
+                res = &mut claim_fut => res,
             };
             match claimed {
                 Ok(tasks) if tasks.is_empty() => {
                     if in_hand.load(Ordering::Acquire) == 0 {
                         (hooks.on_activity)(None);
                         (hooks.on_state)("waiting-for-work");
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cancelled(&mut loop_cancel) => break,
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        tokio::select! {
+                            biased;
+                            _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    } else {
+                        let notified = settled_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if in_hand.load(Ordering::Acquire) > 0 {
+                            tokio::select! {
+                                biased;
+                                _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
+                                _ = &mut notified => {}
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1673,68 +2019,234 @@ impl DirectPredictor {
                     let batch_len = tasks.len() as u32;
                     let total = in_hand.fetch_add(batch_len, Ordering::AcqRel) + batch_len;
                     (hooks.on_running)(total);
-                    // Download inputs concurrently (up to 8 in flight); inline inputs decode with 0 RTTs!
-                    let downloaded: Vec<(DirectTask, Result<Vec<u8>, String>)> =
-                        stream::iter(tasks)
-                            .map(|task| {
-                                let t = transport.clone();
-                                async move {
-                                    let res = t.input_direct(&task).await;
-                                    (task, res)
-                                }
-                            })
-                            .buffer_unordered(8)
-                            .collect()
-                            .await;
-                    let mut remaining = downloaded.into_iter();
-                    while let Some((task, input_res)) = remaining.next() {
-                        if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow() {
-                            let _ = transport.fail_direct(&task, WorkerFailure::Cancelled).await;
-                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-                            (hooks.on_running)(left);
-                            continue;
+
+                    // Start lease heartbeating immediately upon claim for every task in the batch.
+                    let mut inline_ready = Vec::new();
+                    let mut pending = VecDeque::new();
+                    for task in tasks {
+                        let lease = DirectLease::start(transport.clone(), task.clone());
+                        if task.input_base64.is_some() {
+                            inline_ready.push((task, lease));
+                        } else {
+                            pending.push_back((task, lease));
                         }
-                        match input_res {
-                            Ok(bytes) => {
-                                if let Some(&lane) = self.model_to_lane.get(&task.model_key) {
-                                    if lane_txs[lane].send((task, bytes, began)).await.is_err() {
-                                        let left = in_hand
-                                            .fetch_sub(1, Ordering::AcqRel)
-                                            .saturating_sub(1);
-                                        (hooks.on_running)(left);
-                                        stop_flag.store(true, Ordering::Release);
-                                        break;
-                                    }
-                                } else {
-                                    let _ = transport
-                                        .fail_direct(&task, WorkerFailure::ModelUnavailable)
+                    }
+
+                    // Helper closure isn't needed for async dispatch: process inline tasks first
+                    // (0 RTTs) and then stream non-inline downloads incrementally into lanes.
+                    let mut downloads = FuturesUnordered::new();
+                    let mut inline_iter = inline_ready.into_iter();
+                    loop {
+                        let next_item = if let Some((task, lease)) = inline_iter.next() {
+                            let res = if *loop_cancel.borrow_and_update()
+                                || stop_flag.load(Ordering::Acquire)
+                            {
+                                Err("worker_cancelled".to_owned())
+                            } else if let Some(code) = lease.loss() {
+                                Err(code)
+                            } else {
+                                task.decode_inline_input().and_then(|opt| {
+                                    opt.ok_or_else(|| "worker_input_invalid".to_owned())
+                                })
+                            };
+                            Some((task, lease, res))
+                        } else {
+                            if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update()
+                            {
+                                let deadline = *cleanup_deadline
+                                    .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                                while let Some((task, lease)) = pending.pop_front() {
+                                    if !lease.loss().as_deref().is_some_and(lease_gone) {
+                                        bounded_fail_direct(
+                                            &transport,
+                                            &task,
+                                            WorkerFailure::Cancelled,
+                                            Some(deadline),
+                                        )
                                         .await;
+                                    }
+                                    drop(lease);
                                     let left =
                                         in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                                     (hooks.on_running)(left);
+                                    settled_notify.notify_waiters();
+                                }
+                            } else {
+                                while downloads.len() < 8 {
+                                    let Some((task, mut lease)) = pending.pop_front() else {
+                                        break;
+                                    };
+                                    let t = transport.clone();
+                                    let mut dl_cancel = loop_cancel.clone();
+                                    let dl_stop_flag = stop_flag.clone();
+                                    let dl_stop_notify = stop_notify.clone();
+                                    downloads.push(async move {
+                                        let res = tokio::select! {
+                                            biased;
+                                            _ = wait_stop(
+                                                &mut dl_cancel,
+                                                &dl_stop_flag,
+                                                &dl_stop_notify,
+                                            ) => Err("worker_cancelled".to_owned()),
+                                            code = lease.wait_lost() => Err(code),
+                                            res = t.input_direct(&task) => res,
+                                        };
+                                        (task, lease, res)
+                                    });
                                 }
                             }
+                            downloads.next().await
+                        };
+
+                        let Some((task, mut lease, input_res)) = next_item else {
+                            break;
+                        };
+                        if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
+                            let deadline = *cleanup_deadline
+                                .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                            if !lease.loss().as_deref().is_some_and(lease_gone) {
+                                bounded_fail_direct(
+                                    &transport,
+                                    &task,
+                                    WorkerFailure::Cancelled,
+                                    Some(deadline),
+                                )
+                                .await;
+                            }
+                            drop(lease);
+                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            (hooks.on_running)(left);
+                            settled_notify.notify_waiters();
+                            continue;
+                        }
+                        let input_res = match lease.loss() {
+                            Some(code) => Err(code),
+                            None => input_res,
+                        };
+                        match input_res {
+                            Ok(bytes) => {
+                                if let Some(&lane) = self.model_to_lane.get(&task.model_key) {
+                                    let reserved = tokio::select! {
+                                        biased;
+                                        _ = wait_stop(
+                                            &mut loop_cancel,
+                                            &stop_flag,
+                                            &stop_notify,
+                                        ) => Err("worker_cancelled".to_owned()),
+                                        code = lease.wait_lost() => Err(code),
+                                        permit = lane_txs[lane].reserve() => {
+                                            match permit {
+                                                Ok(permit) => Ok(permit),
+                                                Err(_) => {
+                                                    stop_flag.store(true, Ordering::Release);
+                                                    stop_notify.notify_waiters();
+                                                    Err("worker_cancelled".to_owned())
+                                                }
+                                            }
+                                        }
+                                    };
+                                    match reserved {
+                                        Ok(permit) => {
+                                            permit.send(LaneItem {
+                                                task,
+                                                lease,
+                                                input: bytes,
+                                                began,
+                                            });
+                                        }
+                                        Err(code) => {
+                                            if code == "worker_cancelled" {
+                                                let deadline =
+                                                    *cleanup_deadline.get_or_init(|| {
+                                                        tokio::time::Instant::now()
+                                                            + HAND_BACK_GRACE
+                                                    });
+                                                if !lease.loss().as_deref().is_some_and(lease_gone)
+                                                {
+                                                    bounded_fail_direct(
+                                                        &transport,
+                                                        &task,
+                                                        WorkerFailure::Cancelled,
+                                                        Some(deadline),
+                                                    )
+                                                    .await;
+                                                }
+                                            } else {
+                                                (hooks.on_dropped)(&task.model_key, &code);
+                                                if !lease_gone(&code) {
+                                                    bounded_fail_direct(
+                                                        &transport,
+                                                        &task,
+                                                        failure_report(&code),
+                                                        None,
+                                                    )
+                                                    .await;
+                                                }
+                                                if !task_scoped(&code) {
+                                                    claim_error.get_or_insert(code);
+                                                    stop_flag.store(true, Ordering::Release);
+                                                    stop_notify.notify_waiters();
+                                                }
+                                            }
+                                            drop(lease);
+                                            let left = in_hand
+                                                .fetch_sub(1, Ordering::AcqRel)
+                                                .saturating_sub(1);
+                                            (hooks.on_running)(left);
+                                            settled_notify.notify_waiters();
+                                        }
+                                    }
+                                } else {
+                                    drop(lease);
+                                    bounded_fail_direct(
+                                        &transport,
+                                        &task,
+                                        WorkerFailure::ModelUnavailable,
+                                        None,
+                                    )
+                                    .await;
+                                    let left =
+                                        in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                    (hooks.on_running)(left);
+                                    settled_notify.notify_waiters();
+                                }
+                            }
+                            Err(code) if code == "worker_cancelled" => {
+                                let deadline = *cleanup_deadline
+                                    .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                                if !lease.loss().as_deref().is_some_and(lease_gone) {
+                                    bounded_fail_direct(
+                                        &transport,
+                                        &task,
+                                        WorkerFailure::Cancelled,
+                                        Some(deadline),
+                                    )
+                                    .await;
+                                }
+                                drop(lease);
+                                let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                (hooks.on_running)(left);
+                                settled_notify.notify_waiters();
+                            }
                             Err(code) => {
+                                drop(lease);
                                 (hooks.on_dropped)(&task.model_key, &code);
                                 if !lease_gone(&code) {
-                                    let _ =
-                                        transport.fail_direct(&task, failure_report(&code)).await;
+                                    bounded_fail_direct(
+                                        &transport,
+                                        &task,
+                                        failure_report(&code),
+                                        None,
+                                    )
+                                    .await;
                                 }
                                 let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                                 (hooks.on_running)(left);
+                                settled_notify.notify_waiters();
                                 if !task_scoped(&code) {
-                                    claim_error = Some(code);
+                                    claim_error.get_or_insert(code);
                                     stop_flag.store(true, Ordering::Release);
-                                    for (leftover, _) in remaining {
-                                        let _ = transport
-                                            .fail_direct(&leftover, WorkerFailure::Cancelled)
-                                            .await;
-                                        let count = in_hand
-                                            .fetch_sub(1, Ordering::AcqRel)
-                                            .saturating_sub(1);
-                                        (hooks.on_running)(count);
-                                    }
-                                    break;
+                                    stop_notify.notify_waiters();
                                 }
                             }
                         }
@@ -1744,19 +2256,23 @@ impl DirectPredictor {
                     (hooks.on_state)("reconnecting");
                     tokio::select! {
                         biased;
-                        _ = cancelled(&mut loop_cancel) => break,
+                        _ = wait_stop(&mut loop_cancel, &stop_flag, &stop_notify) => break,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
                 }
                 Err(code) => {
                     claim_error = Some(code);
                     stop_flag.store(true, Ordering::Release);
+                    stop_notify.notify_waiters();
                     break;
                 }
             }
         }
 
-        // Tear down pipeline cleanly.
+        // Tear down pipeline cleanly: wake lanes so any in-flight predictions stop promptly,
+        // close lane channels, and wait for lanes and submitter to drain every buffered task.
+        stop_flag.store(true, Ordering::Release);
+        stop_notify.notify_waiters();
         drop(lane_txs);
         for handle in lane_handles {
             let _ = handle.await;
@@ -1772,10 +2288,17 @@ impl DirectPredictor {
                 self.ready_checked = false;
             }
         }
+        self.in_hand_at_crash = crash_in_hand.load(Ordering::Acquire);
         if let Some((lane, code)) = fatal.lock().await.take() {
             if let Some(index) = lane {
-                if !self.children[index].child.is_running().unwrap_or(false) {
+                if !self.children[index].child.is_running().unwrap_or(false)
+                    || matches!(
+                        code.as_str(),
+                        "runtime_prediction_interrupted" | "runtime_process_stopped"
+                    )
+                {
                     self.failed = Some(index);
+                    self.ready_checked = false;
                 }
             }
             return Err(code);

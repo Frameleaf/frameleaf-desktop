@@ -192,7 +192,10 @@ class MetalObserver:
         }
 
     def facts(self) -> dict:
-        return self.initial_facts
+        value = self.device_facts()
+        if value != self.initial_facts:
+            raise ValueError("metal_device_changed")
+        return value
 
     @contextmanager
     def observe(

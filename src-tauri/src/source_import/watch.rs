@@ -521,11 +521,12 @@ pub(super) async fn run(
             Err(code) => return Err(code),
         }
         tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel, wake) => break,
             _ = tokio::time::sleep(match failures {
                 0 => quiet_pause(quiet.saturating_sub(1)),
                 _ => backoff(failures),
             }) => {}
-            _ = wake.notified() => quiet = 0,
         }
     }
     Ok(())

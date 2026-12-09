@@ -296,6 +296,7 @@ impl VerifiedRuntime {
             if copied != artifact.bytes {
                 return Err("runtime_artifact_changed".into());
             }
+            output.sync_all().map_err(|_| "runtime_copy_failed")?;
             fs::set_permissions(target, metadata.permissions())
                 .map_err(|_| "runtime_copy_failed")?;
         }
@@ -312,7 +313,7 @@ impl VerifiedRuntime {
         PackFfmpeg::from_files(&self.root, &self.manifest.files)
     }
     /// Every listed file is there at its listed size (`check_listed_files`).
-    fn check_files(&self) -> Result<(), String> {
+    pub(crate) fn check_files(&self) -> Result<(), String> {
         check_listed_files(&self.root, &self.manifest.files)
     }
     /// Hash every file against the manifest: once, when this runtime is installed.

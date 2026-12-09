@@ -29,6 +29,13 @@ pub(super) struct Playback {
     pub refreshing: Arc<AtomicBool>,
 }
 
+struct RefreshGuard(Arc<AtomicBool>);
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn serve(
     context: UriSchemeContext<'_, tauri::Wry>,
     request: http::Request<Vec<u8>>,
@@ -99,28 +106,56 @@ async fn load(
         let refresh_id = playback.id;
         let refresh_album = playback.album;
         let refresh_item = playback.item;
-        let refreshing = playback.refreshing.clone();
+        let mut refresh_cancelled = cancelled.clone();
+        let refresh_guard = RefreshGuard(playback.refreshing.clone());
         tauri::async_runtime::spawn(async move {
-            let verified = refresh_cache
-                .authorize(&refresh_saved, refresh_album, refresh_item)
-                .await;
+            let _guard = refresh_guard;
             let native = refresh_app.state::<OfflineAlbums>();
+            let _permit = tokio::select! {
+                biased;
+                _ = refresh_cancelled.changed() => return,
+                permit = native.operation.lock() => permit,
+            };
+            if refresh_cancelled.has_changed().unwrap_or(true) {
+                return;
+            }
+            let still_active = native.playback.lock().ok().is_some_and(|slot| {
+                slot.as_ref().is_some_and(|p| {
+                    p.id == refresh_id && p.album == refresh_album && p.item == refresh_item
+                })
+            });
+            if !still_active {
+                return;
+            }
+            let verified = tokio::select! {
+                biased;
+                _ = refresh_cancelled.changed() => return,
+                verified = refresh_cache
+                    .authorize(&refresh_saved, refresh_album, refresh_item) => verified,
+            };
+            if refresh_cancelled.has_changed().unwrap_or(true) {
+                return;
+            }
             if let Ok(mut slot) = native.playback.lock() {
                 match verified {
                     Ok(access) => {
-                        if let Some(active) = slot.as_mut().filter(|p| p.id == refresh_id) {
+                        if let Some(active) = slot.as_mut().filter(|p| {
+                            p.id == refresh_id && p.album == refresh_album && p.item == refresh_item
+                        }) {
                             active.access = access;
                             active.checked = Instant::now();
                         }
                     }
                     Err(_) => {
-                        if slot.as_ref().is_some_and(|p| p.id == refresh_id) {
+                        if slot.as_ref().is_some_and(|p| {
+                            p.id == refresh_id && p.album == refresh_album && p.item == refresh_item
+                        }) {
                             *slot = None;
                         }
                     }
                 }
             }
-            refreshing.store(false, Ordering::Release);
+            drop(_permit);
         });
     }
     let access = &playback.access;

@@ -32,15 +32,20 @@ class MetalEntryTests(unittest.TestCase):
             self.modules[module.__name__] = module
 
     def test_only_fixed_modes_reach_public_main_with_owned_observer(self):
-        for mode in ["native_runtime", "native_qualification"]:
-            self.events.clear()
-            with patch.dict(sys.modules, self.modules):
-                self.entry.run(mode, "a" * 64)
-            self.assertEqual(
-                self.events[0],
-                ("collector", Path(self.entry.__file__).parent, "a" * 64),
-            )
-            self.assertEqual(self.events[1][0], mode)
+        self.events.clear()
+        with patch.dict(sys.modules, self.modules):
+            self.entry.run("native_runtime", "a" * 64)
+        self.assertEqual(self.events, [("native_runtime", None)])
+
+        self.events.clear()
+        with patch.dict(sys.modules, self.modules):
+            self.entry.run("native_qualification", "a" * 64)
+        self.assertEqual(
+            self.events[0],
+            ("collector", Path(self.entry.__file__).parent, "a" * 64),
+        )
+        self.assertEqual(self.events[1][0], "native_qualification")
+        self.assertIsNotNone(self.events[1][1])
 
     def test_unknown_mode_is_refused_before_loading_collector_or_public_code(self):
         for mode in ["os", "frameleaf_ml.main", "../native_runtime", ""]:

@@ -438,15 +438,7 @@ pub fn backup(
         .chain(&run.trees.written)
         .cloned()
         .collect();
-    if run.repository.index_object_count + usize::from(!written.is_empty()) > 16 {
-        run.repository.rewrite_index()?;
-        run.repository.index_object_count = 1;
-    } else {
-        run.repository.write_index(&written)?;
-        if !written.is_empty() {
-            run.repository.index_object_count += 1;
-        }
-    }
+    run.repository.write_index(&written)?;
     // A stop that arrives while the last packs and the index are written still stops.
     run.stopped()?;
     if let Some(on_lost) = options.on_lost {

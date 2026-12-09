@@ -274,10 +274,11 @@ impl RuntimeStore {
         if runtime.manifest_sha256() != id {
             return Err("runtime_release_identity_changed".into());
         }
+        runtime.check_files()?;
         Ok(runtime)
     }
-    /// Fast production load: validates manifest signature, epoch, and interpreter presence
-    /// without walking or re-hashing every file in the installed runtime payload.
+    /// Fast production load: validates manifest signature, epoch, and listed file inventory/sizes
+    /// without re-hashing every byte in the installed runtime payload.
     pub(crate) fn load_active_fast(&self) -> Result<Option<InstalledRuntime>, String> {
         let lease = self.lock(true)?;
         let Some(active) = self.active()? else {

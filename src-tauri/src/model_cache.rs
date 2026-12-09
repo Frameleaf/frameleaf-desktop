@@ -842,9 +842,10 @@ async fn prepare_from(
     )
     .await
 }
-/// Fast production check: if the model cache directory is already published and every expected
-/// artifact exists with matching byte size, return immediately without directory walks or receipt
-/// hashing. Falls back to full `prepare()` when missing or incomplete.
+/// Fast production check: if the model cache directory is already published, its
+/// `.frameleaf-staged.json` receipt matches `plan.hashes`, and every expected artifact exists with
+/// matching byte size, return immediately without re-hashing model weight files on disk.
+/// Falls back to full `prepare()` when missing, mismatched, or incomplete.
 pub(crate) async fn prepare_fast(
     plan: CachePlan<'_>,
     root: &Path,
@@ -857,7 +858,17 @@ pub(crate) async fn prepare_fast(
     let active = root.join(plan.revision);
     let model = active.join(plan.task).join(plan.name);
     let receipt = model.join(".frameleaf-staged.json");
-    if receipt.is_file() {
+    let receipt_ok = crate::native_runtime::absolute_directory(&model).is_ok()
+        && fs::symlink_metadata(&receipt).is_ok_and(|meta| {
+            meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 4 * 1024 * 1024
+        })
+        && fs::read(&receipt)
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
+            })
+            .is_some_and(|parsed| &parsed == plan.hashes);
+    if receipt_ok {
         let mut all_ok = true;
         let mut total = 0u64;
         for (name, bytes) in plan.sizes {
