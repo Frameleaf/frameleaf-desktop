@@ -122,10 +122,10 @@
           <div class="empty">{busy ? 'Checking for cloud jobs…' : 'No cloud jobs yet.'}</div>
         {:else}
           <table class="table">
-            <thead><tr><th scope="col">Finished</th><th scope="col">Job</th><th scope="col">Time used</th><th scope="col">Cost</th><th scope="col">Status</th></tr></thead>
+            <thead><tr><th scope="col">Finished</th><th scope="col">Job</th><th scope="col">Time used</th><th scope="col">Cost</th><th scope="col">Status</th><th scope="col" class="right"><span class="visually-hidden">Actions</span></th></tr></thead>
             <tbody>
               {#each settlements as item (item.cloudJobId)}
-                <tr onclick={() => studio.inspect({
+                {@const inspectSettlement = () => studio.inspect({
                   id: `settlement-${item.cloudJobId}`,
                   eyebrow: 'Cloud AI job',
                   title: jobName(item),
@@ -138,12 +138,14 @@
                     { label: 'Status', value: item.succeeded ? 'Paid' : 'Refunded', tone: item.succeeded ? 'ok' : 'muted' },
                   ],
                   note: 'Final settlement reflects actual verified compute duration. Failures on Frameleaf’s side are refunded automatically.',
-                })}>
+                }, true)}
+                <tr onclick={inspectSettlement}>
                   <td class="nowrap">{formatWhen(item.finishedAt)}</td>
                   <td>{jobName(item)}</td>
                   <td>{item.gpuSeconds != null ? computeTime(item.gpuSeconds) : '—'}</td>
                   <td><span class="mono">{formatUsd(item.costUsd)}</span>{item.estimateUsd != null ? ` · est. ${formatUsd(item.estimateUsd)}` : ''}</td>
                   <td><span class="pill {item.succeeded ? 'ok' : 'off'}"><i aria-hidden="true"></i>{item.succeeded ? 'Paid' : 'Failed · refunded'}</span></td>
+                  <td class="right"><button type="button" class="btn small quiet" aria-label={`Inspect ${jobName(item)}`} onclick={event => { event.stopPropagation(); inspectSettlement(); }}>Inspect</button></td>
                 </tr>
               {/each}
             </tbody>

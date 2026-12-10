@@ -5,11 +5,9 @@
 
   let {
     storage,
-    modelBytes = 0,
     onopen,
   }: {
     storage: ServerStorage | null | undefined;
-    modelBytes?: number;
     onopen?: (page: string) => void;
   } = $props();
 
@@ -39,26 +37,24 @@
     } else if (used > 0) {
       list.push({ id: 'used', label: 'Library drive used', bytes: used, color: 'var(--accent)', pct: (used / total) * 100, note: 'Total space in use on the drive holding your Frameleaf library.', page: 'manager' });
     }
-    if (modelBytes > 0) {
-      list.push({ id: 'ai-models', label: 'Local AI models', bytes: modelBytes, color: 'var(--ai)', pct: Math.min(8, Math.max(1.2, (modelBytes / total) * 100)), note: 'Verified AI model files kept on this computer.', page: 'ai' });
-    }
     return list;
   });
 
   function inspectSegment(seg: Segment) {
+    const pctText = seg.pct > 0 && seg.pct < 0.1 ? '<0.1%' : `${Math.round(seg.pct * 10) / 10}%`;
     studio.inspect({
       id: `storage-${seg.id}`,
       eyebrow: 'Storage category',
       title: seg.label,
-      subtitle: `${formatBytes(seg.bytes)} (${Math.round(seg.pct * 10) / 10}% of drive)`,
-      tone: seg.id === 'ai-models' ? 'ai' : 'accent',
+      subtitle: `${formatBytes(seg.bytes)} (${pctText} of drive)`,
+      tone: 'accent',
       facts: [
         { label: 'Category size', value: formatBytes(seg.bytes) },
         { label: 'Library drive total', value: formatBytes(total) },
         { label: 'Drive available', value: formatBytes(avail), tone: 'ok' },
       ],
       note: seg.note,
-      actions: seg.page && onopen ? [{ label: `Open ${seg.page === 'ai' ? 'AI processing' : seg.page === 'backups' ? 'Recovery points' : 'Manager'}`, primary: true, run: () => onopen!(seg.page!) }] : undefined,
+      actions: seg.page && onopen ? [{ label: `Open ${seg.page === 'backups' ? 'Recovery points' : 'Manager'}`, primary: true, run: () => onopen!(seg.page!) }] : undefined,
     }, true);
   }
 </script>

@@ -544,14 +544,12 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn show_main(app: &AppHandle) {
-    crate::native_chrome::hide_tray_popover(app);
-    let _ = crate::native_chrome::open_or_focus_main(app);
+    crate::native_chrome::open_main_for_page(app, None);
 }
 
 /// Opens the window on Folders to back up.
 fn show_folders(app: &AppHandle) {
-    show_main(app);
-    let _ = app.emit_to("main", "tray-open-page", "folders");
+    crate::native_chrome::open_main_for_page(app, Some("folders".into()));
 }
 
 fn on_menu(app: &AppHandle, id: &str) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -43,16 +44,71 @@
   const backup = $derived(backupHealth(summary));
   const healthChecked = $derived(relativeTime(summary?.attention?.checkedAt));
   const aiPaceReadout = $derived.by(() => {
+    if (setup?.control === 'paused') return 'Paused';
+    if (setup?.control === 'stopped') return 'Off';
     const p = setup?.pace;
     if (p && p.seconds > 0) return `${Math.round((p.tasks * 60) / p.seconds)} / min`;
-    return setup?.state === 'working' ? 'Working' : setup?.control === 'paused' ? 'Paused' : setup?.control === 'stopped' ? 'Off' : 'Idle';
+    return setup?.state === 'working' ? 'Working' : 'Idle';
   });
   const transferReadout = $derived.by(() => {
     const last = studio.telemetry.transferMbPerSec.at(-1) ?? 0;
-    return last > 0 ? `${last} MB/s` : 'Idle';
+    if (last > 0) return `${last.toFixed(1)} MB/s`;
+    if (studio.telemetry.importActive) return 'Importing';
+    if (studio.telemetry.backupActive) return 'Active';
+    return 'Idle';
+  });
+  const heroState = $derived.by(() => {
+    const connectionIssue = connection.state === 'offline' || connection.state === 'identity-changed' || connection.state === 'awaiting-approval';
+    const backupRisk = attention.some(item => item.reason === 'not-backed-up' || item.reason === 'backup-failed' || item.reason === 'backup-behind')
+      || backup?.tone === 'bad'
+      || backup?.tone === 'wait';
+    if (connectionIssue) {
+      return {
+        warn: true,
+        eyebrow: `${connectionPill.label} · ${connectionTransport(connection.server)}`,
+        heading: connection.state === 'identity-changed'
+          ? 'Confirm your server’s identity before continuing'
+          : connection.state === 'awaiting-approval'
+            ? 'Waiting for server approval'
+            : 'Your server could not be reached',
+      };
+    }
+    if (backupRisk) {
+      const count = attention.length;
+      return {
+        warn: true,
+        eyebrow: count ? `${count} ${count === 1 ? 'item needs' : 'items need'} your attention` : 'Backup check needs attention',
+        heading: 'Backup protection needs your attention',
+      };
+    }
+    if (attention.length > 0) {
+      return {
+        warn: true,
+        eyebrow: `${attention.length} ${attention.length === 1 ? 'item needs' : 'items need'} your attention`,
+        heading: 'Review the items below',
+      };
+    }
+    if (loading || !summary || !backup) {
+      return {
+        warn: false,
+        eyebrow: loading ? `Checking library status · ${connectionTransport(connection.server)}` : `Library health unchecked · ${connectionTransport(connection.server)}`,
+        heading: loading ? 'Checking your library status' : 'Backup protection has not been confirmed yet',
+      };
+    }
+    return {
+      warn: false,
+      eyebrow: `All systems normal · ${connectionTransport(connection.server)}`,
+      heading: 'Your photos are safe and ready',
+    };
   });
 
+  let lastInspectorSection = '';
   $effect(() => {
+    const expectedId = section === 'ai' ? 'ai-overview' : 'server-overview';
+    const sectionChanged = section !== lastInspectorSection;
+    lastInspectorSection = section;
+    const currentId = untrack(() => studio.inspector?.id ?? null);
+    if (!sectionChanged && currentId !== null && currentId !== expectedId) return;
     if (section === 'ai') {
       studio.inspect({
         id: 'ai-overview',
@@ -78,8 +134,8 @@
         facts: [
           { label: 'Status', value: connectionPill.label, tone: connectionPill.tone === 'ok' ? 'ok' : 'warn' },
           { label: 'Local AI', value: aiPaceReadout, tone: 'ai' },
-          { label: 'Backup health', value: backup?.label ?? '—', tone: backup?.tone === 'ok' ? 'ok' : 'muted' },
-          { label: 'Library drive', value: storage.usedPercent !== null ? `${storage.usedPercent}% used` : 'Checking…' },
+          { label: 'Backup health', value: backup?.label ?? (loading ? 'Checking…' : 'Unchecked'), tone: backup?.tone === 'ok' ? 'ok' : 'muted' },
+          { label: 'Library drive', value: storage.usedPercent !== null ? `${storage.usedPercent}% used` : (loading ? 'Checking…' : 'Unknown') },
         ],
         actions: [{ label: 'Open Photos', primary: true, run: () => void photos() }],
       });
@@ -258,14 +314,14 @@
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={onstepupclose} />{/key}{/if}
     {#if section === 'all'}
       <!-- Expressive Ambient Health Hero -->
-      <div class="studio-hero" class:warn={attention.length > 0}>
+      <div class="studio-hero" class:warn={heroState.warn}>
         <div class="studio-hero-top">
           <div class="studio-hero-copy">
             <div class="studio-eyebrow">
               <span class="live-dot" aria-hidden="true"></span>
-              {attention.length ? `${attention.length} ${attention.length === 1 ? 'item needs' : 'items need'} your attention` : `All systems normal · ${connectionTransport(connection.server)}`}
+              {heroState.eyebrow}
             </div>
-            <h2>{attention.length ? 'Your photos are safe — review the items below' : 'Your photos are safe and ready'}</h2>
+            <h2>{heroState.heading}</h2>
             <p>{hostOf(connection.server)} · Signed in as {connection.name}{summary?.me?.isAdmin ? ' · Administrator' : ''}</p>
           </div>
           <div class="studio-hero-actions">
@@ -279,11 +335,11 @@
           </button>
           <button type="button" class="hero-stat" onclick={() => onopen('backups')}>
             <span>Backup health</span>
-            <b class="tnum">{backup?.label ?? 'Checking…'}</b>
+            <b class="tnum">{backup?.label ?? (loading ? 'Checking…' : 'Unchecked')}</b>
           </button>
           <button type="button" class="hero-stat" onclick={() => onopen('manager')}>
             <span>Server version</span>
-            <b class="tnum">{summary?.version?.releaseVersion ? `Update ${summary.version.releaseVersion}` : 'Up to date'}</b>
+            <b class="tnum">{summary?.version?.releaseVersion ? `Update ${summary.version.releaseVersion}` : summary ? 'Up to date' : loading ? 'Checking…' : 'Unknown'}</b>
           </button>
         </div>
       </div>
@@ -319,9 +375,29 @@
               <b>Library drive</b>
               <small style={storage.usedPercent !== null ? 'margin-bottom:8px' : ''}>{storage.capacity ?? (loading ? 'Checking…' : 'Available space is unknown.')}{storage.usedPercent !== null ? ` · ${storage.usedPercent}% used` : ''}</small>
               {#if storage.usedPercent !== null}<span class="progress" role="progressbar" aria-valuenow={storage.usedPercent} aria-valuemin="0" aria-valuemax="100" aria-label="Library drive used"><span style="width:{storage.usedPercent}%"></span></span>{/if}
-              <StorageMap storage={summary?.storage} modelBytes={setup?.models?.verifiedBytes ?? 0} {onopen} />
+              <StorageMap storage={summary?.storage} {onopen} />
             </span>
           </div>
+          {#if setup?.models?.verifiedBytes}
+            <div class="row">
+              <span class="ic ai-ic" aria-hidden="true"><Icon name="sparkle" /></span>
+              <span class="l"><b>Local AI models on this {computer}</b><small>Kept in this {computer}’s local app data, separate from your server’s library drive.</small></span>
+              <span class="muted tnum">{formatBytes(setup.models.verifiedBytes)}</span>
+              <button type="button" class="btn small quiet" onclick={() => studio.inspect({
+                id: 'local-ai-models',
+                eyebrow: 'This computer',
+                title: 'Local AI model cache',
+                subtitle: `${formatBytes(setup.models!.verifiedBytes)} verified on this ${computer}`,
+                tone: 'ai',
+                facts: [
+                  { label: 'Verified on disk', value: formatBytes(setup.models!.verifiedBytes) },
+                  { label: 'Total needed', value: formatBytes(setup.models!.totalBytes) },
+                ],
+                note: 'Stored in this computer’s local application-data directory and never counted toward your server’s drive usage.',
+                actions: [{ label: 'Open AI processing', primary: true, run: () => onopen('ai') }],
+              }, true)}>Inspect</button>
+            </div>
+          {/if}
           {#if backup}
             <div class="row">
               <span class="ic" aria-hidden="true"><Icon name="backup" /></span>
@@ -424,12 +500,10 @@
         {/if}
         {#each setup?.workloads ?? [] as workload (workload.workload)}
           {@const pill = workloadPill(workload.state)}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="row row-selectable" onclick={() => inspectWorkload(workload)}>
+          <button type="button" class="row row-selectable row-btn" onclick={() => inspectWorkload(workload)}>
             <span class="l"><b>{workloadName(workload.workload)}</b><small>{workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail}{workload.modelNames?.length && workload.state !== 'ready' ? ` · ${pill.detail}` : ''}{workload.state === 'unavailable' && workloadReason(workload.code) ? ` · ${workloadReason(workload.code)}` : ''}{workload.state !== 'unavailable' && workloadProvider(setup?.providers, workload.workload) ? ` · ${workloadProvider(setup?.providers, workload.workload)}` : ''}</small></span>
             <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
-          </div>
+          </button>
         {/each}
         <!-- Read out when AI processing stops and needs the person; routine changes (working, idle) stay quiet. -->
         <span class="visually-hidden" role="status">{worker.attention === 'needs-you' ? `${worker.headline}. ${worker.detail}` : ''}</span>

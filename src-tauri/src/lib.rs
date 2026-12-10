@@ -1006,14 +1006,13 @@ pub fn run() {
             }
             #[cfg(not(windows))]
             let _ = args;
-            if let Some(window) = native_chrome::open_or_focus_main(app) {
-                let _ = window.set_focus();
-            }
+            native_chrome::open_main_for_page(app, None);
         }))
         .manage(DesktopState::default())
         .manage(ManagerLock::default())
         .manage(window_placement::WindowPlacement::default())
         .manage(native_chrome::PreferencesStore::default())
+        .manage(native_chrome::PendingNavigation::default())
         .manage(native_chrome::ActivityLog::default())
         .manage(native_chrome::TelemetryStore::default())
         .manage(offline_albums::OfflineAlbums::default())
@@ -1032,7 +1031,9 @@ pub fn run() {
         .manage(reconnect::Reconnect::default())
         .manage(computer_backup_commands::ComputerBackup::default())
         .setup(|app| {
-            let prefs = app.state::<native_chrome::PreferencesStore>().get(app.handle());
+            let prefs = app
+                .state::<native_chrome::PreferencesStore>()
+                .get(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 let placement = app.state::<window_placement::WindowPlacement>();
                 placement.restore(&window);
@@ -1222,6 +1223,7 @@ pub fn run() {
             native_chrome::telemetry_snapshot,
             native_chrome::show_context_menu,
             native_chrome::open_studio_window,
+            native_chrome::take_pending_page,
             native_chrome::open_popover_preview,
             native_chrome::quit_desktop_app,
             native_chrome::popover_overview
@@ -1276,7 +1278,7 @@ pub fn run() {
         .run(|app, event| {
             #[cfg(target_os = "macos")]
             if matches!(event, tauri::RunEvent::Reopen { .. }) {
-                let _ = native_chrome::open_or_focus_main(app);
+                native_chrome::open_main_for_page(app, None);
             }
             // The app is going: hand a held AI lease back to the server (`fail`, `cancelled`) so
             // another computer gets the task now instead of when the lease runs out.
@@ -1306,14 +1308,14 @@ pub fn run() {
                 };
                 if let Some(blocked) = blocked {
                     api.prevent_exit();
-                    if let Some(window) = native_chrome::open_or_focus_main(app) {
+                    native_chrome::spawn_open_or_focus_main(app, move |window| {
                         let _ = window.emit("tray-action-failed", blocked);
-                    }
+                    });
                 } else if app.state::<host_setup::HostSetup>().background_active() {
                     api.prevent_exit();
-                    if let Some(window) = native_chrome::open_or_focus_main(app) {
+                    native_chrome::spawn_open_or_focus_main(app, |window| {
                         let _ = window.emit("native-host-exit-blocked", ());
-                    }
+                    });
                 }
             }
         });

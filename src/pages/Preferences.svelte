@@ -19,7 +19,23 @@
 
   const native = isTauri();
   let folderOpts = $state<FolderOptions>({ metered: false, hideStatusIcon: false, battery: true, openAtLogin: true });
+  let folderOptsLoaded = $state(false);
+  let folderOptsError = $state('');
+  let prefsBusy = $state(false);
   let busy = $state(false);
+
+  async function loadFolderOptions() {
+    if (!native) return;
+    folderOptsError = '';
+    try {
+      const value = await invoke<FolderOptions>('folder_options');
+      if (value) folderOpts = value;
+      folderOptsLoaded = true;
+    } catch {
+      folderOptsLoaded = false;
+      folderOptsError = 'Could not read saved folder preferences from this computer.';
+    }
+  }
 
   onMount(() => {
     studio.inspect({
@@ -31,11 +47,11 @@
       note: 'Preferences take effect immediately and stay in sync with the menubar and system tray companion.',
     });
     if (!native) return;
-    void invoke<FolderOptions>('folder_options').then(value => { if (value) folderOpts = value; }).catch(() => {});
+    void loadFolderOptions();
   });
 
   async function saveFolderOpt(key: keyof FolderOptions, value: boolean) {
-    if (!native || busy) return;
+    if (!native || busy || !folderOptsLoaded) return;
     busy = true;
     const next = { ...folderOpts, [key]: value };
     try {
@@ -48,9 +64,26 @@
     }
   }
 
-  function setTheme(theme: DesktopPreferences['theme']) {
-    void studio.savePreferences({ theme });
-    studio.toast(`Appearance set to ${theme}`, 'accent');
+  async function setTheme(theme: DesktopPreferences['theme']) {
+    if (prefsBusy) return;
+    prefsBusy = true;
+    try {
+      const ok = await studio.savePreferences({ theme });
+      studio.toast(ok ? `Appearance set to ${theme}` : 'Could not save that setting', ok ? 'accent' : 'warn');
+    } finally {
+      prefsBusy = false;
+    }
+  }
+
+  async function toggleTeardown() {
+    if (prefsBusy) return;
+    prefsBusy = true;
+    try {
+      const ok = await studio.savePreferences({ teardownOnClose: !studio.prefs.teardownOnClose });
+      studio.toast(ok ? 'Preference saved' : 'Could not save that setting', ok ? 'accent' : 'warn');
+    } finally {
+      prefsBusy = false;
+    }
   }
 </script>
 
@@ -65,6 +98,12 @@
   </header>
   <div class="body">
     <AppBanners />
+    {#if folderOptsError}
+      <div class="inline-msg error" role="alert">
+        <p>{folderOptsError}</p>
+        <button class="btn small" type="button" onclick={loadFolderOptions}>Retry</button>
+      </div>
+    {/if}
 
     <div>
       <div class="group-head"><h2 class="group-title">Appearance</h2></div>
@@ -73,9 +112,9 @@
           <span class="ic" aria-hidden="true"><Icon name="overview" /></span>
           <span class="l"><b>Theme</b><small>Follow your operating system or pick dark or light mode for the Studio and tray popover.</small></span>
           <div class="seg" role="group" aria-label="Appearance theme">
-            <button type="button" class:on={studio.prefs.theme === 'system'} aria-pressed={studio.prefs.theme === 'system'} onclick={() => setTheme('system')}>System</button>
-            <button type="button" class:on={studio.prefs.theme === 'dark'} aria-pressed={studio.prefs.theme === 'dark'} onclick={() => setTheme('dark')}>Dark</button>
-            <button type="button" class:on={studio.prefs.theme === 'light'} aria-pressed={studio.prefs.theme === 'light'} onclick={() => setTheme('light')}>Light</button>
+            <button type="button" class:on={studio.prefs.theme === 'system'} aria-pressed={studio.prefs.theme === 'system'} disabled={prefsBusy} onclick={() => void setTheme('system')}>System</button>
+            <button type="button" class:on={studio.prefs.theme === 'dark'} aria-pressed={studio.prefs.theme === 'dark'} disabled={prefsBusy} onclick={() => void setTheme('dark')}>Dark</button>
+            <button type="button" class:on={studio.prefs.theme === 'light'} aria-pressed={studio.prefs.theme === 'light'} disabled={prefsBusy} onclick={() => void setTheme('light')}>Light</button>
           </div>
         </div>
         <div class="row">
@@ -92,22 +131,22 @@
         <div class="row">
           <span class="ic" aria-hidden="true"><Icon name="computer" /></span>
           <span class="l"><b>Open at login</b><small>Start Frameleaf quietly in the background so folder backups and local AI continue automatically.</small></span>
-          <button type="button" class="toggle" class:on={folderOpts.openAtLogin} role="switch" aria-checked={folderOpts.openAtLogin} aria-label="Open at login" disabled={busy || !native} onclick={() => saveFolderOpt('openAtLogin', !folderOpts.openAtLogin)}></button>
+          <button type="button" class="toggle" class:on={folderOpts.openAtLogin} role="switch" aria-checked={folderOpts.openAtLogin} aria-label="Open at login" disabled={busy || !native || !folderOptsLoaded} onclick={() => saveFolderOpt('openAtLogin', !folderOpts.openAtLogin)}></button>
         </div>
         <div class="row">
           <span class="ic ai-ic" aria-hidden="true"><Icon name="sparkle" /></span>
           <span class="l"><b>Release Studio window memory when closed</b><small>Closes the heavy Studio view when dismissed to the tray so more unified memory stays free for local AI processing.</small></span>
-          <button type="button" class="toggle" class:on={studio.prefs.teardownOnClose} role="switch" aria-checked={studio.prefs.teardownOnClose} aria-label="Release Studio window memory when closed" onclick={() => void studio.savePreferences({ teardownOnClose: !studio.prefs.teardownOnClose })}></button>
+          <button type="button" class="toggle" class:on={studio.prefs.teardownOnClose} role="switch" aria-checked={studio.prefs.teardownOnClose} aria-label="Release Studio window memory when closed" disabled={prefsBusy} onclick={() => void toggleTeardown()}></button>
         </div>
         <div class="row">
           <span class="ic dim" aria-hidden="true"><Icon name="ai" /></span>
-          <span class="l"><b>Pause uploads on battery</b><small>Wait until this computer is plugged in before sending large folder batches.</small></span>
-          <button type="button" class="toggle" class:on={folderOpts.battery} role="switch" aria-checked={folderOpts.battery} aria-label="Pause uploads on battery" disabled={busy || !native} onclick={() => saveFolderOpt('battery', !folderOpts.battery)}></button>
+          <span class="l"><b>Upload on battery</b><small>Allow watched photo folders to upload on battery power. Uploads still pause automatically below 20%.</small></span>
+          <button type="button" class="toggle" class:on={folderOpts.battery} role="switch" aria-checked={folderOpts.battery} aria-label="Upload on battery" disabled={busy || !native || !folderOptsLoaded} onclick={() => saveFolderOpt('battery', !folderOpts.battery)}></button>
         </div>
         <div class="row">
           <span class="ic dim" aria-hidden="true"><Icon name="globe" /></span>
           <span class="l"><b>Allow uploads on metered networks</b><small>Send watched photo folders even over hotspots or cellular connections.</small></span>
-          <button type="button" class="toggle" class:on={folderOpts.metered} role="switch" aria-checked={folderOpts.metered} aria-label="Allow uploads on metered networks" disabled={busy || !native} onclick={() => saveFolderOpt('metered', !folderOpts.metered)}></button>
+          <button type="button" class="toggle" class:on={folderOpts.metered} role="switch" aria-checked={folderOpts.metered} aria-label="Allow uploads on metered networks" disabled={busy || !native || !folderOptsLoaded} onclick={() => saveFolderOpt('metered', !folderOpts.metered)}></button>
         </div>
       </div>
     </div>
@@ -123,7 +162,7 @@
         <div class="row">
           <span class="ic dim" aria-hidden="true"><Icon name="activity" /></span>
           <span class="l"><b>Hide status icon</b><small>Hide the menu bar or system tray icon when not needed.</small></span>
-          <button type="button" class="toggle" class:on={folderOpts.hideStatusIcon} role="switch" aria-checked={folderOpts.hideStatusIcon} aria-label="Hide status icon" disabled={busy || !native} onclick={() => saveFolderOpt('hideStatusIcon', !folderOpts.hideStatusIcon)}></button>
+          <button type="button" class="toggle" class:on={folderOpts.hideStatusIcon} role="switch" aria-checked={folderOpts.hideStatusIcon} aria-label="Hide status icon" disabled={busy || !native || !folderOptsLoaded} onclick={() => saveFolderOpt('hideStatusIcon', !folderOpts.hideStatusIcon)}></button>
         </div>
       </div>
     </div>

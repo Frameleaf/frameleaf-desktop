@@ -170,6 +170,7 @@ fn main() {
             "telemetry_snapshot",
             "show_context_menu",
             "open_studio_window",
+            "take_pending_page",
             "open_popover_preview",
             "quit_desktop_app",
             "popover_overview",

@@ -639,7 +639,7 @@ pub fn native_origin_allowed(label: &str, url: &Url, development_build: bool) ->
         && url.scheme() == "http"
         && url.host_str() == Some("localhost")
         && url.port() == Some(1420);
-    label == "main" && (packaged || development)
+    matches!(label, "main" | "popover") && (packaged || development)
 }
 
 #[cfg(test)]
@@ -1024,5 +1024,18 @@ mod local_http_tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn native_origin_allows_main_and_popover_only() {
+        let packaged = Url::parse("tauri://localhost/popover.html").unwrap();
+        let dev = Url::parse("http://localhost:1420/popover.html").unwrap();
+        let remote = Url::parse("https://photos.example.com/").unwrap();
+        assert!(native_origin_allowed("main", &packaged, false));
+        assert!(native_origin_allowed("popover", &packaged, false));
+        assert!(native_origin_allowed("popover", &dev, true));
+        assert!(!native_origin_allowed("popover", &dev, false));
+        assert!(!native_origin_allowed("popover", &remote, true));
+        assert!(!native_origin_allowed("photos", &packaged, true));
     }
 }

@@ -22,11 +22,11 @@
 
   const host = $derived(hostOf(connection.server));
   const aiPace = $derived.by(() => {
+    if (setup?.control === 'paused') return 'Paused';
+    if (setup?.control === 'stopped') return 'Off';
     const p = setup?.pace;
     if (p && p.seconds > 0) return `${Math.round((p.tasks * 60) / p.seconds)} / min`;
     if (setup?.state === 'working') return 'Working';
-    if (setup?.control === 'paused') return 'Paused';
-    if (setup?.control === 'stopped') return 'Off';
     return 'Idle';
   });
   const storageText = $derived.by(() => {
@@ -49,7 +49,7 @@
   <div class="status-group">
     <button class="status-btn" type="button" onclick={copyServerUrl} title="Copy server address">
       <span class="status-dot" class:ok={connection.state === 'ready'} class:bad={connection.state === 'identity-changed'}></span>
-      <span class="status-strong">{connection.state === 'ready' ? 'Connected' : connection.state === 'offline' ? 'Offline' : 'Checking'}</span>
+      <span class="status-strong">{connection.state === 'ready' ? 'Connected' : connection.state === 'offline' ? 'Offline' : connection.state === 'identity-changed' ? 'Server identity changed' : 'Checking'}</span>
       <span class="status-muted tnum">{host}</span>
     </button>
     <span class="status-sep" aria-hidden="true"></span>

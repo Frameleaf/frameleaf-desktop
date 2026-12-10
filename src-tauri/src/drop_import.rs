@@ -199,11 +199,11 @@ pub(crate) fn launch_event(app: &AppHandle, selection: FileSelection) {
         .pending
         .lock()
         .is_ok_and(|mut pending| pending.enqueue_launch(selection));
-    if let Some(window) = crate::native_chrome::open_or_focus_main(app) {
+    crate::native_chrome::spawn_open_or_focus_main(app, move |window| {
         if queued {
             let _ = window.emit("photo-drop-pending", "ready");
         }
-    }
+    });
 }
 
 fn preview_paths(paths: &[PathBuf]) -> Result<Plan, String> {

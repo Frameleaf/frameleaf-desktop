@@ -146,6 +146,7 @@
     "allow-telemetry-snapshot",
     "allow-show-context-menu",
     "allow-open-studio-window",
+    "allow-take-pending-page",
     "allow-open-popover-preview",
     "allow-quit-desktop-app",
     "allow-popover-overview"

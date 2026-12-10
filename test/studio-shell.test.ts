@@ -51,4 +51,19 @@ test('native desktop chrome rules and macOS vibrancy config are in place', () =>
   assert.match(css, /body\s*\{[^}]*user-select:\s*none/);
   assert.match(css, /button\s*\{\s*cursor:\s*default;/);
   assert.match(css, /font-variant-numeric:\s*tabular-nums/);
+  // Narrow windows overlay the Inspector rather than hiding it unconditionally.
+  assert.doesNotMatch(css, /@media \(max-width: 960px\) \{\s*\.inspector-pane \{ display: none; \}/);
+});
+
+test('studio shell regressions stay guarded', () => {
+  const conn = read('src-tauri/src/connection.rs');
+  assert.match(conn, /matches!\(label,\s*"main"\s*\|\s*"popover"\)/);
+  const statusBar = read('src/studio/StatusBar.svelte');
+  assert.match(statusBar, /Server identity changed/);
+  assert.ok(statusBar.indexOf("setup?.control === 'paused'") < statusBar.indexOf('setup?.pace'));
+  const offline = read('src/OfflinePhotos.svelte');
+  assert.match(offline, /if \(!album \|\| !album\.items\.length \|\| busy \|\| confirming\) return;/);
+  const prefs = read('src/pages/Preferences.svelte');
+  assert.match(prefs, /Upload on battery/);
+  assert.match(prefs, /!folderOptsLoaded/);
 });

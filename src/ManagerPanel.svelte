@@ -479,7 +479,7 @@
                 {#each backups as backup (backup.id)}
                   {@const pill = reviewPill(backup.id)}
                   {@const reviewing = recoveryIntent?.snapshot === backup.id}
-                  <tr onclick={() => studio.inspect({
+                  {@const inspectBackup = () => studio.inspect({
                     id: `backup-${backup.id}`,
                     eyebrow: 'Database recovery point',
                     title: formatWhen(backup.time, now),
@@ -493,18 +493,20 @@
                     actions: !reviewing && !busy && !expired && !deviceChanged && !recoveryIntent
                       ? [{ label: 'Review recovery point', primary: true, run: () => void reviewBackup(backup.id) }]
                       : undefined,
-                  })}>
+                  }, true)}
+                  <tr onclick={inspectBackup}>
                     <td title={`Reference ${shortId(backup.id)}`}>{formatWhen(backup.time, now)}</td>
                     <td><span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span></td>
                     <td class="right">
+                      <button type="button" class="btn small quiet" aria-label={`Inspect backup from ${formatWhen(backup.time, now)}`} onclick={event => { event.stopPropagation(); inspectBackup(); }}>Inspect</button>
                       {#if reviewing && recovery?.state === 'prepared' && !recovery.requiresRuntimeChange && !restorePending}
-                        <button class="btn" disabled={busy || expired || deviceChanged || active} onclick={openRestore}>Restore database…</button>
+                        <button class="btn" disabled={busy || expired || deviceChanged || active} onclick={event => { event.stopPropagation(); openRestore(); }}>Restore database…</button>
                       {:else if reviewing && (!recovery || recovery.state === 'preparing')}
-                        <button class="btn" disabled={busy || expired || deviceChanged} onclick={() => perform(checkReview, true)}>Check</button>
+                        <button class="btn" disabled={busy || expired || deviceChanged} onclick={event => { event.stopPropagation(); void perform(checkReview, true); }}>Check</button>
                       {:else if reviewing}
-                        <button class="btn quiet" disabled={busy || !!restorePending} onclick={() => perform(async () => clearReview())}>Choose another</button>
+                        <button class="btn quiet" disabled={busy || !!restorePending} onclick={event => { event.stopPropagation(); void perform(async () => clearReview()); }}>Choose another</button>
                       {:else}
-                        <button class="btn" disabled={busy || expired || deviceChanged || !!recoveryIntent} onclick={() => reviewBackup(backup.id)}>Review</button>
+                        <button class="btn" disabled={busy || expired || deviceChanged || !!recoveryIntent} onclick={event => { event.stopPropagation(); void reviewBackup(backup.id); }}>Review</button>
                       {/if}
                     </td>
                   </tr>

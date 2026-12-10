@@ -54,6 +54,15 @@
   let managerPaired = $state(false);
   let page = $state<Page>('overview');
   let navigationRevision = 0;
+  let queuedTrayPage: string | null = null;
+  let lastInspectedPage: Page = 'overview';
+  $effect.pre(() => {
+    const current = page;
+    if (current !== lastInspectedPage) {
+      lastInspectedPage = current;
+      studio.clearInspector();
+    }
+  });
   let content: HTMLElement;
   let accountButton = $state<HTMLButtonElement>();
   let busy = $state(false);
@@ -161,6 +170,13 @@
     const revision = navigationRevision;
     setup = await invoke<SetupStatus>('worker_setup_status');
     await loadSummary();
+    if (!connection) return;
+    const pendingTarget = queuedTrayPage ?? (native ? await invoke<string | null>('take_pending_page').catch(() => null) : null);
+    queuedTrayPage = null;
+    if (pendingTarget && availablePage(pendingTarget, isAdmin)) {
+      go(pendingTarget, true);
+      return;
+    }
     if (scope && connection?.navigationScope === scope && summary?.me && navigationRevision === revision) {
       try { page = restoredPage(localStorage.getItem(lastPageKey), scope, isAdmin); }
       catch { /* The default page is available without storage. */ }
@@ -235,7 +251,15 @@
       busy = true;
       try {
         unlisten.push(await listen<SetupStatus>('worker-setup', event => { setup = event.payload; }));
-        unlisten.push(await listen<string>('tray-open-page', event => { if (connection) go(event.payload, true); }));
+        unlisten.push(await listen<string>('tray-open-page', event => {
+          if (connection) {
+            queuedTrayPage = null;
+            go(event.payload, true);
+            void invoke('take_pending_page').catch(() => {});
+          } else {
+            queuedTrayPage = event.payload;
+          }
+        }));
         unlisten.push(await listen<{ status: string }[]>('folder-watch', event => { folderNeeds = event.payload.filter(folder => folder.status === 'needs-you').length; }));
         unlisten.push(await listen<boolean>('window-focus-changed', event => { studio.windowFocused = event.payload; }));
         unlisten.push(await listen<{ active: boolean; count: number }>('photo-drop-hover', event => { studio.dragHover = event.payload; }));
@@ -309,7 +333,15 @@
     librariesOpen = false; addingLibrary = false;
     keptSignIn = null;
     summaryRequest += 1; connection = view; setup = null; summary = null; summaryStepUp = noStepUp; failure = ''; notice = ''; page = 'overview'; staleSignIn = false; connectionLocked = false;
+    studio.clearInspector();
     void loadSummary();
+    void (async () => {
+      const pendingTarget = queuedTrayPage ?? (native ? await invoke<string | null>('take_pending_page').catch(() => null) : null);
+      queuedTrayPage = null;
+      if (libraryRevision === revision && pendingTarget && availablePage(pendingTarget, isAdmin)) {
+        go(pendingTarget, true);
+      }
+    })();
     void invoke<SetupStatus>('worker_setup_status').then(value => {
       if (libraryRevision === revision) setup = value;
     }).catch(() => {});
@@ -335,6 +367,7 @@
       libraryRevision += 1;
       keptSignIn = null;
       summaryRequest += 1; connection = null; setup = null; summary = null; summaryStepUp = noStepUp; signOutSheet = false; accountMenu = false; page = 'overview'; folderNeeds = 0; staleSignIn = !result.localCleared;
+      studio.clearInspector();
       notice = !result.localCleared ? 'Frameleaf could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock your computer’s secure credential store and try again; Frameleaf clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'You are signed out, but the Photos window could not be cleared. Close the Photos window to finish.' : result.remoteRevoked ? 'Signed out. The saved sign-in was removed from this computer.' : 'Signed out on this computer. Your server could not be reached, so it still lists this computer: remove it from your devices on the server when it is back.';
       void invoke('tray_refresh').catch(() => {});
       void tick().then(focusContent);
@@ -426,8 +459,9 @@
     { id: 'view-activity', group: 'View', label: studio.activityOpen ? 'Hide Live activity drawer' : 'Show Live activity drawer', shortcut: `${modKey}J`, run: () => studio.toggleActivity() },
     { id: 'theme-cycle', group: 'Appearance', label: `Switch theme (current: ${studio.prefs.theme})`, run: () => {
       const next = studio.prefs.theme === 'dark' ? 'light' : studio.prefs.theme === 'light' ? 'system' : 'dark';
-      void studio.savePreferences({ theme: next });
-      studio.toast(`Theme: ${next}`, 'accent');
+      void studio.savePreferences({ theme: next }).then(ok => {
+        studio.toast(ok ? `Theme: ${next}` : 'Could not save theme preference', ok ? 'accent' : 'warn');
+      });
     } },
   ]);
   let folderNeeds = $state(0);
@@ -603,7 +637,7 @@
       {/each}
     </div>
   {/if}
-  <DropOverlay />
+  <DropOverlay connected={!!connection && !addingLibrary} />
 </div>
 {#if connection && !addingLibrary}
   <CommandPalette open={studio.cmdOpen} commands={paletteCommands} onclose={() => { studio.cmdOpen = false; }} />

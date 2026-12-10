@@ -6,27 +6,48 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(target_os = "macos")]
+use tauri::menu::SubmenuBuilder;
+#[cfg(not(target_os = "linux"))]
+use tauri::PhysicalPosition;
 use tauri::{
-    menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder},
-    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    menu::{MenuBuilder, MenuItem, PredefinedMenuItem},
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 const MAX_ACTIVITY_LOGS: usize = 200;
 const MAX_TELEMETRY_POINTS: usize = 24;
 const PREFS_FILE: &str = "desktop-preferences-v1.json";
+const POPOVER_LOGICAL_WIDTH: f64 = 352.0;
+const POPOVER_LOGICAL_HEIGHT: f64 = 488.0;
 
-/// Menu IDs routed to the frontend or exit guard.
+static CREATING_MAIN: AtomicBool = AtomicBool::new(false);
+static CREATING_POPOVER: AtomicBool = AtomicBool::new(false);
+
+/// Menu IDs routed to the frontend or exit guard on macOS.
+#[cfg(target_os = "macos")]
 pub(crate) const MENU_QUIT: &str = "app-quit";
+#[cfg(target_os = "macos")]
 const MENU_PREFERENCES: &str = "app-preferences";
+#[cfg(target_os = "macos")]
 const MENU_OPEN_PHOTOS: &str = "file-open-photos";
+#[cfg(target_os = "macos")]
 const MENU_OFFLINE_ALBUMS: &str = "file-offline-albums";
+#[cfg(target_os = "macos")]
 const MENU_COMMAND_PALETTE: &str = "view-command-palette";
+#[cfg(target_os = "macos")]
 const MENU_TOGGLE_INSPECTOR: &str = "view-toggle-inspector";
+#[cfg(target_os = "macos")]
 const MENU_TOGGLE_ACTIVITY: &str = "view-toggle-activity";
+#[cfg(target_os = "macos")]
 const MENU_REFRESH: &str = "view-refresh";
+#[cfg(target_os = "macos")]
 const MENU_OPEN_POPOVER: &str = "view-open-popover";
 
 #[cfg(target_os = "macos")]
@@ -80,7 +101,10 @@ pub(crate) struct PreferencesStore(Mutex<Option<DesktopPreferences>>);
 
 impl PreferencesStore {
     fn path(app: &AppHandle) -> Option<PathBuf> {
-        app.path().app_local_data_dir().ok().map(|dir| dir.join(PREFS_FILE))
+        app.path()
+            .app_local_data_dir()
+            .ok()
+            .map(|dir| dir.join(PREFS_FILE))
     }
 
     pub(crate) fn get(&self, app: &AppHandle) -> DesktopPreferences {
@@ -98,18 +122,21 @@ impl PreferencesStore {
         DesktopPreferences::default()
     }
 
-    pub(crate) fn set(&self, app: &AppHandle, mut next: DesktopPreferences) -> DesktopPreferences {
+    pub(crate) fn set(
+        &self,
+        app: &AppHandle,
+        mut next: DesktopPreferences,
+    ) -> Result<DesktopPreferences, String> {
         if !matches!(next.theme.as_str(), "system" | "dark" | "light") {
             next.theme = "system".into();
         }
-        if let Some(path) = Self::path(app) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&next) {
-                let _ = std::fs::write(path, bytes);
-            }
+        let path = Self::path(app).ok_or_else(|| "preferences_save_failed".to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| "preferences_save_failed".to_string())?;
         }
+        let bytes =
+            serde_json::to_vec_pretty(&next).map_err(|_| "preferences_save_failed".to_string())?;
+        std::fs::write(&path, bytes).map_err(|_| "preferences_save_failed".to_string())?;
         if let Ok(mut guard) = self.0.lock() {
             *guard = Some(next.clone());
         }
@@ -120,7 +147,24 @@ impl PreferencesStore {
             apply_window_material(&popover, &next.theme, true);
         }
         let _ = app.emit("desktop-preferences-changed", &next);
-        next
+        Ok(next)
+    }
+}
+
+/// Retains a requested target page across main-window teardown/recreation until Studio
+/// has restored its connection and mounted its navigation listener.
+#[derive(Default)]
+pub(crate) struct PendingNavigation(Mutex<Option<String>>);
+
+impl PendingNavigation {
+    pub(crate) fn set(&self, page: String) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(page);
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
     }
 }
 
@@ -142,7 +186,13 @@ pub(crate) struct ActivityLog {
 }
 
 impl ActivityLog {
-    pub(crate) fn push(&self, app: &AppHandle, category: &str, level: &str, message: impl Into<String>) {
+    pub(crate) fn push(
+        &self,
+        app: &AppHandle,
+        category: &str,
+        level: &str,
+        message: impl Into<String>,
+    ) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -195,6 +245,7 @@ struct TelemetrySeries {
     ai: VecDeque<f64>,
     transfer: VecDeque<f64>,
     last_completed_tasks: u64,
+    last_transfer_source: Option<(String, u64)>,
     last_sample_ms: u64,
 }
 
@@ -205,6 +256,7 @@ impl Default for TelemetryStore {
                 ai: VecDeque::from(vec![0.0; 12]),
                 transfer: VecDeque::from(vec![0.0; 12]),
                 last_completed_tasks: 0,
+                last_transfer_source: None,
                 last_sample_ms: 0,
             }),
         }
@@ -216,12 +268,25 @@ impl TelemetryStore {
         let setup = app.state::<crate::worker_setup::WorkerSetup>().status();
         let activity = crate::window_close::activity(app);
         let completed_tasks = setup.completed_tasks;
+        let live_import = app
+            .state::<crate::source_import::SourceJobs>()
+            .live()
+            .or_else(|| app.state::<crate::drop_import::DropImport>().jobs.live());
+        let current_transfer = live_import.and_then(|view| {
+            view.upload_remaining
+                .map(|remaining| (view.source_id, remaining))
+        });
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
         let (ai_series, transfer_series) = if let Ok(mut s) = self.inner.lock() {
+            let elapsed_ms = if s.last_sample_ms > 0 && now_ms > s.last_sample_ms {
+                now_ms - s.last_sample_ms
+            } else {
+                0
+            };
             let ai_rate = if let Some(pace) = setup.pace {
                 if pace.seconds > 0 {
                     (f64::from(pace.tasks) * 60.0 / f64::from(pace.seconds)).min(600.0)
@@ -229,11 +294,7 @@ impl TelemetryStore {
                     0.0
                 }
             } else if setup.state == "working" {
-                let elapsed_min = if s.last_sample_ms > 0 && now_ms > s.last_sample_ms {
-                    (now_ms - s.last_sample_ms) as f64 / 60_000.0
-                } else {
-                    0.0
-                };
+                let elapsed_min = elapsed_ms as f64 / 60_000.0;
                 if elapsed_min > 0.01 && completed_tasks > s.last_completed_tasks {
                     ((completed_tasks - s.last_completed_tasks) as f64 / elapsed_min).min(600.0)
                 } else {
@@ -242,16 +303,22 @@ impl TelemetryStore {
             } else {
                 0.0
             };
-            let transfer_rate: f64 = if activity.import {
-                18.5
-            } else if activity.media_copy || activity.restore {
-                24.0
-            } else {
-                0.0
+            // Measure actual transfer throughput from observed uploaded bytes / elapsed time.
+            // Never report hardcoded constants when byte measurements are unavailable.
+            let transfer_rate: f64 = match (&s.last_transfer_source, &current_transfer) {
+                (Some((prev_id, prev_rem)), Some((curr_id, curr_rem)))
+                    if prev_id == curr_id && *prev_rem > *curr_rem && elapsed_ms >= 250 =>
+                {
+                    let delta_bytes = (*prev_rem - *curr_rem) as f64;
+                    let elapsed_secs = elapsed_ms as f64 / 1000.0;
+                    (delta_bytes / elapsed_secs / 1_048_576.0).min(10_000.0)
+                }
+                _ => 0.0,
             };
             if now_ms.saturating_sub(s.last_sample_ms) >= 900 || s.last_sample_ms == 0 {
                 s.last_sample_ms = now_ms;
                 s.last_completed_tasks = completed_tasks;
+                s.last_transfer_source = current_transfer;
                 s.ai.push_back((ai_rate * 10.0).round() / 10.0);
                 while s.ai.len() > MAX_TELEMETRY_POINTS {
                     s.ai.pop_front();
@@ -337,9 +404,10 @@ pub(crate) fn apply_window_material(window: &WebviewWindow, theme: &str, is_popo
     }
 }
 
-/// Focuses the existing `"main"` Studio window, or recreates it cleanly if it was torn down
-/// to save background memory when closed to the tray.
-pub(crate) fn open_or_focus_main(app: &AppHandle) -> Option<WebviewWindow> {
+/// Builds the `"main"` Studio window. Must only be called from an async command or dedicated
+/// thread (never directly inside a synchronous command or UI/tray/menu event handler, where
+/// Windows WebView2 window creation can deadlock).
+fn build_main_window_off_handler(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -377,6 +445,48 @@ pub(crate) fn open_or_focus_main(app: &AppHandle) -> Option<WebviewWindow> {
     Some(window)
 }
 
+/// Focuses the existing `"main"` Studio window immediately, or recreates it on a separate thread
+/// so synchronous event handlers never block on WebView creation (avoiding Windows WebView2 deadlocks).
+pub(crate) fn spawn_open_or_focus_main<F>(app: &AppHandle, on_ready: F)
+where
+    F: FnOnce(WebviewWindow) + Send + 'static,
+{
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        on_ready(window);
+        return;
+    }
+
+    if CREATING_MAIN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let created = build_main_window_off_handler(&app);
+        CREATING_MAIN.store(false, Ordering::Release);
+        if let Some(window) = created {
+            on_ready(window);
+        }
+    });
+}
+
+/// Opens or focuses Studio and optionally navigates to `page`. When Studio had been torn down
+/// (or has not finished restoring its connection), `PendingNavigation` retains `page` so startup
+/// navigates to it after connection restoration.
+pub(crate) fn open_main_for_page(app: &AppHandle, page: Option<String>) {
+    hide_tray_popover(app);
+    if let Some(target) = page {
+        app.state::<PendingNavigation>().set(target.clone());
+        spawn_open_or_focus_main(app, move |window| {
+            let _ = window.emit("tray-open-page", &target);
+        });
+    } else {
+        spawn_open_or_focus_main(app, |_| {});
+    }
+}
+
 /// Hides the floating menubar/tray popover if open.
 pub(crate) fn hide_tray_popover(app: &AppHandle) {
     if let Some(popover) = app.get_webview_window("popover") {
@@ -384,7 +494,16 @@ pub(crate) fn hide_tray_popover(app: &AppHandle) {
     }
 }
 
+/// Destroys the hidden utility popover so an idle close of Studio can exit cleanly.
+pub(crate) fn destroy_tray_popover(app: &AppHandle) {
+    if let Some(popover) = app.get_webview_window("popover") {
+        let _ = popover.destroy();
+    }
+}
+
 /// Toggles the floating vibrant Menubar / Tray Companion Popover anchored near `anchor`.
+/// When creating the popover for the first time, builds the WebView on a dedicated thread
+/// so tray click handlers and synchronous callbacks never deadlock on Windows WebView2.
 pub(crate) fn toggle_tray_popover(app: &AppHandle, anchor: Option<(f64, f64)>) {
     if let Some(existing) = app.get_webview_window("popover") {
         if existing.is_visible().unwrap_or(false) {
@@ -400,44 +519,120 @@ pub(crate) fn toggle_tray_popover(app: &AppHandle, anchor: Option<(f64, f64)>) {
         return;
     }
 
-    let mut builder =
-        WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("popover.html".into()))
-            .title("Frameleaf")
-            .visible(false)
-            .decorations(false)
-            .resizable(false)
-            .skip_taskbar(true)
-            .always_on_top(true)
-            .inner_size(352.0, 488.0);
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        builder = builder.transparent(true);
-    }
-
-    let Ok(popover) = builder.build() else {
-        let _ = open_or_focus_main(app);
+    if CREATING_POPOVER.swap(true, Ordering::AcqRel) {
         return;
-    };
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut builder =
+            WebviewWindowBuilder::new(&app, "popover", WebviewUrl::App("popover.html".into()))
+                .title("Frameleaf")
+                .visible(false)
+                .decorations(false)
+                .resizable(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .inner_size(POPOVER_LOGICAL_WIDTH, POPOVER_LOGICAL_HEIGHT);
 
-    position_popover(&popover, anchor);
-    let prefs = app.state::<PreferencesStore>().get(app);
-    apply_window_material(&popover, &prefs.theme, true);
-    let _ = popover.show();
-    let _ = popover.set_focus();
+        #[cfg(not(target_os = "linux"))]
+        {
+            builder = builder.transparent(true);
+        }
+
+        let built = builder.build();
+        CREATING_POPOVER.store(false, Ordering::Release);
+
+        let Ok(popover) = built else {
+            let _ = build_main_window_off_handler(&app);
+            return;
+        };
+
+        position_popover(&popover, anchor);
+        let prefs = app.state::<PreferencesStore>().get(&app);
+        apply_window_material(&popover, &prefs.theme, true);
+        let _ = popover.show();
+        let _ = popover.set_focus();
+    });
+}
+
+/// Clamps the floating popover's top-left physical position inside the anchor monitor's work area,
+/// preserving negative origins on displays positioned left/above the primary display.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) fn clamp_popover_position(
+    anchor: (f64, f64),
+    work_origin: (i32, i32),
+    work_size: (u32, u32),
+    scale: f64,
+    below_anchor: bool,
+) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let margin = 8.0 * scale;
+    let width_px = POPOVER_LOGICAL_WIDTH * scale;
+    let height_px = POPOVER_LOGICAL_HEIGHT * scale;
+    let work_left = f64::from(work_origin.0);
+    let work_top = f64::from(work_origin.1);
+    let work_right = work_left + f64::from(work_size.0);
+    let work_bottom = work_top + f64::from(work_size.1);
+
+    let min_x = work_left + margin;
+    let max_x = (work_right - width_px - margin).max(min_x);
+    let pos_x = (anchor.0 - width_px / 2.0).clamp(min_x, max_x).round() as i32;
+
+    let min_y = work_top + margin;
+    let max_y = (work_bottom - height_px - margin).max(min_y);
+    let raw_y = if below_anchor {
+        anchor.1 + 6.0 * scale
+    } else {
+        anchor.1 - height_px - 8.0 * scale
+    };
+    let pos_y = raw_y.clamp(min_y, max_y).round() as i32;
+    (pos_x, pos_y)
 }
 
 fn position_popover(window: &WebviewWindow, anchor: Option<(f64, f64)>) {
     #[cfg(not(target_os = "linux"))]
     if let Some((x, y)) = anchor {
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let width_px = 352.0 * scale;
-        let height_px = 488.0 * scale;
-        let pos_x = (x - width_px / 2.0).max(8.0 * scale) as i32;
-        let pos_y = if cfg!(target_os = "macos") {
-            (y + 6.0 * scale) as i32
+        let monitor = window
+            .available_monitors()
+            .ok()
+            .and_then(|monitors| {
+                monitors.into_iter().find(|m| {
+                    let pos = m.position();
+                    let size = m.size();
+                    let left = f64::from(pos.x);
+                    let top = f64::from(pos.y);
+                    let right = left + f64::from(size.width);
+                    let bottom = top + f64::from(size.height);
+                    x >= left && x < right && y >= top && y < bottom
+                })
+            })
+            .or_else(|| window.current_monitor().ok().flatten())
+            .or_else(|| window.primary_monitor().ok().flatten());
+
+        let (pos_x, pos_y) = if let Some(monitor) = monitor {
+            let work = monitor.work_area();
+            clamp_popover_position(
+                (x, y),
+                (work.position.x, work.position.y),
+                (work.size.width, work.size.height),
+                monitor.scale_factor(),
+                cfg!(target_os = "macos"),
+            )
         } else {
-            (y - height_px - 8.0 * scale).max(8.0 * scale) as i32
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let width_px = POPOVER_LOGICAL_WIDTH * scale;
+            let height_px = POPOVER_LOGICAL_HEIGHT * scale;
+            let pos_x = (x - width_px / 2.0).round() as i32;
+            let pos_y = if cfg!(target_os = "macos") {
+                (y + 6.0 * scale).round() as i32
+            } else {
+                (y - height_px - 8.0 * scale).round() as i32
+            };
+            (pos_x, pos_y)
         };
         let _ = window.set_position(PhysicalPosition::new(pos_x, pos_y));
         return;
@@ -562,15 +757,17 @@ pub(crate) fn install_app_menu(app: &AppHandle) -> tauri::Result<()> {
         match id {
             MENU_QUIT => app.exit(0),
             MENU_OPEN_POPOVER => toggle_tray_popover(app, None),
-            MENU_PREFERENCES
-            | MENU_OPEN_PHOTOS
+            MENU_PREFERENCES => open_main_for_page(app, Some("preferences".into())),
+            MENU_OPEN_PHOTOS
             | MENU_OFFLINE_ALBUMS
             | MENU_COMMAND_PALETTE
             | MENU_TOGGLE_INSPECTOR
             | MENU_TOGGLE_ACTIVITY
             | MENU_REFRESH => {
-                let _ = open_or_focus_main(app);
-                let _ = app.emit_to("main", "menu-action", id);
+                let action = id.to_string();
+                spawn_open_or_focus_main(app, move |window| {
+                    let _ = window.emit("menu-action", &action);
+                });
             }
             _ if id.starts_with("ctx:") => {
                 let _ = app.emit_to("main", "context-menu-action", &id[4..]);
@@ -621,7 +818,7 @@ pub(crate) fn desktop_preferences_set(
     value: DesktopPreferences,
 ) -> Result<DesktopPreferences, String> {
     crate::require_local(&window)?;
-    let saved = app.state::<PreferencesStore>().set(&app, value);
+    let saved = app.state::<PreferencesStore>().set(&app, value)?;
     app.state::<ActivityLog>()
         .push(&app, "app", "info", "Updated desktop preferences");
     Ok(saved)
@@ -705,18 +902,30 @@ pub(crate) fn show_context_menu(
 }
 
 #[tauri::command]
-pub(crate) fn open_studio_window(app: AppHandle, window: WebviewWindow, page: Option<String>) -> Result<(), String> {
+pub(crate) async fn open_studio_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    page: Option<String>,
+) -> Result<(), String> {
     crate::require_local(&window)?;
-    hide_tray_popover(&app);
-    let _ = open_or_focus_main(&app);
-    if let Some(target) = page {
-        let _ = app.emit_to("main", "tray-open-page", target);
-    }
+    open_main_for_page(&app, page);
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn open_popover_preview(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+pub(crate) fn take_pending_page(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<String>, String> {
+    crate::require_local(&window)?;
+    Ok(app.state::<PendingNavigation>().take())
+}
+
+#[tauri::command]
+pub(crate) async fn open_popover_preview(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
     crate::require_local(&window)?;
     toggle_tray_popover(&app, None);
     Ok(())
@@ -783,4 +992,37 @@ pub(crate) async fn popover_overview(
         import_active: activity.import,
         main_window_open,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popover_position_preserves_negative_left_monitor_origins() {
+        // Secondary display positioned to the left of the primary monitor: [-1920..0) x [0..1080)
+        let (x, y) = clamp_popover_position((-500.0, 28.0), (-1920, 25), (1920, 1055), 1.0, true);
+        assert_eq!(x, -676);
+        assert_eq!(y, 34);
+    }
+
+    #[test]
+    fn popover_position_clamps_right_and_left_edges_to_work_area() {
+        // Near right edge of a 1920px wide display
+        let (x_right, _) = clamp_popover_position((1910.0, 28.0), (0, 25), (1920, 1055), 1.0, true);
+        assert_eq!(x_right, 1920 - 352 - 8);
+        // Near left edge of a negative-origin display
+        let (x_left, _) =
+            clamp_popover_position((-1915.0, 28.0), (-1920, 25), (1920, 1055), 1.0, true);
+        assert_eq!(x_left, -1920 + 8);
+    }
+
+    #[test]
+    fn pending_navigation_consumes_once() {
+        let pending = PendingNavigation::default();
+        assert_eq!(pending.take(), None);
+        pending.set("folders".into());
+        assert_eq!(pending.take().as_deref(), Some("folders"));
+        assert_eq!(pending.take(), None);
+    }
 }

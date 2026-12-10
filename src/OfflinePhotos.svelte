@@ -220,7 +220,7 @@
     catch (error) { message = explain(error); }
   }
   function onKeydown(event: KeyboardEvent) {
-    if (!album || !album.items.length || busy) return;
+    if (!album || !album.items.length || busy || confirming) return;
     if (event.key === 'Escape' && selected) {
       event.preventDefault();
       closeMedia();

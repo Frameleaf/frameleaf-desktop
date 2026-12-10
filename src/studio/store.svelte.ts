@@ -109,17 +109,30 @@ class StudioStore {
     } catch { /* synthetic test harness may omit this command */ }
   }
 
-  async savePreferences(patch: Partial<DesktopPreferences>) {
-    const next: DesktopPreferences = { ...this.prefs, ...patch };
+  async savePreferences(patch: Partial<DesktopPreferences>): Promise<boolean> {
+    const prev = this.prefs;
+    const next: DesktopPreferences = { ...prev, ...patch };
     this.prefs = next;
     this.inspectorOpen = next.inspectorOpen;
     this.applyTheme(next.theme);
-    try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-    if (!isTauri()) return;
+    if (!isTauri()) {
+      try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return true;
+    }
     try {
       const saved = await invoke<DesktopPreferences>('desktop_preferences_set', { value: next });
-      if (saved) this.prefs = saved;
-    } catch { /* ignore in mock environments */ }
+      const committed = saved ?? next;
+      this.prefs = committed;
+      this.inspectorOpen = committed.inspectorOpen;
+      this.applyTheme(committed.theme);
+      try { localStorage.setItem(PREFS_KEY, JSON.stringify(committed)); } catch { /* ignore */ }
+      return true;
+    } catch {
+      this.prefs = prev;
+      this.inspectorOpen = prev.inspectorOpen;
+      this.applyTheme(prev.theme);
+      return false;
+    }
   }
 
   toggleInspector(force?: boolean) {
@@ -133,6 +146,10 @@ class StudioStore {
     if (openIfClosed && !this.inspectorOpen) {
       this.inspectorOpen = true;
     }
+  }
+
+  clearInspector() {
+    this.inspector = null;
   }
 
   toggleActivity(force?: boolean) {
