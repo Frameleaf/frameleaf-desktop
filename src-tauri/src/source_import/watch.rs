@@ -376,11 +376,14 @@ fn needs_person(code: &str) -> bool {
             | "server_identity_changed"
             | "account_identity_changed"
             | "sign_in_required"
+            | REVOKED
     ) || code.starts_with("source_album_")
         || ["server_http_", "source_upload_http_"]
             .iter()
             .any(|prefix| matches!(code.strip_prefix(prefix), Some("401" | "403")))
 }
+/// FL-1645: the folder was removed from Frameleaf on the server. The watcher stops; copies stay.
+pub(crate) const REVOKED: &str = "source_revoked";
 fn retryable(code: &str) -> bool {
     !needs_person(code)
 }
@@ -515,6 +518,13 @@ pub(super) async fn run(
                 notify(idle(consent, "watching"));
             }
             Err(code) if cancel.load(Ordering::Acquire) => return Err(code),
+            // "Not found" for a folder the server removed is final; for anything else it passes.
+            Err(code)
+                if code == "server_http_404"
+                    && consent.removed_on_server(client, origin, saved).await =>
+            {
+                return Err(REVOKED.into())
+            }
             Err(code) if retryable(&code) => {
                 failures += 1;
                 quiet = 0;
@@ -556,6 +566,40 @@ mod tests {
         assert!(retryable("source_inventory_unreadable"));
         assert!(retryable("source_inventory_partial"));
         assert!(!retryable("source_root_changed"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_removed_on_the_server_is_told_from_one_the_server_still_has() {
+        use crate::copy_upload::tests::{protocol, Server};
+        let (base, saved, _, consent) = watched();
+        let client = reqwest::Client::new();
+        let server = Server::new(vec![
+            protocol(409, "", r#"{"message":"photo_source_identity_changed"}"#),
+            protocol(200, "", "{}"),
+            protocol(404, "", r#"{"message":"Photo source unavailable"}"#),
+        ]);
+        assert!(
+            consent
+                .removed_on_server(&client, &server.base, &saved)
+                .await
+        );
+        // The server has it, or the sign-in itself is what it cannot find: keep trying.
+        assert!(
+            !consent
+                .removed_on_server(&client, &server.base, &saved)
+                .await
+        );
+        assert!(
+            !consent
+                .removed_on_server(&client, &server.base, &saved)
+                .await
+        );
+        let requests = server.requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .all(|(head, _)| head.starts_with("POST /api/photo-sources ")));
+        drop(requests);
+        let _ = fs::remove_dir_all(base);
     }
 
     /// A watched source folder with two photos, and its approval.
@@ -622,6 +666,7 @@ mod tests {
             "server_http_401",
             "source_upload_http_403",
             "source_album_unavailable_for_write",
+            REVOKED,
         ] {
             assert!(!retryable(code), "{code}");
         }
