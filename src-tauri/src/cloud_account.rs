@@ -38,7 +38,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const REFRESH_MARGIN: u64 = 60;
 const CLOUD_LIMIT: usize = 256 * 1024;
 
-#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CloudCredential {
     pub cloud_url: String,
@@ -333,18 +333,21 @@ fn request_target(stream: &mut TcpStream) -> Option<String> {
     // single callback loop for minutes, past the sign-in's own deadline.
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut request = Vec::new();
-    let mut byte = [0u8];
-    while !request.ends_with(b"\r\n\r\n") {
+    let mut buf = [0u8; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
         let left = deadline.checked_duration_since(Instant::now())?;
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
             return None;
         }
-        match stream.read(&mut byte) {
-            Ok(1) => request.push(byte[0]),
-            _ => return None,
-        }
-        if request.len() > 8192 {
-            return None;
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => {
+                request.extend_from_slice(&buf[..n]);
+                if request.len() > 8192 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
         }
     }
     let line = request.split(|b| *b == b'\n').next()?;
@@ -460,8 +463,17 @@ async fn token_request(
     if status.is_success() {
         return transport::json_limit(response, CLOUD_LIMIT).await;
     }
-    let body = response.bytes().await.unwrap_or_default();
-    let error = (body.len() <= 65_536)
+    let mut response = response;
+    let mut body = Vec::new();
+    let mut oversized = false;
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if body.len() + chunk.len() > 65_536 {
+            oversized = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let error = (!oversized)
         .then(|| serde_json::from_slice::<TokenError>(&body).ok())
         .flatten()
         .map(|e| e.error)
@@ -662,16 +674,23 @@ async fn keep_sign_in(
         }
     }
     if let Err(error) = credentials::confirm_new_sign_in(CREDENTIAL, &credential, window) {
-        if error == "credential_confirmation_changed" {
-            let _ = revoke(client, &credential).await;
+        if error != "credential_confirmation_changed" {
+            let _held = LIFECYCLE.lock().await;
+            if load().ok().flatten().as_ref() == Some(&credential) {
+                let _ = credentials::delete(CREDENTIAL);
+            }
         }
+        let _ = revoke(client, &credential).await;
         return Err(error);
     }
     match profile(client, &credential, &token.access_token).await {
         Ok(account) => Ok(account),
         Err(error) => {
             let _ = revoke(client, &credential).await;
-            let _ = credentials::delete(CREDENTIAL);
+            let _held = LIFECYCLE.lock().await;
+            if load().ok().flatten().as_ref() == Some(&credential) {
+                let _ = credentials::delete(CREDENTIAL);
+            }
             Err(error)
         }
     }
@@ -694,7 +713,14 @@ pub(crate) async fn cloud_account(
     match profile(&client, &credential, &token).await {
         Ok(account) => Ok(Some(account)),
         Err(code) if code == "cloud_sign_in_required" => {
-            credentials::delete(CREDENTIAL)?;
+            let _held = LIFECYCLE.lock().await;
+            if load()
+                .ok()
+                .flatten()
+                .is_some_and(|stored| stored.refresh_token == credential.refresh_token)
+            {
+                credentials::delete(CREDENTIAL)?;
+            }
             Ok(None)
         }
         Err(code) => Err(code),
@@ -939,7 +965,10 @@ pub(crate) async fn connect_cloud_server(
 ) -> Result<crate::SignInOutcome, String> {
     let add_library = add_library.unwrap_or(false);
     crate::require_local(&window)?;
-    let requested = server.as_deref().map(normalize_server).transpose()?;
+    let requested = server
+        .as_deref()
+        .map(crate::connection::server_origin)
+        .transpose()?;
     let instance = uuid::Uuid::parse_str(instance_id.trim())
         .map_err(|_| "cloud_server_invalid")?
         .to_string();
@@ -972,10 +1001,17 @@ pub(crate) async fn connect_cloud_server(
     let base = match requested {
         // A server found on this network or typed in: an address on this network or one the account
         // lists for this instance, answering as that instance.
-        Some(base) => {
-            if !crate::connection::is_home_server(&base) && !address_listed(&listed.await?, &base) {
+        Some(raw_base) => {
+            let home_check = raw_base.clone();
+            let is_home = tauri::async_runtime::spawn_blocking(move || {
+                crate::connection::is_home_server(&home_check)
+            })
+            .await
+            .unwrap_or(false);
+            if !is_home && !address_listed(&listed.await?, &raw_base) {
                 return Err("cloud_server_address_unlisted".into());
             }
+            let base = normalize_server(raw_base.as_str())?;
             if probe(client.clone(), base.clone()).await? != instance {
                 return Err("server_identity_changed".into());
             }

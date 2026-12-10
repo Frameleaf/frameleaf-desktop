@@ -102,6 +102,20 @@ fn blob_key(keys: &RepositoryKeys, id: &Id) -> [u8; 32] {
     derive32(&keys.blob, id, "blob")
 }
 
+fn compress_zstd(plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    thread_local! {
+        static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Compressor::new(1)?);
+        }
+        slot.as_mut().unwrap().compress(plain)
+    })
+}
+
 /// Fast check to skip zstd compression on already-compressed media/archive formats or high-entropy chunks.
 fn looks_incompressible(plain: &[u8]) -> bool {
     if plain.len() < 64 {
@@ -124,11 +138,11 @@ fn looks_incompressible(plain: &[u8]) -> bool {
     if plain.len() >= 16 * 1024 {
         const SAMPLE: usize = 2048;
         let threshold = SAMPLE - (SAMPLE >> 5);
-        let head_flat = zstd::bulk::compress(&plain[..SAMPLE], 1)
-            .is_ok_and(|compressed| compressed.len() > threshold);
+        let head_flat =
+            compress_zstd(&plain[..SAMPLE]).is_ok_and(|compressed| compressed.len() > threshold);
         if head_flat {
             let mid = plain.len() / 2;
-            let mid_flat = zstd::bulk::compress(&plain[mid..mid + SAMPLE], 1)
+            let mid_flat = compress_zstd(&plain[mid..mid + SAMPLE])
                 .is_ok_and(|compressed| compressed.len() > threshold);
             if mid_flat {
                 return true;
@@ -144,7 +158,7 @@ pub fn seal_blob(keys: &RepositoryKeys, id: &Id, plain: &[u8]) -> Result<Vec<u8>
     let packed = if looks_incompressible(plain) {
         None
     } else {
-        Some(zstd::bulk::compress(plain, 1)?)
+        Some(compress_zstd(plain)?)
     };
     let packed = packed.filter(|packed| packed.len() <= plain.len() - (plain.len() >> 4));
     let flag = u8::from(packed.is_some());

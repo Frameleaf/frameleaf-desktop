@@ -25,7 +25,10 @@ pub use maintenance::{
 };
 pub use recovery::{parse_recovery_code, recovery_code, server_backup_vault_id};
 pub use repository::{Location, Repository, RepositoryConfig, Snapshot, Stats, PACK_TARGET};
-pub use restore::{find, list_folder, read_file, restore, restore_again, RestoreResult, RESTORING};
+pub use restore::{
+    find, list_folder, read_file, restore, restore_again, restore_contents, RestoreResult,
+    RESTORING,
+};
 pub use store::{ByteRange, DirStore, MemoryStore, Store, StoredObject};
 pub use tree::{
     filter_source, fs_source, measure_source, mount_source, Entry, EntryType, Source, SourceEntry,

@@ -785,7 +785,10 @@ async fn pair_with_scopes(
     persist: impl FnOnce(&SavedManager) -> Result<(), String>,
 ) -> Result<View, String> {
     canonical_origin(origin)?;
-    require_encrypted(origin)?;
+    let checked = origin.to_owned();
+    tokio::task::spawn_blocking(move || require_encrypted(&checked))
+        .await
+        .map_err(|_| "manager_unreachable_or_certificate_invalid")??;
     let password = Zeroizing::new(password);
     if password.is_empty() || password.len() > 256 {
         return Err("manager_login_details_invalid".into());

@@ -262,6 +262,9 @@ pub(crate) async fn install_desktop_update(
         .map_err(|_| "update_install_failed")??;
     }
     drop(copies.lock_for_update()?);
+    if crate::computer_backup_commands::restore_running() {
+        return Err("update_computer_backup_restore_active".into());
+    }
     let mut update = latest(&app, beta.unwrap_or(false))
         .await?
         .filter(|update| update.version == version)
@@ -336,6 +339,7 @@ pub(crate) async fn install_desktop_update(
             "update_install_failed"
         })?;
     let media_copy = copies.lock_for_update()?;
+    let restore_guard = crate::computer_backup_commands::lock_for_update()?;
     // Installing ends this app and, on Windows, everything in Manager's job. The photo server
     // and database are closed in order first; without the journal's proof that they are,
     // nothing is installed and the reason is returned. The gate is then taken inside
@@ -348,6 +352,7 @@ pub(crate) async fn install_desktop_update(
     let restart = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let _media_copy = media_copy;
+        let _restore_guard = restore_guard;
         let host = restart.state::<HostSetup>();
         let _owner = host.lock_for_update()?;
         // Download verifies the signed version. Prepare the one-shot handoff before

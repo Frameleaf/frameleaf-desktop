@@ -208,8 +208,9 @@ fn listed_entry(reparse: bool, directory: bool, file: bool) -> Listed {
 mod user;
 #[cfg(windows)]
 pub(crate) use user::{
-    create_private_directory, pin_private_child, pin_private_directory, private_directory,
-    private_directory_pinned, process_user_sid, require_private_directory,
+    create_private_directory, pin_private_child, pin_private_directory,
+    pin_private_library_directory, private_directory, private_directory_pinned, process_user_sid,
+    require_private_directory,
 };
 
 #[cfg(windows)]

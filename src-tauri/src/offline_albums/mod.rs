@@ -126,25 +126,34 @@ impl OfflineAlbums {
         let Ok(base) = crate::import_base(app) else {
             return false;
         };
-        let directory = base.join(OWED);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
-        };
         let _permit = self.operation.lock().await;
-        let mut settled = true;
-        for entry in entries.flatten() {
-            let scope = std::fs::read(entry.path())
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<CleanupScope>(&bytes).ok());
-            match scope {
-                Some(scope) if Cache::purge_scope(&base, &scope).is_ok() => {
-                    forget_owed(&base, scope.id());
+        tauri::async_runtime::spawn_blocking(move || {
+            let directory = base.join(OWED);
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+            };
+            let mut settled = true;
+            for entry in entries.flatten() {
+                let bytes = match std::fs::read(entry.path()) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        settled = false;
+                        continue;
+                    }
+                };
+                match serde_json::from_slice::<CleanupScope>(&bytes).ok() {
+                    Some(scope) if Cache::purge_scope(&base, &scope).is_ok() => {
+                        forget_owed(&base, scope.id());
+                    }
+                    _ => settled = false,
                 }
-                _ => settled = false,
             }
-        }
-        settled
+            settled
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn clear_playback(&self) {
@@ -522,41 +531,54 @@ pub(crate) async fn offline_album_save_original(
     require_local_photos(&window)?;
     let native = app.state::<OfflineAlbums>();
     let mut cancelled = native.cancelled.subscribe();
-    let _permit = native.operation.try_lock().map_err(|_| BUSY)?;
     let saved = native.saved()?;
     let base = crate::import_base(&app)?;
-    let cache = Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?;
-    let prepared = async {
-        let access = cache.authorize(&saved, album, item).await?;
-        let name = if access.name.is_empty() {
-            "original"
+    let suggested_name = {
+        let _permit = native.operation.try_lock().map_err(|_| BUSY)?;
+        let cache = Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?;
+        let access = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
+            result = cache.authorize(&saved, album, item) => result?,
+        };
+        if access.name.is_empty() {
+            "original".to_string()
         } else {
-            &access.name
-        };
-        let (send, receive) = tokio::sync::oneshot::channel();
-        app.dialog()
-            .file()
-            .set_title("Save original")
-            .set_file_name(name)
-            .set_parent(&window)
-            .save_file(move |path| {
-                let _ = send.send(path);
-            });
-        let Some(path) = receive.await.ok().flatten() else {
-            return Ok(None);
-        };
-        require_local_photos(&window)?;
-        let path = path.into_path().map_err(|_| "offline_album_save_failed")?;
-        let access = cache.authorize(&saved, album, item).await?;
-        Ok::<_, String>(Some((access, path)))
+            access.name
+        }
     };
-    let result = tokio::select! {
+    // Release `native.operation` while the interactive Save dialog is open so media playback
+    // and status checks are never starved.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Save original")
+        .set_file_name(&suggested_name)
+        .set_parent(&window)
+        .save_file(move |path| {
+            let _ = send.send(path);
+        });
+    let picked = tokio::select! {
         biased;
         _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
-        result = prepared => result?,
+        picked = receive => picked.ok().flatten(),
     };
-    let Some((access, path)) = result else {
+    let Some(path) = picked else {
         return Ok(());
+    };
+    require_local_photos(&window)?;
+    let path = path.into_path().map_err(|_| "offline_album_save_failed")?;
+    let _permit = tokio::select! {
+        biased;
+        _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
+        permit = native.operation.lock() => permit,
+    };
+    let saved = native.saved()?;
+    let cache = Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?;
+    let access = tokio::select! {
+        biased;
+        _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
+        result = cache.authorize(&saved, album, item) => result?,
     };
     // Keep the native operation lock until the writer has published or cleaned up.
     tauri::async_runtime::spawn_blocking(move || {

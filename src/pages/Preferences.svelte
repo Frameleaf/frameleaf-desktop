@@ -75,6 +75,17 @@
     }
   }
 
+  async function toggleInspectorPref() {
+    if (prefsBusy) return;
+    prefsBusy = true;
+    try {
+      const ok = await studio.savePreferences({ inspectorOpen: !studio.inspectorOpen });
+      studio.toast(ok ? 'Preference saved' : 'Could not save that setting', ok ? 'accent' : 'warn');
+    } finally {
+      prefsBusy = false;
+    }
+  }
+
   async function toggleTeardown() {
     if (prefsBusy) return;
     prefsBusy = true;
@@ -120,7 +131,7 @@
         <div class="row">
           <span class="ic dim" aria-hidden="true"><Icon name="inspector" /></span>
           <span class="l"><b>Show Inspector pane</b><small>Keep the contextual right Inspector open to show paths, health details, and quick actions.</small></span>
-          <button type="button" class="toggle" class:on={studio.inspectorOpen} role="switch" aria-checked={studio.inspectorOpen} aria-label="Show Inspector pane" onclick={() => studio.toggleInspector()}></button>
+          <button type="button" class="toggle" class:on={studio.inspectorOpen} role="switch" aria-checked={studio.inspectorOpen} aria-label="Show Inspector pane" disabled={prefsBusy} onclick={() => void toggleInspectorPref()}></button>
         </div>
       </div>
     </div>

@@ -227,6 +227,7 @@
       return;
     }
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      if (event.target instanceof HTMLElement && event.target.closest('video, input, textarea, select')) return;
       const idx = selected ? album.items.findIndex(i => i.id === selected!.id) : -1;
       const next = event.key === 'ArrowRight'
         ? (idx + 1) % album.items.length
@@ -359,6 +360,7 @@
 <style>
   .offline { height: 100vh; }
   .dark-viewer {
+    color-scheme: dark;
     --canvas: #08090b;
     --panel: #141619;
     --raised: #1e2126;

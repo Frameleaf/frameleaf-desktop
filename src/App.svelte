@@ -243,8 +243,12 @@
     const updateTimer = setInterval(() => {
       if (!installingUpdate) void checkUpdate().then(version => { if (!disposed) updateVersion = version; }).catch(() => {});
     }, 6 * 60 * 60 * 1000);
+    let telemetryInFlight = false;
     const telemetryTimer = setInterval(() => {
-      if (!disposed && connection && !document.hidden) void studio.refreshTelemetry();
+      if (!disposed && connection && !addingLibrary && !document.hidden && !telemetryInFlight) {
+        telemetryInFlight = true;
+        void studio.refreshTelemetry().finally(() => { telemetryInFlight = false; });
+      }
     }, 2500);
     const unlisten: UnlistenFn[] = [];
     void (async () => {
@@ -252,7 +256,7 @@
       try {
         unlisten.push(await listen<SetupStatus>('worker-setup', event => { setup = event.payload; }));
         unlisten.push(await listen<string>('tray-open-page', event => {
-          if (connection) {
+          if (connection && !addingLibrary) {
             queuedTrayPage = null;
             go(event.payload, true);
             void invoke('take_pending_page').catch(() => {});
@@ -261,21 +265,24 @@
           }
         }));
         unlisten.push(await listen<{ status: string }[]>('folder-watch', event => { folderNeeds = event.payload.filter(folder => folder.status === 'needs-you').length; }));
-        unlisten.push(await listen<boolean>('window-focus-changed', event => { studio.windowFocused = event.payload; }));
+        unlisten.push(await listen<boolean>('window-focus-changed', event => {
+          studio.windowFocused = event.payload;
+          if (!event.payload) studio.dragHover = { active: false, count: 0 };
+        }));
         unlisten.push(await listen<{ active: boolean; count: number }>('photo-drop-hover', event => { studio.dragHover = event.payload; }));
         unlisten.push(await listen<ActivityEntry>('activity-log-entry', event => { studio.prependServerActivity(event.payload); }));
         unlisten.push(await listen<DesktopPreferences>('desktop-preferences-changed', event => {
-          studio.prefs = event.payload;
-          studio.applyTheme(event.payload.theme);
+          studio.applyRemotePreferences(event.payload);
         }));
         unlisten.push(await listen<string>('menu-action', event => {
-          if (event.payload === 'app-preferences' && connection) go('preferences', true);
-          else if (event.payload === 'file-open-photos' && connection) void photos();
-          else if (event.payload === 'file-offline-albums' && connection) void offlinePhotos();
-          else if (event.payload === 'view-command-palette' && connection) studio.cmdOpen = !studio.cmdOpen;
-          else if (event.payload === 'view-toggle-inspector' && connection) studio.toggleInspector();
-          else if (event.payload === 'view-toggle-activity' && connection) studio.toggleActivity();
-          else if (event.payload === 'view-refresh' && connection) void loadSummary();
+          if (!connection || addingLibrary || document.querySelector('dialog:modal')) return;
+          if (event.payload === 'app-preferences') go('preferences', true);
+          else if (event.payload === 'file-open-photos') void photos();
+          else if (event.payload === 'file-offline-albums') void offlinePhotos();
+          else if (event.payload === 'view-command-palette') studio.cmdOpen = !studio.cmdOpen;
+          else if (event.payload === 'view-toggle-inspector') studio.toggleInspector();
+          else if (event.payload === 'view-toggle-activity') studio.toggleActivity();
+          else if (event.payload === 'view-refresh') void loadSummary();
         }));
         unlisten.push(await listen<string>('tray-action-failed', event => {
           if (event.payload === 'media_copy_exit_blocked') {
@@ -320,6 +327,8 @@
           ? errorCopy(error) ?? 'Frameleaf couldn’t install the update. Try again.'
         : error === 'update_media_copy_active'
           ? 'A copy to an external drive is still running. Let it finish or cancel it, then install the update.'
+        : error === 'update_computer_backup_restore_active'
+          ? 'A computer backup restore is still running. Wait for it to finish, then install the update.'
           : error === 'update_changed'
             ? updateVersion
               ? `The latest release changed to Frameleaf ${updateVersion}.`
@@ -330,18 +339,22 @@
   }
   function connected(view: Connection) {
     const revision = ++libraryRevision;
+    const navRevision = navigationRevision;
     librariesOpen = false; addingLibrary = false;
     keptSignIn = null;
     summaryRequest += 1; connection = view; setup = null; summary = null; summaryStepUp = noStepUp; failure = ''; notice = ''; page = 'overview'; staleSignIn = false; connectionLocked = false;
-    studio.clearInspector();
-    void loadSummary();
+    studio.resetSession();
     void (async () => {
+      await loadSummary();
+      if (libraryRevision !== revision || !connection) return;
       const pendingTarget = queuedTrayPage ?? (native ? await invoke<string | null>('take_pending_page').catch(() => null) : null);
       queuedTrayPage = null;
-      if (libraryRevision === revision && pendingTarget && availablePage(pendingTarget, isAdmin)) {
+      if (libraryRevision === revision && navigationRevision === navRevision && pendingTarget && availablePage(pendingTarget, isAdmin)) {
         go(pendingTarget, true);
       }
     })();
+    void studio.refreshTelemetry();
+    void studio.loadActivity();
     void invoke<SetupStatus>('worker_setup_status').then(value => {
       if (libraryRevision === revision) setup = value;
     }).catch(() => {});
@@ -367,7 +380,7 @@
       libraryRevision += 1;
       keptSignIn = null;
       summaryRequest += 1; connection = null; setup = null; summary = null; summaryStepUp = noStepUp; signOutSheet = false; accountMenu = false; page = 'overview'; folderNeeds = 0; staleSignIn = !result.localCleared;
-      studio.clearInspector();
+      studio.resetSession();
       notice = !result.localCleared ? 'Frameleaf could not finish clearing this computer’s saved sign-in or this library’s offline copies. Unlock your computer’s secure credential store and try again; Frameleaf clears leftover offline copies the next time it starts.' : !result.photosCleared ? 'You are signed out, but the Photos window could not be cleared. Close the Photos window to finish.' : result.remoteRevoked ? 'Signed out. The saved sign-in was removed from this computer.' : 'Signed out on this computer. Your server could not be reached, so it still lists this computer: remove it from your devices on the server when it is back.';
       void invoke('tray_refresh').catch(() => {});
       void tick().then(focusContent);
@@ -410,10 +423,17 @@
     moveInMenu(to);
   }
   function keydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || document.querySelector('dialog:modal')) return;
-    if (event.key === 'Escape' && studio.cmdOpen) {
-      event.preventDefault();
-      studio.cmdOpen = false;
+    if (event.defaultPrevented || event.isComposing || addingLibrary || document.querySelector('dialog:modal')) return;
+    const mod = mac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+    const k = event.key.toLowerCase();
+    if (studio.cmdOpen) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        studio.cmdOpen = false;
+      } else if (connection && mod && !event.altKey && !event.shiftKey && k === 'k') {
+        event.preventDefault();
+        studio.cmdOpen = false;
+      }
       return;
     }
     if (event.key === 'Escape' && accountMenu) {
@@ -422,13 +442,13 @@
       accountButton?.focus();
       return;
     }
-    const mod = mac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
     if (connection && mod && !event.altKey && !event.shiftKey) {
-      const k = event.key.toLowerCase();
       if (k === 'k') { event.preventDefault(); studio.cmdOpen = !studio.cmdOpen; return; }
       if (k === 'i') { event.preventDefault(); studio.toggleInspector(); return; }
       if (k === 'j') { event.preventDefault(); studio.toggleActivity(); return; }
       if (k === ',') { event.preventDefault(); go('preferences', true); return; }
+      if (!mac && k === 'o') { event.preventDefault(); void photos(); return; }
+      if (!mac && k === 'r') { event.preventDefault(); void loadSummary(); return; }
     }
     if (!connection || (event.target instanceof HTMLElement &&
       (event.target.isContentEditable || event.target.closest('input, textarea, select')))) return;
@@ -442,6 +462,7 @@
     { id: 'go-overview', group: 'Navigate', label: 'Overview', shortcut: `${modKey}1`, run: () => go('overview', true) },
     { id: 'go-folders', group: 'Navigate', label: 'Folders to back up', shortcut: `${modKey}2`, run: () => go('folders', true) },
     { id: 'go-sources', group: 'Navigate', label: 'Photo sources', shortcut: `${modKey}3`, run: () => go('sources', true) },
+    { id: 'go-catalogs', group: 'Navigate', label: 'Catalogs', shortcut: `${modKey}4`, run: () => go('catalogs', true) },
     { id: 'go-ai', group: 'Navigate', label: 'AI processing', shortcut: `${modKey}5`, run: () => go('ai', true) },
     { id: 'go-cb', group: 'Navigate', label: 'Computer backup', shortcut: `${modKey}6`, run: () => go('computer-backup', true) },
     { id: 'go-mgr', group: 'Navigate', label: 'Manager', shortcut: `${modKey}7`, run: () => go('manager', true) },
@@ -534,24 +555,24 @@
             {/each}
           {/if}
         {/each}
-        <div class="sidebar-footer">
-          <button class="nav-item" class:on={page === 'preferences'} aria-current={page === 'preferences' ? 'page' : undefined} onclick={event => go('preferences', event.detail === 0)}>
-            <Icon name="settings" />Preferences
-            <span class="nav-kbd">{modKey},</span>
+      </div>
+      <div class="sidebar-footer">
+        <button class="nav-item" class:on={page === 'preferences'} aria-current={page === 'preferences' ? 'page' : undefined} onclick={event => go('preferences', event.detail === 0)}>
+          <Icon name="settings" />Preferences
+          <span class="nav-kbd">{modKey},</span>
+        </button>
+        <div class="acct-wrap" style="position:relative">
+          <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; if (accountMenu) void tick().then(() => moveInMenu('first')); }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
+            <span class="av" aria-hidden="true">{initials(connection.name)}</span>
+            <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
           </button>
-          <div class="acct-wrap" style="position:relative">
-            <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; if (accountMenu) void tick().then(() => moveInMenu('first')); }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
-              <span class="av" aria-hidden="true">{initials(connection.name)}</span>
-              <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
-            </button>
-            <div id="account-actions" class="acct-menu" role="menu" aria-label="Account" tabindex="-1" hidden={!accountMenu} onkeydown={menuKey}>
-              <div class="acct-info">{connection.name}{summary?.me?.email ? ` · ${summary.me.email}` : ''}<br />{connection.server}{isAdmin ? ' · Administrator' : ''}</div>
-              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
-              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
-              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
-              <button role="menuitemcheckbox" aria-checked={betaUpdates} onclick={toggleBeta} disabled={!native}>Beta updates{#if betaUpdates}<span aria-hidden="true"> ✓</span>{/if}</button>
-              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
-            </div>
+          <div id="account-actions" class="acct-menu" role="menu" aria-label="Account" tabindex="-1" hidden={!accountMenu} onkeydown={menuKey}>
+            <div class="acct-info">{connection.name}{summary?.me?.email ? ` · ${summary.me.email}` : ''}<br />{connection.server}{isAdmin ? ' · Administrator' : ''}</div>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
+            <button role="menuitemcheckbox" aria-checked={betaUpdates} onclick={toggleBeta} disabled={!native}>Beta updates{#if betaUpdates}<span aria-hidden="true"> ✓</span>{/if}</button>
+            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
           </div>
         </div>
       </div>

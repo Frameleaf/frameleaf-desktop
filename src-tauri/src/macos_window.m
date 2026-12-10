@@ -17,7 +17,9 @@ static NSView *findBackdrop(NSView *parent) {
 
 static void makeWebViewsTransparent(NSView *view) {
     if (!view) return;
-    if ([NSStringFromClass([view class]) containsString:@"WKWebView"]) {
+    Class wkWebViewClass = NSClassFromString(@"WKWebView");
+    if ((wkWebViewClass && [view isKindOfClass:wkWebViewClass])
+        || [NSStringFromClass([view class]) containsString:@"WKWebView"]) {
         @try {
             [view setValue:@NO forKey:@"drawsBackground"];
         } @catch (NSException *ignored) {
@@ -29,10 +31,18 @@ static void makeWebViewsTransparent(NSView *view) {
     }
 }
 
+static void runOnMainThread(dispatch_block_t block) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
 void frameleaf_apply_macos_vibrancy(void *ns_window_ptr, int theme_mode, bool is_popover) {
     if (!ns_window_ptr) return;
     NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    runOnMainThread(^{
         if (theme_mode == 1) {
             window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         } else if (theme_mode == 2) {
@@ -86,7 +96,7 @@ void frameleaf_apply_macos_vibrancy(void *ns_window_ptr, int theme_mode, bool is
 void frameleaf_configure_popover_panel(void *ns_window_ptr) {
     if (!ns_window_ptr) return;
     NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    runOnMainThread(^{
         window.level = NSStatusWindowLevel;
         window.collectionBehavior =
             NSWindowCollectionBehaviorCanJoinAllSpaces

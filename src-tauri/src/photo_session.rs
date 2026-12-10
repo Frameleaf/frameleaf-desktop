@@ -56,8 +56,12 @@ pub(crate) fn clear(app: &AppHandle, window: &WebviewWindow) -> bool {
 /// Makes good a wipe that an earlier sign-out still owes, before the Photos window is used again.
 pub(crate) fn clear_if_owed(app: &AppHandle) {
     if directory(app).is_some_and(|directory| owed(&directory)) {
-        if let Some(main) = app.get_webview_window("main") {
-            clear(app, &main);
+        if let Some(window) = app
+            .get_webview_window("main")
+            .or_else(|| app.get_webview_window("photos"))
+            .or_else(|| app.webview_windows().into_values().next())
+        {
+            clear(app, &window);
         }
     }
 }

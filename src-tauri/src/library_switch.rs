@@ -121,6 +121,15 @@ fn library_id(saved: &SavedConnection) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Whether more than one library is approved on this computer (or the index could not be read).
+pub(crate) fn has_other_approved_libraries() -> bool {
+    match credentials::load::<Vec<IndexEntry>>(INDEX) {
+        Ok(Some(entries)) => entries.len() > 1,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 fn slot(id: &str) -> Result<String, String> {
     if id.len() != 64
         || !id
@@ -501,7 +510,7 @@ async fn activate(
         |target| credentials::save("connection", target),
     );
     if let Err(error) = result {
-        if let Some(old) = active.as_ref() {
+        if let Some(old) = active.as_ref().or(previous) {
             if worker.as_ref().is_some_and(|worker| {
                 worker.server_id == old.server_id
                     && worker.account_id == old.account_id

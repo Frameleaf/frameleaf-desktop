@@ -576,10 +576,16 @@ impl Cloud {
         }
         match self.latest_takeover() {
             Err(refusal) if matches!(refusal.status, 400 | 401) => {
-                let older = Cloud::new(Link {
-                    instance_id: from.into(),
-                    ..self.link.clone()
-                });
+                let older = Cloud {
+                    link: Link {
+                        instance_id: from.into(),
+                        ..self.link.clone()
+                    },
+                    key: self.key.clone(),
+                    client: self.client.clone(),
+                    nonces: Mutex::default(),
+                    token: Mutex::default(),
+                };
                 match older.token() {
                     Ok(_) => Ok(Some(approved())),
                     // Not a "no": the 401 above would read as this link having ended and lose the approval.

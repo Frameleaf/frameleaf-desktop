@@ -929,7 +929,7 @@ impl Runtimes {
         cache: &Path,
         private_root: &Path,
         threads: u32,
-    ) -> Result<crate::native_predictor::DirectPredictor, String> {
+    ) -> Result<crate::native_predictor::DirectPredictor, (Option<String>, String)> {
         let mut cpu_models: Vec<(String, Vec<u8>)> = Vec::new();
         let mut accel_models: Vec<(String, Vec<u8>)> = Vec::new();
         let accel_provider = self
@@ -938,7 +938,10 @@ impl Runtimes {
             .map(|lane| lane.installed.provider());
         for group in groups {
             for profile in group {
-                let pair = (profile.model_key().to_owned(), profile.spec_json()?);
+                let pair = (
+                    profile.model_key().to_owned(),
+                    profile.spec_json().map_err(|code| (None, code))?,
+                );
                 if Some(profile.provider()) == accel_provider {
                     accel_models.push(pair);
                 } else {
@@ -948,7 +951,7 @@ impl Runtimes {
         }
         let lane_count =
             usize::from(!cpu_models.is_empty()) + usize::from(!accel_models.is_empty());
-        let ports = Self::reserve_ports(lane_count)?;
+        let ports = Self::reserve_ports(lane_count).map_err(|code| (None, code))?;
         let mut port_iter = ports.into_iter();
         let mut runtimes: Vec<crate::native_predictor::DirectLaneSpec<'_>> = Vec::new();
         if !cpu_models.is_empty() {
@@ -958,7 +961,7 @@ impl Runtimes {
             let lane = self
                 .accelerated
                 .as_ref()
-                .ok_or("worker_provider_unavailable")?;
+                .ok_or_else(|| (None, "worker_provider_unavailable".to_owned()))?;
             runtimes.push((&lane.installed, port_iter.next().unwrap(), accel_models));
         }
         crate::native_predictor::DirectPredictor::start_lanes(

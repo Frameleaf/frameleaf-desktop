@@ -11,17 +11,24 @@
     onopen?: (page: string) => void;
   } = $props();
 
-  type Segment = { id: string; label: string; bytes: number; color: string; pct: number; note: string; page?: string };
+  type Segment = { id: string; label: string; bytes: number; color: string; pct: number; barWidth: number; note: string; page?: string };
 
   const total = $derived(storage?.diskSizeRaw ?? 0);
   const used = $derived(storage?.diskUseRaw ?? 0);
   const avail = $derived(storage?.diskAvailableRaw ?? Math.max(0, total - used));
   const usedPct = $derived(total > 0 ? Math.min(100, Math.round((used / total) * 100)) : (storage?.diskUsagePercentage ?? null));
+  const freePct = $derived(
+    total > 0 && storage?.diskAvailableRaw !== undefined
+      ? Math.max(0, Math.min(100, Math.round((avail / total) * 100)))
+      : usedPct !== null
+        ? Math.max(0, 100 - usedPct)
+        : null,
+  );
 
   const segments = $derived.by<Segment[]>(() => {
     if (total <= 0) return [];
     const b = storage?.breakdown;
-    const list: Segment[] = [];
+    const list: Omit<Segment, 'barWidth'>[] = [];
     if (b && (b.originalsBytes || b.encodedVideosBytes || b.thumbnailsBytes || b.backupsBytes)) {
       const orig = Math.max(0, b.originalsBytes ?? 0);
       const vid = Math.max(0, b.encodedVideosBytes ?? 0);
@@ -37,7 +44,10 @@
     } else if (used > 0) {
       list.push({ id: 'used', label: 'Library drive used', bytes: used, color: 'var(--accent)', pct: (used / total) * 100, note: 'Total space in use on the drive holding your Frameleaf library.', page: 'manager' });
     }
-    return list;
+    const rawWidths = list.map(seg => Math.max(seg.pct, 1.5));
+    const widthSum = rawWidths.reduce((acc, w) => acc + w, 0);
+    const scale = widthSum > 100 ? 100 / widthSum : 1;
+    return list.map((seg, idx) => ({ ...seg, barWidth: rawWidths[idx]! * scale }));
   });
 
   function inspectSegment(seg: Segment) {
@@ -61,12 +71,13 @@
 
 {#if total > 0 && segments.length}
   <div class="storage-map">
-    <div class="storage-bar" role="img" aria-label="Library drive storage breakdown">
+    <div class="storage-bar" role="group" aria-label="Library drive storage breakdown">
       {#each segments as seg (seg.id)}
         <button
           type="button"
           class="storage-seg"
-          style="width:{Math.max(seg.pct, 1.5)}%;background:{seg.color}"
+          style="width:{seg.barWidth}%;background:{seg.color}"
+          aria-label="{seg.label}: {formatBytes(seg.bytes)}"
           title="{seg.label}: {formatBytes(seg.bytes)}"
           onclick={() => inspectSegment(seg)}
         ></button>
@@ -86,7 +97,7 @@
         <span class="storage-dot avail"></span>
         <span class="storage-meta">
           <b>Available</b>
-          <small class="tnum">{formatBytes(avail)}{usedPct !== null ? ` · ${100 - usedPct}% free` : ''}</small>
+          <small class="tnum">{formatBytes(avail)}{freePct !== null ? ` · ${freePct}% free` : ''}</small>
         </span>
       </div>
     </div>

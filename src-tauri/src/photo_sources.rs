@@ -524,32 +524,19 @@ pub fn known_onedrive_roots(home: &Path, supplied: &[std::path::PathBuf]) -> Vec
 }
 
 pub(crate) fn is_media_filename(name: &str) -> bool {
-    matches!(
-        name.to_lowercase().rsplit('.').next(),
-        Some(
-            "jpg"
-                | "jpeg"
-                | "heic"
-                | "heif"
-                | "png"
-                | "gif"
-                | "webp"
-                | "avif"
-                | "tif"
-                | "tiff"
-                | "dng"
-                | "cr2"
-                | "cr3"
-                | "nef"
-                | "arw"
-                | "raf"
-                | "orf"
-                | "rw2"
-                | "mp4"
-                | "mov"
-                | "m4v"
-        )
-    )
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    const MEDIA_EXTS: &[&str] = &[
+        "jpg", "jpeg", "heic", "heif", "png", "gif", "webp", "avif", "tif", "tiff", "dng", "cr2",
+        "cr3", "nef", "arw", "raf", "orf", "rw2", "mp4", "mov", "m4v",
+    ];
+    MEDIA_EXTS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 fn covers_home(root: &Path, home: &Path) -> bool {

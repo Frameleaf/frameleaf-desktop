@@ -1580,6 +1580,12 @@ fn sweep_abandoned(base: &Path, current: &[String]) {
     }
 }
 fn sweep_abandoned_sources(base: &Path) {
+    // When other approved libraries are parked on this computer, `photo-imports/<source_id>/`
+    // may hold their paused staged copies while their credentials are inactive. Never delete
+    // staged copies that could belong to a parked library.
+    if crate::library_switch::has_other_approved_libraries() {
+        return;
+    }
     let mut current = Vec::new();
     let watched = crate::folder_watch::SLOTS.iter().copied();
     for credential in [CREDENTIAL, crate::drop_import::CREDENTIAL]
@@ -1766,7 +1772,12 @@ impl SourceJobs {
         base: PathBuf,
         saved: SavedConnection,
     ) -> Result<ImportView, String> {
-        self.stop().await;
+        let mut running_slot = self.running.lock().await;
+        if let Some(previous) = running_slot.take() {
+            previous.cancel.store(true, Ordering::Release);
+            previous.wake.notify_waiters();
+            let _ = previous.task.await;
+        }
         let identity = credentials::identity()?;
         let consent = credentials::load_source::<Consent>(self.credential, &saved)?
             .ok_or("source_approval_required")?;
@@ -1971,7 +1982,7 @@ impl SourceJobs {
                 watching.store(false, Ordering::Release);
             });
         });
-        *self.running.lock().await = Some(Running { cancel, task, wake });
+        *running_slot = Some(Running { cancel, task, wake });
         Ok(value)
     }
     pub(crate) async fn reconnect_camera(

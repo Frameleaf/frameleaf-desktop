@@ -589,10 +589,12 @@ pub async fn computer_backup_takeover_restore(
 ) -> Result<Restored, String> {
     crate::require_local(&window)?;
     let picked = lock(&state.picked)?.clone();
-    run_restore(state.browser.clone(), backup, true, move |browser, key| {
+    let result = run_restore(state.browser.clone(), backup, true, move |browser, key| {
         put_back(browser, key, &names, &picked)
     })
-    .await
+    .await?;
+    crate::computer_backup_commands::emit_status(&window);
+    Ok(result)
 }
 
 #[cfg(test)]

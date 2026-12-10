@@ -29,6 +29,11 @@ pub enum ByteRange {
 pub trait Store: Send + Sync {
     /// Storage that keeps versions says which one this write made; a signed record of a backup names it.
     fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>>;
+    /// Writes a final stop-time checkpoint pack, bypassing cooperative request cancellation while
+    /// keeping normal timeouts and retries.
+    fn put_checkpoint(&self, key: &str, body: &[u8]) -> Result<Option<String>> {
+        self.put(key, body)
+    }
     fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>>;
     fn list(&self, prefix: &str) -> Result<Vec<StoredObject>>;
     fn delete(&self, key: &str) -> Result<()>;

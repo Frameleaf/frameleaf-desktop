@@ -1628,13 +1628,20 @@ impl VerifiedHostRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr({
-                let log = private_file(&state.join("agent.log"), true)?;
+                let log_path = state.join("agent.log");
+                let mut log = private_file(&log_path, true)?;
                 // Starts again past 32 MB, as `host.log` does, so it cannot fill the disk.
+                // On Windows, `append(true)` requests only FILE_APPEND_DATA, so `set_len(0)` fails
+                // unless reopened without append first.
                 if log
                     .metadata()
                     .is_ok_and(|meta| meta.len() > 32 * 1024 * 1024)
                 {
-                    let _ = log.set_len(0);
+                    drop(log);
+                    if let Ok(trunc) = private_file(&log_path, false) {
+                        let _ = trunc.set_len(0);
+                    }
+                    log = private_file(&log_path, true)?;
                 }
                 log
             });

@@ -81,7 +81,9 @@ pub(crate) fn activity(app: &AppHandle) -> Activity {
 
 /// A tray icon was built and something on this desktop shows it.
 fn tray_available(app: &AppHandle) -> bool {
-    app.tray_by_id("frameleaf").is_some() && tray_host_present()
+    app.tray_by_id("frameleaf").is_some()
+        && !crate::folder_watch::status_icon_hidden()
+        && tray_host_present()
 }
 
 /// A Linux session without a status-notifier host (stock GNOME) accepts the icon but never shows it.
@@ -132,13 +134,17 @@ pub(crate) fn has_other_foreground_window<'a>(labels: impl IntoIterator<Item = &
 pub(crate) fn on_close_requested(window: &Window) -> bool {
     let app = window.app_handle();
     let tray = tray_available(app);
+    let current = activity(app);
+    // Keep the Studio WebView alive while a preservation copy is running so progress and Cancel
+    // remain reachable without discarding active frontend state.
     let teardown = app
         .state::<crate::native_chrome::PreferencesStore>()
         .get(app)
-        .teardown_on_close;
+        .teardown_on_close
+        && !current.media_copy;
     let other_windows = app.webview_windows();
     let has_other_window = has_other_foreground_window(other_windows.keys().map(String::as_str));
-    match close_action(cfg!(target_os = "macos"), tray, activity(app)) {
+    match close_action(cfg!(target_os = "macos"), tray, current) {
         // With Photos or a sign-in window still open the app goes on running, and nothing can
         // open a main window that was closed: it is hidden, for the tray to bring back.
         CloseAction::Close if tray && has_other_window => {

@@ -7,13 +7,12 @@ use crate::computer_backup_platform as platform;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use tauri::{Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 const STATUS_EVENT: &str = "computer-backup-status";
 
-fn emit_status(window: &WebviewWindow) {
+pub(crate) fn emit_status(window: &WebviewWindow) {
     let _ = tauri::Manager::app_handle(window).emit(STATUS_EVENT, ());
 }
 
@@ -99,7 +98,8 @@ fn measure_queue() -> &'static mpsc::Sender<(String, tauri::AppHandle)> {
             .name("computer-backup-measure".into())
             .spawn(move || {
                 while let Ok((path, app)) = rx.recv() {
-                    let source = frameleaf_backup_core::fs_source(path.clone());
+                    let raw = frameleaf_backup_core::fs_source(path.clone());
+                    let source = frameleaf_backup_core::filter_source(&raw, backup::skipped);
                     let (files, bytes) = frameleaf_backup_core::measure_source(&source, &[]);
                     if let Ok(mut done) = MEASURED.lock() {
                         done.push((path, Sizes { files, bytes }));
@@ -195,12 +195,13 @@ fn view(state: &ComputerBackup, app: &tauri::AppHandle) -> Result<View, String> 
 }
 
 #[tauri::command]
-pub async fn computer_backup_status(
-    window: WebviewWindow,
-    state: State<'_, ComputerBackup>,
-) -> Result<View, String> {
+pub async fn computer_backup_status(window: WebviewWindow, app: AppHandle) -> Result<View, String> {
     crate::require_local(&window)?;
-    view(&state, tauri::Manager::app_handle(&window))
+    blocking(move || {
+        let state = app.state::<ComputerBackup>();
+        view(&state, &app)
+    })
+    .await
 }
 
 /// Usage, plan storage and any deletion hold, asked of Cloud when the page opens.
@@ -507,8 +508,19 @@ pub async fn computer_backup_download_kit(
         let path = file
             .into_path()
             .map_err(|_| "computer_backup_folder_invalid")?;
-        std::fs::write(path, recovery_kit(&code, &platform::computer_name()))
-            .map_err(|_| "computer_backup_storage_failed")?;
+        let content = recovery_kit(&code, &platform::computer_name());
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut file = opts
+                .open(&path)
+                .map_err(|_| "computer_backup_storage_failed")?;
+            file.write_all(content.as_bytes())
+                .map_err(|_| "computer_backup_storage_failed")?;
+        }
         Ok(true)
     })
     .await
@@ -629,7 +641,38 @@ pub(crate) fn dates(browser: &Browser) -> Vec<BackupDate> {
         .collect()
 }
 
-static RESTORE_RUNNING: AtomicBool = AtomicBool::new(false);
+struct RestoreGate {
+    restoring: bool,
+    updating: bool,
+}
+
+static RESTORE_GATE: Mutex<RestoreGate> = Mutex::new(RestoreGate {
+    restoring: false,
+    updating: false,
+});
+
+/// Reserves restore exclusion while a desktop update installs so a restore cannot start in the gap
+/// before installer launch / process exit. Released automatically if installation fails.
+pub(crate) struct UpdateRestoreGuard;
+impl Drop for UpdateRestoreGuard {
+    fn drop(&mut self) {
+        let mut gate = RESTORE_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.updating = false;
+    }
+}
+
+pub(crate) fn lock_for_update() -> Result<UpdateRestoreGuard, String> {
+    let mut gate = RESTORE_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if gate.restoring {
+        return Err("update_computer_backup_restore_active".into());
+    }
+    gate.updating = true;
+    Ok(UpdateRestoreGuard)
+}
 
 /// Nothing else may use the opened backups, or end what opened them, while files are put back.
 pub(crate) fn no_restore() -> Result<(), String> {
@@ -641,7 +684,10 @@ pub(crate) fn no_restore() -> Result<(), String> {
 
 /// Files are being put back: quitting would end it half way.
 pub(crate) fn restore_running() -> bool {
-    RESTORE_RUNNING.load(Ordering::Acquire)
+    RESTORE_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .restoring
 }
 
 /// Runs a restore on its own thread, and notes it.
@@ -656,11 +702,23 @@ pub(crate) async fn run_restore(
     struct Running;
     impl Drop for Running {
         fn drop(&mut self) {
-            RESTORE_RUNNING.store(false, Ordering::Release);
+            let mut gate = RESTORE_GATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.restoring = false;
         }
     }
-    if RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
-        return Err("computer_backup_restore_running".into());
+    {
+        let mut gate = RESTORE_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gate.restoring {
+            return Err("computer_backup_restore_running".into());
+        }
+        if gate.updating {
+            return Err("media_copy_busy".into());
+        }
+        gate.restoring = true;
     }
     let running = Running;
     blocking(move || {

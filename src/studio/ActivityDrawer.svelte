@@ -4,7 +4,7 @@
   import { studio } from './store.svelte';
 
   let { open = false, onclose }: { open?: boolean; onclose: () => void } = $props();
-  let filter = $state<'all' | 'ai' | 'import' | 'backup' | 'server'>('all');
+  let filter = $state<'all' | 'ai' | 'import' | 'backup' | 'server' | 'app'>('all');
   let copying = $state(false);
 
   const visible = $derived(
@@ -25,10 +25,11 @@
     if (copying) return;
     copying = true;
     try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable');
       const text = isTauri()
         ? await invoke<string>('diagnostic_bundle_text')
         : studio.activityLogs.map(e => `[${fmtTime(e.timestampMs)}] [${e.category}] ${e.message}`).join('\n');
-      await navigator.clipboard?.writeText(text);
+      await navigator.clipboard.writeText(text);
       studio.toast('Sanitized diagnostic summary copied', 'accent');
     } catch {
       studio.toast('Could not copy diagnostics', 'warn');
@@ -49,6 +50,7 @@
           <button type="button" class:on={filter === 'import'} aria-pressed={filter === 'import'} onclick={() => { filter = 'import'; }}>Imports</button>
           <button type="button" class:on={filter === 'backup'} aria-pressed={filter === 'backup'} onclick={() => { filter = 'backup'; }}>Backup</button>
           <button type="button" class:on={filter === 'server'} aria-pressed={filter === 'server'} onclick={() => { filter = 'server'; }}>Server</button>
+          <button type="button" class:on={filter === 'app'} aria-pressed={filter === 'app'} onclick={() => { filter = 'app'; }}>App</button>
         </div>
       </div>
       <div class="activity-right">

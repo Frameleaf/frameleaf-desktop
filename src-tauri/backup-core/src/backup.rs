@@ -93,7 +93,8 @@ fn same(before: &Entry, now: &SourceEntry) -> bool {
     before.kind == EntryType::File
         && match (&before.key, &now.key) {
             (Some(before), Some(now)) => before == now,
-            _ => before.size == now.size && before.mtime == now.mtime,
+            (None, None) => before.size == now.size && before.mtime == now.mtime,
+            _ => false,
         }
 }
 
@@ -190,6 +191,16 @@ impl Run<'_> {
     ) -> Result<Option<Entry>> {
         let kept = match before {
             Some(file) if file.kind == EntryType::File && !self.holds(file)? => None,
+            Some(dir)
+                if dir.kind == EntryType::Dir
+                    && dir.tree.as_deref().is_some_and(|tree| {
+                        let mut id = [0u8; 32];
+                        hex::decode_to_slice(tree, &mut id).is_err()
+                            || !self.repository.index.contains_key(&id)
+                    }) =>
+            {
+                None
+            }
             before => before.cloned(),
         };
         if kept.is_none() && (before.is_some() || unknown) {
@@ -246,6 +257,9 @@ impl Run<'_> {
             }
             Err(ReadFailure::Run(error)) => return Err(error),
         };
+        if bytes != now.size {
+            entry.key = None;
+        }
         entry.size = bytes;
         if ids.len() <= INLINE_CHUNKS {
             entry.chunks = Some(ids);
@@ -422,9 +436,10 @@ pub fn backup(
         Ok(Some((tree, _, _))) => tree,
         Ok(None) => run.store_tree(&encode_tree(&[]))?,
         Err(error) => {
-            // A stopped run keeps what it has: the next run adopts these packs and sends none of it again.
+            // A stopped run keeps what it has when storage is still reachable: the next run adopts
+            // these packs and sends none of it again. Never let a flush failure mask `Error::Stopped`.
             if matches!(error, Error::Stopped) {
-                run.data.flush(run.repository)?;
+                let _ = run.data.flush_checkpoint(run.repository);
             }
             return Err(error);
         }

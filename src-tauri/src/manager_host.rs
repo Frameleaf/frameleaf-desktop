@@ -1302,6 +1302,9 @@ impl NativeManager {
             {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
+                if let Some(data) = &self.local_record {
+                    forget_owned_process(data);
+                }
             }
             // A start the person cancelled says so, wherever the cancellation was noticed.
             result = result.map_err(|error| start_failure(cancel.load(Ordering::Acquire), error));

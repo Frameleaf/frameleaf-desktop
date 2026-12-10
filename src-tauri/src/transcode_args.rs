@@ -17,7 +17,7 @@ pub(crate) enum Pass {
 
 fn number(value: &str, low: u32, high: u32) -> bool {
     !value.is_empty()
-        && value.len() <= 6
+        && value.len() <= 7
         && value.bytes().all(|byte| byte.is_ascii_digit())
         && (value == "0" || !value.starts_with('0'))
         && value

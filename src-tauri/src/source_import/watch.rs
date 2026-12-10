@@ -64,15 +64,6 @@ fn parse_hex_key(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn format_hex_key(key: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in key {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
 /// The verified keys of every sealed segment, read once and kept compactly in memory while the watcher runs.
 #[derive(Default)]
 struct Sealed {
@@ -297,6 +288,11 @@ fn prepare_batch(
     identity: &DeviceIdentity,
 ) -> Result<bool, String> {
     use crate::photo_sources::{Pin, BATCH_FILES};
+    let verified_bytes: HashSet<[u8; 32]> = watch
+        .verified
+        .iter()
+        .filter_map(|hex| parse_hex_key(hex))
+        .collect();
     let mut new = Vec::new();
     let mut latest = HashSet::new();
     // The folder is streamed: stop as soon as one batch of unverified files is collected.
@@ -305,9 +301,7 @@ fn prepare_batch(
         Pin::Watched(approval.root_identity()),
         &mut |file| {
             let key = file_key_bytes(&file)?;
-            if !sealed.contains(&key)
-                && !set_aside.contains(&key)
-                && !watch.verified.contains(&format_hex_key(&key))
+            if !sealed.contains(&key) && !set_aside.contains(&key) && !verified_bytes.contains(&key)
             {
                 // Wait for a second scan so a file still being written is not imported immediately.
                 if observed.contains(&key) {
@@ -356,6 +350,7 @@ fn needs_person(code: &str) -> bool {
         "source_approval_required"
             | "source_approval_changed"
             | "source_approval_invalid"
+            | "source_photo_session_changed"
             | "source_root_changed"
             | "source_download_permission_required"
             | "source_control_invalid"

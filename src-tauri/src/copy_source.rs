@@ -1034,8 +1034,9 @@ impl CopyApproval {
         receipt
             .write_all(&data)
             .and_then(|_| receipt.sync_all())
-            .and_then(|_| fs::rename(&partial, path.join("receipt.json")))
             .map_err(|_| "source_stage_write_failed")?;
+        drop(receipt);
+        fs::rename(&partial, path.join("receipt.json")).map_err(|_| "source_stage_write_failed")?;
         cleanup.0.take();
         Ok(result)
     }
@@ -1399,7 +1400,7 @@ pub(crate) fn release_stage(destination: &Path, id: &str) -> Result<(), String> 
         _ => return Err("source_stage_invalid".into()),
     }
     let dir = root.open_dir(id).map_err(|_| "source_stage_unavailable")?;
-    for name in ["original", "receipt.json"] {
+    for name in ["original", "receipt.json", "receipt.json.tmp"] {
         match dir.symlink_metadata(name) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Ok(meta) if meta.is_file() && !link(&meta) => dir

@@ -125,7 +125,12 @@
   }
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
 :root[data-theme="light"] {
+  color-scheme: light;
   --canvas: #f5f7f8;
   --panel: #ffffff;
   --raised: #eef1f4;
@@ -293,7 +298,7 @@ h1, h2, h3, p { margin: 0; }
 .nav-item .ai-pill { margin-left: auto; font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ai-soft); color: var(--ai-ink); }
 .nav-item .soon { margin-left: auto; font-size: 10px; color: var(--muted); padding: 1px 6px; border-radius: 5px; background: var(--raised); }
 
-.sidebar-footer { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+.sidebar-footer { flex-shrink: 0; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .acct { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 10px; background: var(--acct-bg); border: 1px solid var(--border); width: 100%; text-align: left; color: inherit; position: relative; transition: background-color 140ms ease; }
 .acct:hover { background: var(--raised); }
 .acct .av, .av { width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-ink); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 11px; flex-shrink: 0; }
@@ -425,6 +430,7 @@ main.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min
 .activity-tag.cat-import { background: var(--teal-soft); color: var(--teal); }
 .activity-tag.cat-backup { background: var(--blue-soft); color: var(--blue); }
 .activity-tag.cat-server { background: var(--accent-soft); color: var(--accent-ink); }
+.activity-tag.cat-app { background: var(--raised-strong); color: var(--text-soft); }
 .activity-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .activity-empty { padding: 18px 0; text-align: center; color: var(--muted); font-size: 12px; }
 

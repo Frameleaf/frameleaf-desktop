@@ -47,6 +47,14 @@
     if (active >= filtered.length) active = 0;
   });
 
+  $effect(() => {
+    if (!open || !panelEl || !filtered.length) return;
+    const id = `cmd-opt-${filtered[active]?.id ?? ''}`;
+    void tick().then(() => {
+      panelEl?.querySelector<HTMLElement>(`#${CSS.escape(id)}`)?.scrollIntoView({ block: 'nearest' });
+    });
+  });
+
   function closeAndRestore() {
     const target = opener;
     opener = null;
@@ -56,10 +64,16 @@
   }
 
   function execute(item: CommandItem) {
+    const target = opener;
     opener = null;
     wasOpen = false;
     onclose();
     item.run();
+    if (target?.isConnected) {
+      void tick().then(() => {
+        if (!document.activeElement || document.activeElement === document.body) target.focus();
+      });
+    }
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -99,16 +113,23 @@
           bind:this={inputEl}
           bind:value={query}
           type="search"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls="cmd-listbox"
+          aria-activedescendant={filtered[active] ? `cmd-opt-${filtered[active]!.id}` : undefined}
+          aria-autocomplete="list"
           aria-label="Search commands"
           placeholder="Jump to a screen, control AI, open Photos, or toggle panels…"
         />
         <kbd>Esc</kbd>
       </div>
-      <div class="cmd-list" role="listbox" aria-label="Commands">
+      <div id="cmd-listbox" class="cmd-list" role="listbox" aria-label="Commands">
         {#each filtered as item, index (item.id)}
           <button
+            id="cmd-opt-{item.id}"
             type="button"
             role="option"
+            tabindex="-1"
             aria-selected={index === active}
             class="cmd-item"
             class:active={index === active}

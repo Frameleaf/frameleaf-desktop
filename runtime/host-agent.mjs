@@ -903,7 +903,7 @@ export async function runHost(c, stopping, ready, restoreSession) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const logHandle = await fs.open(
+  let logHandle = await fs.open(
     logPath,
     constants.O_WRONLY |
       constants.O_APPEND |
@@ -916,8 +916,30 @@ export async function runHost(c, stopping, ready, restoreSession) {
     const logStat = await logHandle.stat();
     // ponytail: the log starts again once it passes 32 MB, so it cannot fill the disk. Keep the
     // previous one beside it if its history is ever needed.
+    // On Windows, O_APPEND requests only FILE_APPEND_DATA, so ftruncate(0) fails with EACCES/EPERM.
+    // Close the append handle, truncate via a non-append handle, then reopen for append.
     if (logStat.size > HOST_LOG_MAX_BYTES) {
-      await logHandle.truncate(0);
+      await logHandle.close();
+      const truncHandle = await fs.open(
+        logPath,
+        constants.O_WRONLY | constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        const truncStat = await truncHandle.stat();
+        if (!truncStat.isFile()) fail("host_state_file_invalid");
+        await truncHandle.truncate(0);
+      } finally {
+        await truncHandle.close().catch(() => {});
+      }
+      logHandle = await fs.open(
+        logPath,
+        constants.O_WRONLY |
+          constants.O_APPEND |
+          constants.O_CREAT |
+          constants.O_NOFOLLOW,
+        0o600,
+      );
     }
     logStream = logHandle.createWriteStream({ autoClose: true });
     logStream.on("error", () => {});
@@ -954,16 +976,22 @@ export async function runHost(c, stopping, ready, restoreSession) {
   }
   async function command(args, extra = {}, duringStop = false, options = {}) {
     const child = launch(args, extra, undefined, !options.quiet);
-    let output = "",
-      oversized = false;
+    const maxBytes = options.maxBytes ?? 65536;
+    const chunks = [];
+    let totalBytes = 0;
+    let oversized = false;
     if (options.quiet) child.stderr.resume();
     if (options.quiet && !options.capture) {
       child.stdout.resume();
     } else child.stdout.on("data", (chunk) => {
-      if (Buffer.byteLength(output) + chunk.length > 65536) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (totalBytes + buf.length > maxBytes) {
         oversized = true;
         child.kill();
-      } else output += chunk.toString();
+      } else {
+        chunks.push(buf);
+        totalBytes += buf.length;
+      }
     });
     const deadline = Date.now() + (options.timeout ?? 30_000);
     while (!(await exited(child, 100))) {
@@ -976,9 +1004,22 @@ export async function runHost(c, stopping, ready, restoreSession) {
       }
     }
     if (child.exitCode !== 0 || oversized) fail("host_command_failed");
-    if (!child.stdout.readableEnded && !child.stdout.destroyed)
-      await new Promise((resolve) => child.stdout.once("end", resolve));
-    return output;
+    if (!child.stdout.readableEnded && !child.stdout.destroyed) {
+      await new Promise((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          child.stdout.off("end", done);
+          child.stdout.off("close", done);
+          child.stdout.off("error", done);
+          resolve();
+        };
+        const timer = setTimeout(done, 2000);
+        child.stdout.once("end", done);
+        child.stdout.once("close", done);
+        child.stdout.once("error", done);
+      });
+    }
+    return Buffer.concat(chunks).toString("utf8");
   }
   try {
     // A database whose creation was cut short (a crash, a full disk) is not a library: the
@@ -1344,6 +1385,8 @@ export async function runHost(c, stopping, ready, restoreSession) {
             { timeout: 70_000 },
           );
           restoreStopped = true;
+          // Give Node/libuv time to observe pg's SIGCHLD exit before the SIGKILL sweep.
+          await exited(pg, 5000);
         } catch {
           /* The OS owner terminates any remaining processes below. */
         }
@@ -1375,6 +1418,10 @@ async function main() {
     stop = resolve;
   });
   process.stdin.on("end", stop);
+  process.stdin.on("error", () => {
+    protocolFailure = "host_control_command_invalid";
+    stop();
+  });
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   const config = JSON.parse(first.value);
@@ -1387,7 +1434,10 @@ async function main() {
         break;
       }
       stop();
-    })();
+    })().catch(() => {
+      protocolFailure = "host_control_command_invalid";
+      stop();
+    });
     try {
       await (config.mode === "carry-export" ? carryHostExport : carryHostRestore)(config, stopping);
       if (protocolFailure) fail(protocolFailure);

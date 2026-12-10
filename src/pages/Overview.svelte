@@ -57,6 +57,9 @@
     if (studio.telemetry.backupActive) return 'Active';
     return 'Idle';
   });
+  const aiFinishedReadout = $derived(
+    typeof setup?.completedTasks === 'number' ? setup.completedTasks.toLocaleString() : '0',
+  );
   const heroState = $derived.by(() => {
     const connectionIssue = connection.state === 'offline' || connection.state === 'identity-changed' || connection.state === 'awaiting-approval';
     const backupRisk = attention.some(item => item.reason === 'not-backed-up' || item.reason === 'backup-failed' || item.reason === 'backup-behind')
@@ -88,11 +91,18 @@
         heading: 'Review the items below',
       };
     }
-    if (loading || !summary || !backup) {
+    if (loading || !summary || (summary.me?.isAdmin === true && !backup)) {
       return {
         warn: false,
         eyebrow: loading ? `Checking library status · ${connectionTransport(connection.server)}` : `Library health unchecked · ${connectionTransport(connection.server)}`,
         heading: loading ? 'Checking your library status' : 'Backup protection has not been confirmed yet',
+      };
+    }
+    if (!backup) {
+      return {
+        warn: false,
+        eyebrow: `Connected · ${connectionTransport(connection.server)}`,
+        heading: 'Your library is ready',
       };
     }
     return {
@@ -118,7 +128,7 @@
         tone: 'ai',
         facts: [
           { label: 'Control', value: control === 'running' ? 'On' : control === 'paused' ? 'Paused' : 'Off', tone: control === 'running' ? 'ai' : 'muted' },
-          { label: 'Tasks finished', value: worker.finished ?? '0' },
+          { label: 'Tasks finished', value: aiFinishedReadout },
           { label: 'Pace', value: aiPaceReadout, tone: 'ai' },
           { label: 'Verified models', value: setup?.models ? formatBytes(setup.models.verifiedBytes) : '—' },
         ],
@@ -421,7 +431,7 @@
           </div>
           <div class="ai-hero-metrics">
             <div><span>Pace</span><b class="tnum">{aiPaceReadout}</b></div>
-            <div><span>Finished</span><b class="tnum">{worker.finished ?? '0'}</b></div>
+            <div><span>Finished</span><b class="tnum">{aiFinishedReadout}</b></div>
             <div><span>Models</span><b class="tnum">{setup?.models ? formatBytes(setup.models.verifiedBytes) : '—'}</b></div>
           </div>
         </div>

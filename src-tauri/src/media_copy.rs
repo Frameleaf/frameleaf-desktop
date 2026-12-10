@@ -266,6 +266,8 @@ async fn chunk(
 async fn wait_for_cancel(cancelled: &AtomicBool, wake: &tokio::sync::Notify) {
     loop {
         let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if cancelled.load(Ordering::Acquire) {
             break;
         }
@@ -377,38 +379,58 @@ async fn copy(
         },
     );
     let file = partial.file.take().ok_or(TRANSFER)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let writer_task = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        while let Some(chunk) = write_rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|_| "media_copy_write_failed")?;
+        }
+        Ok(writer)
+    });
     let mut received = 0_u64;
     let mut next_space_check = SPACE_RESERVE;
     let mut last_emit = Instant::now();
-    while let Some(chunk) = chunk(&mut response, cancelled, wake).await? {
-        check()?;
-        let chunk = chunk.as_ref();
-        let length = chunk.len() as u64;
-        if received + length > limit {
-            return Err("media_copy_archive_invalid".into());
+    let stream_result: Result<(), String> = async {
+        while let Some(chunk) = chunk(&mut response, cancelled, wake).await? {
+            check()?;
+            let bytes = chunk.as_ref();
+            let length = bytes.len() as u64;
+            if received + length > limit {
+                return Err("media_copy_archive_invalid".into());
+            }
+            if received >= next_space_check {
+                partial.space(limit - received + SPACE_RESERVE)?;
+                next_space_check = received + SPACE_RESERVE;
+            }
+            write_tx
+                .send(bytes.to_vec())
+                .await
+                .map_err(|_| "media_copy_write_failed")?;
+            received += length;
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                last_emit = Instant::now();
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    ProgressEvent {
+                        package_id: package_text.clone(),
+                        phase: "downloading",
+                        bytes: received,
+                        total_bytes: total_download.max(received),
+                    },
+                );
+            }
         }
-        if received >= next_space_check {
-            partial.space(limit - received + SPACE_RESERVE)?;
-            next_space_check = received + SPACE_RESERVE;
-        }
-        writer
-            .write_all(chunk)
-            .map_err(|_| "media_copy_write_failed")?;
-        received += length;
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            last_emit = Instant::now();
-            let _ = app.emit(
-                PROGRESS_EVENT,
-                ProgressEvent {
-                    package_id: package_text.clone(),
-                    phase: "downloading",
-                    bytes: received,
-                    total_bytes: total_download.max(received),
-                },
-            );
-        }
+        Ok(())
     }
+    .await;
+    drop(write_tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|_| "media_copy_write_failed".to_string())?;
+    stream_result?;
+    let mut writer = writer_res?;
     let _ = app.emit(
         PROGRESS_EVENT,
         ProgressEvent {
