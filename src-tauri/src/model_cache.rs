@@ -702,6 +702,8 @@ const TEST_REVISION: &[(&str, &str, &str)] = &[];
 const DECISIVE_RUNTIMES: &[&str] = &[
     "eab833240036a10b33c1eff5155be154793143cc",
     "8f59d32af167975a3469c53fa7d8f7dc96ae0aeb",
+    "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
+    "da044eba26913a6ee8339ac51071cc03bd244479",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -1815,8 +1817,9 @@ mod tests {
                 "buffalo_s",
             ])
         );
-        // FL-1839: every profile of both released sources has a decisive twin.
-        assert_eq!(decisive_profiles, 77);
+        // FL-1839 (epoch 22: 77 profiles) + direct-mode port (epoch 28: 77 profiles): every
+        // profile of both released sources has a decisive twin.
+        assert_eq!(decisive_profiles, 154);
         assert_eq!(hugging_face_revision("buffalo_l", &"0".repeat(40)), None);
         assert_eq!(
             hugging_face_revision("buffalo_s", "d09715916a0778919a770c343533641e250b8699"),

@@ -508,6 +508,9 @@ impl InstalledRuntime {
     pub fn source_revision(&self) -> &str {
         self.runtime.source_revision()
     }
+    pub(crate) fn supports_direct_mode(&self) -> bool {
+        self.runtime.supports_direct_mode()
+    }
     pub fn manifest_sha256(&self) -> &str {
         self.runtime.manifest_sha256()
     }

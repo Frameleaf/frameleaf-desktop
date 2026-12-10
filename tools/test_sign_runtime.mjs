@@ -325,13 +325,13 @@ test("PR274 CPU source is packageable only through its qualified macOS ARM64 app
   const source = "1ca4d52e2b8158d89d8de8b17e1e6535e17691f4";
   // FL-1329: the factory CPU source is the runtime the server admits for faces and text. FD-31 made
   // that 35ba35dd (b3905b4a plus the Qwen binding); FL-1839 made it eab83324, 35ba35dd comparing only
-  // the files that decide a model's output. f2c451a6's packs stay packageable where no separately
-  // downloaded GPU pack runs beside them: a GPU pack (8f59d32a, decisive) and a CPU pack must agree on
-  // which files a shared model cache holds.
+  // the files that decide a model's output; the direct-mode port made it ea52acac. f2c451a6's packs
+  // stay packageable where no separately downloaded GPU pack runs beside them: a GPU pack (da044eba,
+  // decisive) and a CPU pack must agree on which files a shared model cache holds.
   const released = "f2c451a6bf71ca3f3aec986e07f0852937268e2f";
   assert.equal(
     profiles["cpu-ort"].sourceRevision,
-    "eab833240036a10b33c1eff5155be154793143cc",
+    "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
   );
   assert.deepEqual(profiles["cpu-ort"].additionalSources, {
     "macos-aarch64": [released, source, "f93c34d196955da3e2760c095c08b27ccbf53315"],

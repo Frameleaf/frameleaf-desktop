@@ -51,6 +51,21 @@ struct Manifest {
     files: BTreeMap<String, Artifact>,
 }
 
+/// Runtime sources whose `native_runtime.py` supports direct zero-qualification startup
+/// (`--spec` without `--qualification-report` via `NativeBindingSet.load_direct`).
+/// Older packs (such as epoch 16's `eab8332400` and `8f59d32af1`) exit with status 2
+/// (`native_binding_pair_required`) unless `--qualification-report` is paired with every `--spec`.
+const DIRECT_MODE_RUNTIMES: &[&str] = &[
+    "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
+    "da044eba26913a6ee8339ac51071cc03bd244479",
+    #[cfg(test)]
+    "dddddddddddddddddddddddddddddddddddddddd",
+];
+
+pub(crate) fn supports_direct_mode(source_revision: &str) -> bool {
+    DIRECT_MODE_RUNTIMES.contains(&source_revision)
+}
+
 pub(crate) fn digest_valid(value: &str, length: usize) -> bool {
     value.len() == length
         && value
@@ -307,6 +322,9 @@ impl VerifiedRuntime {
     }
     pub fn source_revision(&self) -> &str {
         &self.manifest.source_revision
+    }
+    pub(crate) fn supports_direct_mode(&self) -> bool {
+        supports_direct_mode(&self.manifest.source_revision)
     }
     /// FL-1760: this pack's FFmpeg, when its signed list has one. Packs released before it don't.
     pub(crate) fn ffmpeg(&self) -> Option<PackFfmpeg> {

@@ -1572,7 +1572,8 @@ mod tests {
         let (server_ai, rest) = rest.split_at(27);
         let (epoch20, rest) = rest.split_at(17);
         let (epoch21, rest) = rest.split_at(9);
-        let (epoch22, server_builds) = rest.split_at(77);
+        let (epoch22, rest) = rest.split_at(77);
+        let (server_builds, epoch29) = rest.split_at(54);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1657,7 +1658,7 @@ mod tests {
             ),
         ];
         let originals: Vec<&ProfileData> = profiles
-            [..profiles.len() - epoch22.len() - server_builds.len()]
+            [..profiles.len() - epoch22.len() - server_builds.len() - epoch29.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -1678,14 +1679,17 @@ mod tests {
             assert_eq!(twin.artifact_bytes, original.artifact_bytes);
             assert_eq!(challenge(twin), challenge(original));
         }
-        // Epochs 23, 24 and 25 (FL-1862, FL-1880, FL-823): the server's own AI build, nine
-        // smart-search profiles each. No desktop runtime is built from these sources.
-        const SERVER_BUILDS: [&str; 3] = [
+        // Epochs 23–28: the server's own AI build, nine smart-search profiles each.
+        // No desktop runtime is built from these sources.
+        const SERVER_BUILDS: [&str; 6] = [
             "6b841ea98948d3da0f9a75f49406f615bc8c9280",
             "2317baddc5be676dbdebbb93f988c09672fcfba2",
             "64e126ea69068bb89b6111b04b8080e67a3221d6",
+            "82bd351afbca9bcb0b379fca437abbfcdce96bf6",
+            "28cdc869edeaf1b7cb4dee6406abdf0e15564222",
+            "35a49bdc121ce7260991e5a0ca8ab311c60db45b",
         ];
-        assert_eq!(server_builds.len(), 27);
+        assert_eq!(server_builds.len(), 54);
         for (index, profile) in server_builds.iter().enumerate() {
             assert_eq!(profile.runtime_source_revision, SERVER_BUILDS[index / 9]);
             assert_eq!(profile.workload, "clip");
@@ -1693,6 +1697,53 @@ mod tests {
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
                 .is_ok());
         }
+        // Epoch 29: direct zero-qualification twins of the 77 epoch-22 profiles under the new
+        // CPU (ea52acac) and accelerated (da044eba) desktop runtime sources.
+        let direct_sources = [
+            (
+                "8f59d32af167975a3469c53fa7d8f7dc96ae0aeb",
+                "da044eba26913a6ee8339ac51071cc03bd244479",
+            ),
+            (
+                "eab833240036a10b33c1eff5155be154793143cc",
+                "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
+            ),
+        ];
+        assert_eq!(epoch29.len(), 77);
+        let mut direct_descriptions = Vec::new();
+        for (twin, original) in epoch29.iter().zip(epoch22.iter()) {
+            let (_, source) = direct_sources
+                .iter()
+                .find(|(old, _)| original.runtime_source_revision == *old)
+                .unwrap();
+            assert_eq!(twin.runtime_source_revision, *source);
+            if original.workload == "description" {
+                assert_eq!(twin.model_name, original.model_name);
+                assert_eq!(
+                    twin.spec["preprocessingSha256"],
+                    "729694f2fe689884a46e1f4f120783af2154f138dea4b3c36e50ca01276075d9"
+                );
+                direct_descriptions.push((twin.model_name.as_str(), challenge(twin)));
+            } else {
+                assert_eq!(twin.model_key, original.model_key);
+                assert_eq!(twin.spec, original.spec);
+                assert_eq!(twin.artifact_bytes, original.artifact_bytes);
+                assert_eq!(challenge(twin), challenge(original));
+            }
+        }
+        assert_eq!(
+            direct_descriptions,
+            [
+                (
+                    "Qwen3.5-4B",
+                    "965cfed282b290240fb818bd3cc1aee2b11afb843372c6c80bbafc69d743f1ec".to_owned()
+                ),
+                (
+                    "Qwen2.5-VL-7B-Instruct",
+                    "86b538335204ce8c337cf46283532e798bb619ecc8a16b115ef0672e7561d952".to_owned()
+                ),
+            ]
+        );
     }
     #[test]
     fn current_profiles_preserve_all_released_bindings_and_select_only_the_qualified_source() {

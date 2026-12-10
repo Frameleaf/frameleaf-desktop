@@ -13,7 +13,7 @@
         "linux-x86_64",
         "linux-aarch64"
       ],
-      "sourceRevision": "eab833240036a10b33c1eff5155be154793143cc",
+      "sourceRevision": "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
       "targetPins": {
         "macos-x86_64": {
           "onnxruntime": {
@@ -45,7 +45,7 @@
       "targets": [
         "macos-aarch64"
       ],
-      "sourceRevision": "8f59d32af167975a3469c53fa7d8f7dc96ae0aeb"
+      "sourceRevision": "da044eba26913a6ee8339ac51071cc03bd244479"
     },
     "cuda-ort": {
       "python": "3.12.13",
@@ -56,7 +56,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "8f59d32af167975a3469c53fa7d8f7dc96ae0aeb"
+      "sourceRevision": "da044eba26913a6ee8339ac51071cc03bd244479"
     },
     "openvino-ort": {
       "python": "3.12.13",
@@ -67,7 +67,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "8f59d32af167975a3469c53fa7d8f7dc96ae0aeb"
+      "sourceRevision": "da044eba26913a6ee8339ac51071cc03bd244479"
     }
   }
 }
