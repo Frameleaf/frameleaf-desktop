@@ -39,8 +39,15 @@ export type RemoteConnection = {
   local?: boolean; relay?: boolean; ipv6?: boolean; custom?: boolean; dnsRebindingProtection?: boolean; httpsRequired?: boolean; verified?: boolean;
 };
 export type ServerConnections = { instanceId?: string | null; publicUrl?: string | null; connections?: RemoteConnection[] };
+export type StorageBreakdown = {
+  originalsBytes?: number;
+  encodedVideosBytes?: number;
+  thumbnailsBytes?: number;
+  backupsBytes?: number;
+};
 export type ServerStorage = {
   diskSize?: string; diskUse?: string; diskAvailable?: string; diskSizeRaw?: number; diskUseRaw?: number; diskAvailableRaw?: number; diskUsagePercentage?: number;
+  breakdown?: StorageBreakdown | null;
 };
 export type VersionCheck = { checkedAt?: string | null; releaseVersion?: string | null };
 export type AttentionItem = {

@@ -111,21 +111,57 @@ fn tray_host_present() -> bool {
     true
 }
 
+/// Whether the app should stay alive in the background when no visible windows remain.
+pub(crate) fn should_stay_in_background(app: &AppHandle) -> bool {
+    let tray = tray_available(app);
+    matches!(
+        close_action(cfg!(target_os = "macos"), tray, activity(app)),
+        CloseAction::Hide
+    )
+}
+
+/// Whether another interactive window (Photos, Offline albums, sign-in) is open besides
+/// the main Studio window and the utility tray popover.
+pub(crate) fn has_other_foreground_window<'a>(labels: impl IntoIterator<Item = &'a str>) -> bool {
+    labels
+        .into_iter()
+        .any(|label| !matches!(label, "main" | "popover"))
+}
+
 /// Handles a close request for the main window. Returns whether the close was prevented.
 pub(crate) fn on_close_requested(window: &Window) -> bool {
     let app = window.app_handle();
     let tray = tray_available(app);
+    let teardown = app
+        .state::<crate::native_chrome::PreferencesStore>()
+        .get(app)
+        .teardown_on_close;
+    let other_windows = app.webview_windows();
+    let has_other_window = has_other_foreground_window(other_windows.keys().map(String::as_str));
     match close_action(cfg!(target_os = "macos"), tray, activity(app)) {
         // With Photos or a sign-in window still open the app goes on running, and nothing can
         // open a main window that was closed: it is hidden, for the tray to bring back.
-        CloseAction::Close if tray && app.webview_windows().len() > 1 => {
-            let _ = window.hide();
+        CloseAction::Close if tray && has_other_window => {
+            if teardown {
+                let _ = window.destroy();
+            } else {
+                let _ = window.hide();
+            }
             tell_once(app);
             true
         }
-        CloseAction::Close => false,
+        CloseAction::Close => {
+            crate::native_chrome::destroy_tray_popover(app);
+            false
+        }
         CloseAction::Hide => {
-            let _ = window.hide();
+            if teardown {
+                // Destroy the heavy Studio WebView to reclaim ~100+ MB RAM for local AI;
+                // ExitRequested (with code: None) prevents process exit while in background.
+                let _ = window.destroy();
+            } else {
+                let _ = window.hide();
+            }
             if tray {
                 tell_once(app);
             }
@@ -339,5 +375,13 @@ mod tests {
         }
         assert!(!worker_active(&status("paused", WorkerControl::Paused)));
         assert!(!worker_active(&status("stopped", WorkerControl::Stopped)));
+    }
+
+    #[test]
+    fn utility_popover_does_not_count_as_another_foreground_window() {
+        assert!(!has_other_foreground_window(["main"]));
+        assert!(!has_other_foreground_window(["main", "popover"]));
+        assert!(has_other_foreground_window(["main", "photos"]));
+        assert!(has_other_foreground_window(["main", "popover", "photos"]));
     }
 }

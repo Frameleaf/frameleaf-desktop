@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tray-popover",
+  "description": "Menubar and system tray companion popover window capabilities.",
+  "local": true,
+  "windows": [
+    "popover"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-popover-overview",
+    "allow-open-photos",
+    "allow-open-offline-photos",
+    "allow-open-studio-window",
+    "allow-control-worker",
+    "allow-worker-setup-status",
+    "allow-watched-folders",
+    "allow-desktop-preferences-get",
+    "allow-quit-desktop-app",
+    "allow-tray-refresh"
+  ]
+}

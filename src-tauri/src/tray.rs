@@ -485,9 +485,34 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
     )?;
     let mut builder = TrayIconBuilder::with_id("frameleaf")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(cfg!(target_os = "linux"))
         .tooltip("Frameleaf")
-        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
+        .on_tray_icon_event(|tray, event| {
+            #[cfg(not(target_os = "linux"))]
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                let (x, y) = match rect.position {
+                    tauri::Position::Physical(pos) => (pos.x as f64, pos.y as f64),
+                    tauri::Position::Logical(pos) => (pos.x, pos.y),
+                };
+                let (w, h) = match rect.size {
+                    tauri::Size::Physical(sz) => (sz.width as f64, sz.height as f64),
+                    tauri::Size::Logical(sz) => (sz.width, sz.height),
+                };
+                crate::native_chrome::toggle_tray_popover(
+                    tray.app_handle(),
+                    Some((x + w / 2.0, y + h)),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            let _ = (tray, event);
+        });
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
@@ -519,17 +544,12 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    crate::native_chrome::open_main_for_page(app, None);
 }
 
 /// Opens the window on Folders to back up.
 fn show_folders(app: &AppHandle) {
-    show_main(app);
-    let _ = app.emit_to("main", "tray-open-page", "folders");
+    crate::native_chrome::open_main_for_page(app, Some("folders".into()));
 }
 
 fn on_menu(app: &AppHandle, id: &str) {

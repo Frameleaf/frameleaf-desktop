@@ -5,6 +5,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
+  import { studio } from '../studio/store.svelte';
   import { connectionError } from '../errors';
   import StepUp from '../StepUp.svelte';
   import { verificationRequired, type StepOffer } from '../sign-in-steps';
@@ -139,15 +140,29 @@
             <tbody>
               {#each entries as entry (entry.kind + entry.uri)}
                 {@const status = statusFor(entry)}
-                <tr>
+                {@const inspectEntry = () => studio.inspect({
+                  id: `remote-${entry.kind}-${entry.uri}`,
+                  eyebrow: 'Connection path',
+                  title: entry.label,
+                  subtitle: detailFor(entry),
+                  tone: status.tone === 'ok' ? 'accent' : 'muted',
+                  path: entry.uri,
+                  facts: [
+                    { label: 'Status', value: status.label, tone: status.tone === 'ok' ? 'ok' : 'muted' },
+                    { label: 'Current path', value: entry.current ? 'Active' : 'Standby' },
+                  ],
+                  actions: [{ label: 'Copy address', primary: true, run: () => void copy(entry.uri) }],
+                }, true)}
+                <tr onclick={inspectEntry}>
                   <td><b>{entry.label}</b><small>{detailFor(entry)}</small></td>
                   <td><span class="url">{entry.uri}</span></td>
                   <td><span class="pill {status.tone}"><i aria-hidden="true"></i>{status.label}</span></td>
                   <td class="right">
+                    <button type="button" class="btn small quiet" aria-label={`Inspect ${entry.label}`} onclick={event => { event.stopPropagation(); inspectEntry(); }}>Inspect</button>
                     {#if entry.kind === 'custom' && remote?.customHostnameStatus !== 'verified' && remote?.customHostnameRecords?.length}
-                      <button class="btn quiet" onclick={() => { dnsOpen = true; }}>Show DNS records</button>
+                      <button class="btn quiet" onclick={event => { event.stopPropagation(); dnsOpen = true; }}>Show DNS records</button>
                     {:else}
-                      <button class="btn quiet" aria-label={`Copy ${entry.label} address`} onclick={() => copy(entry.uri)}><Icon name={copied === entry.uri ? 'check' : 'copy'} />{copied === entry.uri ? 'Copied' : 'Copy'}</button>
+                      <button class="btn quiet" aria-label={`Copy ${entry.label} address`} onclick={event => { event.stopPropagation(); void copy(entry.uri); }}><Icon name={copied === entry.uri ? 'check' : 'copy'} />{copied === entry.uri ? 'Copied' : 'Copy'}</button>
                     {/if}
                   </td>
                 </tr>

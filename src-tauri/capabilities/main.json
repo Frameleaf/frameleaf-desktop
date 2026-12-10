@@ -138,6 +138,17 @@
     "allow-cloud-email-start",
     "allow-cloud-email-complete",
     "allow-connect-cloud-server",
-    "allow-connect-cloud-server-step"
+    "allow-connect-cloud-server-step",
+    "allow-desktop-preferences-get",
+    "allow-desktop-preferences-set",
+    "allow-activity-log-recent",
+    "allow-diagnostic-bundle-text",
+    "allow-telemetry-snapshot",
+    "allow-show-context-menu",
+    "allow-open-studio-window",
+    "allow-take-pending-page",
+    "allow-open-popover-preview",
+    "allow-quit-desktop-app",
+    "allow-popover-overview"
   ]
 }

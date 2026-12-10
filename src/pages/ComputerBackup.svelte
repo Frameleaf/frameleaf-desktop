@@ -15,6 +15,7 @@
   import Sheet from '../Sheet.svelte';
   import ErrorText from '../ErrorText.svelte';
   import ComputerBackupTakeover from './ComputerBackupTakeover.svelte';
+  import { studio } from '../studio/store.svelte';
   import { explainError } from '../errors';
   import {
     credentialStore, formatBytes, health, nextBackup, ownerCheck, partialFolders, partialLine, pills, progress, protectedTotals, restoredLine, retryLine, runRow, shownPath, when,
@@ -325,6 +326,59 @@
   }
   const sheetTitle = $derived(sheet === 'unsaved' ? 'Save your changes?' : sheet === 'restore' ? 'Where should they go?' : sheet === 'delete' ? `Delete “${view?.computer}” backups?` : sheet === 'passphrase' ? 'Lock the copy with a passphrase' : `Disconnect “${view?.computer}”?`);
   const until = (iso: string) => new Date(iso).toLocaleDateString([], { day: 'numeric', month: 'long' });
+
+  function selectSnapshot(backupKey: string) {
+    chosen = backupKey;
+    ticked = {};
+    items = [];
+    if (studio.inspector?.id.startsWith('restore-')) studio.clearInspector();
+    void act(() => browse(path).catch(() => (backupKey === chosen ? browse([]) : undefined)));
+  }
+
+  function inspectRestoreItem(item: Item, at: string[], id: string) {
+    const inspectedSnapshot = chosen;
+    const snapDate = dates.find(d => d.key === inspectedSnapshot);
+    studio.inspect({
+      id: `restore-${inspectedSnapshot}-${id}`,
+      eyebrow: item.folder ? 'Backed-up folder' : 'Backed-up file',
+      title: item.name,
+      subtitle: item.folder ? 'Encrypted snapshot folder' : `Changed ${when(item.changed)}`,
+      tone: 'blue',
+      path: at.join('/'),
+      facts: [
+        { label: 'Size', value: item.folder ? 'Folder' : formatBytes(item.size) },
+        { label: 'Snapshot', value: snapDate ? when(snapDate.time) : 'Latest' },
+      ],
+      actions: item.folder
+        ? [{
+            label: 'Open folder',
+            primary: true,
+            run: () => {
+              if (chosen !== inspectedSnapshot) {
+                studio.clearInspector();
+                studio.toast('Selected snapshot changed', 'warn');
+                return;
+              }
+              void act(() => browse(at));
+            },
+          }]
+        : [{
+            label: id in ticked ? 'Deselect file' : 'Select for restore',
+            primary: true,
+            run: () => {
+              if (chosen !== inspectedSnapshot) {
+                studio.clearInspector();
+                studio.toast('Selected snapshot changed', 'warn');
+                return;
+              }
+              const next = { ...ticked };
+              if (id in next) delete next[id]; else next[id] = at;
+              ticked = next;
+              inspectRestoreItem(item, at, id);
+            },
+          }],
+    }, true);
+  }
 </script>
 
 {#snippet row(icon: string | null, title: string, sub: string | null)}
@@ -431,10 +485,20 @@
 
 {#snippet restoreFiles()}
   <div>
+    {#if dates.length > 1}
+      <div class="snapshot-strip" aria-label="Recent backup snapshots">
+        {#each dates.slice(0, 6) as date (date.key)}
+          <button type="button" class="snap-chip" class:on={chosen === date.key} onclick={() => selectSnapshot(date.key)}>
+            <b>{when(date.time)}</b>
+            <small class="tnum">{formatBytes(date.bytes)}</small>
+          </button>
+        {/each}
+      </div>
+    {/if}
     <div class="group">
       <div class="row">
         {@render row('restart', 'As it was on', 'Every backup is a date you can open. Folders show what they held then.')}
-        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => { const backup = chosen; ticked = {}; items = []; void act(() => browse(path).catch(() => backup === chosen ? browse([]) : undefined)); }}>
+        <select style="width:auto;flex:none" aria-label="Backup date" bind:value={chosen} onchange={() => selectSnapshot(chosen)}>
           {#each dates as date (date.key)}<option value={date.key}>{when(date.time)}</option>{/each}
           {#if !dates.length}<option value="">No backups yet</option>{/if}
         </select>
@@ -451,15 +515,17 @@
     {#each items as item (item.name)}
       {@const at = [...path, item.name]}
       {@const id = at.join('/')}
-      <div class="row">
-        <input type="checkbox" checked={id in ticked} aria-label={`Select ${item.name}`} onchange={event => {
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="row row-selectable" onclick={() => inspectRestoreItem(item, at, id)}>
+        <input type="checkbox" checked={id in ticked} aria-label={`Select ${item.name}`} onclick={event => event.stopPropagation()} onchange={event => {
           const next = { ...ticked };
           if ((event.currentTarget as HTMLInputElement).checked) next[id] = at; else delete next[id];
           ticked = next;
         }} />
         {#if item.folder}
           <!-- The whole row opens the folder, not only its arrow. -->
-          <button type="button" class="row-open" aria-label={`Open ${item.name}`} disabled={busy} onclick={() => act(() => browse(at))}>
+          <button type="button" class="row-open" aria-label={`Open ${item.name}`} disabled={busy} onclick={event => { event.stopPropagation(); void act(() => browse(at)); }}>
             <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
             <span class="l"><b>{item.name}</b></span>
             <Icon name="chevron" size={16} />
@@ -467,15 +533,16 @@
         {:else}
           <span class="ic" aria-hidden="true"><Icon name="copy" /></span>
           <span class="l"><b>{item.name}</b><small>Changed {when(item.changed)}</small></span>
-          <span class="muted">{formatBytes(item.size)}</span>
+          <span class="muted tnum">{formatBytes(item.size)}</span>
         {/if}
+        <button type="button" class="btn small quiet" aria-label={`Inspect ${item.name}`} onclick={event => { event.stopPropagation(); inspectRestoreItem(item, at, id); }}>Inspect</button>
       </div>
     {:else}
       <div class="row"><span class="l"><small role="status">{busy ? 'Opening…' : dates.length ? 'This folder was empty.' : 'Nothing is backed up yet.'}</small></span></div>
     {/each}
   </div>
   <div class="actions end">
-    <span class="muted">{count ? `${count} selected` : 'Nothing selected'}</span>
+    <span class="muted tnum">{count ? `${count} selected` : 'Nothing selected'}</span>
     {#if count}<button class="btn quiet" onclick={() => { ticked = {}; }}>Clear selection</button>{/if}
     <span class="sp"></span>
     <button class="btn primary" disabled={!count || busy} onclick={() => { where = 'original'; sheet = 'restore'; }}>Restore…</button>
@@ -487,15 +554,17 @@
     <h1 id="cb-title" data-tauri-drag-region>Computer backup</h1>
     <span class="pill {pill[0]}"><i aria-hidden="true"></i>{pill[1]}</span>
     <span class="sp" data-tauri-drag-region></span>
-    {#if !off && !step && !takeover}
+  </header>
+  {#if !off && !step && !takeover}
+    <div class="subbar">
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div class="seg" role="tablist" aria-label="Computer backup" onkeydown={tabKey}>
         {#each TABS as [id, label] (id)}
           <button role="tab" data-tab={id} aria-selected={tab === id} aria-controls="cb-panel" tabindex={tab === id ? 0 : -1} class:on={tab === id} onclick={() => choose(id)}>{label}</button>
         {/each}
       </div>
-    {/if}
-  </header>
+    </div>
+  {/if}
   <div class="body" id="cb-panel" role={!off && !step && !takeover ? 'tabpanel' : undefined} aria-label={!off && !step && !takeover ? TABS.find(([id]) => id === tab)?.[1] : undefined}>
     <AppBanners />
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><span class="sp"></span><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}

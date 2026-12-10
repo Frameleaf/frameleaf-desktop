@@ -19,6 +19,7 @@ const messages: Record<string, string> = {
   computer_backup_key_wrong: 'This recovery key doesn’t open these backups. Check that it’s the key for this computer.',
   folder_watch_limit: 'Frameleaf backs up eight folders at a time. Remove one to add another.',
   folder_options_unavailable: 'That option couldn’t be saved on this computer. Try again.',
+  preferences_save_failed: 'Desktop preferences couldn’t be saved on this computer. Try again.',
   source_on_battery: 'This computer is on battery. New photos upload when it’s plugged in.',
   source_battery_low: 'The battery is below 20%. New photos upload when this computer is plugged in.',
   computer_backup_partial: 'Backed up, with problems.',
