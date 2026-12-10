@@ -415,19 +415,17 @@ fn build_main_window_off_handler(app: &AppHandle) -> Option<WebviewWindow> {
         return Some(window);
     }
 
-    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Frameleaf")
         .visible(false)
         .inner_size(1280.0, 860.0)
         .min_inner_size(900.0, 640.0);
 
     #[cfg(target_os = "macos")]
-    {
-        builder = builder
-            .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true)
-            .transparent(true);
-    }
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .transparent(true);
 
     let Ok(window) = builder.build() else {
         return None;
@@ -524,7 +522,7 @@ pub(crate) fn toggle_tray_popover(app: &AppHandle, anchor: Option<(f64, f64)>) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        let mut builder =
+        let builder =
             WebviewWindowBuilder::new(&app, "popover", WebviewUrl::App("popover.html".into()))
                 .title("Frameleaf")
                 .visible(false)
@@ -535,9 +533,7 @@ pub(crate) fn toggle_tray_popover(app: &AppHandle, anchor: Option<(f64, f64)>) {
                 .inner_size(POPOVER_LOGICAL_WIDTH, POPOVER_LOGICAL_HEIGHT);
 
         #[cfg(not(target_os = "linux"))]
-        {
-            builder = builder.transparent(true);
-        }
+        let builder = builder.transparent(true);
 
         let built = builder.build();
         CREATING_POPOVER.store(false, Ordering::Release);
