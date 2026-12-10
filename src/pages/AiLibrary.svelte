@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { processingPlaces, queueNames, queueProgress, queueState, type LibraryAiProcessing } from '../ai-processing';
   import { workloadName } from '../ui-state';
@@ -10,38 +11,41 @@
 
   let library = $state<LibraryAiProcessing | null>(null);
   let checking = $state(false);
+  let stale = $state(false);
   // The server can refuse the queues until Two-Step Verification: say so with Verify, then read them again.
   let stepUp = $state<StepUpState>(noStepUp);
-  // The same prompt outside the effect below, which must not rerun each time the prompt changes.
-  let prompt = noStepUp;
-  function setStepUp(next: StepUpState) { prompt = next; stepUp = next; }
+  let runRefresh: (() => void) | null = null;
+  function retryNow() { runRefresh?.(); }
   $effect(() => {
     if (!native || !server || !accountId || !admin || !connected) return;
     let alive = true;
     let reading = false;
     library = null;
+    stale = false;
     checking = true;
-    setStepUp(noStepUp);
+    stepUp = noStepUp;
     async function refresh() {
       // While the prompt is open nothing is asked again: the server's answer would start a new verification.
-      if (reading || document.hidden || prompt.request) return;
+      if (reading || document.hidden || untrack(() => stepUp).request) return;
       reading = true;
       let result: LibraryAiProcessing | null = null;
       let failed: unknown;
       try { result = await invoke<LibraryAiProcessing>('server_ai_processing'); }
       catch (error) { failed = error; }
       reading = false;
-      if (alive) {
-        library = result;
-        checking = false;
-        setStepUp(result ? noStepUp : stepUpAfterFailure(prompt, failed, () => { setStepUp(noStepUp); void refresh(); }));
-      }
+      if (!alive) return;
+      checking = false;
+      const prompt = untrack(() => stepUp);
+      if (result) { library = result; stale = false; stepUp = noStepUp; }
+      else { stale = !!untrack(() => library); stepUp = stepUpAfterFailure(prompt, failed, () => { stepUp = noStepUp; void refresh(); }); }
     }
+    runRefresh = () => { void refresh(); };
     void refresh();
     const timer = setInterval(refresh, 20_000);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       alive = false;
+      runRefresh = null;
       clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
@@ -50,7 +54,10 @@
 
 <section aria-labelledby="ai-library-title">
   <div class="group-head"><h2 id="ai-library-title" class="group-title">Library AI queues</h2></div>
-  {#if stepUp.request}{#key stepUp.request}<StepUp offer={stepUp.request.offer} retry={stepUp.request.retry} onclose={() => { setStepUp(stepUpDismissed); }} />{/key}{/if}
+  {#if stepUp.request}{#key stepUp.request}<StepUp offer={stepUp.request.offer} retry={stepUp.request.retry} onclose={() => { stepUp = stepUpDismissed; }} />{/key}{/if}
+  {#if stale && library && !stepUp.request}
+    <div class="inline-msg" role="status" style="margin-bottom:10px"><p>Could not refresh queue status. Showing the last reported progress.</p><button class="btn small quiet" onclick={retryNow}>Retry</button></div>
+  {/if}
   <div class="group">
     {#if !connected}
       <div class="row"><span class="l"><b>Queue status unknown</b><small>Connect to the Library to see live progress.</small></span></div>

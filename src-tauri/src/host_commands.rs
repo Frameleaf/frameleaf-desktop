@@ -113,12 +113,15 @@ pub(crate) async fn prepare_local_host(
     manifest_sha256: String,
 ) -> Result<View, String> {
     require_local(&window)?;
-    let state = app.state::<crate::DesktopState>();
-    let current = state.0.lock().await;
-    if current.is_some()
-        || crate::credentials::load::<crate::connection::SavedConnection>("connection")?.is_some()
     {
-        return Err("sign_out_before_switching_servers".into());
+        let state = app.state::<crate::DesktopState>();
+        let current = state.0.lock().await;
+        if current.is_some()
+            || crate::credentials::load::<crate::connection::SavedConnection>("connection")?
+                .is_some()
+        {
+            return Err("sign_out_before_switching_servers".into());
+        }
     }
     let view = setup.start(manifest_sha256).await?;
     shutdown_reason(&app, &view);
@@ -132,12 +135,15 @@ pub(crate) async fn provision_local_host_profile(
     manifest_sha256: String,
 ) -> Result<View, String> {
     require_local(&window)?;
-    let state = app.state::<crate::DesktopState>();
-    let current = state.0.lock().await;
-    if current.is_some()
-        || crate::credentials::load::<crate::connection::SavedConnection>("connection")?.is_some()
     {
-        return Err("sign_out_before_switching_servers".into());
+        let state = app.state::<crate::DesktopState>();
+        let current = state.0.lock().await;
+        if current.is_some()
+            || crate::credentials::load::<crate::connection::SavedConnection>("connection")?
+                .is_some()
+        {
+            return Err("sign_out_before_switching_servers".into());
+        }
     }
     setup.provision(manifest_sha256).await
 }
@@ -162,14 +168,17 @@ pub(crate) async fn carry_local_host_library(
     manifest_sha256: String,
 ) -> Result<View, String> {
     require_local(&window)?;
-    let state = app.state::<crate::DesktopState>();
-    let current = state.0.lock().await;
-    if current.is_some()
-        || crate::credentials::load::<crate::connection::SavedConnection>("connection")?.is_some()
     {
-        return Err("sign_out_before_switching_servers".into());
+        let state = app.state::<crate::DesktopState>();
+        let current = state.0.lock().await;
+        if current.is_some()
+            || crate::credentials::load::<crate::connection::SavedConnection>("connection")?
+                .is_some()
+        {
+            return Err("sign_out_before_switching_servers".into());
+        }
     }
-    setup.carry(manifest_sha256).await
+    setup.carry(manifest_sha256, &app).await
 }
 /// The person confirms the moved library works. Nothing is removed.
 #[tauri::command]
@@ -239,8 +248,8 @@ pub(crate) async fn authorize_local_manager(
     if !allow_management {
         return Err("manager_approval_required".into());
     }
-    let state = app.state::<crate::DesktopState>();
-    let _lock = state.0.lock().await;
+    let lock = app.state::<crate::ManagerLock>();
+    let _guard = lock.0.lock().await;
     setup.authorize(password, allow_recovery).await
 }
 
@@ -251,10 +260,12 @@ pub(crate) async fn open_local_photos(
     setup: State<'_, HostSetup>,
 ) -> Result<(), String> {
     require_local(&window)?;
-    let state = app.state::<crate::DesktopState>();
-    let current = state.0.lock().await;
-    if current.is_some() {
-        return Err("sign_out_before_switching_servers".into());
+    {
+        let state = app.state::<crate::DesktopState>();
+        let current = state.0.lock().await;
+        if current.is_some() {
+            return Err("sign_out_before_switching_servers".into());
+        }
     }
     let base = setup.photos_url().await?;
     if let Some(photos) = app.get_webview_window("local-photos") {

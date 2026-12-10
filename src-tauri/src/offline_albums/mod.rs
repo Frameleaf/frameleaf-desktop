@@ -9,10 +9,10 @@ use cache::{AlbumView, Cache};
 use playback::Playback;
 use serde::Serialize;
 use std::{
-    sync::Mutex,
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use url::Url;
@@ -68,7 +68,7 @@ struct Progress {
     error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Status {
     busy: bool,
     albums: Vec<AlbumView>,
@@ -174,6 +174,15 @@ impl OfflineAlbums {
             return Err("native_access_denied".into());
         }
         *active = Some(next);
+        Ok(())
+    }
+
+    fn touch_playback(&self, id: Uuid) -> Result<(), String> {
+        let mut active = self.playback.lock().map_err(|_| BUSY)?;
+        let Some(playback) = active.as_mut().filter(|playback| playback.id == id) else {
+            return Err("native_access_denied".into());
+        };
+        playback.touched = Instant::now();
         Ok(())
     }
 
@@ -336,19 +345,43 @@ async fn request(
         let base = crate::import_base(app)?;
         let cache = Cache::open(&base, &saved, true)?.ok_or("offline_album_storage_unavailable")?;
         native.set_session(saved.clone())?;
-        native.set_progress(Some(Progress {
+        let initial = Progress {
             done: 0,
             total: count,
             error: None,
-        }));
+        };
+        native.set_progress(Some(initial.clone()));
         show(app, &saved)?;
+        let _ = app.emit_to(
+            "photos",
+            "offline-album-status",
+            Status {
+                busy: true,
+                albums: Vec::new(),
+                progress: Some(initial),
+            },
+        );
+        let mut last_emit = Instant::now();
         cache
             .download(&library, plan, |done, total| {
-                native.set_progress(Some(Progress {
+                let current = Progress {
                     done,
                     total,
                     error: None,
-                }));
+                };
+                native.set_progress(Some(current.clone()));
+                if done == total || last_emit.elapsed() >= Duration::from_millis(150) {
+                    last_emit = Instant::now();
+                    let _ = app.emit_to(
+                        "photos",
+                        "offline-album-status",
+                        Status {
+                            busy: true,
+                            albums: Vec::new(),
+                            progress: Some(current),
+                        },
+                    );
+                }
             })
             .await
     };
@@ -358,7 +391,7 @@ async fn request(
         result = task => result,
     };
     let visible = window.url().is_ok_and(|url| local_url(&url));
-    native.set_progress(if visible {
+    let final_progress = if visible {
         result.as_ref().err().map(|error| Progress {
             done: 0,
             total: 0,
@@ -366,7 +399,19 @@ async fn request(
         })
     } else {
         None
-    });
+    };
+    native.set_progress(final_progress.clone());
+    if visible {
+        let _ = app.emit_to(
+            "photos",
+            "offline-album-status",
+            Status {
+                busy: false,
+                albums: Vec::new(),
+                progress: final_progress,
+            },
+        );
+    }
     result
 }
 
@@ -438,7 +483,7 @@ pub(crate) async fn offline_album_original(
     native.clear_playback();
     let saved = native.saved()?;
     let base = crate::import_base(&app)?;
-    let cache = Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?;
+    let cache = Arc::new(Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?);
     let access = tokio::select! {
         biased;
         _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
@@ -455,8 +500,10 @@ pub(crate) async fn offline_album_original(
         album,
         item,
         access,
+        cache,
         checked,
         touched: checked,
+        refreshing: Arc::new(AtomicBool::new(false)),
     });
     #[cfg(windows)]
     let origin = "http://offline-media.localhost";

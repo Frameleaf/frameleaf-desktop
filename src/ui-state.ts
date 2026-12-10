@@ -272,8 +272,11 @@ export function nearbySignIn(server: Pick<DiscoveredServer, 'linked' | 'setup'>)
 
 // Region codes Intl names that are not places a person lives (the EU, the UN, "Unknown Region", pseudo-locales).
 const NOT_COUNTRIES = new Set(['EU', 'EZ', 'UN', 'ZZ', 'QO', 'XA', 'XB']);
+const countryOptionsCache = new Map<string, { code: string; name: string }[]>();
 /** Every country or region the platform can name, in the person's language, sorted by name. */
 export function countryOptions(locale: string): { code: string; name: string }[] {
+  const cached = countryOptionsCache.get(locale);
+  if (cached) return cached;
   let names: Intl.DisplayNames;
   try { names = new Intl.DisplayNames([locale, 'en'], { type: 'region', fallback: 'none' }); } catch { names = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' }); }
   const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -283,7 +286,9 @@ export function countryOptions(locale: string): { code: string; name: string }[]
     const name = NOT_COUNTRIES.has(code) ? undefined : names.of(code);
     if (name && name !== code) options.push({ code, name });
   }
-  return options.sort((x, y) => x.name.localeCompare(y.name, locale));
+  options.sort((x, y) => x.name.localeCompare(y.name, locale));
+  countryOptionsCache.set(locale, options);
+  return options;
 }
 /** The region in a BCP 47 tag (`en-CA` → `CA`), or the United States. */
 export function defaultCountry(locale: string): string {

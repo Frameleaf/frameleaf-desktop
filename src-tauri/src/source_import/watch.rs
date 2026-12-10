@@ -1,6 +1,7 @@
 //! Reconcile an approved folder in the background using the verified copy executor.
 
 use super::*;
+use std::collections::HashSet;
 use std::time::Duration;
 
 const STATE: &str = "watch.json";
@@ -49,11 +50,34 @@ struct Segment {
 fn segment_name(index: u32) -> String {
     format!("watch-verified-{index}.json")
 }
-/// The verified keys of every sealed segment, read once and kept while the watcher runs.
+fn parse_hex_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn format_hex_key(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in key {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// The verified keys of every sealed segment, read once and kept compactly in memory while the watcher runs.
 #[derive(Default)]
 struct Sealed {
     segments: u32,
-    keys: BTreeSet<String>,
+    keys: HashSet<[u8; 32]>,
 }
 impl Sealed {
     fn sync(
@@ -70,7 +94,11 @@ impl Sealed {
             if segment.source != state.source || segment.index != self.segments {
                 return Err("source_journal_invalid".into());
             }
-            self.keys.extend(segment.keys);
+            self.keys.reserve(segment.keys.len());
+            for key in segment.keys {
+                let parsed = parse_hex_key(&key).ok_or("source_journal_invalid")?;
+                self.keys.insert(parsed);
+            }
             self.segments += 1;
         }
         Ok(())
@@ -131,7 +159,11 @@ impl WatchState {
             keys: std::mem::take(&mut self.verified),
         };
         journal.write(&segment_name(segment.index), &segment, identity)?;
-        sealed.keys.extend(segment.keys);
+        sealed.keys.reserve(segment.keys.len());
+        for key in segment.keys {
+            let parsed = parse_hex_key(&key).ok_or("source_journal_invalid")?;
+            sealed.keys.insert(parsed);
+        }
         sealed.segments += 1;
         self.segments += 1;
         Ok(())
@@ -145,6 +177,17 @@ fn file_key(file: &SourceFile) -> Result<String, String> {
             .as_ref()
             .ok_or("source_journal_invalid")?,
     ))
+}
+
+fn file_key_bytes(file: &SourceFile) -> Result<[u8; 32], String> {
+    let encoded = serde_json::to_vec(&(
+        &file.relative,
+        file.watch_version
+            .as_ref()
+            .ok_or("source_journal_invalid")?,
+    ))
+    .map_err(|_| "source_journal_invalid")?;
+    Ok(Sha256::digest(&encoded).into())
 }
 
 pub(super) fn batch(journal: &Journal) -> Result<Journal, String> {
@@ -226,39 +269,56 @@ fn check_location(base: &Path, approval: &crate::copy_source::CopyApproval) -> R
     Ok(())
 }
 
+fn watch_manifest(
+    consent: &Consent,
+    approval: &crate::copy_source::CopyApproval,
+    scan: crate::photo_sources::FolderScan,
+) -> Result<Manifest, String> {
+    let mut manifest = make_manifest(consent, approval, scan, None)?;
+    // Availability from the full scan is not a summary of this incremental batch.
+    manifest.availability = None;
+    // Incremental watch batches stand on their own: any files deferred by the batch cap are
+    // picked up under a new batch id on the next scan rather than continued as one import.
+    manifest.import = None;
+    manifest.more = false;
+    Ok(manifest)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_batch(
     journal: &Journal,
     batch: &Journal,
     watch: &mut WatchState,
-    sealed: &BTreeSet<String>,
-    set_aside: &BTreeSet<String>,
-    observed: &mut BTreeSet<String>,
+    sealed: &HashSet<[u8; 32]>,
+    set_aside: &HashSet<[u8; 32]>,
+    observed: &mut HashSet<[u8; 32]>,
     consent: &Consent,
     approval: &crate::copy_source::CopyApproval,
     identity: &DeviceIdentity,
 ) -> Result<bool, String> {
     use crate::photo_sources::{Pin, BATCH_FILES};
     let mut new = Vec::new();
-    let mut latest = BTreeSet::new();
-    // The folder is streamed: only one batch of unverified files is held, however large it is.
-    let mut scan = crate::photo_sources::scan_each(
+    let mut latest = HashSet::new();
+    // The folder is streamed: stop as soon as one batch of unverified files is collected.
+    let mut scan = crate::photo_sources::scan_until(
         approval.root(),
         Pin::Watched(approval.root_identity()),
         &mut |file| {
-            if latest.len() == BATCH_FILES {
-                return Ok(());
-            }
-            let key = file_key(&file)?;
-            if !watch.verified.contains(&key) && !sealed.contains(&key) && !set_aside.contains(&key)
+            let key = file_key_bytes(&file)?;
+            if !sealed.contains(&key)
+                && !set_aside.contains(&key)
+                && !watch.verified.contains(&format_hex_key(&key))
             {
                 // Wait for a second scan so a file still being written is not imported immediately.
                 if observed.contains(&key) {
                     new.push(file);
                 }
                 latest.insert(key);
+                if latest.len() >= BATCH_FILES {
+                    return Ok(false);
+                }
             }
-            Ok(())
+            Ok(true)
         },
     )?;
     if scan.inventory.truncated {
@@ -270,9 +330,7 @@ fn prepare_batch(
     }
     new.sort_by(|a, b| a.relative.cmp(&b.relative));
     scan.files = new;
-    let mut manifest = make_manifest(consent, approval, scan, None)?;
-    // Availability from the full scan is not a summary of this incremental batch.
-    manifest.availability = None;
+    let manifest = watch_manifest(consent, approval, scan)?;
     // With no committed batch, these slots may contain a completed batch or a pre-launch
     // checkpoint. Both have empty staging. The active id is durable before any server call.
     if fs::read_dir(batch.root.join("stage"))
@@ -364,9 +422,9 @@ pub(super) async fn run(
 ) -> Result<(), String> {
     let approval = consent.approval(saved, identity)?;
     let batch = batch(journal)?;
-    let mut observed = BTreeSet::new();
+    let mut observed = HashSet::new();
     let mut sealed = Sealed::default();
-    let mut set_aside = BTreeSet::new();
+    let mut set_aside = HashSet::new();
     let mut backfill = true;
     let mut failures = 0;
     let mut quiet = 0u32;
@@ -413,8 +471,17 @@ pub(super) async fn run(
                         notify(value);
                     }
                 };
-                execute(
-                    client, origin, saved, identity, consent, &batch, cancel, gate, &publish,
+                execute_with_wake(
+                    client,
+                    origin,
+                    saved,
+                    identity,
+                    consent,
+                    &batch,
+                    cancel,
+                    Some(wake),
+                    gate,
+                    &publish,
                 )
                 .await?;
             }
@@ -431,7 +498,12 @@ pub(super) async fn run(
                 .collect::<Result<Vec<_>, _>>()?;
             watch.record(&keys, cursor.position, &cursor.watch_skipped);
             // A refused file was not verified: it waits for the next start, or for a change to it.
-            set_aside.extend(cursor.refused.keys().map(|index| keys[*index].clone()));
+            set_aside.extend(
+                cursor
+                    .refused
+                    .keys()
+                    .filter_map(|index| parse_hex_key(&keys[*index])),
+            );
             watch.seal(journal, &mut sealed, identity)?;
             journal.write(STATE, &watch, identity)?;
             Ok(())
@@ -462,11 +534,12 @@ pub(super) async fn run(
             Err(code) => return Err(code),
         }
         tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel, wake) => break,
             _ = tokio::time::sleep(match failures {
                 0 => quiet_pause(quiet.saturating_sub(1)),
                 _ => backoff(failures),
             }) => {}
-            _ = wake.notified() => quiet = 0,
         }
     }
     Ok(())
@@ -630,18 +703,20 @@ mod tests {
         let mut restored = Sealed::default();
         restored.sync(&journal, &state, &identity).unwrap();
         assert_eq!(restored.keys.len() + state.verified.len(), 60_000);
-        assert!(restored.keys.contains(&format!("{:064x}", 0)));
+        assert!(restored
+            .keys
+            .contains(&parse_hex_key(&format!("{:064x}", 0)).unwrap()));
 
         // A file whose verification lives only in a sealed segment is not imported again.
-        let mut observed = BTreeSet::new();
-        let none = BTreeSet::new();
+        let mut observed = HashSet::new();
+        let none = HashSet::new();
         for _ in 0..2 {
             prepare_batch(
                 &journal,
                 &batch,
                 &mut state,
                 &none,
-                &BTreeSet::new(),
+                &HashSet::new(),
                 &mut observed,
                 &consent,
                 approval,
@@ -651,20 +726,20 @@ mod tests {
         }
         let manifest: Manifest = batch.read("manifest.json", &identity).unwrap();
         assert_eq!(manifest.files.len(), 2);
-        let verified: BTreeSet<String> = manifest
+        let verified: HashSet<[u8; 32]> = manifest
             .files
             .iter()
-            .map(|file| file_key(file).unwrap())
+            .map(|file| file_key_bytes(file).unwrap())
             .collect();
         state.active = None;
-        let mut observed = BTreeSet::new();
+        let mut observed = HashSet::new();
         for _ in 0..2 {
             assert!(!prepare_batch(
                 &journal,
                 &batch,
                 &mut state,
                 &verified,
-                &BTreeSet::new(),
+                &HashSet::new(),
                 &mut observed,
                 &consent,
                 approval,
@@ -690,9 +765,9 @@ mod tests {
         let journal = Journal::new(&base, consent.source_id()).unwrap();
         let batch = batch(&journal).unwrap();
         let mut state = WatchState::load(&journal, &consent, &identity).unwrap();
-        let mut observed = BTreeSet::new();
-        let none = BTreeSet::new();
-        let mut select = |state: &mut WatchState, set_aside: &BTreeSet<String>| {
+        let mut observed = HashSet::new();
+        let none = HashSet::new();
+        let mut select = |state: &mut WatchState, set_aside: &HashSet<[u8; 32]>| {
             state.active = None;
             for _ in 0..2 {
                 prepare_batch(
@@ -711,9 +786,9 @@ mod tests {
             let manifest: Manifest = batch.read("manifest.json", &identity).unwrap();
             manifest.files
         };
-        let files = select(&mut state, &BTreeSet::new());
+        let files = select(&mut state, &HashSet::new());
         assert_eq!(files.len(), 2);
-        let set_aside = BTreeSet::from([file_key(&files[0]).unwrap()]);
+        let set_aside = HashSet::from([file_key_bytes(&files[0]).unwrap()]);
         let rest = select(&mut state, &set_aside);
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].relative, files[1].relative);
@@ -774,13 +849,13 @@ mod tests {
         let journal = Journal::new(&base, consent.source_id()).unwrap();
         let batch = batch(&journal).unwrap();
         let mut state = WatchState::load(&journal, &consent, &identity).unwrap();
-        let mut observed = BTreeSet::new();
+        let mut observed = HashSet::new();
         assert!(!prepare_batch(
             &journal,
             &batch,
             &mut state,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
             &mut observed,
             &consent,
             approval,
@@ -791,8 +866,8 @@ mod tests {
             &journal,
             &batch,
             &mut state,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
             &mut observed,
             &consent,
             approval,
@@ -812,13 +887,13 @@ mod tests {
         fs::write(source.join("three.jpg"), b"new").unwrap();
         observed.clear(); // In-memory observations are rebuilt after restart.
         let mut state = WatchState::load(&journal, &consent, &identity).unwrap();
-        let mut observed = BTreeSet::new();
+        let mut observed = HashSet::new();
         assert!(!prepare_batch(
             &journal,
             &batch,
             &mut state,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
             &mut observed,
             &consent,
             approval,
@@ -829,8 +904,8 @@ mod tests {
             &journal,
             &batch,
             &mut state,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
             &mut observed,
             &consent,
             approval,
@@ -872,5 +947,70 @@ mod tests {
         assert!(watch.verified.contains("verified"));
         assert!(!watch.verified.contains("changed"));
         assert!(!watch.verified.contains("pending"));
+    }
+
+    #[test]
+    fn byte_capped_watch_batches_do_not_retain_whole_import_totals() {
+        let (base, saved, identity, consent) = watched();
+        let approval = consent.approval(&saved, &identity).unwrap();
+        let size = 800 * (1u64 << 30); // 800 GiB each: two fit under the 2 TiB batch cap, third spills over.
+        let make_scan = || crate::photo_sources::FolderScan {
+            inventory: crate::photo_sources::FolderInventory {
+                path: approval.root().display().to_string(),
+                photos: 3,
+                logical_bytes: size * 3,
+                skipped: 0,
+                truncated: false,
+                availability: crate::source_metadata::AvailabilitySummary::default(),
+                root_identity: None,
+                media_identity: None,
+                empty: 0,
+            },
+            files: ["a.mov", "b.mov", "c.mov"]
+                .into_iter()
+                .map(|name| SourceFile {
+                    relative: name.into(),
+                    bytes: size,
+                    watch_version: Some(format!("v-{name}")),
+                })
+                .collect(),
+            unreadable: BTreeMap::new(),
+            more: false,
+        };
+
+        // Ordinary imports preserve continuation metadata (`import` and `more`).
+        let ordinary = make_manifest(&consent, approval, make_scan(), None).unwrap();
+        assert_eq!(ordinary.files.len(), 2);
+        assert!(ordinary.more);
+        let totals = ordinary
+            .import
+            .as_ref()
+            .expect("ordinary import tracks whole-import totals");
+        assert_eq!(totals.files, 3);
+        assert_eq!(totals.bytes, size * 3);
+
+        // Incremental watch batches stand on their own without whole-import continuation totals.
+        let watched_manifest = watch_manifest(&consent, approval, make_scan()).unwrap();
+        assert_eq!(watched_manifest.files.len(), 2);
+        assert_eq!(watched_manifest.total_bytes, size * 2);
+        assert!(watched_manifest.import.is_none());
+        assert!(!watched_manifest.more);
+        assert!(watched_manifest.availability.is_none());
+
+        let mut cursor = Cursor::new(&watched_manifest).unwrap();
+        cursor.position = 2;
+        cursor.state = "complete".into();
+        let entry = serde_json::to_value(history::Entry::from_run(
+            history::Kind::Watch,
+            &watched_manifest,
+            &cursor,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(entry["status"], "complete");
+        assert_eq!(entry["verified"], 2);
+        assert_eq!(entry["total"], 2);
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

@@ -397,11 +397,12 @@ pub fn backup(
         .map(|key| repository.read_snapshot(key))
         .transpose()?;
     let target = options.pack_target.unwrap_or(PACK_TARGET);
+    let max_chunk = repository.config.chunker.max;
     let mut run = Run {
         repository,
         source,
         options,
-        data: PackWriter::new(target),
+        data: PackWriter::with_max_chunk(target, max_chunk),
         trees: PackWriter::new(target),
         problems: Vec::new(),
         lost: Vec::new(),

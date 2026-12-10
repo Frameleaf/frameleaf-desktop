@@ -96,6 +96,10 @@ pub(crate) struct DesktopState(
     std::sync::Mutex<Option<String>>,
 );
 
+/// Serializes Manager credential and HTTPS commands without blocking `DesktopState.0`.
+#[derive(Default)]
+pub(crate) struct ManagerLock(pub(crate) Mutex<()>);
+
 pub(crate) fn require_local(window: &WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|_| "window_origin_invalid")?;
     if !connection::native_origin_allowed(window.label(), &url, cfg!(debug_assertions)) {
@@ -387,6 +391,7 @@ async fn connect_with(
     add_library: bool,
 ) -> Result<SignInOutcome, String> {
     require_local(&window)?;
+    app.state::<reconnect::Reconnect>().cancel();
     let mut current = state.0.lock().await;
     if app.state::<host_setup::HostSetup>().background_active() {
         return Err("local_host_active".into());
@@ -608,6 +613,7 @@ async fn restore_connection(
     app: tauri::AppHandle,
 ) -> Result<Option<ConnectionView>, String> {
     require_local(&window)?;
+    app.state::<reconnect::Reconnect>().cancel();
     let result = restore_saved(&app, Some(&window), retry.unwrap_or(false)).await;
     // A server that did not answer is tried again from here, with backoff, window shown or not.
     app.state::<reconnect::Reconnect>()
@@ -1005,6 +1011,7 @@ pub fn run() {
             }
         }))
         .manage(DesktopState::default())
+        .manage(ManagerLock::default())
         .manage(window_placement::WindowPlacement::default())
         .manage(offline_albums::OfflineAlbums::default())
         .manage(host_setup::HostSetup::default())

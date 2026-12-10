@@ -118,7 +118,7 @@ function testRanges(code: string): [number, number][] {
     for (; i < code.length; i++) {
       const c = code[i];
       if (c === '{') { depth++; opened = true; }
-      else if (c === '}') { depth--; if (opened && depth === 0) break; }
+      else if (c === '}') { if (!opened) break; depth--; if (depth === 0) break; }
       else if (c === ';' && !opened) break;
     }
     ranges.push([code.slice(0, match.index).split('\n').length, code.slice(0, i).split('\n').length]);

@@ -413,6 +413,7 @@ impl FakeServer {
             transport::issue_worker_session_as(&client, saved, &device.identity, skew).await?;
         Ok(WorkerTransport::over(Connection {
             client,
+            streaming_client: None,
             base: normalize_server(&saved.server)?,
             reserved: worker.next_sequence,
             worker,

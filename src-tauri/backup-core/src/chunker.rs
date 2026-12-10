@@ -64,11 +64,23 @@ pub fn cut_point(
     let bits = avg.trailing_zeros();
     let (strict, loose) = (top_bits(bits + 2), top_bits(bits - 2));
     let end = data.len().min(max);
+    let mid = end.min(avg);
     let mut hash = 0u32;
-    for (index, &byte) in data.iter().enumerate().take(end).skip(min) {
-        hash = (hash << 1).wrapping_add(gear[byte as usize]);
-        if hash & (if index < avg { strict } else { loose }) == 0 {
-            return Some(index + 1);
+    if min < mid {
+        for (offset, &byte) in data[min..mid].iter().enumerate() {
+            hash = (hash << 1).wrapping_add(gear[byte as usize]);
+            if hash & strict == 0 {
+                return Some(min + offset + 1);
+            }
+        }
+    }
+    let loose_start = min.max(mid);
+    if loose_start < end {
+        for (offset, &byte) in data[loose_start..end].iter().enumerate() {
+            hash = (hash << 1).wrapping_add(gear[byte as usize]);
+            if hash & loose == 0 {
+                return Some(loose_start + offset + 1);
+            }
         }
     }
     (end == max || last).then_some(end)
@@ -82,33 +94,57 @@ pub fn chunks<'a, R: Read + 'a>(
     gear: &'a [u32; 256],
 ) -> impl Iterator<Item = io::Result<Vec<u8>>> + 'a {
     let mut reader = reader;
-    let mut held: Vec<u8> = Vec::new();
+    let max_buf = params.max.saturating_add(params.max.min(8 * 1024 * 1024));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pos: usize = 0;
+    let mut len: usize = 0;
     let mut ended = false;
     std::iter::from_fn(move || loop {
         // Deciding a cut never needs more than `max` bytes, so wait until that much is in hand.
-        while !ended && held.len() < params.max {
-            let start = held.len();
-            held.resize(params.max, 0);
-            match reader.read(&mut held[start..]) {
-                Ok(0) => {
-                    held.truncate(start);
-                    ended = true;
+        while !ended && len - pos < params.max {
+            if len == buf.len() {
+                let avail = len - pos;
+                if avail == 0 {
+                    pos = 0;
+                    len = 0;
+                } else if buf.len() >= max_buf {
+                    buf.copy_within(pos..len, 0);
+                    pos = 0;
+                    len = avail;
                 }
-                Ok(read) => held.truncate(start + read),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => held.truncate(start),
+                if len == buf.len() {
+                    let initial = (64 * 1024).min(max_buf).max(1);
+                    let next_len = if buf.is_empty() {
+                        initial
+                    } else {
+                        buf.len().saturating_mul(2).min(max_buf)
+                    };
+                    buf.resize(next_len, 0);
+                }
+            }
+            match reader.read(&mut buf[len..]) {
+                Ok(0) => ended = true,
+                Ok(read) => len += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    held.clear();
+                    pos = 0;
+                    len = 0;
                     ended = true;
                     return Some(Err(error));
                 }
             }
         }
-        if held.is_empty() {
+        if pos == len {
             return None;
         }
-        if let Some(cut) = cut_point(&held, ended, &params, gear) {
-            let rest = held.split_off(cut);
-            return Some(Ok(std::mem::replace(&mut held, rest)));
+        if let Some(cut) = cut_point(&buf[pos..len], ended, &params, gear) {
+            let chunk = buf[pos..pos + cut].to_vec();
+            pos += cut;
+            if pos == len {
+                pos = 0;
+                len = 0;
+            }
+            return Some(Ok(chunk));
         }
     })
 }

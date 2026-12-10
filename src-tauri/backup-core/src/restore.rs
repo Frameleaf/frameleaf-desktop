@@ -47,6 +47,11 @@ pub fn find(
 ) -> Result<Option<Entry>> {
     let mut found = top(snapshot);
     for name in path {
+        if !safe_name(name) {
+            return Err(invalid(
+                "This backup holds a name that cannot be restored safely",
+            ));
+        }
         let Some(tree) = found
             .tree
             .as_deref()
@@ -380,6 +385,13 @@ fn restore_to(
     aside: Option<&dyn Fn(&Path) -> PathBuf>,
     again: bool,
 ) -> Result<RestoreResult> {
+    for segment in path {
+        if !safe_name(segment) {
+            return Err(invalid(
+                "This backup holds a name that cannot be restored safely",
+            ));
+        }
+    }
     let started = crate::iso(time::OffsetDateTime::now_utc()).replace([':', '.'], "-");
     let default_aside = move |existing: &Path| {
         PathBuf::from(format!("{}.before-restore-{started}", existing.display()))

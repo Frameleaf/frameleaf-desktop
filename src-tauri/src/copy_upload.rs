@@ -13,7 +13,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::{Client, Method, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Seek, SeekFrom},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -169,12 +168,33 @@ pub(crate) async fn send(
     request: reqwest::RequestBuilder,
     cancelled: &AtomicBool,
 ) -> Result<Response, String> {
+    send_notified(request, cancelled, None).await
+}
+
+pub(crate) async fn send_notified(
+    request: reqwest::RequestBuilder,
+    cancelled: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
+) -> Result<Response, String> {
     check_cancel(cancelled)?;
     let wait = async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if cancelled.load(Ordering::Acquire) {
-                break;
+        if let Some(wake) = wake {
+            loop {
+                let notified = wake.notified();
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        } else {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
             }
         }
     };
@@ -182,6 +202,17 @@ pub(crate) async fn send(
         _=wait=>Err("source_copy_cancelled".into()),
         response=request.send()=>{check_cancel(cancelled)?;response.map_err(|_|String::from("source_upload_interrupted"))}
     }
+}
+fn retry_after_delay(response: &Response) -> Option<Duration> {
+    let secs = response
+        .headers()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(secs.min(60)))
 }
 /// A finished upload answers 200, one still being taken in 202.
 const RESULT: &[u16] = &[200, 202];
@@ -357,17 +388,45 @@ pub(crate) fn part_stream(
         }
     })
 }
-async fn pause(delay: Duration, cancelled: &AtomicBool) -> Result<(), String> {
-    let until = tokio::time::Instant::now() + delay;
-    while tokio::time::Instant::now() < until {
-        check_cancel(cancelled)?;
-        tokio::time::sleep(
-            Duration::from_millis(100)
-                .min(until.saturating_duration_since(tokio::time::Instant::now())),
-        )
-        .await;
+async fn pause(
+    delay: Duration,
+    cancelled: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
+) -> Result<(), String> {
+    if delay.is_zero() {
+        return check_cancel(cancelled);
     }
-    check_cancel(cancelled)
+    check_cancel(cancelled)?;
+    if let Some(wake) = wake {
+        let wait = async {
+            loop {
+                let notified = wake.notified();
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait => Err("source_copy_cancelled".into()),
+            _ = tokio::time::sleep(delay) => check_cancel(cancelled),
+        }
+    } else {
+        let until = tokio::time::Instant::now() + delay;
+        while tokio::time::Instant::now() < until {
+            check_cancel(cancelled)?;
+            tokio::time::sleep(
+                Duration::from_millis(100)
+                    .min(until.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
+        }
+        check_cancel(cancelled)
+    }
 }
 async fn put_part(
     request: RequestBuilder,
@@ -376,9 +435,10 @@ async fn put_part(
     generation: u32,
     delay: Duration,
     cancelled: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
 ) -> (u64, u64, u32, Result<Response, String>) {
-    let result = match pause(delay, cancelled).await {
-        Ok(()) => send(request, cancelled).await,
+    let result = match pause(delay, cancelled, wake).await {
+        Ok(()) => send_notified(request, cancelled, wake).await,
         Err(error) => Err(error),
     };
     (start, len, generation, result)
@@ -412,8 +472,9 @@ async fn parts_listing(
     size: u64,
     policy: &mut PartPolicy,
     cancelled: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
 ) -> Result<(u64, std::collections::VecDeque<(u64, u64)>), String> {
-    let response = send(request(Method::GET, parts), cancelled).await?;
+    let response = send_notified(request(Method::GET, parts), cancelled, wake).await?;
     success(&response, &[200])?;
     protocol(&response)?;
     if response.headers().contains_key("upload-limit") {
@@ -440,7 +501,9 @@ async fn put_parts(
     mut policy: PartPolicy,
     persist: &mut impl FnMut(&UploadSession, u64) -> Result<(), String>,
     cancelled: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
     gate: &(dyn Fn() -> Result<(), String> + Sync),
+    skip_initial_listing: bool,
 ) -> Result<Option<Response>, String> {
     let parts = format!("{path}/parts");
     let stage_failed = Arc::new(AtomicBool::new(false));
@@ -448,14 +511,19 @@ async fn put_parts(
     // Bumped by every counted failure; parts carry the generation they were sent under.
     let mut generation = 0u32;
     gate()?;
-    let (received, missing) = parts_listing(request, &parts, size, &mut policy, cancelled).await?;
-    if !missing.is_empty() {
-        fits(room, size, Some(received))?;
-    }
-    let mut queue: std::collections::VecDeque<_> = missing
-        .into_iter()
-        .map(|(start, end)| (start, end, Duration::ZERO, false))
-        .collect();
+    let mut queue: std::collections::VecDeque<_> = if skip_initial_listing {
+        std::collections::VecDeque::from([(0, size, Duration::ZERO, false)])
+    } else {
+        let (received, missing) =
+            parts_listing(request, &parts, size, &mut policy, cancelled, wake).await?;
+        if !missing.is_empty() {
+            fits(room, size, Some(received))?;
+        }
+        missing
+            .into_iter()
+            .map(|(start, end)| (start, end, Duration::ZERO, false))
+            .collect()
+    };
     let mut inflight = FuturesUnordered::new();
     loop {
         while inflight.len() < policy.parallel {
@@ -466,7 +534,8 @@ async fn put_parts(
             gate()?;
             let len = (end - start).min(policy.part_size);
             if start + len < end {
-                queue.push_front((start + len, end, Duration::ZERO, charged));
+                // Carry any retry backoff onto the split tail so halving a part never bypasses backoff.
+                queue.push_front((start + len, end, delay, charged));
             }
             // Persist admission before a send; a lost response or cancellation never refunds it.
             // The budget counts bytes put on the wire, so an interrupted or incomplete part is
@@ -481,7 +550,9 @@ async fn put_parts(
                 .header("Content-Type", "application/octet-stream")
                 .timeout(upload_parts::part_timeout(len, policy.parallel))
                 .body(part_body(file.clone(), start, len, stage_failed.clone()));
-            inflight.push(put_part(builder, start, len, generation, delay, cancelled));
+            inflight.push(put_part(
+                builder, start, len, generation, delay, cancelled, wake,
+            ));
         }
         let Some((start, len, sent, result)) = inflight.next().await else {
             return Ok(None);
@@ -542,7 +613,8 @@ async fn put_parts(
                 if rate_limited > MAX_RATE_LIMITED {
                     return Err("source_upload_http_429".into());
                 }
-                retry(Duration::from_secs(1), true);
+                let delay = retry_after_delay(&response).unwrap_or(Duration::from_secs(1));
+                retry(delay, true);
             }
             409 => {
                 let message = error_text(response).await;
@@ -565,7 +637,7 @@ async fn put_parts(
                 }
                 gate()?;
                 let (_, missing) =
-                    parts_listing(request, &parts, size, &mut policy, cancelled).await?;
+                    parts_listing(request, &parts, size, &mut policy, cancelled, wake).await?;
                 if missing.is_empty() {
                     return Ok(None);
                 }
@@ -624,8 +696,29 @@ static RECHECKED: std::sync::Mutex<Option<(String, std::time::Instant)>> =
 /// Tests answer each upload from a server of their own: every one is asked.
 const RECHECK: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 60 });
 /// `persist` must durably save the signed session before returning success. Cancellation pauses it.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn transfer(
+    client: &Client,
+    base: &Url,
+    saved: &SavedConnection,
+    identity: &DeviceIdentity,
+    copy: &StagedCopy,
+    binding: &FolderUploadBinding,
+    staging: &Path,
+    session: &mut Option<UploadSession>,
+    persist: impl FnMut(&UploadSession, u64) -> Result<(), String>,
+    cancelled: &AtomicBool,
+    gate: &(dyn Fn() -> Result<(), String> + Sync),
+) -> Result<UploadOutcome, String> {
+    transfer_with(
+        client, base, saved, identity, copy, binding, staging, session, persist, cancelled, None,
+        gate, false, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transfer_with(
     client: &Client,
     base: &Url,
     saved: &SavedConnection,
@@ -636,19 +729,33 @@ pub(crate) async fn transfer(
     session: &mut Option<UploadSession>,
     mut persist: impl FnMut(&UploadSession, u64) -> Result<(), String>,
     cancelled: &AtomicBool,
+    wake: Option<&tokio::sync::Notify>,
     gate: &(dyn Fn() -> Result<(), String> + Sync),
+    fresh_stage: bool,
+    skip_initial_parts_listing: bool,
 ) -> Result<UploadOutcome, String> {
     check_cancel(cancelled)?;
     gate()?;
     binding.validate(copy)?;
-    // Read against its hash once, before the first byte is sent; a later call for the same
-    // upload (resumed, or asking whether the server has finished) checks its size.
-    let mut file = copy.open(saved, identity, staging, session.is_none())?;
+    copy.validate_receipt(saved, identity)?;
+    // Read against its hash once, before the first byte is sent; a freshly staged copy (just
+    // hashed while copying) or a resumed call checks its size. Run off the async pool so large
+    // files never block Tokio workers.
+    let every_byte = !fresh_stage && session.is_none();
+    let file = {
+        let copy = copy.clone();
+        let staging = staging.to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || copy.open_staged_file(&staging, every_byte))
+            .await
+            .map_err(|_| String::from("source_stage_unavailable"))??
+    };
+    let file = Arc::new(file.into_std());
     let filename = copy.filename()?;
     let metadata=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({"filename":filename,"fileCreatedAt":date(copy.file_created_at_ms)?,"fileModifiedAt":date(copy.file_modified_at_ms)?,"sourceIdentity":binding})).map_err(|_|"source_upload_metadata_invalid")?);
     if metadata.len() > 8192 {
         return Err("source_upload_metadata_invalid".into());
     }
+    let resumed = session.is_some();
     if let Some(current) = session.as_ref() {
         if current.stage_id != copy.id
             || current.binding != *binding
@@ -680,7 +787,12 @@ pub(crate) async fn transfer(
     );
     if !recent {
         let caps: Capabilities = transport::json(
-            send(request(Method::GET, "api/desktop/capabilities"), cancelled).await?,
+            send_notified(
+                request(Method::GET, "api/desktop/capabilities"),
+                cancelled,
+                wake,
+            )
+            .await?,
         )
         .await?;
         if saved.server_id.is_empty()
@@ -694,8 +806,10 @@ pub(crate) async fn transfer(
             id: String,
         }
         gate()?;
-        let owner: Owner =
-            transport::json(send(request(Method::GET, "api/users/me"), cancelled).await?).await?;
+        let owner: Owner = transport::json(
+            send_notified(request(Method::GET, "api/users/me"), cancelled, wake).await?,
+        )
+        .await?;
         if owner.id != saved.account_id {
             return Err("account_identity_changed".into());
         }
@@ -704,7 +818,12 @@ pub(crate) async fn transfer(
         }
     }
     gate()?;
-    let response = send(request(Method::OPTIONS, "api/assets/uploads"), cancelled).await?;
+    let response = send_notified(
+        request(Method::OPTIONS, "api/assets/uploads"),
+        cancelled,
+        wake,
+    )
+    .await?;
     success(&response, &[204])?;
     protocol(&response)?;
     let (max_append, room) = limits(&response)?;
@@ -718,13 +837,14 @@ pub(crate) async fn transfer(
         // The parts listing, not HEAD, says what a parallel upload still needs.
         (0, false)
     } else if let Some(current) = session.as_ref() {
-        let response = send(
+        let response = send_notified(
             request(
                 Method::HEAD,
                 &format!("api/assets/uploads/{}", current.resource_id),
             )
             .header("Upload-Draft-Interop-Version", "9"),
             cancelled,
+            wake,
         )
         .await?;
         success(&response, &[204])?;
@@ -746,7 +866,7 @@ pub(crate) async fn transfer(
         // A busy server may refuse a create with 429; nothing exists yet, so trying again is safe.
         let mut attempts = 0;
         let response = loop {
-            let response = send(
+            let response = send_notified(
                 request(Method::POST, "api/assets/uploads")
                     .header("Upload-Draft-Interop-Version", "9")
                     .header("Upload-Complete", "?0")
@@ -759,13 +879,16 @@ pub(crate) async fn transfer(
                     .header("Content-Type", mime)
                     .body(Vec::new()),
                 cancelled,
+                wake,
             )
             .await?;
             attempts += 1;
             if response.status().as_u16() != 429 || attempts >= 5 {
                 break response;
             }
-            pause(upload_parts::backoff(attempts), cancelled).await?;
+            let delay =
+                retry_after_delay(&response).unwrap_or_else(|| upload_parts::backoff(attempts));
+            pause(delay, cancelled, wake).await?;
         };
         let response = accepted(response, &[201]).await?;
         protocol(&response)?;
@@ -801,7 +924,7 @@ pub(crate) async fn transfer(
             &request,
             &path,
             copy.bytes,
-            Arc::new(file.into_std()),
+            file,
             session.as_ref().unwrap(),
             // Smaller parts, fewer at once, where the person allowed a metered connection.
             PartPolicy::new(
@@ -814,24 +937,30 @@ pub(crate) async fn transfer(
             ),
             &mut persist,
             cancelled,
+            wake,
             gate,
+            skip_initial_parts_listing && !resumed && !complete && durable == 0,
         )
         .await?;
     } else if !complete {
-        file.seek(SeekFrom::Start(durable))
-            .map_err(|_| "source_stage_unavailable")?;
         // An empty completion retries ingestion when all bytes were acknowledged before interruption.
         loop {
             check_cancel(cancelled)?;
             gate()?;
             let count = (copy.bytes - durable).min(chunk_size as u64) as usize;
-            let mut bytes = vec![0; count];
-            file.read_exact(&mut bytes)
-                .map_err(|_| "source_stage_changed")?;
+            let file_clone = file.clone();
+            let at = durable;
+            let bytes = tauri::async_runtime::spawn_blocking(move || {
+                let mut buf = vec![0u8; count];
+                read_exact_at(&file_clone, &mut buf, at).map(|()| buf)
+            })
+            .await
+            .map_err(|_| String::from("source_stage_changed"))?
+            .map_err(|_| String::from("source_stage_changed"))?;
             let expected = durable + count as u64;
             // Persist admission before a send; a lost response or cancellation never refunds it.
             persist(session.as_ref().unwrap(), count as u64)?;
-            let response = send(
+            let response = send_notified(
                 request(Method::PATCH, &path)
                     .header("Upload-Draft-Interop-Version", "9")
                     .header("Content-Type", "application/partial-upload")
@@ -842,6 +971,7 @@ pub(crate) async fn transfer(
                     )
                     .body(bytes),
                 cancelled,
+                wake,
             )
             .await?;
             let response = accepted(response, &[200, 202, 204]).await?;
@@ -864,16 +994,21 @@ pub(crate) async fn transfer(
             loop {
                 gate()?;
                 polls -= 1;
-                let response =
-                    match send(request(Method::GET, &format!("{path}/result")), cancelled).await {
-                        Ok(response) => response,
-                        // Network errors spend the poll budget instead of failing the upload.
-                        Err(error) if error == "source_upload_interrupted" && polls > 0 => {
-                            pause(Duration::from_secs(1), cancelled).await?;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
+                let response = match send_notified(
+                    request(Method::GET, &format!("{path}/result")),
+                    cancelled,
+                    wake,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    // Network errors spend the poll budget instead of failing the upload.
+                    Err(error) if error == "source_upload_interrupted" && polls > 0 => {
+                        pause(Duration::from_secs(1), cancelled, wake).await?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let response = accepted(response, RESULT).await?;
                 protocol(&response)?;
                 if response.status().as_u16() == 200 {
@@ -882,7 +1017,7 @@ pub(crate) async fn transfer(
                 if polls == 0 {
                     return Ok(UploadOutcome::Pending);
                 }
-                pause(Duration::from_secs(1), cancelled).await?;
+                pause(Duration::from_secs(1), cancelled, wake).await?;
             }
         }
     };

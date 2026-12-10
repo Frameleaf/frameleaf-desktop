@@ -1,5 +1,6 @@
 use super::remote::{self, Library, Plan, CHUNK};
 use crate::{connection::SavedConnection, credentials, runtime_store};
+use futures_util::stream::{self, StreamExt};
 use rand::RngCore;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -68,7 +73,58 @@ impl CleanupScope {
 pub(super) struct Cache {
     base: PathBuf,
     root: PathBuf,
+    #[allow(dead_code)]
     key: Credential,
+    aead: Arc<LessSafeKey>,
+}
+
+fn seal_with(
+    aead: &LessSafeKey,
+    file: &mut File,
+    binding: &str,
+    mut plaintext: Vec<u8>,
+) -> Result<(), String> {
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    aead.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(binding),
+        &mut plaintext,
+    )
+    .map_err(|_| ERROR)?;
+    file.write_all(&nonce)
+        .and_then(|_| file.write_all(&plaintext))
+        .map_err(|_| ERROR.into())
+}
+
+fn open_chunk_with(
+    aead: &LessSafeKey,
+    binding: &str,
+    nonce: [u8; 12],
+    mut bytes: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let size = aead
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(binding),
+            &mut bytes,
+        )
+        .map_err(|_| ERROR)?
+        .len();
+    bytes.truncate(size);
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| ERROR.into())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,7 +136,7 @@ pub(super) struct Manifest {
     sizes: BTreeMap<Uuid, u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AlbumView {
     id: Uuid,
@@ -90,7 +146,7 @@ pub(super) struct AlbumView {
     items: Vec<ItemView>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ItemView {
     id: Uuid,
     name: String,
@@ -171,6 +227,18 @@ fn stored_bytes(root: &Path) -> Result<u64, String> {
 }
 
 impl Cache {
+    fn new(base: PathBuf, root: PathBuf, key: Credential) -> Result<Self, String> {
+        let aead = Arc::new(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &key.key).map_err(|_| ERROR)?,
+        ));
+        Ok(Self {
+            base,
+            root,
+            key,
+            aead,
+        })
+    }
+
     pub fn open(
         base: &Path,
         saved: &SavedConnection,
@@ -217,11 +285,7 @@ impl Cache {
         };
         runtime_store::private_directory(root.parent().ok_or(ERROR)?)?;
         runtime_store::private_directory(&root)?;
-        let cache = Self {
-            base: base.to_path_buf(),
-            root,
-            key,
-        };
+        let cache = Self::new(base.to_path_buf(), root, key)?;
         cache.clean_stages()?;
         Ok(Some(cache))
     }
@@ -332,35 +396,32 @@ impl Cache {
         Ok(manifest)
     }
 
-    fn write_manifest(&self, path: &Path, manifest: &Manifest) -> Result<(), String> {
+    fn write_manifest_with(
+        aead: &LessSafeKey,
+        path: &Path,
+        manifest: &Manifest,
+    ) -> Result<(), String> {
         let id = manifest.plan.id;
         let bytes = serde_json::to_vec(manifest).map_err(|_| ERROR)?;
         if bytes.len() as u64 > MAX_MANIFEST {
             return Err(ERROR.into());
         }
-        if self
-            .storage_used()?
-            .checked_add(bytes.len() as u64 + OVERHEAD)
-            .is_none_or(|used| used > CAP)
-        {
-            return Err("offline_album_storage_limit".into());
-        }
         let file = path.join(format!(".manifest-{}", Uuid::new_v4()));
-        let result = self
-            .write(&file, &format!("manifest:{id}"), bytes)
-            .and_then(|_| fs::rename(&file, path.join("album")).map_err(|_| ERROR.into()));
+        let result = (|| {
+            let mut handle = Self::create_file(&file)?;
+            seal_with(aead, &mut handle, &format!("manifest:{id}"), bytes)?;
+            handle.sync_all().map_err(|_| ERROR)?;
+            drop(handle);
+            fs::rename(&file, path.join("album")).map_err(|_| ERROR)?;
+            sync_directory(path)
+        })();
         if result.is_err() {
             let _ = fs::remove_file(file);
         }
         result
     }
 
-    fn aead(&self) -> Result<LessSafeKey, String> {
-        Ok(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, &self.key.key).map_err(|_| ERROR)?,
-        ))
-    }
-
+    #[cfg(test)]
     fn write(&self, path: &Path, binding: &str, plaintext: Vec<u8>) -> Result<(), String> {
         let mut file = Self::create_file(path)?;
         self.seal(&mut file, binding, plaintext)?;
@@ -378,19 +439,9 @@ impl Cache {
         options.open(path).map_err(|_| ERROR.into())
     }
 
-    fn seal(&self, file: &mut File, binding: &str, mut plaintext: Vec<u8>) -> Result<(), String> {
-        let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        self.aead()?
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(binding),
-                &mut plaintext,
-            )
-            .map_err(|_| ERROR)?;
-        file.write_all(&nonce)
-            .and_then(|_| file.write_all(&plaintext))
-            .map_err(|_| ERROR.into())
+    #[cfg(test)]
+    fn seal(&self, file: &mut File, binding: &str, plaintext: Vec<u8>) -> Result<(), String> {
+        seal_with(&self.aead, file, binding, plaintext)
     }
 
     fn read(&self, path: &Path, binding: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -404,33 +455,26 @@ impl Cache {
         let mut file = File::open(path).map_err(|_| ERROR)?;
         let mut nonce = [0u8; 12];
         file.read_exact(&mut nonce).map_err(|_| ERROR)?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(metadata.len().saturating_sub(12) as usize);
         file.take(limit + OVERHEAD + 1 - nonce.len() as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| ERROR)?;
         if bytes.len() as u64 > limit + 16 {
             return Err(ERROR.into());
         }
-        self.open_chunk(binding, nonce, bytes)
+        open_chunk_with(&self.aead, binding, nonce, bytes)
     }
 
-    fn open_chunk(
-        &self,
-        binding: &str,
-        nonce: [u8; 12],
-        mut bytes: Vec<u8>,
-    ) -> Result<Vec<u8>, String> {
-        let size = self
-            .aead()?
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(binding),
-                &mut bytes,
-            )
-            .map_err(|_| ERROR)?
-            .len();
-        bytes.truncate(size);
-        Ok(bytes)
+    fn reap_expired(&self) -> Result<(), String> {
+        let current = now()?;
+        for id in self.album_ids()? {
+            if let Ok(manifest) = self.manifest(id) {
+                if !manifest.valid_at(current) {
+                    let _ = self.remove(id);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn storage_used(&self) -> Result<u64, String> {
@@ -472,60 +516,132 @@ impl Cache {
     ) -> Result<(), String> {
         let destination = self.directory(plan.id);
         if destination.exists() {
-            let manifest = self.manifest(plan.id)?;
+            let mut manifest = self.manifest(plan.id)?;
             if manifest.plan == plan {
+                let count = plan.items.len();
+                manifest.checked_at = now()?;
+                let aead = self.aead.clone();
+                tokio::task::spawn_blocking(move || {
+                    Self::write_manifest_with(&aead, &destination, &manifest)
+                })
+                .await
+                .map_err(|_| ERROR.to_string())??;
+                progress(count, count);
                 return Ok(());
             }
             self.remove(plan.id)?;
         }
-        if self.album_ids()?.len() >= MAX_ALBUMS || plan.items.is_empty() {
-            return Err(if plan.items.is_empty() {
-                "offline_album_no_originals"
-            } else {
-                "offline_album_storage_limit"
-            }
-            .into());
+        if plan.items.is_empty() {
+            return Err("offline_album_no_originals".into());
         }
-        let mut remaining = self.download_budget(CAP)?;
+        self.reap_expired()?;
+        if self.album_ids()?.len() >= MAX_ALBUMS {
+            return Err("offline_album_storage_limit".into());
+        }
+        let remaining = Arc::new(AtomicU64::new(self.download_budget(CAP)?));
         let stage = Stage(self.root.join(format!(".stage-{}", Uuid::new_v4())));
         runtime_store::create_private_directory(&stage.0)?;
         let total = plan.items.len();
-        let mut bytes = 0;
+        progress(0, total);
+        let stage_dir = stage.0.clone();
+        let aead = self.aead.clone();
+        let plan_id = plan.id;
+        let mut bytes = 0u64;
         let mut sizes = BTreeMap::new();
-        for (index, item) in plan.items.iter().enumerate() {
-            progress(index, total);
-            let budget = remaining
-                .checked_sub(remaining.div_ceil(CHUNK as u64) * OVERHEAD)
-                .ok_or("offline_album_storage_limit")?;
-            let mut file = Self::create_file(&stage.0.join(item.id.to_string()))?;
-            let size = library
-                .original(item, budget, |block, plaintext| {
-                    self.seal(
-                        &mut file,
-                        &format!("media:{}:{}:{block}", plan.id, item.id),
-                        plaintext,
-                    )
-                })
-                .await?;
-            file.sync_all().map_err(|_| ERROR)?;
+        let mut completed = 0usize;
+        let mut downloads = stream::iter(plan.items.iter().cloned())
+            .map(|item| {
+                let stage_dir = stage_dir.clone();
+                let aead = aead.clone();
+                let remaining = remaining.clone();
+                async move {
+                    let available = remaining.load(Ordering::Acquire);
+                    let item_budget = available
+                        .checked_sub(available.div_ceil(CHUNK as u64) * OVERHEAD)
+                        .ok_or_else(|| "offline_album_storage_limit".to_string())?;
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(2);
+                    let path = stage_dir.join(item.id.to_string());
+                    let item_id = item.id;
+                    let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut file = Cache::create_file(&path)?;
+                        while let Some((block, plaintext)) = rx.blocking_recv() {
+                            seal_with(
+                                &aead,
+                                &mut file,
+                                &format!("media:{plan_id}:{item_id}:{block}"),
+                                plaintext,
+                            )?;
+                        }
+                        file.sync_all().map_err(|_| ERROR.into())
+                    });
+                    let download_res = library
+                        .original_async(&item, item_budget, |block, plaintext| {
+                            let disk_bytes = plaintext.len() as u64 + OVERHEAD;
+                            let tx = tx.clone();
+                            let remaining = remaining.clone();
+                            async move {
+                                loop {
+                                    let cur = remaining.load(Ordering::Acquire);
+                                    let Some(next) = cur.checked_sub(disk_bytes) else {
+                                        return Err("offline_album_storage_limit".to_string());
+                                    };
+                                    if remaining
+                                        .compare_exchange_weak(
+                                            cur,
+                                            next,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        break;
+                                    }
+                                }
+                                tx.send((block, plaintext))
+                                    .await
+                                    .map_err(|_| ERROR.to_string())
+                            }
+                        })
+                        .await;
+                    drop(tx);
+                    let write_res = writer
+                        .await
+                        .map_err(|_| ERROR.to_string())
+                        .and_then(|res| res);
+                    let size = download_res?;
+                    write_res?;
+                    Ok::<(Uuid, u64), String>((item.id, size))
+                }
+            })
+            .buffer_unordered(4);
+        while let Some(result) = downloads.next().await {
+            let (item_id, size) = result?;
             bytes += size;
-            remaining -= size + size.div_ceil(CHUNK as u64) * OVERHEAD;
-            sizes.insert(item.id, size);
+            sizes.insert(item_id, size);
+            completed += 1;
+            progress(completed, total);
         }
+        drop(downloads);
         // Recheck access and the complete membership after the last original was received.
         if library.plan(plan.id).await? != plan {
             return Err("offline_album_access_changed".into());
         }
-        self.write_manifest(
-            &stage.0,
-            &Manifest {
-                plan,
-                checked_at: now()?,
-                bytes,
-                sizes,
-            },
-        )?;
-        fs::rename(&stage.0, destination).map_err(|_| ERROR)?;
+        let manifest = Manifest {
+            plan,
+            checked_at: now()?,
+            bytes,
+            sizes,
+        };
+        let stage_path = stage.0.clone();
+        let root_path = self.root.clone();
+        let publish_aead = self.aead.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            Self::write_manifest_with(&publish_aead, &stage_path, &manifest)?;
+            fs::rename(&stage_path, destination).map_err(|_| ERROR)?;
+            sync_directory(&root_path)
+        })
+        .await
+        .map_err(|_| ERROR.to_string())??;
         progress(total, total);
         Ok(())
     }
@@ -545,7 +661,14 @@ impl Cache {
                 if checked.saturating_sub(manifest.checked_at) >= 60 || !manifest.valid_at(checked)
                 {
                     manifest.checked_at = checked;
-                    self.write_manifest(&self.directory(manifest.plan.id), &manifest)?;
+                    let dir = self.directory(manifest.plan.id);
+                    let aead = self.aead.clone();
+                    manifest = tokio::task::spawn_blocking(move || {
+                        Self::write_manifest_with(&aead, &dir, &manifest)?;
+                        Ok::<Manifest, String>(manifest)
+                    })
+                    .await
+                    .map_err(|_| ERROR.to_string())??;
                 }
                 Ok(Some(manifest))
             }
@@ -573,17 +696,82 @@ impl Cache {
         Ok(albums)
     }
 
-    pub async fn authorize(
+    pub(super) fn has_manifest(&self, album: Uuid) -> bool {
+        self.manifest(album).is_ok()
+    }
+
+    async fn check_remote_plan(library: &Library<'_>, album: Uuid) -> RemoteCheck {
+        match library.plan(album).await {
+            Ok(plan) => match now() {
+                Ok(verified_at) => RemoteCheck::Verified { plan, verified_at },
+                Err(_) => RemoteCheck::StorageUnavailable,
+            },
+            Err(remote::Access::Offline) => RemoteCheck::Offline,
+            Err(remote::Access::Denied) => RemoteCheck::AlbumDenied,
+            Err(remote::Access::Invalid) => RemoteCheck::Invalid,
+        }
+    }
+
+    pub async fn check_remote(saved: &SavedConnection, album: Uuid) -> RemoteCheck {
+        let library = match Library::connect(saved).await {
+            Ok(library) => library,
+            Err(remote::Access::Offline) => return RemoteCheck::Offline,
+            Err(remote::Access::Denied) => return RemoteCheck::SessionDenied,
+            Err(remote::Access::Invalid) => return RemoteCheck::Invalid,
+        };
+        Self::check_remote_plan(&library, album).await
+    }
+
+    pub async fn apply_authorization(
         &self,
-        saved: &SavedConnection,
         album: Uuid,
         item: Uuid,
+        check: RemoteCheck,
     ) -> Result<Authorized, String> {
-        let library = self.connect(saved).await?;
-        let manifest = self
-            .validated(library.as_ref(), self.manifest(album)?)
-            .await?
-            .ok_or("offline_album_access_changed")?;
+        let manifest = match check {
+            RemoteCheck::SessionDenied => {
+                for id in self.album_ids()? {
+                    self.remove(id)?;
+                }
+                return Err(remote::Access::Denied.into());
+            }
+            RemoteCheck::Invalid => return Err(remote::Access::Invalid.into()),
+            RemoteCheck::StorageUnavailable => return Err(ERROR.into()),
+            RemoteCheck::Offline => {
+                let manifest = self.manifest(album)?;
+                manifest
+                    .valid_at(now()?)
+                    .then_some(manifest)
+                    .ok_or("offline_album_access_changed")?
+            }
+            RemoteCheck::AlbumDenied => {
+                let _ = self.manifest(album)?;
+                self.remove(album)?;
+                return Err("offline_album_access_changed".into());
+            }
+            RemoteCheck::Verified { plan, verified_at } => {
+                let mut manifest = self.manifest(album)?;
+                if plan != manifest.plan {
+                    self.remove(album)?;
+                    return Err("offline_album_access_changed".into());
+                }
+                let checked = manifest.checked_at.max(verified_at);
+                // Limit rewrites without allowing a reconnect to use unverified media.
+                if checked.saturating_sub(manifest.checked_at) >= 60 || !manifest.valid_at(checked)
+                {
+                    manifest.checked_at = checked;
+                    let dir = self.directory(manifest.plan.id);
+                    let aead = self.aead.clone();
+                    manifest = tokio::task::spawn_blocking(move || {
+                        Self::write_manifest_with(&aead, &dir, &manifest)?;
+                        Ok::<Manifest, String>(manifest)
+                    })
+                    .await
+                    .map_err(|_| ERROR.to_string())??;
+                }
+                manifest
+            }
+        };
         let media = manifest
             .plan
             .items
@@ -598,6 +786,21 @@ impl Cache {
         })
     }
 
+    pub async fn authorize(
+        &self,
+        saved: &SavedConnection,
+        album: Uuid,
+        item: Uuid,
+    ) -> Result<Authorized, String> {
+        let library = self.connect(saved).await?;
+        let _ = self.manifest(album)?;
+        let check = match library {
+            Some(library) => Self::check_remote_plan(&library, album).await,
+            None => RemoteCheck::Offline,
+        };
+        self.apply_authorization(album, item, check).await
+    }
+
     pub fn range(
         &self,
         album: Uuid,
@@ -607,6 +810,20 @@ impl Cache {
         end: u64,
     ) -> Result<Vec<u8>, String> {
         if start >= end || end > size || end - start > MAX_RANGE {
+            return Err(ERROR.into());
+        }
+        self.read_span(album, item, size, start, end)
+    }
+
+    pub fn read_span(
+        &self,
+        album: Uuid,
+        item: Uuid,
+        size: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, String> {
+        if start >= end || end > size {
             return Err(ERROR.into());
         }
         let dir = self.directory(album);
@@ -621,22 +838,57 @@ impl Cache {
             return Err(ERROR.into());
         }
         let mut file = File::open(path).map_err(|_| ERROR)?;
-        let mut result = Vec::with_capacity((end - start) as usize);
         let first = start / chunk;
+        let last = (end - 1) / chunk;
         file.seek(SeekFrom::Start(first * (chunk + OVERHEAD)))
             .map_err(|_| ERROR)?;
-        for block in first..=(end - 1) / chunk {
-            let offset = block * chunk;
+        if first == last {
+            let offset = first * chunk;
+            let chunk_plain_len = (size - offset).min(chunk) as usize;
             let mut nonce = [0u8; 12];
-            let mut bytes = vec![0u8; ((size - offset).min(chunk) + 16) as usize];
+            let mut bytes = vec![0u8; chunk_plain_len + 16];
             file.read_exact(&mut nonce)
                 .and_then(|_| file.read_exact(&mut bytes))
                 .map_err(|_| ERROR)?;
-            let plaintext =
-                self.open_chunk(&format!("media:{album}:{item}:{block}"), nonce, bytes)?;
+            let mut plaintext = open_chunk_with(
+                &self.aead,
+                &format!("media:{album}:{item}:{first}"),
+                nonce,
+                bytes,
+            )?;
             let lo = start.saturating_sub(offset) as usize;
             let hi = (end - offset).min(plaintext.len() as u64) as usize;
-            result.extend_from_slice(&plaintext[lo..hi]);
+            if lo == 0 && hi == plaintext.len() {
+                return Ok(plaintext);
+            }
+            if lo == 0 {
+                plaintext.truncate(hi);
+                return Ok(plaintext);
+            }
+            return Ok(plaintext[lo..hi].to_vec());
+        }
+        let mut result = Vec::with_capacity((end - start) as usize);
+        let mut buf = Vec::with_capacity(CHUNK + 16);
+        for block in first..=last {
+            let offset = block * chunk;
+            let cipher_len = ((size - offset).min(chunk) + 16) as usize;
+            let mut nonce = [0u8; 12];
+            buf.resize(cipher_len, 0);
+            file.read_exact(&mut nonce)
+                .and_then(|_| file.read_exact(&mut buf))
+                .map_err(|_| ERROR)?;
+            let plain_len = self
+                .aead
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(format!("media:{album}:{item}:{block}")),
+                    &mut buf,
+                )
+                .map_err(|_| ERROR)?
+                .len();
+            let lo = start.saturating_sub(offset) as usize;
+            let hi = (end - offset).min(plain_len as u64) as usize;
+            result.extend_from_slice(&buf[lo..hi]);
         }
         Ok(result)
     }
@@ -692,6 +944,35 @@ impl Cache {
             Err(error) => Err(error.into()),
         }
     }
+    #[cfg(test)]
+    pub(super) fn new_for_test(base: &Path, saved: &SavedConnection) -> Self {
+        let (root, _) = Self::location(base, saved);
+        runtime_store::private_directory(root.parent().unwrap()).unwrap();
+        runtime_store::private_directory(&root).unwrap();
+        Self::new(
+            base.to_path_buf(),
+            root,
+            Credential {
+                scope: scope(saved).unwrap(),
+                key: [71; 32],
+            },
+        )
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_album_ids(&self) -> Vec<Uuid> {
+        self.album_ids().unwrap()
+    }
+}
+
+pub(super) enum RemoteCheck {
+    Verified { plan: Plan, verified_at: u64 },
+    Offline,
+    AlbumDenied,
+    SessionDenied,
+    Invalid,
+    StorageUnavailable,
 }
 
 #[derive(Clone)]
@@ -735,6 +1016,7 @@ mod tests {
         album: Uuid,
         item: Uuid,
         mode: Arc<AtomicU8>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
         server: Option<JoinHandle<()>>,
     }
     impl Fixture {
@@ -760,6 +1042,8 @@ mod tests {
             let owner = saved.account_id.clone();
             let mode = Arc::new(AtomicU8::new(0));
             let server_mode = mode.clone();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let server_requests = requests.clone();
             listener.set_nonblocking(true).unwrap();
             let server = std::thread::spawn(move || {
                 while server_mode.load(Ordering::SeqCst) != 255 {
@@ -794,9 +1078,14 @@ mod tests {
                         .to_ascii_lowercase()
                         .contains("authorization: bearer synthetic"));
                     let path = request.split_whitespace().nth(1).unwrap();
+                    server_requests.lock().unwrap().push(path.to_owned());
                     let state = server_mode.load(Ordering::SeqCst);
                     let mut status = 200;
                     let body = match path {
+                        "/api/users/me" if state == 6 => {
+                            status = 401;
+                            Vec::new()
+                        }
                         "/api/users/me" => serde_json::json!({"id":owner}).to_string().into_bytes(),
                         "/api/desktop/capabilities" if matches!(state, 3 | 4) => {
                             status = if state == 3 { 401 } else { 503 };
@@ -838,6 +1127,7 @@ mod tests {
                 album,
                 item,
                 mode,
+                requests,
                 server: Some(server),
             }
         }
@@ -845,14 +1135,15 @@ mod tests {
             let (root, _) = Cache::location(&self.base, &self.saved);
             runtime_store::private_directory(root.parent().unwrap()).unwrap();
             runtime_store::private_directory(&root).unwrap();
-            Cache {
-                base: self.base.clone(),
+            Cache::new(
+                self.base.clone(),
                 root,
-                key: Credential {
+                Credential {
                     scope: scope(&self.saved).unwrap(),
                     key: [71; 32],
                 },
-            }
+            )
+            .unwrap()
         }
         fn stop(&mut self) {
             self.mode.store(255, Ordering::SeqCst);
@@ -922,11 +1213,7 @@ mod tests {
         let (_, scoped_account) = Cache::location(&fixture.base, saved);
         // Resume after interruption between writing the scoped key and renaming the directory.
         credentials::save(&scoped_account, &legacy_key).unwrap();
-        let old = Cache {
-            base: fixture.base.clone(),
-            root: legacy.clone(),
-            key: legacy_key,
-        };
+        let old = Cache::new(fixture.base.clone(), legacy.clone(), legacy_key).unwrap();
         let album = old.directory(fixture.album);
         runtime_store::private_directory(&album).unwrap();
         old.write(
@@ -1173,5 +1460,110 @@ mod tests {
         let mut other = fixture.saved.clone();
         other.token = "changed".into();
         assert_ne!(scope(&fixture.saved).unwrap(), scope(&other).unwrap());
+    }
+
+    #[tokio::test]
+    async fn apply_authorization_uses_verified_at_and_never_regresses_checked_at() {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let library = Library::connect(&fixture.saved).await.ok().unwrap();
+        let plan = library.plan(fixture.album).await.ok().unwrap();
+        cache
+            .download(&library, plan.clone(), |_, _| {})
+            .await
+            .unwrap();
+
+        let current = now().unwrap();
+        let initial_checked = current - 1000;
+        let verified_at = current - 300;
+        let stale_verified_at = current - 600;
+
+        let mut manifest = cache.manifest(fixture.album).unwrap();
+        manifest.checked_at = initial_checked;
+        Cache::write_manifest_with(&cache.aead, &cache.directory(fixture.album), &manifest)
+            .unwrap();
+
+        // Grace period must start at `verified_at`, not at `now()` when applying the check.
+        let access = cache
+            .apply_authorization(
+                fixture.album,
+                fixture.item,
+                RemoteCheck::Verified {
+                    plan: plan.clone(),
+                    verified_at,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(access.expires_at, verified_at.saturating_add(GRACE_SECONDS));
+        assert_eq!(
+            cache.manifest(fixture.album).unwrap().checked_at,
+            verified_at
+        );
+
+        // An older `verified_at` must never regress a newer `manifest.checked_at`.
+        let stale = cache
+            .apply_authorization(
+                fixture.album,
+                fixture.item,
+                RemoteCheck::Verified {
+                    plan,
+                    verified_at: stale_verified_at,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.expires_at, verified_at.saturating_add(GRACE_SECONDS));
+        assert_eq!(
+            cache.manifest(fixture.album).unwrap().checked_at,
+            verified_at
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_rejects_missing_local_album_before_fetching_plan_while_session_denial_clears_cache(
+    ) {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let library = Library::connect(&fixture.saved).await.ok().unwrap();
+        let plan = library.plan(fixture.album).await.ok().unwrap();
+        cache.download(&library, plan, |_, _| {}).await.unwrap();
+        assert_eq!(cache.album_ids().unwrap(), vec![fixture.album]);
+
+        let missing_album = Uuid::new_v4();
+        fixture.requests.lock().unwrap().clear();
+        let err = cache
+            .authorize(&fixture.saved, missing_album, fixture.item)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "runtime_file_unavailable");
+        {
+            let seen = fixture.requests.lock().unwrap();
+            assert!(seen.iter().any(|p| p == "/api/desktop/capabilities"));
+            assert!(seen.iter().any(|p| p == "/api/users/me"));
+            assert!(
+                !seen.iter().any(|p| p.starts_with("/api/albums/")),
+                "must not fetch remote album plan when local manifest is missing: {seen:?}"
+            );
+        }
+        assert_eq!(cache.album_ids().unwrap(), vec![fixture.album]);
+
+        // Session denial must still clear the entire local cache even for a missing album.
+        fixture.mode.store(6, Ordering::SeqCst);
+        fixture.requests.lock().unwrap().clear();
+        let err = cache
+            .authorize(&fixture.saved, missing_album, fixture.item)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "offline_album_access_changed");
+        assert!(cache.album_ids().unwrap().is_empty());
+        assert!(!fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/api/albums/")));
     }
 }

@@ -842,6 +842,121 @@ async fn prepare_from(
     )
     .await
 }
+fn check_inventory(
+    model: &Path,
+    sizes: &std::collections::BTreeMap<String, u64>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use crate::native_runtime::absolute_directory;
+    use std::collections::BTreeSet;
+    let mut expected: BTreeSet<_> = sizes.keys().cloned().collect();
+    expected.insert(".frameleaf-staged.json".into());
+    let mut pending = vec![model.to_path_buf()];
+    let mut actual = BTreeSet::new();
+    let mut count = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).map_err(|_| "model_inventory_invalid")? {
+            check_cancel(cancel)?;
+            count += 1;
+            if count > 8192 {
+                return Err("model_inventory_invalid".into());
+            }
+            let entry = entry.map_err(|_| "model_inventory_invalid")?;
+            let path = entry.path();
+            let meta = entry.file_type().map_err(|_| "model_inventory_invalid")?;
+            if meta.is_dir() {
+                absolute_directory(&path)?;
+                pending.push(path);
+            } else if meta.is_file() {
+                // Finder and Explorer drop these into any folder the user opens.
+                if [".DS_Store", "Thumbs.db", "desktop.ini"]
+                    .iter()
+                    .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                actual.insert(
+                    path.strip_prefix(model)
+                        .map_err(|_| "model_inventory_invalid")?
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            } else {
+                return Err("model_inventory_invalid".into());
+            }
+        }
+    }
+    if actual != expected {
+        return Err("model_inventory_invalid".into());
+    }
+    Ok(())
+}
+/// Fast production check: if the model cache directory is already published, its
+/// `.frameleaf-staged.json` receipt matches `plan.hashes`, every expected artifact and its parent
+/// directory pass `check_file`, and the directory inventory matches, return immediately without
+/// re-hashing model weight files on disk. Falls back to full `prepare()` when missing, mismatched,
+/// or incomplete.
+pub(crate) async fn prepare_fast(
+    plan: CachePlan<'_>,
+    root: &Path,
+    client: &Client,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    progress: impl Fn(CacheProgress),
+) -> Result<PathBuf, String> {
+    check_cancel(cancel)?;
+    let active = root.join(plan.revision);
+    let model = active.join(plan.task).join(plan.name);
+    let receipt = model.join(".frameleaf-staged.json");
+    let expected_receipt = serde_json::to_vec(plan.hashes).ok();
+    let receipt_ok = expected_receipt.as_deref().is_some_and(|expected| {
+        expected.len() <= 4 * 1024 * 1024
+            && crate::native_runtime::absolute_directory(&model).is_ok()
+            && check_file(&receipt, expected.len() as u64).is_ok()
+            && {
+                let mut options = OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW);
+                }
+                options.open(&receipt).ok().is_some_and(|file| {
+                    let mut raw = Vec::with_capacity(expected.len());
+                    file.take(expected.len() as u64 + 1)
+                        .read_to_end(&mut raw)
+                        .is_ok()
+                        && raw == expected
+                })
+            }
+    });
+    if receipt_ok {
+        let mut all_ok = true;
+        let mut total = 0u64;
+        for (name, bytes) in plan.sizes {
+            check_cancel(cancel)?;
+            if check_file(&model.join(name), *bytes).is_ok() {
+                total += *bytes;
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            match check_inventory(&model, plan.sizes, cancel) {
+                Ok(()) => {
+                    check_cancel(cancel)?;
+                    progress(CacheProgress::Verified(total));
+                    check_cancel(cancel)?;
+                    return Ok(active);
+                }
+                Err(code) if code == "worker_setup_cancelled" => return Err(code),
+                Err(_) => {}
+            }
+        }
+    }
+    prepare(plan, root, client, cancel, allow_download, progress).await
+}
 async fn prepare_once(
     hugging_face: &str,
     plan: CachePlan<'_>,
@@ -852,7 +967,6 @@ async fn prepare_once(
     progress: impl Fn(CacheProgress),
 ) -> Result<PathBuf, String> {
     use crate::{native_runtime::absolute_directory, runtime_store::private_directory};
-    use std::collections::BTreeSet;
     if !matches!(
         plan.task,
         "clip" | "ocr" | "facial-recognition" | crate::model_catalogue::DESCRIPTION_TASK
@@ -961,46 +1075,7 @@ async fn prepare_once(
     } else {
         write_pinned(&receipt_path, &receipt, cancel)?;
     }
-    let mut expected: BTreeSet<_> = plan.sizes.keys().cloned().collect();
-    expected.insert(".frameleaf-staged.json".into());
-    let mut pending = vec![model.clone()];
-    let mut actual = BTreeSet::new();
-    let mut count = 0usize;
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory).map_err(|_| "model_inventory_invalid")? {
-            check_cancel(cancel)?;
-            count += 1;
-            if count > 8192 {
-                return Err("model_inventory_invalid".into());
-            }
-            let entry = entry.map_err(|_| "model_inventory_invalid")?;
-            let path = entry.path();
-            let meta = entry.file_type().map_err(|_| "model_inventory_invalid")?;
-            if meta.is_dir() {
-                absolute_directory(&path)?;
-                pending.push(path);
-            } else if meta.is_file() {
-                // Finder and Explorer drop these into any folder the user opens.
-                if [".DS_Store", "Thumbs.db", "desktop.ini"]
-                    .iter()
-                    .any(|name| entry.file_name().eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                actual.insert(
-                    path.strip_prefix(&model)
-                        .map_err(|_| "model_inventory_invalid")?
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
-            } else {
-                return Err("model_inventory_invalid".into());
-            }
-        }
-    }
-    if actual != expected {
-        return Err("model_inventory_invalid".into());
-    }
+    check_inventory(&model, plan.sizes, cancel)?;
     check_cancel(cancel)?;
     if !complete {
         fs::rename(&candidate, &active).map_err(|_| "model_cache_publish_failed")?;
@@ -2106,5 +2181,129 @@ mod tests {
         assert!(outside.join("clip/model.onnx").exists());
         // A missing set root is nothing to prune.
         prune_model_sets(&root.0.join("absent"), &outside, later).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_fast_checks_inventory_and_allows_finder_metadata_files() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        let model = cache.join("clip/test");
+
+        // Finder/Explorer metadata files are ignored on fast hits.
+        fs::write(model.join(".DS_Store"), b"finder").unwrap();
+        fs::write(model.join("visual/Thumbs.db"), b"explorer").unwrap();
+        let verified = std::sync::atomic::AtomicU64::new(0);
+        let hit = prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |event| {
+            if let CacheProgress::Verified(bytes) = event {
+                verified.fetch_add(bytes, Ordering::AcqRel);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hit, cache);
+        assert_eq!(verified.load(Ordering::Acquire), 47);
+
+        // An unexpected extra file must miss the fast hit and trigger repair fallback.
+        fs::write(model.join("visual/unexpected.bin"), b"extra").unwrap();
+        let err = prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err, "model_download_permission_required");
+        assert!(!cache.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_fast_rejects_symlinked_artifact_parent_directory() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        let visual = cache.join("clip/test/visual");
+        let outside = root.0.join("outside-visual");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("model.onnx"), b"weights").unwrap();
+        fs::remove_dir_all(&visual).unwrap();
+        std::os::unix::fs::symlink(&outside, &visual).unwrap();
+
+        let err = prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_ne!(err, "");
+        // Ensure it did not take the fast path and did not return Ok.
+        assert!(err.starts_with("runtime_") || err.starts_with("model_"));
+    }
+
+    #[tokio::test]
+    async fn prepare_fast_rejects_receipt_with_trailing_newline() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        let receipt = cache.join("clip/test/.frameleaf-staged.json");
+        let mut bytes = fs::read(&receipt).unwrap();
+        bytes.push(b'\n');
+        fs::write(&receipt, &bytes).unwrap();
+
+        let err = prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err, "model_download_permission_required");
+        assert!(!cache.exists());
+    }
+
+    #[tokio::test]
+    async fn prepare_fast_respects_cancellation_before_and_during_verified_progress() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        assert!(cache.exists());
+
+        // Cancelled before fast hit emits Verified.
+        let precancelled = AtomicBool::new(true);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = prepare_fast(
+            staged.plan(),
+            &root.0,
+            &client,
+            &precancelled,
+            false,
+            |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "worker_setup_cancelled");
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        // Cancelled inside the Verified progress callback must not return Ok(active).
+        let during = AtomicBool::new(false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = prepare_fast(staged.plan(), &root.0, &client, &during, false, |event| {
+            if matches!(event, CacheProgress::Verified(_)) {
+                calls.fetch_add(1, Ordering::AcqRel);
+                during.store(true, Ordering::Release);
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, "worker_setup_cancelled");
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 }

@@ -203,6 +203,57 @@ impl VerifiedRuntime {
         verified.check_files()?;
         Ok(verified)
     }
+    /// Fast load for an already-installed release: verifies manifest signature, metadata, and
+    /// interpreter presence without walking or re-hashing every file in the runtime payload.
+    pub(crate) fn open_installed(
+        root: &Path,
+        raw: &[u8],
+        signature: &[u8; 64],
+        trusted: &[VerifyingKey],
+        minimum_epoch: u64,
+    ) -> Result<Self, String> {
+        if raw.is_empty()
+            || raw.len() > 8 * 1024 * 1024
+            || !trusted.iter().any(|key| {
+                key.verify_strict(raw, &Signature::from_bytes(signature))
+                    .is_ok()
+            })
+        {
+            return Err("runtime_signature_invalid".into());
+        }
+        let manifest: Manifest =
+            serde_json::from_slice(raw).map_err(|_| "runtime_manifest_invalid")?;
+        if manifest.schema_version != 1
+            || manifest.protocol_version != 1
+            || manifest.epoch < minimum_epoch
+            || manifest.epoch == 0
+            || manifest.platform != std::env::consts::OS
+            || manifest.architecture != std::env::consts::ARCH
+            || !matches!(
+                manifest.provider.as_str(),
+                "CPUExecutionProvider"
+                    | "CUDAExecutionProvider"
+                    | "CoreMLExecutionProvider"
+                    | "OpenVINOExecutionProvider"
+                    | "MIGraphXExecutionProvider"
+            )
+            || !digest_valid(&manifest.source_revision, 40)
+            || manifest.files.is_empty()
+            || manifest.files.len() > 100_000
+        {
+            return Err("runtime_manifest_incompatible".into());
+        }
+        metal::validate(&manifest)?;
+        let python = relative(&manifest.python)?;
+        if !manifest.files.contains_key(&manifest.python) || !root.join(python).is_file() {
+            return Err("runtime_interpreter_unapproved".into());
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            manifest,
+            manifest_sha256: format!("{:x}", Sha256::digest(raw)),
+        })
+    }
     pub fn manifest_sha256(&self) -> &str {
         &self.manifest_sha256
     }
@@ -217,7 +268,6 @@ impl VerifiedRuntime {
         destination: &Path,
         share: Option<&Path>,
     ) -> Result<(), String> {
-        self.check_files()?;
         for (name, artifact) in &self.manifest.files {
             let source = self.root.join(relative(name)?);
             let target = destination.join(relative(name)?);
@@ -250,7 +300,7 @@ impl VerifiedRuntime {
             fs::set_permissions(target, metadata.permissions())
                 .map_err(|_| "runtime_copy_failed")?;
         }
-        self.check_files()
+        Ok(())
     }
     pub fn provider(&self) -> &str {
         &self.manifest.provider
@@ -263,7 +313,7 @@ impl VerifiedRuntime {
         PackFfmpeg::from_files(&self.root, &self.manifest.files)
     }
     /// Every listed file is there at its listed size (`check_listed_files`).
-    fn check_files(&self) -> Result<(), String> {
+    pub(crate) fn check_files(&self) -> Result<(), String> {
         check_listed_files(&self.root, &self.manifest.files)
     }
     /// Hash every file against the manifest: once, when this runtime is installed.
@@ -363,8 +413,42 @@ pub(crate) fn verify_files(root: &Path, files: &BTreeMap<String, Artifact>) -> R
     if inventory(root)? != files.keys().cloned().collect() {
         return Err("runtime_inventory_mismatch".into());
     }
-    for (name, artifact) in files {
-        verify_file(root, name, artifact)?;
+    let entries: Vec<(&String, &Artifact)> = files.iter().collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(entries.len().max(1));
+    if workers <= 1 || entries.len() < 8 {
+        for (name, artifact) in entries {
+            verify_file(root, name, artifact)?;
+        }
+        return Ok(());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(None::<String>);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failed.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((name, artifact)) = entries.get(idx) else {
+                    break;
+                };
+                if let Err(err) = verify_file(root, name, artifact) {
+                    let mut guard = failed.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(err) = failed.into_inner().unwrap() {
+        return Err(err);
     }
     Ok(())
 }
@@ -697,6 +781,29 @@ impl VerifiedRuntime {
             },
         )
     }
+    /// Direct production sidecar launch from approved model specs without qualification reports.
+    pub(crate) fn start_direct_sidecar(
+        &self,
+        specs: &[&[u8]],
+        cache: &Path,
+        private_root: &Path,
+        port: u16,
+        threads: u32,
+    ) -> Result<NativeSidecar, String> {
+        if !(1..=64).contains(&specs.len()) || port < 1024 {
+            return Err("runtime_qualification_binding_invalid".into());
+        }
+        let threads = threads.clamp(1, 64);
+        self.launch(
+            cache,
+            private_root,
+            Invocation::ServeDirect {
+                port,
+                specs,
+                threads,
+            },
+        )
+    }
     fn launch(
         &self,
         cache: &Path,
@@ -708,7 +815,10 @@ impl VerifiedRuntime {
             io::Write,
             process::{Command, Stdio},
         };
-        self.check_files()?;
+        let is_direct = matches!(invocation, Invocation::ServeDirect { .. });
+        if !is_direct {
+            self.check_files()?;
+        }
         absolute_directory(cache)?;
         absolute_directory(private_root)?;
         let scratch = private_root.join(format!("inference-{}", uuid::Uuid::new_v4()));
@@ -719,6 +829,23 @@ impl VerifiedRuntime {
                 let _ = fs::remove_dir_all(&scratch);
                 return Err(error);
             }
+        };
+        // Persist compiled CoreML MLPrograms / OpenVINO GPU kernels across restarts in direct
+        // production mode instead of wiping them with every ephemeral scratch directory.
+        let xdg_cache = if is_direct {
+            let persistent_cache = private_root
+                .parent()
+                .unwrap_or(private_root)
+                .join("ort-cache");
+            let _ = crate::runtime_store::private_directory(&persistent_cache);
+            let shader_cache = persistent_cache.join(&self.manifest_sha256[..16]);
+            if crate::runtime_store::private_directory(&shader_cache).is_ok() {
+                shader_cache
+            } else {
+                scratch.join("cache")
+            }
+        } else {
+            scratch.join("cache")
         };
         let mut secret = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
@@ -749,6 +876,19 @@ impl VerifiedRuntime {
                 }
                 "native_runtime"
             }
+            Invocation::ServeDirect { specs, .. } => {
+                let write = || -> Result<(), String> {
+                    for (index, spec) in specs.iter().enumerate() {
+                        write_private(&scratch.join(format!("qualification-{index}.json")), spec)?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = write() {
+                    let _ = fs::remove_dir_all(&scratch);
+                    return Err(error);
+                }
+                "native_runtime"
+            }
             Invocation::Qualify {
                 spec,
                 fixture,
@@ -764,6 +904,24 @@ impl VerifiedRuntime {
                 }
                 "native_qualification"
             }
+        };
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let intra_threads = if is_direct {
+            if self.provider() == "CPUExecutionProvider" {
+                (cores / 2).clamp(2, 8)
+            } else {
+                (cores / 4).clamp(2, 4)
+            }
+        } else {
+            4usize
+        };
+        let request_threads = match &invocation {
+            // As many requests at once as the worker runs tasks at once.
+            Invocation::Serve { threads, .. } => threads.to_string(),
+            Invocation::ServeDirect { threads, .. } => (*threads).clamp(4, 16).to_string(),
+            Invocation::Qualify { .. } => "1".into(),
         };
         let mut command = Command::new(self.root.join(relative(&self.manifest.python)?));
         command.env_clear().arg("-I");
@@ -786,7 +944,7 @@ impl VerifiedRuntime {
             .env("TMPDIR", &scratch)
             .env("TMP", &scratch)
             .env("TEMP", &scratch)
-            .env("XDG_CACHE_HOME", scratch.join("cache"))
+            .env("XDG_CACHE_HOME", &xdg_cache)
             .env("HF_HOME", scratch.join("huggingface"))
             .env("TORCH_HOME", scratch.join("torch"))
             .env("HF_HUB_OFFLINE", "1")
@@ -794,16 +952,12 @@ impl VerifiedRuntime {
             .env("OMP_NUM_THREADS", "1")
             .env("OPENBLAS_NUM_THREADS", "1")
             .env("MKL_NUM_THREADS", "1")
-            .env("MACHINE_LEARNING_MODEL_INTRA_OP_THREADS", "4")
-            .env("MACHINE_LEARNING_MODEL_INTER_OP_THREADS", "1")
             .env(
-                "MACHINE_LEARNING_REQUEST_THREADS",
-                match &invocation {
-                    // As many requests at once as the worker runs tasks at once.
-                    Invocation::Serve { threads, .. } => threads.to_string(),
-                    Invocation::Qualify { .. } => "1".into(),
-                },
+                "MACHINE_LEARNING_MODEL_INTRA_OP_THREADS",
+                intra_threads.to_string(),
             )
+            .env("MACHINE_LEARNING_MODEL_INTER_OP_THREADS", "1")
+            .env("MACHINE_LEARNING_REQUEST_THREADS", request_threads)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -821,6 +975,21 @@ impl VerifiedRuntime {
                         .arg(scratch.join(format!("qualification-{index}.json")))
                         .arg("--qualification-report")
                         .arg(scratch.join(format!("report-{index}.json")));
+                }
+                command
+                    .arg("--port")
+                    .arg(port.to_string())
+                    .arg("--provider")
+                    .arg(self.provider());
+            }
+            Invocation::ServeDirect { port, specs, .. } => {
+                if specs.len() > 1 {
+                    command.arg("--binding-set");
+                }
+                for index in 0..specs.len() {
+                    command
+                        .arg("--spec")
+                        .arg(scratch.join(format!("qualification-{index}.json")));
                 }
                 command
                     .arg("--port")
@@ -972,6 +1141,11 @@ enum Invocation<'a> {
         port: u16,
         qualified: &'a [&'a QualifiedRuntime],
         /// How many requests the process serves at once.
+        threads: u32,
+    },
+    ServeDirect {
+        port: u16,
+        specs: &'a [&'a [u8]],
         threads: u32,
     },
     Qualify {

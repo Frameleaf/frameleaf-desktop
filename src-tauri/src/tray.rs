@@ -5,7 +5,13 @@ use crate::folder_watch::{Summary, Tone};
 use crate::source_import::ImportView;
 use crate::worker_control::{self, Preference, WorkerControl};
 use crate::worker_setup::SetupStatus;
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -167,6 +173,8 @@ pub(crate) struct TrayState {
     /// never waits on a lock held while a menu change waits for the main thread.
     folder_action: Mutex<FolderAction>,
     resume: Mutex<Option<(String, u64)>>,
+    resume_notify: tokio::sync::Notify,
+    connected: AtomicBool,
 }
 
 /// What the tray shows for one setup status.
@@ -633,29 +641,51 @@ pub(crate) fn schedule_worker_resume(app: &AppHandle, scope: String, until: u64)
     let Some(tray) = app.try_state::<TrayState>() else {
         return;
     };
-    let Ok(mut scheduled) = tray.resume.lock() else {
-        return;
-    };
     let identity = (scope, until);
-    if scheduled.as_ref() == Some(&identity) {
-        return;
+    {
+        let Ok(mut scheduled) = tray.resume.lock() else {
+            return;
+        };
+        if scheduled.as_ref() == Some(&identity) {
+            return;
+        }
+        *scheduled = Some(identity.clone());
     }
-    *scheduled = Some(identity.clone());
+    tray.resume_notify.notify_waiters();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let sleep_while_current = |duration: Duration| {
+            let app = app.clone();
+            let identity = identity.clone();
+            async move {
+                let tray = app.state::<TrayState>();
+                let notified = tray.resume_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !tray
+                    .resume
+                    .lock()
+                    .is_ok_and(|scheduled| scheduled.as_ref() == Some(&identity))
+                {
+                    return false;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(duration) => {}
+                }
+                tray.resume
+                    .lock()
+                    .is_ok_and(|scheduled| scheduled.as_ref() == Some(&identity))
+            }
+        };
         loop {
             let remaining = until.saturating_sub(worker_control::now());
             if remaining == 0 {
                 break;
             }
             // Recheck wall time after sleep, and drop timers superseded by another pause.
-            tokio::time::sleep(Duration::from_millis(remaining.min(60_000))).await;
-            if !app
-                .state::<TrayState>()
-                .resume
-                .lock()
-                .is_ok_and(|scheduled| scheduled.as_ref() == Some(&identity))
-            {
+            if !sleep_while_current(Duration::from_millis(remaining.min(60_000))).await {
                 return;
             }
         }
@@ -685,7 +715,9 @@ pub(crate) fn schedule_worker_resume(app: &AppHandle, scope: String, until: u64)
                     ) =>
                 {
                     drop(current);
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    if !sleep_while_current(Duration::from_secs(60)).await {
+                        return;
+                    }
                 }
                 Err(code) => {
                     let mut status = app.state::<crate::worker_setup::WorkerSetup>().status();
@@ -716,11 +748,12 @@ pub(crate) fn set_worker_status(app: &AppHandle, status: &SetupStatus) {
     let Some(state) = app.try_state::<TrayState>() else {
         return;
     };
+    let connected = state.connected.load(Ordering::Acquire);
     let Ok(slot) = state.items.lock() else {
         return;
     };
     if let Some(items) = slot.as_ref() {
-        let labels = labels(status, true);
+        let labels = labels(status, connected);
         let _ = items.worker.set_text(&labels.worker);
         let _ = items.toggle.set_text(&labels.toggle);
         let _ = items.toggle.set_enabled(labels.can_toggle);
@@ -737,7 +770,13 @@ pub(crate) async fn refresh(app: &AppHandle) {
     let desktop = app.state::<crate::DesktopState>();
     let current = desktop.0.lock().await;
     let (server, connected) = (server_label(current.as_ref()), current.is_some());
+    state.connected.store(connected, Ordering::Release);
     if !connected {
+        if let Ok(mut scheduled) = state.resume.lock() {
+            if scheduled.take().is_some() {
+                state.resume_notify.notify_waiters();
+            }
+        }
         set_import_status(app, None);
         set_drop_status(app, None);
     } else if state.items.lock().is_ok_and(|slot| {

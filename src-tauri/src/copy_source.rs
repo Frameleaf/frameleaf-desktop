@@ -169,7 +169,7 @@ fn path_stamp(dir: &Dir, relative: &Path, expected: &Metadata) -> Result<String,
             .open_with(relative, &options)
             .map_err(|_| "source_identity_unavailable")?;
         let meta = file.metadata().map_err(|_| "source_identity_unavailable")?;
-        if !meta.is_file() || link(&meta) || stamp(&meta)? != stamp(expected)? {
+        if !meta.is_file() || is_link_handle(&file, &meta) || stamp(&meta)? != stamp(expected)? {
             #[cfg(test)]
             eprintln!(
                 "source_identity/path_stamp expected={:?} opened={:?}",
@@ -244,7 +244,8 @@ fn version(stamp: &str, camera: bool) -> String {
     format!("{:x}", Sha256::digest(stamp.as_bytes()))
 }
 pub(crate) fn watchable(meta: &Metadata, observation: crate::source_metadata::Observation) -> bool {
-    !link(meta)
+    !meta.is_symlink()
+        && !observation.unsupported_reparse
         && !matches!(
             observation.availability,
             crate::source_metadata::Availability::NeedsDownload
@@ -396,6 +397,14 @@ fn relative_path(path: &str) -> Result<&Path, String> {
     }
     Ok(path)
 }
+/// Per-run cache avoiding redundant `/dev/disk/by-uuid` and `/proc/self/mountinfo` reads for
+/// every file on Linux cameras while still checking directory identity (`dev:ino`) on each file.
+#[derive(Default)]
+pub(crate) struct CameraVolumeCache {
+    verified: Option<(String, String, std::time::Instant)>,
+    verified_parents: std::collections::HashSet<String>,
+}
+
 impl CopyApproval {
     pub(crate) fn source_id(&self) -> &str {
         &self.scope.source_id
@@ -413,6 +422,14 @@ impl CopyApproval {
         self.scope.media.as_ref()
     }
     pub(crate) fn open_source(&self, root: &Path) -> Result<Dir, String> {
+        self.open_source_cached(root, None)
+    }
+
+    fn open_source_cached(
+        &self,
+        root: &Path,
+        cache: Option<&mut CameraVolumeCache>,
+    ) -> Result<Dir, String> {
         crate::native_runtime::absolute_directory(root).map_err(|code| {
             match (self.media().is_some(), code.as_str()) {
                 (true, "runtime_file_unavailable") => "source_camera_unavailable".into(),
@@ -430,24 +447,54 @@ impl CopyApproval {
             }
         })?;
         if let Some(media) = self.media() {
-            media.require(&dir)?;
+            let current_id = root_identity(&dir)?;
+            let cached_hit = cache.as_ref().is_some_and(|c| {
+                c.verified.as_ref().is_some_and(|(sig, id, at)| {
+                    sig == &self.signature
+                        && id == &current_id
+                        && at.elapsed() < std::time::Duration::from_secs(5)
+                })
+            });
+            if !cached_hit {
+                media.require(&dir)?;
+                if let Some(c) = cache {
+                    c.verified = Some((
+                        self.signature.clone(),
+                        current_id,
+                        std::time::Instant::now(),
+                    ));
+                    c.verified_parents.clear();
+                }
+            }
         } else if root != self.root() || root_identity(&dir)? != self.scope.root_identity {
             return Err("source_root_changed".into());
         }
         Ok(dir)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn require_camera_file(
         &self,
         root: &Dir,
         mounted_volume: &str,
         entry: &crate::photo_sources::SourceFile,
     ) -> Result<(), String> {
+        self.require_camera_file_cached(root, mounted_volume, entry, None)
+    }
+
+    pub(crate) fn require_camera_file_cached(
+        &self,
+        root: &Dir,
+        mounted_volume: &str,
+        entry: &crate::photo_sources::SourceFile,
+        verified_parents: Option<&mut std::collections::HashSet<String>>,
+    ) -> Result<(), String> {
         let expected = entry
             .watch_version
             .as_deref()
             .ok_or("source_camera_changed")?;
-        let (parent, name, meta) = self.camera_entry_metadata(root, mounted_volume, entry)?;
+        let (parent, name, meta) =
+            self.camera_entry_metadata(root, mounted_volume, entry, verified_parents)?;
         // FAT inodes can change on remount. The staging copy verifies the signed content hash.
         if !self
             .media()
@@ -479,8 +526,10 @@ impl CopyApproval {
         let (volume, _) = identity
             .split_once(':')
             .ok_or("source_camera_identity_unavailable")?;
+        let mut verified_parents = std::collections::HashSet::new();
         for entry in entries {
-            let (parent, name, meta) = self.camera_entry_metadata(&root, volume, entry)?;
+            let (parent, name, meta) =
+                self.camera_entry_metadata(&root, volume, entry, Some(&mut verified_parents))?;
             if entry.watch_version.as_deref()
                 != Some(camera_version(&parent, &name, &meta)?.as_str())
             {
@@ -496,15 +545,28 @@ impl CopyApproval {
         root: &Dir,
         mounted_volume: &str,
         entry: &crate::photo_sources::SourceFile,
+        verified_parents: Option<&mut std::collections::HashSet<String>>,
     ) -> Result<(Dir, PathBuf, Metadata), String> {
         let (parent, name) = parent_dir(root, relative_path(&entry.relative)?)?;
         let fat = self
             .media()
             .is_some_and(MediaIdentity::uses_content_fingerprint);
-        if root_identity(&parent)?.split(':').next() != Some(mounted_volume)
-            || (fat && !crate::camera_identity::camera_mount_matches(root, &parent)?)
-        {
+        let parent_id = root_identity(&parent)?;
+        if parent_id.split(':').next() != Some(mounted_volume) {
             return Err("source_camera_changed".into());
+        }
+        if fat {
+            let already = verified_parents
+                .as_ref()
+                .is_some_and(|set| set.contains(&parent_id));
+            if !already {
+                if !crate::camera_identity::camera_mount_matches(root, &parent)? {
+                    return Err("source_camera_changed".into());
+                }
+                if let Some(set) = verified_parents {
+                    set.insert(parent_id);
+                }
+            }
         }
         let meta = parent
             .symlink_metadata(&name)
@@ -688,6 +750,36 @@ impl CopyApproval {
         cancelled: &AtomicBool,
         gate: &(dyn Fn() -> Result<(), String> + Sync),
     ) -> Result<StagedCopy, String> {
+        self.stage_to_cached(
+            saved,
+            identity,
+            relative,
+            destination,
+            stage_id,
+            expected_bytes,
+            expected_watch_version,
+            reconnected_root,
+            cancelled,
+            gate,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_to_cached(
+        &self,
+        saved: &SavedConnection,
+        identity: &DeviceIdentity,
+        relative: &str,
+        destination: &Path,
+        stage_id: &str,
+        expected_bytes: Option<u64>,
+        expected_watch_version: Option<&str>,
+        reconnected_root: Option<&Path>,
+        cancelled: &AtomicBool,
+        gate: &(dyn Fn() -> Result<(), String> + Sync),
+        mut camera_cache: Option<&mut CameraVolumeCache>,
+    ) -> Result<StagedCopy, String> {
         if !Uuid::parse_str(stage_id).is_ok_and(|id| !id.is_nil() && id.to_string() == stage_id) {
             return Err("source_stage_invalid".into());
         }
@@ -707,7 +799,7 @@ impl CopyApproval {
         if destination.starts_with(root) || root.starts_with(destination) {
             return Err("source_staging_overlap".into());
         }
-        let dir = self.open_source(root)?;
+        let dir = self.open_source_cached(root, camera_cache.as_deref_mut())?;
         let mounted_root = self.media().map(|_| root_identity(&dir)).transpose()?;
         let root_meta = dir.dir_metadata().map_err(|_| "source_root_unavailable")?;
         if crate::source_metadata::probe(&dir, Path::new("."), &root_meta)?.excluded {
@@ -717,15 +809,33 @@ impl CopyApproval {
             .media()
             .is_some_and(MediaIdentity::uses_content_fingerprint);
         let (parent, name) = parent_dir(&dir, relative_path)?;
-        if fat
-            && (!crate::camera_identity::camera_mount_matches(&dir, &parent)?
-                || expected_watch_version.is_none())
-        {
-            return Err("source_camera_changed".into());
+        let parent_id = if fat || mounted_root.is_some() {
+            Some(root_identity(&parent)?)
+        } else {
+            None
+        };
+        if fat {
+            if expected_watch_version.is_none() {
+                return Err("source_camera_changed".into());
+            }
+            let pid = parent_id.as_ref().unwrap();
+            let already = camera_cache
+                .as_ref()
+                .is_some_and(|c| c.verified_parents.contains(pid));
+            if !already {
+                if !crate::camera_identity::camera_mount_matches(&dir, &parent)? {
+                    return Err("source_camera_changed".into());
+                }
+                if let Some(c) = camera_cache {
+                    c.verified_parents.insert(pid.clone());
+                }
+            }
         }
         let dir = parent;
         if let Some(root_identity_string) = mounted_root {
-            if root_identity(&dir)?.split(':').next() != root_identity_string.split(':').next() {
+            if parent_id.as_deref().and_then(|s| s.split(':').next())
+                != root_identity_string.split(':').next()
+            {
                 return Err("source_camera_changed".into());
             }
         }
@@ -733,10 +843,13 @@ impl CopyApproval {
         let before = dir
             .symlink_metadata(relative_path)
             .map_err(|_| "source_item_unavailable")?;
-        if !before.is_file() || link(&before) || before.len() == 0 {
+        if !before.is_file() || before.is_symlink() || before.len() == 0 {
             return Err("source_item_invalid".into());
         }
         let availability = crate::source_metadata::probe(&dir, relative_path, &before)?;
+        if availability.unsupported_reparse {
+            return Err("source_item_invalid".into());
+        }
         if availability.excluded {
             return Err("source_item_excluded".into());
         }
@@ -761,7 +874,10 @@ impl CopyApproval {
         let staging = Dir::open_ambient_dir(destination, ambient_authority())
             .map_err(|_| "source_stage_unavailable")?;
         // shortcut: volume IDs do not reveal shared APFS pools; add pool admission before parallel imports.
-        let source_volume = root_identity(&dir)?;
+        let source_volume = match parent_id {
+            Some(id) => id,
+            None => root_identity(&dir)?,
+        };
         let staging_volume = root_identity(&staging)?;
         admit_capacity(
             before.len(),
@@ -780,6 +896,16 @@ impl CopyApproval {
             let mut options = options;
             if expected_watch_version.is_some() {
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
+            } else if matches!(
+                availability.availability,
+                crate::source_metadata::Availability::Available
+                    | crate::source_metadata::Availability::NeedsDownload
+                    | crate::source_metadata::Availability::NotReady
+            ) {
+                // Valid Cloud Files placeholder (already verified by probe not to be a link or
+                // unsupported reparse point): omit FILE_FLAG_OPEN_REPARSE_POINT so reads can
+                // hydrate/stream the real file content.
+                options.custom_flags(0);
             }
             options
         };
@@ -787,7 +913,10 @@ impl CopyApproval {
             .open_with(relative_path, &options)
             .map_err(|_| "source_item_unavailable")?;
         let opened = source.metadata().map_err(|_| "source_item_unavailable")?;
-        if !opened.is_file() || link(&opened) || opened_stamp(&source)? != source_stamp {
+        if !opened.is_file()
+            || is_link_handle(&source, &opened)
+            || opened_stamp(&source)? != source_stamp
+        {
             #[cfg(test)]
             eprintln!(
                 "source_identity/stage_open expected={source_stamp} opened={:?}",
@@ -1021,16 +1150,11 @@ impl StagedCopy {
     ) -> Result<cap_std::fs::File, String> {
         self.open(saved, identity, destination, true)
     }
-    /// The staged original, its signed receipt checked. `every_byte` reads it all against the
-    /// receipt's hash; without it only the size is compared, for a copy already read once (the
-    /// server compares the hash of what it receives before it keeps anything).
-    pub(crate) fn open(
+    pub(crate) fn validate_receipt(
         &self,
         saved: &SavedConnection,
         identity: &DeviceIdentity,
-        destination: &Path,
-        every_byte: bool,
-    ) -> Result<cap_std::fs::File, String> {
+    ) -> Result<(), String> {
         self.approval.validate(saved, identity)?;
         if Uuid::parse_str(&self.id)
             .map_err(|_| "source_stage_invalid")?
@@ -1041,6 +1165,15 @@ impl StagedCopy {
         {
             return Err("source_stage_invalid".into());
         }
+        Ok(())
+    }
+    /// Opens the staged original after receipt validation. `every_byte` reads it all against the
+    /// receipt's hash; without it only the size is compared.
+    pub(crate) fn open_staged_file(
+        &self,
+        destination: &Path,
+        every_byte: bool,
+    ) -> Result<cap_std::fs::File, String> {
         crate::native_runtime::absolute_directory(destination)?;
         let dir = Dir::open_ambient_dir(destination, ambient_authority())
             .map_err(|_| "source_stage_unavailable")?;
@@ -1075,6 +1208,20 @@ impl StagedCopy {
         }
         file.rewind().map_err(|_| "source_stage_unavailable")?;
         Ok(file)
+    }
+    /// The staged original, its signed receipt checked. `every_byte` reads it all against the
+    /// receipt's hash; without it only the size is compared, for a copy already read once (the
+    /// server compares the hash of what it receives before it keeps anything).
+    #[allow(dead_code)]
+    pub(crate) fn open(
+        &self,
+        saved: &SavedConnection,
+        identity: &DeviceIdentity,
+        destination: &Path,
+        every_byte: bool,
+    ) -> Result<cap_std::fs::File, String> {
+        self.validate_receipt(saved, identity)?;
+        self.open_staged_file(destination, every_byte)
     }
 }
 
@@ -1115,6 +1262,46 @@ fn link(meta: &Metadata) -> bool {
     }
     meta.is_symlink()
 }
+#[cfg(windows)]
+fn is_unsupported_reparse_handle(file: &cap_std::fs::File, meta: &Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::{
+        CloudFilters::CfGetPlaceholderStateFromAttributeTag,
+        FileSystem::{FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO},
+    };
+    if meta.file_attributes() & 0x400 == 0 {
+        return false;
+    }
+    let mut info = std::mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::uninit();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return true;
+    }
+    let info = unsafe { info.assume_init() };
+    let state =
+        unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) };
+    let valid_placeholder = state != u32::MAX && state & 1 != 0;
+    !valid_placeholder
+}
+/// Like `link()`, but allows valid Windows Cloud Files (OneDrive) placeholders while still
+/// rejecting symlinks, junctions, mount points, and unknown reparse points.
+fn is_link_handle(file: &cap_std::fs::File, meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    if is_unsupported_reparse_handle(file, meta) {
+        return true;
+    }
+    #[cfg(not(windows))]
+    let _ = file;
+    meta.is_symlink()
+}
 pub(crate) fn parent_dir(root: &Dir, relative: &Path) -> Result<(Dir, std::path::PathBuf), String> {
     let mut dir = root.try_clone().map_err(|_| "source_item_unavailable")?;
     let parts: Vec<_> = relative.components().collect();
@@ -1136,7 +1323,7 @@ pub(crate) fn parent_dir(root: &Dir, relative: &Path) -> Result<(Dir, std::path:
             .open_with(part.as_os_str(), &no_follow_options(true))
             .map_err(|_| "source_item_invalid")?;
         let meta = child.metadata().map_err(|_| "source_item_unavailable")?;
-        if !meta.is_dir() || link(&meta) {
+        if !meta.is_dir() || is_link_handle(&child, &meta) {
             return Err("source_item_invalid".into());
         }
         dir = Dir::from_std_file(child.into_std());

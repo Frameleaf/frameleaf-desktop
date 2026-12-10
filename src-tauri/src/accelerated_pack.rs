@@ -692,8 +692,6 @@ fn unpack_into(
         let executable = delivery.0.executable.binary_search(name).is_ok();
         let mut file = create_file(&path, executable)?;
         write_stream(&mut stream, &mut file, artifact.bytes, cancel)?;
-        file.sync_all()
-            .map_err(|_| "accelerated_pack_storage_failed")?;
     }
     // Nothing may follow the last file, and the last part must end with it.
     if !matches!(stream.read(&mut [0u8; 1]), Ok(0)) {

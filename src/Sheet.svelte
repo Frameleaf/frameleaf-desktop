@@ -9,7 +9,8 @@
     title: string; kind?: 'plain' | 'warning' | 'danger'; busy?: boolean; wide?: boolean; error?: string;
     onclose?: () => void; onsubmit?: () => void; children?: Snippet; actions?: Snippet;
   } = $props();
-  const id = `sheet-${Math.random().toString(36).slice(2, 8)}`;
+  const uid = $props.id();
+  const id = `sheet-${uid}`;
   let panel = $state<HTMLDialogElement | null>(null);
   const tabbable = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex]';
   function controls(dialog: HTMLDialogElement) {
@@ -20,13 +21,13 @@
     const dialog = panel;
     if (!dialog) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     const focusable = controls(dialog);
     const input = focusable.find(item => item.matches('input:not([type="checkbox"]), select, textarea'));
     (input ?? focusable[0] ?? dialog).focus();
     return () => {
       closing = true;
-      dialog.close();
+      if (dialog.open) dialog.close();
       if (opener?.isConnected) opener.focus();
     };
   });

@@ -90,6 +90,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 # Large signed-pack verification must stay practical in unsigned development builds.
 [profile.dev.package.frameleaf-desktop]

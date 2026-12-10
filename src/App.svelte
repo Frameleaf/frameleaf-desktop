@@ -1,6 +1,6 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
-  import { onMount, setContext, tick, type Snippet } from 'svelte';
+  import { onMount, setContext, tick, type Component, type Snippet } from 'svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import mark from './mark.svg';
@@ -9,16 +9,7 @@
   import LibrarySwitcher from './LibrarySwitcher.svelte';
   import Welcome from './pages/Welcome.svelte';
   import Overview from './pages/Overview.svelte';
-  import PhotoSourcesPage from './pages/PhotoSources.svelte';
-  import FoldersToBackUp from './FoldersToBackUp.svelte';
-  import Catalogs from './pages/Catalogs.svelte';
   import PhotoDrop from './PhotoDrop.svelte';
-  import Manager from './pages/Manager.svelte';
-  import Backups from './pages/Backups.svelte';
-  import Cloud from './pages/Cloud.svelte';
-  import Wallet from './pages/Wallet.svelte';
-  import Remote from './pages/Remote.svelte';
-  import ComputerBackup from './pages/ComputerBackup.svelte';
   import { initials, hostOf } from './ui-state';
   import { connectionError, errorCopy } from './errors';
   import StepUp from './StepUp.svelte';
@@ -26,6 +17,22 @@
   import type { Connection, SetupStatus, ServerSummary, CloudAccount } from './server-types';
   import { noStepUp, stepUpDismissed, summaryStepUpAfter, verificationRequired, type StepOffer, type StepUpState } from './sign-in-steps';
   import { availablePage, pages, restoredPage, shortcutPage, type Page } from './navigation';
+
+  type LazyPage = Exclude<Page, 'overview' | 'ai'>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type AnyComponent = Component<any>;
+  const pageLoaders: Record<LazyPage, () => Promise<{ default: AnyComponent }>> = {
+    folders: () => import('./FoldersToBackUp.svelte'),
+    sources: () => import('./pages/PhotoSources.svelte'),
+    catalogs: () => import('./pages/Catalogs.svelte'),
+    'computer-backup': () => import('./pages/ComputerBackup.svelte'),
+    manager: () => import('./pages/Manager.svelte'),
+    backups: () => import('./pages/Backups.svelte'),
+    cloud: () => import('./pages/Cloud.svelte'),
+    wallet: () => import('./pages/Wallet.svelte'),
+    remote: () => import('./pages/Remote.svelte'),
+  };
+  const pageIndex = Object.fromEntries(pages.map((id, index) => [id, index + 1])) as Record<Page, number>;
 
   const lastPageKey = 'frameleaf.last-page.v1';
   const native = isTauri();
@@ -73,8 +80,30 @@
   // The saved sign-in is kept while the server is unreachable or wants Two-Step Verification.
   let keptSignIn = $state<'reconnecting' | 'needs-verification' | null>(null);
   const kept = $derived(savedSignInView(connection ? null : keptSignIn));
+  let loadedPages = $state<Partial<Record<LazyPage, AnyComponent>>>({});
+  const pendingPages = new Map<LazyPage, Promise<void>>();
+  function ensurePage(target: Page): Promise<void> {
+    if (target === 'overview' || target === 'ai' || loadedPages[target]) return Promise.resolve();
+    let loading = pendingPages.get(target);
+    if (!loading) {
+      loading = pageLoaders[target]()
+        .then(mod => { loadedPages = { ...loadedPages, [target]: mod.default }; })
+        .catch(() => {})
+        .finally(() => { pendingPages.delete(target); });
+      pendingPages.set(target, loading);
+    }
+    return loading;
+  }
+  $effect(() => { if (connection) void ensurePage(page); });
   const isAdmin = $derived(summary?.me?.isAdmin === true);
-  const attentionCount = $derived((summary?.attention?.items ?? []).filter(item => !(summary?.attention?.dismissed ?? []).includes(item.id)).length);
+  const attentionCount = $derived.by(() => {
+    const items = summary?.attention?.items;
+    if (!items?.length) return 0;
+    const dismissed = new Set(summary?.attention?.dismissed ?? []);
+    let count = 0;
+    for (const item of items) if (!dismissed.has(item.id)) count += 1;
+    return count;
+  });
   const explain = connectionError;
   // A saved sign-in that has to be unlocked or cleared before anyone can sign in: one card says so.
   const recovery = $derived((connectionLocked || staleSignIn) && !connection);
@@ -84,6 +113,7 @@
   setContext('photo-drop-hint', dropHint);
   setContext('app-banners', { get shown() { return anyBanner; }, get content() { return banners; } });
   let summaryRequest = 0; // bumped per request and on every sign-in and sign-out: only the latest reply applies
+  let lastSummaryAt = 0;
   // The server can refuse the summary until Two-Step Verification; Overview shows the Verify prompt for it.
   let summaryStepUp = $state<StepUpState>(noStepUp);
   let summaryLoading = $state(false);
@@ -97,12 +127,17 @@
     try { result = await invoke<ServerSummary>('server_summary'); }
     catch (error) { failed = error; }
     if (summaryRequest === asked) {
+      lastSummaryAt = Date.now();
       summaryLoading = false;
       summary = result;
       summaryStepUp = summaryStepUpAfter(summaryStepUp, result, failed, () => { summaryStepUp = noStepUp; void loadSummary(); });
       if (result && !availablePage(page, result.me?.isAdmin === true)) page = 'overview';
+      if (result) void invoke('tray_refresh').catch(() => {});
     }
-    void invoke('tray_refresh').catch(() => {});
+  }
+  function windowFocus() {
+    if (!native || !connection || document.hidden || summaryStepUp.request) return;
+    if (Date.now() - lastSummaryAt >= 30_000) void loadSummary();
   }
   async function offlinePhotos() {
     try { await invoke('open_offline_photos'); }
@@ -296,7 +331,7 @@
       try { localStorage.setItem(lastPageKey, JSON.stringify({ scope: connection.navigationScope, page })); }
       catch { /* Navigation works without storage. */ }
     }
-    if (focus) void tick().then(focusContent);
+    void ensurePage(next).then(() => { if (focus && page === next) void tick().then(focusContent); });
   }
   // The account menu: arrow keys, Home and End move between its items; Tab still works.
   function moveInMenu(to: 'first' | 'last' | 1 | -1) {
@@ -361,7 +396,7 @@
 {/snippet}
 
 <svelte:head><title>Frameleaf</title></svelte:head>
-<svelte:window onkeydown={keydown} ononline={networkBack} onpointerdown={event => { if (accountMenu && !(event.target as Element | null)?.closest?.('.acct-wrap')) accountMenu = false; }} />
+<svelte:window onkeydown={keydown} ononline={networkBack} onfocus={windowFocus} onpointerdown={event => { if (accountMenu && !(event.target as Element | null)?.closest?.('.acct-wrap')) accountMenu = false; }} />
 <a class="skip-link" href="#main-content" onclick={event => { event.preventDefault(); focusContent(); }}>Skip to main content</a>
 <div class="app">
   {#if connection && !addingLibrary}
@@ -373,7 +408,7 @@
           {#if !group.admin || isAdmin}
             <div class="sec">{group.section}</div>
             {#each group.items as item (item.id)}
-              <button class="nav-item" class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pages.indexOf(item.id) < 9 ? `${mac ? 'Meta' : 'Control'}+${pages.indexOf(item.id) + 1}` : undefined} onclick={event => go(item.id, event.detail === 0)}>
+              <button class="nav-item" class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pageIndex[item.id] <= 9 ? `${mac ? 'Meta' : 'Control'}+${pageIndex[item.id]}` : undefined} onpointerenter={() => { void ensurePage(item.id); }} onfocus={() => { void ensurePage(item.id); }} onclick={event => go(item.id, event.detail === 0)}>
                 <Icon name={item.icon} />{item.label}
                 {#if item.id === 'manager' && managerPaired}<span class="dot" aria-label="Paired"></span>{/if}
                 {#if item.id === 'catalogs'}<span class="soon">April</span>{/if}
@@ -433,23 +468,23 @@
     {:else if page === 'overview' || page === 'ai'}
       <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
     {:else if page === 'folders'}
-      <FoldersToBackUp />
+      {#if loadedPages.folders}{@const FoldersPage = loadedPages.folders}<FoldersPage />{/if}
     {:else if page === 'catalogs'}
-      <Catalogs onopen={target => go(target, true)} />
+      {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage onopen={(target: string) => go(target, true)} />{/if}
     {:else if page === 'sources'}
-      <PhotoSourcesPage />
+      {#if loadedPages.sources}{@const SourcesPage = loadedPages.sources}<SourcesPage />{/if}
     {:else if page === 'computer-backup'}
-      <ComputerBackup {native} />
+      {#if loadedPages['computer-backup']}{@const ComputerBackupPage = loadedPages['computer-backup']}<ComputerBackupPage {native} />{/if}
     {:else if page === 'manager'}
-      {#key managerRevision}<Manager onstate={paired => { managerPaired = paired; }} />{/key}
+      {#if loadedPages.manager}{@const ManagerPage = loadedPages.manager}{#key managerRevision}<ManagerPage onstate={(paired: boolean) => { managerPaired = paired; }} />{/key}{/if}
     {:else if page === 'backups'}
-      {#key managerRevision}<Backups onstate={paired => { managerPaired = paired; }} />{/key}
+      {#if loadedPages.backups}{@const BackupsPage = loadedPages.backups}{#key managerRevision}<BackupsPage onstate={(paired: boolean) => { managerPaired = paired; }} />{/key}{/if}
     {:else if page === 'cloud'}
-      <Cloud {native} />
+      {#if loadedPages.cloud}{@const CloudPage = loadedPages.cloud}<CloudPage {native} />{/if}
     {:else if page === 'wallet'}
-      <Wallet {native} />
+      {#if loadedPages.wallet}{@const WalletPage = loadedPages.wallet}<WalletPage {native} />{/if}
     {:else if page === 'remote'}
-      <Remote {native} {summary} {connection} onrefresh={loadSummary} />
+      {#if loadedPages.remote}{@const RemotePage = loadedPages.remote}<RemotePage {native} {summary} {connection} onrefresh={loadSummary} />{/if}
     {/if}
     {/key}
   </main>

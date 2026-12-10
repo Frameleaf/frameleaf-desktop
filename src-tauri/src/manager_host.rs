@@ -98,6 +98,31 @@ pub(crate) fn protect(path: &Path, checked: &mut BTreeSet<PathBuf>) -> Result<()
     }
 }
 
+pub(crate) fn sha256_file_stream(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "runtime_store_file_invalid")?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes {
+        return Err("runtime_store_file_invalid".into());
+    }
+    let mut file = fs::File::open(path).map_err(|_| "runtime_store_file_invalid")?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let count = file
+            .read(&mut buf)
+            .map_err(|_| "runtime_store_file_invalid")?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > max_bytes {
+            return Err("runtime_store_file_invalid".into());
+        }
+        hasher.update(&buf[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 pub struct Programs<'a> {
     pub(crate) runtime: &'a VerifiedHostRuntime,
     pub(crate) root: PathBuf,
@@ -806,7 +831,6 @@ impl Programs<'_> {
         start: &LocalStart<'_>,
     ) -> Result<NativeManager, String> {
         validate_configuration(config)?;
-        self.check()?;
         let profile_pins = protect_profile_parents(config)?;
         protect(&config.controller, &mut BTreeSet::new())?;
         if self.root.file_name() != Some(std::ffi::OsStr::new("payload")) {
@@ -986,8 +1010,7 @@ impl Programs<'_> {
         };
         protect(&config.controller, &mut BTreeSet::new())?;
         let code_lease = crate::package_lease::CodeLease::acquire(candidate)?;
-        let controller = crate::runtime_store::read_bounded(&config.controller, 256 * 1024 * 1024)?;
-        let controller_hash = format!("{:x}", Sha256::digest(&controller));
+        let controller_hash = sha256_file_stream(&config.controller, 256 * 1024 * 1024)?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

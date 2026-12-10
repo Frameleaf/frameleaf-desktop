@@ -13,6 +13,7 @@ use std::{
     },
     time::Duration,
 };
+use tauri::Emitter;
 
 #[derive(Clone, Serialize)]
 #[cfg_attr(test, derive(Debug))]
@@ -444,7 +445,11 @@ impl HostSetup {
     /// Carry this account's library to the selected package: one export run of the package it
     /// last ran with, a restore by the selected one, and the switch. This holds the owner for
     /// its whole duration, which is what keeps an update from starting during an export run.
-    pub(crate) async fn carry(&self, manifest: String) -> Result<View, String> {
+    pub(crate) async fn carry(
+        &self,
+        manifest: String,
+        app: &tauri::AppHandle,
+    ) -> Result<View, String> {
         let owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
         if owner.is_some() {
             return Err("native_host_stop_required".into());
@@ -453,21 +458,31 @@ impl HostSetup {
         self.cancel.store(false, Ordering::Release);
         self.active.store(true, Ordering::Release);
         self.set("carrying", None, Some(installation.clone()));
-        let (record, cancel, step) = (
+        let base_view = self.snapshot();
+        let _ = app.emit_to("main", "local-host-status", base_view.clone());
+        let (record, cancel, step, emit_app) = (
             installation.clone(),
             self.cancel.clone(),
             self.carry_step.clone(),
+            app.clone(),
         );
         let result = tauri::async_runtime::spawn_blocking(move || {
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 CarryPlan::read(&record)?.run(&cancel, &|name| {
-                    *step.lock().unwrap_or_else(|error| error.into_inner()) = Some(name);
+                    let mut guard = step.lock().unwrap_or_else(|error| error.into_inner());
+                    if *guard != Some(name) {
+                        *guard = Some(name);
+                        drop(guard);
+                        let mut status = base_view.clone();
+                        status.carry_step = Some(name);
+                        let _ = emit_app.emit_to("main", "local-host-status", status);
+                    }
                 })
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
             {
-                let _ = (record, cancel, step);
+                let _ = (record, cancel, step, emit_app, base_view);
                 Err("host_carry_platform_unsupported".to_string())
             }
         })
@@ -489,8 +504,10 @@ impl HostSetup {
             Some(installation),
         );
         drop(owner);
+        let final_view = self.snapshot();
+        let _ = app.emit_to("main", "local-host-status", final_view.clone());
         result?;
-        Ok(self.snapshot())
+        Ok(final_view)
     }
     /// The person confirms the carried library works. Nothing is removed by this.
     pub(crate) async fn carry_confirm(&self, manifest: String) -> Result<CarryView, String> {
@@ -1413,8 +1430,9 @@ fn package_files(
         return Err("host_install_record_invalid".into());
     }
     let layout = record.layout()?;
-    let controller = crate::runtime_store::read_bounded(&layout.controller, 256 * 1024 * 1024)?;
-    if format!("{:x}", Sha256::digest(controller)) != record.controller_sha256 {
+    if crate::manager_host::sha256_file_stream(&layout.controller, 256 * 1024 * 1024)?
+        != record.controller_sha256
+    {
         return Err("host_install_controller_changed".into());
     }
     let raw = crate::runtime_store::read_bounded(

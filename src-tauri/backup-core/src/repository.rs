@@ -308,6 +308,29 @@ impl Repository {
         Ok(())
     }
 
+    /// Parses a pack's trailer directly from its full downloaded bytes.
+    pub fn parse_trailer(&self, pack: &str, body: &[u8]) -> Result<Vec<PackEntry>> {
+        let footer_len = PACK_FOOTER as usize;
+        if body.len() < footer_len {
+            return Err(Error::Unseal);
+        }
+        let footer = &body[body.len() - footer_len..];
+        if &footer[4..] != PACK_MAGIC {
+            return Err(Error::Unseal);
+        }
+        let length = u32::from_be_bytes(footer[..4].try_into().unwrap()) as usize;
+        let needed = footer_len.checked_add(length).ok_or(Error::Unseal)?;
+        if body.len() < needed {
+            return Err(Error::Unseal);
+        }
+        let trailer_start = body.len() - needed;
+        decode_entries(&unseal(
+            &self.keys.meta,
+            pack.as_bytes(),
+            &body[trailer_start..trailer_start + length],
+        )?)
+    }
+
     /// A pack's own list of what it holds. This, not the index, is the authority.
     pub fn read_trailer(&self, pack: &str) -> Result<Vec<PackEntry>> {
         let footer = self.store.get(pack, Some(ByteRange::Suffix(PACK_FOOTER)))?;
@@ -479,6 +502,7 @@ pub struct PackWriter {
     pub written: Vec<WrittenPack>,
     pub stored_bytes: u64,
     target: usize,
+    max_chunk: usize,
     parts: Vec<u8>,
     entries: Vec<PackEntry>,
     pending: HashSet<Id>,
@@ -486,10 +510,15 @@ pub struct PackWriter {
 
 impl PackWriter {
     pub fn new(target: usize) -> Self {
+        Self::with_max_chunk(target, target.min(DEFAULT_CHUNKER.max))
+    }
+
+    pub fn with_max_chunk(target: usize, max_chunk: usize) -> Self {
         PackWriter {
             written: Vec::new(),
             stored_bytes: 0,
             target,
+            max_chunk,
             parts: Vec::new(),
             entries: Vec::new(),
             pending: HashSet::new(),
@@ -512,6 +541,12 @@ impl PackWriter {
 
     /// A blob already in its stored form, as copied out of another pack. Stored even if the index knows it.
     pub fn add_sealed(&mut self, repository: &mut Repository, id: &Id, blob: &[u8]) -> Result<()> {
+        if self.entries.is_empty()
+            && self.parts.capacity() < self.target.saturating_add(self.max_chunk)
+        {
+            self.parts
+                .reserve(self.target.saturating_add(self.max_chunk));
+        }
         self.entries.push(PackEntry {
             id: *id,
             offset: self.parts.len() as u32,

@@ -34,6 +34,10 @@ struct State {
     failures: VecDeque<(u16, &'static str)>,
     /// Parts from this number on are refused.
     refuse_parts_from: Option<u32>,
+    /// This part number returns 403 AccessDenied.
+    forbid_part: Option<u32>,
+    /// This part number reads the body and never sends a response.
+    stall_part: Option<u32>,
 }
 
 fn decode(text: &str) -> String {
@@ -135,6 +139,9 @@ fn answer(
         }
         ("PUT", _, Some(upload)) => {
             let number: u32 = query["partNumber"].parse().unwrap();
+            if state.forbid_part == Some(number) {
+                return error(403, "AccessDenied");
+            }
             if state.refuse_parts_from.is_some_and(|from| number >= from) {
                 return error(400, "InvalidPart");
             }
@@ -221,7 +228,9 @@ fn stand_in() -> (String, Arc<Mutex<State>>) {
                             .get("content-length")
                             .map_or(0, |length| length.parse().unwrap())
                     ];
-                    reader.read_exact(&mut body).unwrap();
+                    if reader.read_exact(&mut body).is_err() {
+                        break;
+                    }
                     let (path, query_text) = target.split_once('?').unwrap_or((&target, ""));
                     let query: BTreeMap<String, String> = query_text
                         .split('&')
@@ -231,7 +240,7 @@ fn stand_in() -> (String, Arc<Mutex<State>>) {
                             (decode(name), decode(value))
                         })
                         .collect();
-                    let (status, extra, reply) = {
+                    let reply_or_stall = {
                         let mut state = state.lock().unwrap();
                         state.seen.push(Seen {
                             method: method.clone(),
@@ -240,7 +249,24 @@ fn stand_in() -> (String, Arc<Mutex<State>>) {
                             range: headers.get("range").cloned(),
                             token: headers.get("x-amz-security-token").cloned(),
                         });
-                        answer(&mut state, &method, path, &query, &headers, body)
+                        let should_stall = method == "PUT"
+                            && query.contains_key("uploadId")
+                            && state.stall_part.is_some_and(|part| {
+                                query
+                                    .get("partNumber")
+                                    .and_then(|value| value.parse::<u32>().ok())
+                                    == Some(part)
+                            });
+                        if should_stall {
+                            None
+                        } else {
+                            Some(answer(&mut state, &method, path, &query, &headers, body))
+                        }
+                    };
+                    let Some((status, extra, reply)) = reply_or_stall else {
+                        let mut drain = [0u8; 64];
+                        while reader.read(&mut drain).unwrap_or(0) > 0 {}
+                        return;
                     };
                     let mut response =
                         format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n", reply.len());
@@ -429,6 +455,91 @@ fn removes_the_parts_of_an_upload_that_fails() {
         .iter()
         .any(|call| call.method == "DELETE" && call.query.contains("uploadId")));
     assert!(!state.objects.contains_key("r/v1/vault/p/big"));
+}
+
+#[test]
+fn bounds_stalled_part_when_another_part_fails_and_aborts_upload() {
+    let (address, state) = stand_in();
+    let mut options = S3Options::new(
+        &address,
+        "us-east-1",
+        "bucket",
+        Box::new(|_| {
+            Ok(S3Credentials {
+                access_key_id: "AKID".into(),
+                secret_access_key: "secret".into(),
+                session_token: Some("token".into()),
+            })
+        }),
+    );
+    options.prefix = "r/v1/vault/".into();
+    options.retry_delays = vec![Duration::from_secs(5), Duration::from_secs(5)];
+    options.part_size = 2048;
+    options.part_timeout = Duration::from_millis(200);
+    let store = S3Store::new(options).unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        s.forbid_part = Some(1);
+        s.stall_part = Some(2);
+    }
+
+    let started = std::time::Instant::now();
+    let result = store.put("p/stalled", &noise(4096, 9));
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stalled part blocked upload failure for {elapsed:?}"
+    );
+    match result {
+        Err(Error::S3 {
+            status: Some(403),
+            code: Some(code),
+            ..
+        }) => assert_eq!(code, "AccessDenied"),
+        other => panic!("expected 403 AccessDenied from part 1, got {other:?}"),
+    }
+    let state = state.lock().unwrap();
+    assert!(
+        state.uploads.is_empty(),
+        "the unfinished upload was aborted"
+    );
+    assert!(state
+        .seen
+        .iter()
+        .any(|call| call.method == "DELETE" && call.query.contains("uploadId")));
+    assert!(!state.objects.contains_key("r/v1/vault/p/stalled"));
+}
+
+#[test]
+fn rate_limited_multipart_upload_scales_part_timeout_with_upload_limit() {
+    let (address, state) = stand_in();
+    let mut options = S3Options::new(
+        &address,
+        "us-east-1",
+        "bucket",
+        Box::new(|_| {
+            Ok(S3Credentials {
+                access_key_id: "AKID".into(),
+                secret_access_key: "secret".into(),
+                session_token: Some("token".into()),
+            })
+        }),
+    );
+    options.prefix = "r/v1/vault/".into();
+    options.retry_delays = vec![];
+    options.part_size = 2048;
+    // Shorter than the ~0.5s needed at 8 KiB/s across 2 workers, so success requires rate-aware scaling.
+    options.part_timeout = Duration::from_millis(100);
+    options.upload_limit = Some(Arc::new(|| Some(8 * 1024)));
+    let store = S3Store::new(options).unwrap();
+
+    let payload = noise(4096, 11);
+    store.put("p/throttled", &payload).unwrap();
+    assert_eq!(
+        state.lock().unwrap().objects["r/v1/vault/p/throttled"],
+        payload
+    );
 }
 
 #[test]

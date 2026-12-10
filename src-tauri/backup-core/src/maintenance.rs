@@ -183,10 +183,12 @@ pub fn verify(repository: &mut Repository, read_pack: Option<PackFilter>) -> Res
         report.packs_read += 1;
         let whole = (|| -> Result<()> {
             let body = repository.store.get(pack, None)?;
-            for entry in repository.read_trailer(pack)? {
-                let blob = body
-                    .get(entry.offset as usize..(entry.offset + entry.length) as usize)
-                    .ok_or(Error::Unseal)?;
+            for entry in repository.parse_trailer(pack, &body)? {
+                let end = entry
+                    .offset
+                    .checked_add(entry.length)
+                    .ok_or(Error::Unseal)? as usize;
+                let blob = body.get(entry.offset as usize..end).ok_or(Error::Unseal)?;
                 if blob_id(
                     &repository.keys,
                     &open_blob(&repository.keys, &entry.id, blob)?,

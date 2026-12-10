@@ -1,3 +1,24 @@
+<script module lang="ts">
+  // A dropped or sent selection has no saved folder permission and is started again by sending it again, so
+  // these codes need different advice here than their shared copy in errors.ts gives for a folder copy.
+  const messages: Record<string, string> = {
+    source_selection_changed: 'This preview has changed. Send or drop the folder or files again.',
+    source_root_changed: 'This folder was replaced after the preview. Send or drop the items again.',
+    source_item_changed: 'A file changed after the preview. Remove this import and select the items again to approve the new version.',
+    source_item_invalid: 'Choose ordinary local photos or videos. Links and cloud-only files cannot be copied this way.',
+    source_watch_local_required: 'Choose a folder or files stored on this computer.',
+    sign_in_required: 'Sign in to your Frameleaf library, then send the selection again.',
+    source_no_media: 'No available photos or videos were found.',
+    source_inventory_partial: 'The full folder could not be checked. Choose a smaller accessible folder.',
+    source_upload_budget_required: 'Approve the displayed upload allowance before resuming.',
+    source_upload_budget_exhausted: 'The approved upload allowance was used. Approve more data before resuming.',
+    source_server_processing: 'Your server is still finishing a photo. Resume to check again.',
+    source_stop_confirmation_pending: 'Copying stopped here. Your server could not confirm the stop yet.',
+    metered_network: 'Copying is paused until you resume on an unmetered connection.',
+    network_unknown: 'Could not confirm an unmetered connection. Try again when connected.',
+  };
+</script>
+
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
   import { getContext, onMount, type Snippet } from 'svelte';
@@ -44,24 +65,6 @@
   const job = $derived(status?.job);
   const terminal = $derived(job?.state === 'complete' || job?.state === 'cancelled');
   const allowance = $derived(!!job && !job.albumPending && !terminal && !['copying', 'queued'].includes(job.state) && (job.uploadRemaining === null || job.code === 'source_upload_budget_exhausted'));
-  // A dropped or sent selection has no saved folder permission and is started again by sending it again, so
-  // these codes need different advice here than their shared copy in errors.ts gives for a folder copy.
-  const messages: Record<string, string> = {
-    source_selection_changed: 'This preview has changed. Send or drop the folder or files again.',
-    source_root_changed: 'This folder was replaced after the preview. Send or drop the items again.',
-    source_item_changed: 'A file changed after the preview. Remove this import and select the items again to approve the new version.',
-    source_item_invalid: 'Choose ordinary local photos or videos. Links and cloud-only files cannot be copied this way.',
-    source_watch_local_required: 'Choose a folder or files stored on this computer.',
-    sign_in_required: 'Sign in to your Frameleaf library, then send the selection again.',
-    source_no_media: 'No available photos or videos were found.',
-    source_inventory_partial: 'The full folder could not be checked. Choose a smaller accessible folder.',
-    source_upload_budget_required: 'Approve the displayed upload allowance before resuming.',
-    source_upload_budget_exhausted: 'The approved upload allowance was used. Approve more data before resuming.',
-    source_server_processing: 'Your server is still finishing a photo. Resume to check again.',
-    source_stop_confirmation_pending: 'Copying stopped here. Your server could not confirm the stop yet.',
-    metered_network: 'Copying is paused until you resume on an unmetered connection.',
-    network_unknown: 'Could not confirm an unmetered connection. Try again when connected.',
-  };
   const explain = (code: unknown) => messages[String(code)] ?? explainError(code, 'This import could not finish. Check your library connection and try again.');
 
   async function refresh() {
@@ -204,7 +207,7 @@
     {#if preview}
       <p><strong>{preview.path}</strong></p>
       <p>{preview.count.toLocaleString()} photos or videos · {formatBytes(preview.bytes)}{preview.skipped ? ` · ${preview.skipped} unavailable or excluded entries skipped` : ''}</p>
-      {#if preview.names.length}<ul class="drop-list">{#each preview.names as name (name)}<li>{name}</li>{/each}</ul>{/if}
+      {#if preview.names.length}<ul class="drop-list">{#each preview.names as name, i (`${i}:${name}`)}<li>{name}</li>{/each}</ul>{/if}
       <PhotoImportDestination bind:albumMode bind:destination disabled={busy} onchange={() => { allowed = false; }} />
       <label class="check"><input type="checkbox" bind:checked={allowed} disabled={busy} /> Allow these items to be copied to the selected destination. Originals stay in place.</label>
     {:else if status}

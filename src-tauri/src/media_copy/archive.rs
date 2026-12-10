@@ -183,12 +183,11 @@ fn bounded_directory(
     Ok(start)
 }
 
-fn stored_entry<'a, R: Read + Seek>(
+fn stored_entry_by_index<'a, R: Read + Seek>(
     archive: &'a mut ZipArchive<R>,
-    name: &str,
+    index: usize,
     size: u64,
 ) -> Result<zip::read::ZipFile<'a, R>, &'static str> {
-    let index = archive.index_for_name_raw(name.as_bytes()).ok_or(INVALID)?;
     let file = archive.by_index(index).map_err(|_| INVALID)?;
     if !file.is_file()
         || file
@@ -203,13 +202,23 @@ fn stored_entry<'a, R: Read + Seek>(
     Ok(file)
 }
 
-fn check_file<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
+fn stored_entry<'a, R: Read + Seek>(
+    archive: &'a mut ZipArchive<R>,
     name: &str,
+    size: u64,
+) -> Result<zip::read::ZipFile<'a, R>, &'static str> {
+    let index = archive.index_for_name_raw(name.as_bytes()).ok_or(INVALID)?;
+    stored_entry_by_index(archive, index, size)
+}
+
+fn check_file_by_index<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
     digest: &FileDigest,
     check: &impl Fn() -> Result<(), &'static str>,
+    on_bytes: &mut impl FnMut(u64),
 ) -> Result<(), &'static str> {
-    let mut file = stored_entry(archive, name, digest.bytes)?;
+    let mut file = stored_entry_by_index(archive, index, digest.bytes)?;
     let mut sha = Sha256::new();
     let mut bytes = 0;
     let mut buffer = [0_u8; 128 * 1024];
@@ -221,6 +230,7 @@ fn check_file<R: Read + Seek>(
         }
         sha.update(&buffer[..read]);
         bytes += read as u64;
+        on_bytes(read as u64);
     }
     if bytes != digest.bytes || format!("{:x}", sha.finalize()) != digest.sha256 {
         return Err(INVALID);
@@ -228,13 +238,54 @@ fn check_file<R: Read + Seek>(
     Ok(())
 }
 
+fn check_file<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    digest: &FileDigest,
+    check: &impl Fn() -> Result<(), &'static str>,
+    on_bytes: &mut impl FnMut(u64),
+) -> Result<(), &'static str> {
+    let index = archive.index_for_name_raw(name.as_bytes()).ok_or(INVALID)?;
+    check_file_by_index(archive, index, digest, check, on_bytes)
+}
+
+/// Wraps a reader to compute SHA-256 and byte count in a single pass while lines are parsed.
+struct HashingReader<R> {
+    inner: R,
+    sha: Sha256,
+    bytes: u64,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.sha.update(&buf[..count]);
+            self.bytes += count as u64;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn verify(
-    mut reader: impl Read + Seek,
+    reader: impl Read + Seek,
     manifest: &Manifest,
     authoritative: &[u8],
     check: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    verify_with_progress(reader, manifest, authoritative, check, |_| {})
+}
+
+pub(super) fn verify_with_progress(
+    reader: impl Read + Seek,
+    manifest: &Manifest,
+    authoritative: &[u8],
+    check: impl Fn() -> Result<(), &'static str>,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<(), &'static str> {
     check()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, reader);
     let entry_limit = manifest.counts.exported * 2 + manifest.files.len() + 1;
     let expected_start = bounded_directory(&mut reader, entry_limit)?;
     let mut archive = ZipArchive::with_config(
@@ -258,10 +309,19 @@ pub(super) fn verify(
         return Err(INVALID);
     }
     for (path, digest) in &manifest.files {
-        check_file(&mut archive, path, digest, &check)?;
+        if path == INDEX {
+            continue;
+        }
+        check_file(&mut archive, path, digest, &check, &mut on_bytes)?;
     }
+    // Hash `assets.jsonl` in a single pass while streaming and parsing each JSON line.
     let index = &manifest.files[INDEX];
-    let mut reader = BufReader::new(stored_entry(&mut archive, INDEX, index.bytes)?);
+    let hashing = HashingReader {
+        inner: stored_entry(&mut archive, INDEX, index.bytes)?,
+        sha: Sha256::new(),
+        bytes: 0,
+    };
+    let mut reader = BufReader::with_capacity(128 * 1024, hashing);
     let mut seen = BTreeSet::new();
     let mut expected = BTreeMap::new();
     let mut total = 0_u64;
@@ -310,15 +370,29 @@ pub(super) fn verify(
             }
         }
     }
-    drop(reader);
+    let HashingReader { inner, sha, bytes } = reader.into_inner();
+    drop(inner);
+    if bytes != index.bytes || format!("{:x}", sha.finalize()) != index.sha256 {
+        return Err(INVALID);
+    }
+    on_bytes(bytes);
     if seen.len() != manifest.counts.exported
         || total != manifest.counts.bytes
         || archive.len() != expected.len() + manifest.files.len() + 1
     {
         return Err(INVALID);
     }
+    // Verify Stored ZIP entries in archive offset order so verification reads sequentially instead
+    // of seeking randomly across the archive.
+    let mut ordered = Vec::with_capacity(expected.len());
     for (name, digest) in expected {
-        check_file(&mut archive, &name, &digest, &check)?;
+        let idx = archive.index_for_name_raw(name.as_bytes()).ok_or(INVALID)?;
+        let entry = archive.by_index_data(idx).map_err(|_| INVALID)?;
+        ordered.push((entry.header_start(), idx, digest));
+    }
+    ordered.sort_unstable_by_key(|(offset, idx, _)| (*offset, *idx));
+    for (_, idx, digest) in ordered {
+        check_file_by_index(&mut archive, idx, &digest, &check, &mut on_bytes)?;
     }
     Ok(())
 }

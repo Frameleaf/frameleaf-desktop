@@ -102,6 +102,70 @@ pub struct SavedWorker {
     pub next_sequence: u32,
 }
 
+pub const SEQUENCE_BLOCK_STRIDE: u32 = 256;
+
+/// Reserve a monotonic sequence proof using block checkpointing: persists `next_sequence + stride`
+/// to durable storage once every `stride` requests so hot-path requests incur zero OS Keychain I/O
+/// while still guaranteeing a crash can only skip unused counters and never replay one.
+#[allow(dead_code)]
+pub fn reserve_proof_batched(
+    saved: &mut SavedWorker,
+    reserved_until: &mut u32,
+    identity: &DeviceIdentity,
+    operation: &str,
+    payload: &str,
+    persist: impl FnOnce(&SavedWorker) -> Result<(), String>,
+) -> Result<WorkerProof, String> {
+    reserve_proof_batched_at(
+        saved,
+        reserved_until,
+        identity,
+        operation,
+        payload,
+        0,
+        persist,
+    )
+}
+pub fn reserve_proof_batched_at(
+    saved: &mut SavedWorker,
+    reserved_until: &mut u32,
+    identity: &DeviceIdentity,
+    operation: &str,
+    payload: &str,
+    clock_skew_ms: i64,
+    persist: impl FnOnce(&SavedWorker) -> Result<(), String>,
+) -> Result<WorkerProof, String> {
+    if saved.next_sequence == 0 || saved.next_sequence > 2_147_483_647 {
+        return Err("worker_session_renewal_required".into());
+    }
+    let sequence = saved.next_sequence;
+    let mut proof = WorkerProof {
+        session_id: saved.session_id.clone(),
+        sequence,
+        timestamp: server_time(clock_skew_ms)?,
+        signature: String::new(),
+    };
+    if sequence >= *reserved_until {
+        let next_reserved = sequence
+            .saturating_add(SEQUENCE_BLOCK_STRIDE)
+            .min(2_147_483_647);
+        let mut checkpoint = saved.clone();
+        checkpoint.next_sequence = next_reserved;
+        persist(&checkpoint)?;
+        *reserved_until = next_reserved;
+    }
+    saved.next_sequence = sequence + 1;
+    proof.signature = identity.sign(&worker_message(
+        &saved.server_id,
+        saved.authorization_epoch,
+        &saved.worker_token,
+        &proof,
+        operation,
+        payload,
+    ));
+    Ok(proof)
+}
+
 pub fn reserve_proof(
     saved: &mut SavedWorker,
     identity: &DeviceIdentity,

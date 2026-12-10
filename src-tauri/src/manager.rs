@@ -365,7 +365,16 @@ fn canonical_origin(value: &str) -> Result<String, String> {
     }
     Ok(origin)
 }
-fn certificate_der(pem: &str) -> Result<Vec<u8>, String> {
+#[cfg(not(test))]
+type PinnedManagerClient = (std::time::Instant, (String, String), Client);
+#[cfg(not(test))]
+static SYSTEM_MANAGER_CLIENT: std::sync::Mutex<Option<(std::time::Instant, Client)>> =
+    std::sync::Mutex::new(None);
+#[cfg(not(test))]
+static PINNED_MANAGER_CLIENT: std::sync::Mutex<Option<PinnedManagerClient>> =
+    std::sync::Mutex::new(None);
+
+fn certificate_der(pem: &str) -> Result<(Vec<u8>, reqwest::Certificate), String> {
     if pem.len() > 16_384 {
         return Err("manager_certificate_invalid".into());
     }
@@ -384,51 +393,114 @@ fn certificate_der(pem: &str) -> Result<Vec<u8>, String> {
     if STANDARD.encode(&der) != encoded {
         return Err("manager_certificate_invalid".into());
     }
-    reqwest::Certificate::from_der(&der).map_err(|_| "manager_certificate_invalid")?;
-    Ok(der)
+    let certificate =
+        reqwest::Certificate::from_der(&der).map_err(|_| "manager_certificate_invalid")?;
+    Ok((der, certificate))
 }
 pub fn certificate_fingerprint(pem: &str) -> Result<String, String> {
-    Ok(format!("{:x}", Sha256::digest(certificate_der(pem)?)))
+    Ok(format!("{:x}", Sha256::digest(certificate_der(pem)?.0)))
 }
-pub fn manager_client(
-    origin: &str,
-    pem: Option<&str>,
-    approved: Option<&str>,
-) -> Result<Client, String> {
-    if normalize_manager(origin)?.scheme() == "http" && (pem.is_some() || approved.is_some()) {
-        return Err("manager_http_certificate_invalid".into());
-    }
-    // A Manager reached over plain HTTP by a name (one just paired, or a saved one after a
-    // restart) is held to home addresses from here on.
-    crate::connection::hold_plain_http_name(&normalize_manager(origin)?);
-    let mut builder = Client::builder()
-        // And connected to directly: a proxy would look the name up itself and be handed the
-        // password or the grant's proof.
+fn base_manager_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        // Connected directly for plain-HTTP home names: a proxy would look the name up itself and
+        // be handed the password or the grant's proof.
         .proxy(crate::transport::server_proxy())
         .redirect(reqwest::redirect::Policy::none())
         // A Manager reached over plain HTTP by name is connected to at home addresses only.
         .dns_resolver(std::sync::Arc::new(crate::connection::HomeResolver))
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(30))
-        .user_agent(concat!("FrameleafDesktop/", env!("CARGO_PKG_VERSION")));
+        .pool_idle_timeout(Duration::from_secs(4))
+        .user_agent(concat!("FrameleafDesktop/", env!("CARGO_PKG_VERSION")))
+}
+fn pinned_manager_client(
+    origin_key: String,
+    pem: &str,
+    approved: Option<&str>,
+) -> Result<Client, String> {
+    let (der, certificate) = certificate_der(pem)?;
+    let digest = format!("{:x}", Sha256::digest(&der));
+    if let Some(approved) = approved {
+        if !hex(approved, 64) || digest != approved {
+            return Err("manager_certificate_approval_changed".into());
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let key = (origin_key, digest);
+        let mut guard = PINNED_MANAGER_CLIENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, cached_key, client)) = guard
+            .as_ref()
+            .filter(|(built, _, _)| built.elapsed() < Duration::from_secs(60))
+        {
+            if cached_key == &key {
+                return Ok(client.clone());
+            }
+        }
+        // A pinned Manager trusts only its approved certificate: no bundled or system roots.
+        let client = base_manager_client_builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(certificate)
+            .build()
+            .map_err(|_| "network_client_unavailable")?;
+        *guard = Some((std::time::Instant::now(), key, client.clone()));
+        Ok(client)
+    }
+    #[cfg(test)]
+    {
+        let _ = (origin_key, digest);
+        // A pinned Manager trusts only its approved certificate: no bundled or system roots.
+        base_manager_client_builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(certificate)
+            .build()
+            .map_err(|_| "network_client_unavailable".into())
+    }
+}
+pub fn manager_client(
+    origin: &str,
+    pem: Option<&str>,
+    approved: Option<&str>,
+) -> Result<Client, String> {
+    let url = normalize_manager(origin)?;
+    if url.scheme() == "http" && (pem.is_some() || approved.is_some()) {
+        return Err("manager_http_certificate_invalid".into());
+    }
+    // A Manager reached over plain HTTP by a name (one just paired, or a saved one after a
+    // restart) is held to home addresses from here on.
+    crate::connection::hold_plain_http_name(&url);
     match (pem, approved) {
         // System trust: the operating system's trust store, plus the bundled public roots.
-        (None, None) => {}
-        (Some(pem), Some(approved)) => {
-            let der = certificate_der(pem)?;
-            if !hex(approved, 64) || format!("{:x}", Sha256::digest(&der)) != approved {
-                return Err("manager_certificate_approval_changed".into());
+        (None, None) => {
+            #[cfg(not(test))]
+            {
+                let mut guard = SYSTEM_MANAGER_CLIENT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some((_, client)) = guard
+                    .as_ref()
+                    .filter(|(built, _)| built.elapsed() < Duration::from_secs(60))
+                {
+                    return Ok(client.clone());
+                }
+                let client = base_manager_client_builder()
+                    .build()
+                    .map_err(|_| "network_client_unavailable")?;
+                *guard = Some((std::time::Instant::now(), client.clone()));
+                Ok(client)
             }
-            // A pinned Manager trusts only its approved certificate: no bundled or system roots.
-            builder = builder.tls_built_in_root_certs(false).add_root_certificate(
-                reqwest::Certificate::from_der(&der).map_err(|_| "manager_certificate_invalid")?,
-            );
+            #[cfg(test)]
+            base_manager_client_builder()
+                .build()
+                .map_err(|_| "network_client_unavailable".into())
         }
-        _ => return Err("manager_certificate_approval_required".into()),
+        (Some(pem), Some(approved)) => {
+            pinned_manager_client(url.origin().ascii_serialization(), pem, Some(approved))
+        }
+        _ => Err("manager_certificate_approval_required".into()),
     }
-    builder
-        .build()
-        .map_err(|_| "network_client_unavailable".into())
 }
 /// A short lowercase code Manager may show to people; never a path, sentence or secret.
 fn public_code(value: &str) -> bool {
@@ -894,16 +966,17 @@ fn prepare_scoped(
     })
 }
 fn saved_client(saved: &SavedManager) -> Result<Client, String> {
-    let fingerprint = saved
-        .certificate_pem
-        .as_deref()
-        .map(certificate_fingerprint)
-        .transpose()?;
-    manager_client(
-        &saved.origin,
-        saved.certificate_pem.as_deref(),
-        fingerprint.as_deref(),
-    )
+    let url = normalize_manager(&saved.origin)?;
+    match saved.certificate_pem.as_deref() {
+        None => manager_client(&saved.origin, None, None),
+        Some(pem) => {
+            if url.scheme() == "http" {
+                return Err("manager_http_certificate_invalid".into());
+            }
+            crate::connection::hold_plain_http_name(&url);
+            pinned_manager_client(url.origin().ascii_serialization(), pem, None)
+        }
+    }
 }
 pub async fn send(
     saved: &SavedManager,

@@ -123,7 +123,6 @@ h1, h2, h3, p { margin: 0; }
 .nav-item:hover { background: color-mix(in srgb, var(--sidebar-active) 60%, transparent); }
 .nav-item.on, .nav-item[aria-current="page"] { background: var(--sidebar-active); }
 .nav-item .dot { margin-left: auto; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: block; flex-shrink: 0; }
-.nav-item .dot.warn { background: var(--warning-dot); }
 .nav-item .badge { margin-left: auto; min-width: 18px; height: 18px; padding: 0 6px; border-radius: 9px; background: var(--warning-dot); color: #1d1d1f; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
 .acct { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 8px 9px; border-radius: 8px; background: var(--acct-bg); border: 1px solid var(--border); width: 100%; text-align: left; color: inherit; position: relative; }
 .acct .av, .av { width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-text); display: inline-flex; align-items: center; justify-content: center; font-weight: 600; font-size: 12px; flex-shrink: 0; }
@@ -285,7 +284,6 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 75%, transparent); }
 .table tbody tr:first-child td { border-top: 0; }
 .table td.right, .table th.right { text-align: right; white-space: nowrap; }
 .table td small { color: var(--muted); font-size: 12px; display: block; }
-.sr { position: absolute; left: -9999px; }
 
 /* ---------- sheet ---------- */
 .sheet::backdrop { background: var(--dim); }
@@ -404,7 +402,7 @@ button.link:disabled { color: var(--muted); cursor: default; }
 .platform-windows .sheet { top: 80px; max-height: calc(100vh - 112px); }
 .platform-windows .sheet h2 { font-size: 16px; }
 .platform-windows .sheet p, .platform-windows .sheet label:not(.check), .platform-windows .seg button { font-size: 14px; }
-.platform-windows input[type="text"], .platform-windows input[type="url"], .platform-windows input[type="email"], .platform-windows input[type="password"], .platform-windows select { font-size: 14px; }
+.platform-windows input[type="text"], .platform-windows input[type="url"], .platform-windows input[type="email"], .platform-windows input[type="password"], .platform-windows input[type="number"], .platform-windows input[type="search"], .platform-windows input[type="time"], .platform-windows select { font-size: 14px; }
 
 /* ---------- platform: Linux (GNOME) ---------- */
 .platform-linux { --radius: 6px; --radius-group: 12px; --control: 34px; --sidebar-width: 236px; font-size: 14px; }
@@ -432,4 +430,8 @@ button.link:disabled { color: var(--muted); cursor: default; }
   .kv div, .tile div { border-left: 0; border-top: 1px solid var(--border); }
   .form-row { grid-template-columns: 1fr; gap: 6px; }
   .form-row > label { text-align: left; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; }
+  .toggle, .toggle::after, .progress span { transition: none; }
 }

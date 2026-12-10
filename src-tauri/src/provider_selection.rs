@@ -905,6 +905,69 @@ impl Runtimes {
             .installed
             .qualify(cache, private_root, spec, fixture, cancel)
     }
+    /// Reserve distinct ephemeral loopback ports simultaneously to eliminate port-reuse races.
+    fn reserve_ports(count: usize) -> Result<Vec<u16>, String> {
+        let mut listeners = Vec::with_capacity(count);
+        let mut ports = Vec::with_capacity(count);
+        for _ in 0..count {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .map_err(|_| "runtime_port_unavailable")?;
+            let port = listener
+                .local_addr()
+                .map_err(|_| "runtime_port_unavailable")?
+                .port();
+            ports.push(port);
+            listeners.push(listener);
+        }
+        drop(listeners);
+        Ok(ports)
+    }
+    /// Start direct pipelined sidecar lanes straight from approved profiles (no qualification reports).
+    pub(crate) fn start_direct(
+        &self,
+        groups: &[Vec<ApprovedProfile>],
+        cache: &Path,
+        private_root: &Path,
+        threads: u32,
+    ) -> Result<crate::native_predictor::DirectPredictor, String> {
+        let mut cpu_models: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut accel_models: Vec<(String, Vec<u8>)> = Vec::new();
+        let accel_provider = self
+            .accelerated
+            .as_ref()
+            .map(|lane| lane.installed.provider());
+        for group in groups {
+            for profile in group {
+                let pair = (profile.model_key().to_owned(), profile.spec_json()?);
+                if Some(profile.provider()) == accel_provider {
+                    accel_models.push(pair);
+                } else {
+                    cpu_models.push(pair);
+                }
+            }
+        }
+        let lane_count =
+            usize::from(!cpu_models.is_empty()) + usize::from(!accel_models.is_empty());
+        let ports = Self::reserve_ports(lane_count)?;
+        let mut port_iter = ports.into_iter();
+        let mut runtimes: Vec<crate::native_predictor::DirectLaneSpec<'_>> = Vec::new();
+        if !cpu_models.is_empty() {
+            runtimes.push((&self.cpu.installed, port_iter.next().unwrap(), cpu_models));
+        }
+        if !accel_models.is_empty() {
+            let lane = self
+                .accelerated
+                .as_ref()
+                .ok_or("worker_provider_unavailable")?;
+            runtimes.push((&lane.installed, port_iter.next().unwrap(), accel_models));
+        }
+        crate::native_predictor::DirectPredictor::start_lanes(
+            &runtimes,
+            cache,
+            private_root,
+            threads,
+        )
+    }
     /// One process per runtime that has a qualified binding; `port` serves the first.
     pub(crate) fn start(
         &self,
@@ -917,13 +980,21 @@ impl Runtimes {
     ) -> Result<NativePredictor, String> {
         let mut runtimes = vec![(&self.cpu.installed, port)];
         if let Some(lane) = &self.accelerated {
-            let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .map_err(|_| "runtime_port_unavailable")?;
-            let second = reservation
-                .local_addr()
-                .map_err(|_| "runtime_port_unavailable")?
-                .port();
-            drop(reservation);
+            // Reserve until we get a port distinct from `port`.
+            let mut held = Vec::new();
+            let second = loop {
+                let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .map_err(|_| "runtime_port_unavailable")?;
+                let candidate = listener
+                    .local_addr()
+                    .map_err(|_| "runtime_port_unavailable")?
+                    .port();
+                held.push(listener);
+                if candidate != port || held.len() >= 8 {
+                    break candidate;
+                }
+            };
+            drop(held);
             runtimes.push((&lane.installed, second));
         }
         NativePredictor::start_lanes_at(&runtimes, bindings, cache, private_root, now_ms, threads)
@@ -1029,7 +1100,7 @@ fn install_from(
     }
     let store = (with.store)(&data.join(ACCELERATED_STORE))?;
     // A stale release (older epoch than the processor runtime) cannot load; the bundle replaces it.
-    let loaded = store.load_active();
+    let loaded = store.load_active_fast();
     let unreadable = loaded.as_ref().err().cloned();
     let active = loaded.ok().flatten();
     let install = active.as_ref().is_none_or(|active| {
@@ -1051,8 +1122,7 @@ fn install_from(
                 .try_into()
                 .map_err(|_| "runtime_signature_invalid")?;
             // A bundled pack shares its files with the processor runtime of the same pack. A
-            // downloaded one is linked from where it was unpacked instead of stored twice. The
-            // store checks every byte of the result either way.
+            // downloaded one is linked from where it was unpacked instead of stored twice.
             let shared = match downloaded {
                 Some(_) => source.join("payload"),
                 None => (with.store)(&data.join("runtimes"))?.release_payload(cpu_release),
@@ -1063,13 +1133,15 @@ fn install_from(
                 &signature,
                 Some(&shared),
             )?;
-            store.load_active()?.ok_or("runtime_activation_failed")?
+            store
+                .load_active_fast()?
+                .ok_or("runtime_activation_failed")?
         }
     };
     if installed.provider() != provider {
         return Err("runtime_manifest_incompatible".into());
     }
-    let attestation = store.attestation(&installed)?;
+    let attestation = store.attestation_fast(&installed)?;
     Ok(Lane {
         installed,
         attestation,
