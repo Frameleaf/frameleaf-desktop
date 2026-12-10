@@ -37,8 +37,13 @@ pub(crate) struct FolderWatches {
     jobs: Vec<SourceJobs>,
     /// What each watched folder is, so progress updates never read the credential store.
     known: Mutex<Vec<Known>>,
-    /// Folders "Pause for 1 Hour" paused, and when they resume.
-    timed: Mutex<Option<(u64, Vec<&'static str>)>>,
+    /// Folders "Pause for 1 Hour" paused, the library scope they belong to, and when they resume.
+    timed: Mutex<Option<(u64, String, Vec<&'static str>)>>,
+}
+impl FolderWatches {
+    pub(crate) fn live(&self) -> Option<ImportView> {
+        self.jobs.iter().find_map(SourceJobs::live)
+    }
 }
 impl Default for FolderWatches {
     fn default() -> Self {
@@ -229,7 +234,16 @@ fn folders(known: &[Known], live: impl Fn(&Known) -> Option<ImportView>) -> Vec<
         .iter()
         .map(|known| {
             let view = live(known);
-            let (status, reason) = classify(known, view.as_ref(), Path::new(&known.path).exists());
+            let needs_exists = view
+                .as_ref()
+                .and_then(|view| view.code.as_deref())
+                .is_some_and(unreadable);
+            let exists = if needs_exists {
+                Path::new(&known.path).exists()
+            } else {
+                true
+            };
+            let (status, reason) = classify(known, view.as_ref(), exists);
             WatchedFolder {
                 slot: known.slot,
                 id: known.id.clone(),
@@ -440,11 +454,17 @@ fn job<'a>(app: &'a AppHandle, slot: &str) -> Result<&'a SourceJobs, String> {
 
 /// Stops the watched folders after the first (the first is stopped where it always was).
 pub(crate) async fn stop_watches(app: &AppHandle) {
+    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
+        *timed = None;
+    }
     for job in &app.state::<FolderWatches>().jobs {
         job.stop().await;
     }
 }
 pub(crate) async fn park_watches(app: &AppHandle) {
+    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
+        *timed = None;
+    }
     for job in &app.state::<FolderWatches>().jobs {
         job.park().await;
     }
@@ -595,6 +615,12 @@ pub(crate) async fn add_watched_folder(
             .find(|slot| matches!(load(slot), Ok(None)))
             .ok_or("folder_watch_limit")?;
         let destination = import_album::approve(saved, album).await?;
+        let existing_paths: Vec<String> = SLOTS
+            .into_iter()
+            .filter_map(|s| load(s).ok().flatten())
+            .filter(|consent| consent.require(saved, &identity).is_ok())
+            .map(|consent| consent.view().path)
+            .collect();
         let mut consent = app.state::<source_consent::SourceConsent>().approve(
             saved,
             &identity,
@@ -602,7 +628,13 @@ pub(crate) async fn add_watched_folder(
             true,
             true,
             destination,
-            |value| credentials::save(slot, value),
+            |value| {
+                let candidate = value.view().path;
+                if existing_paths.iter().any(|path| path == &candidate) {
+                    return Err("folder_already_watched".into());
+                }
+                credentials::save(slot, value)
+            },
         )?;
         // Saved before registering: a server that can't be reached leaves a folder that says so.
         let registered = consent.register(saved, &identity).await;
@@ -636,6 +668,17 @@ async fn pause(app: &AppHandle, saved: &SavedConnection, slot: &str) -> Result<(
         .map(drop)
 }
 
+fn forget_timed_slot(app: &AppHandle, slot: &str) {
+    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
+        if let Some((_, _, slots)) = timed.as_mut() {
+            slots.retain(|entry| *entry != slot);
+            if slots.is_empty() {
+                *timed = None;
+            }
+        }
+    }
+}
+
 /// Pause, Resume or Try Again for one folder.
 #[tauri::command]
 pub(crate) async fn control_watched_folder(
@@ -651,6 +694,7 @@ pub(crate) async fn control_watched_folder(
             "resume" => resume(&app, saved, &slot).await?,
             _ => return Err("source_control_invalid".into()),
         }
+        forget_timed_slot(&app, &slot);
         Ok(listed(&app, saved))
     })
     .await
@@ -665,6 +709,7 @@ pub(crate) async fn remove_watched_folder(
     slot: String,
 ) -> Result<bool, String> {
     with_saved(&window, &state, async |saved| {
+        forget_timed_slot(&app, &slot);
         let jobs = job(&app, &slot)?;
         jobs.stop().await;
         let consent = load(&slot);
@@ -759,11 +804,12 @@ pub(crate) async fn pause_all(app: &AppHandle, hour: bool) -> Result<(), String>
     let desktop = app.state::<DesktopState>();
     let current = desktop.0.lock().await;
     let saved = current.as_ref().ok_or("sign_in_required")?;
+    let scope = crate::connection::photo_session_scope(saved);
     let paused = pause_every(app, saved).await;
     let watches = app.state::<FolderWatches>();
     let until = crate::worker_control::now().saturating_add(HOUR_MS);
     if let Ok(mut timed) = watches.timed.lock() {
-        *timed = hour.then_some((until, paused));
+        *timed = hour.then_some((until, scope.clone(), paused));
     }
     drop(current);
     changed(app);
@@ -773,13 +819,13 @@ pub(crate) async fn pause_all(app: &AppHandle, hour: bool) -> Result<(), String>
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(HOUR_MS)).await;
-            let slots = {
+            let (expected_scope, slots) = {
                 let watches = app.state::<FolderWatches>();
                 let Ok(mut timed) = watches.timed.lock() else {
                     return;
                 };
                 match timed.take() {
-                    Some((due, slots)) if due == until => slots,
+                    Some((due, saved_scope, slots)) if due == until => (saved_scope, slots),
                     other => {
                         *timed = other;
                         return;
@@ -789,7 +835,9 @@ pub(crate) async fn pause_all(app: &AppHandle, hour: bool) -> Result<(), String>
             let desktop = app.state::<DesktopState>();
             let current = desktop.0.lock().await;
             if let Some(saved) = current.as_ref() {
-                resume_every(&app, saved, Some(&slots)).await;
+                if crate::connection::photo_session_scope(saved) == expected_scope {
+                    resume_every(&app, saved, Some(&slots)).await;
+                }
             }
             drop(current);
             changed(&app);
@@ -1016,8 +1064,16 @@ fn open_at_login(_on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+static STATUS_ICON_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn status_icon_hidden() -> bool {
+    STATUS_ICON_HIDDEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Shows or hides the menu-bar or tray item, as the person chose.
 pub(crate) fn apply_status_icon(app: &AppHandle, value: Options) {
+    STATUS_ICON_HIDDEN.store(value.hide_status_icon, std::sync::atomic::Ordering::Release);
     if let Some(tray) = app.tray_by_id("frameleaf") {
         let _ = tray.set_visible(!value.hide_status_icon);
     }

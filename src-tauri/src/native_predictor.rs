@@ -246,9 +246,10 @@ fn task_scoped(code: &str) -> bool {
             | "worker_input_invalid"
             | "worker_input_too_large"
             | "worker_text_invalid"
-            | "runtime_prediction_refused" // A status with no name the worker knows (a 4xx this app has never heard of, a 5xx from a
-                                           // busy server) while fetching, heartbeating or reporting one task says nothing about the
-                                           // session or the next task. A bare 401 or 403 is about who is asking, not about one task.
+            | "runtime_prediction_refused"
+            | "runtime_prediction_overloaded" // A status with no name the worker knows (a 4xx this app has never heard of, a 5xx from a
+                                              // busy server) while fetching, heartbeating or reporting one task says nothing about the
+                                              // session or the next task. A bare 401 or 403 is about who is asking, not about one task.
     ) || (code.starts_with("server_http_")
         && !matches!(code, "server_http_401" | "server_http_403"))
 }
@@ -265,9 +266,10 @@ fn failure_report(code: &str) -> WorkerFailure {
         | "worker_input_too_large"
         | "worker_text_invalid"
         | "runtime_prediction_refused" => WorkerFailure::InputInvalid,
-        "runtime_process_stopped" | "runtime_prediction_interrupted" | "runtime_not_ready" => {
-            WorkerFailure::ModelUnavailable
-        }
+        "runtime_process_stopped"
+        | "runtime_prediction_interrupted"
+        | "runtime_prediction_overloaded"
+        | "runtime_not_ready" => WorkerFailure::ModelUnavailable,
         _ => WorkerFailure::InferenceFailed,
     }
 }
@@ -1422,8 +1424,25 @@ impl DirectLease {
                     _ => true,
                 }
             };
+            let next_sleep = |task: &DirectTask| -> Duration {
+                let remaining_ms = OffsetDateTime::parse(&task.expires_at, &Rfc3339)
+                    .ok()
+                    .and_then(|v| {
+                        transport
+                            .now()
+                            .ok()
+                            .map(|now| (v.unix_timestamp_nanos() / 1_000_000) - i128::from(now))
+                    });
+                match remaining_ms {
+                    Some(ms) if ms > 0 => {
+                        let half = (ms as u64 / 2).clamp(1_000, HEARTBEAT.as_millis() as u64);
+                        Duration::from_millis(half)
+                    }
+                    _ => HEARTBEAT,
+                }
+            };
             loop {
-                tokio::time::sleep(HEARTBEAT).await;
+                tokio::time::sleep(next_sleep(&task)).await;
                 loop {
                     match transport.heartbeat_direct(&mut task).await {
                         Ok(true) => break,
@@ -1562,6 +1581,14 @@ impl DirectLaneClient {
             })?;
         let value: Value = match transport::json_limit(response, 4 * 1024 * 1024).await {
             Ok(value) => value,
+            Err(code)
+                if matches!(
+                    code.as_str(),
+                    "server_http_429" | "server_http_502" | "server_http_503" | "server_http_504"
+                ) =>
+            {
+                return Err("runtime_prediction_overloaded".into());
+            }
             Err(code) if code.starts_with("server_http_") => {
                 return Err("runtime_prediction_refused".into());
             }
@@ -1607,7 +1634,7 @@ impl DirectPredictor {
         cache: &Path,
         private_root: &Path,
         threads: u32,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, (Option<String>, String)> {
         let mut children = Vec::new();
         let mut clients = Vec::new();
         let mut model_to_lane = HashMap::new();
@@ -1618,28 +1645,26 @@ impl DirectPredictor {
             if models.is_empty() {
                 continue;
             }
+            let manifest = installed.manifest_sha256().to_owned();
             let spec_slices: Vec<&[u8]> = models.iter().map(|(_, spec)| spec.as_slice()).collect();
-            let child = installed.start_direct_sidecar(
-                &spec_slices,
-                cache,
-                private_root,
-                *port,
-                threads,
-            )?;
+            let child = installed
+                .start_direct_sidecar(&spec_slices, cache, private_root, *port, threads)
+                .map_err(|code| (Some(manifest.clone()), code))?;
             let lane_index = children.len();
-            let client = DirectLaneClient::new(*port, child.authorization().to_owned())?;
+            let client = DirectLaneClient::new(*port, child.authorization().to_owned())
+                .map_err(|code| (Some(manifest.clone()), code))?;
             for (key, _) in models {
                 model_to_lane.insert(key.clone(), lane_index);
             }
             children.push(Lane {
                 child,
-                manifest_sha256: installed.manifest_sha256().to_owned(),
+                manifest_sha256: manifest,
                 at_once: per_lane,
             });
             clients.push(client);
         }
         if children.is_empty() {
-            return Err("worker_models_unavailable".into());
+            return Err((None, "worker_models_unavailable".into()));
         }
         Ok(Self {
             children,
@@ -1946,9 +1971,10 @@ impl DirectPredictor {
         let submit_settled_notify = settled_notify.clone();
         let submit_cancel = cancel.clone();
         let submit_deadline = cleanup_deadline.clone();
+        let task_failure_streak = Arc::new(AtomicU32::new(0));
+        let submit_failure_streak = task_failure_streak.clone();
         let submit_handle = tokio::spawn(async move {
             let mut in_flight = FuturesUnordered::new();
-            let mut consecutive_failures = 0u32;
             let mut fatal_seen = false;
             let mut rx_open = true;
             while rx_open || !in_flight.is_empty() {
@@ -2068,15 +2094,18 @@ impl DirectPredictor {
                         submit_running(left);
                         match settled {
                             Ok(Ok(true)) => {
-                                consecutive_failures = 0;
+                                submit_failure_streak.store(0, Ordering::Release);
                                 submit_completed(&model_key, took);
                             }
-                            Ok(Ok(false)) => {}
+                            Ok(Ok(false)) => {
+                                submit_dropped(&model_key, "worker_result_refused");
+                                submit_failure_streak.fetch_add(1, Ordering::AcqRel);
+                            }
                             Ok(Err(code)) if code == "worker_cancelled" => {}
                             Ok(Err(code)) => {
                                 submit_dropped(&model_key, &code);
-                                consecutive_failures += 1;
-                                if !fatal_seen && (!task_scoped(&code) || consecutive_failures >= 5) {
+                                submit_failure_streak.fetch_add(1, Ordering::AcqRel);
+                                if !fatal_seen && !task_scoped(&code) {
                                     fatal_seen = true;
                                     submit_crash_in_hand.fetch_max(before, Ordering::AcqRel);
                                     let mut guard = submit_fatal.lock().await;
@@ -2091,8 +2120,8 @@ impl DirectPredictor {
                             Err(code) if code == "worker_cancelled" => {}
                             Err(code) => {
                                 submit_dropped(&model_key, &code);
-                                consecutive_failures += 1;
-                                if !fatal_seen && (!task_scoped(&code) || consecutive_failures >= 5) {
+                                submit_failure_streak.fetch_add(1, Ordering::AcqRel);
+                                if !fatal_seen && !task_scoped(&code) {
                                     fatal_seen = true;
                                     submit_crash_in_hand.fetch_max(before, Ordering::AcqRel);
                                     let mut guard = submit_fatal.lock().await;
@@ -2117,6 +2146,7 @@ impl DirectPredictor {
         let guard_cancel = cancel.clone();
         let guard_pause = stop_claiming.clone();
         let mut claim_error: Option<String> = None;
+        let mut empty_claims = 0u32;
         loop {
             if *loop_cancel.borrow_and_update()
                 || *loop_pause.borrow_and_update()
@@ -2125,10 +2155,25 @@ impl DirectPredictor {
                 break;
             }
             if let Some((_, code)) = self.dead_lane() {
+                crash_in_hand.fetch_max(in_hand.load(Ordering::Acquire), Ordering::AcqRel);
                 claim_error = Some(code);
                 stop_flag.store(true, Ordering::Release);
                 stop_notify.notify_waiters();
                 break;
+            }
+            let failure_streak = task_failure_streak.load(Ordering::Acquire);
+            if failure_streak >= 3 {
+                let backoff = Duration::from_secs(1u64 << failure_streak.saturating_sub(3).min(4));
+                tokio::select! {
+                    biased;
+                    _ = wait_stop_or_pause(
+                        &mut loop_cancel,
+                        &mut loop_pause,
+                        &stop_flag,
+                        &stop_notify,
+                    ) => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
             }
             let max_in_hand = max_batch.load(Ordering::Acquire).max(1);
             let current_in_hand = in_hand.load(Ordering::Acquire) as usize;
@@ -2232,11 +2277,13 @@ impl DirectPredictor {
                         continue;
                     }
                     if let Some((_, code)) = self.dead_lane() {
+                        crash_in_hand.fetch_max(in_hand.load(Ordering::Acquire), Ordering::AcqRel);
                         claim_error = Some(code);
                         stop_flag.store(true, Ordering::Release);
                         stop_notify.notify_waiters();
                         break;
                     }
+                    empty_claims = empty_claims.saturating_add(1);
                     if in_hand.load(Ordering::Acquire) == 0 {
                         (hooks.on_activity)(None);
                         (hooks.on_state)("waiting-for-work");
@@ -2248,9 +2295,11 @@ impl DirectPredictor {
                                 &stop_flag,
                                 &stop_notify,
                             ) => break,
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                         }
                     } else {
+                        let refill_backoff =
+                            Duration::from_secs(1u64 << empty_claims.saturating_sub(1).min(3));
                         let notified = settled_notify.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
@@ -2263,14 +2312,17 @@ impl DirectPredictor {
                                     &stop_flag,
                                     &stop_notify,
                                 ) => break,
-                                _ = &mut notified => {}
-                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                _ = &mut notified => {
+                                    empty_claims = 0;
+                                }
+                                _ = tokio::time::sleep(refill_backoff) => {}
                             }
                         }
                     }
                     continue;
                 }
                 Ok(tasks) => {
+                    empty_claims = 0;
                     (hooks.on_state)("working");
                     let began = Instant::now();
                     let batch_len = tasks.len() as u32;
@@ -2511,6 +2563,7 @@ impl DirectPredictor {
                 }
                 Err(code) if server_unavailable(&code) => {
                     if let Some((_, lane_code)) = self.dead_lane() {
+                        crash_in_hand.fetch_max(in_hand.load(Ordering::Acquire), Ordering::AcqRel);
                         claim_error = Some(lane_code);
                         stop_flag.store(true, Ordering::Release);
                         stop_notify.notify_waiters();

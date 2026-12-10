@@ -1240,9 +1240,22 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "popover" {
                 if matches!(event, tauri::WindowEvent::Focused(false)) {
+                    native_chrome::record_popover_blur();
                     let _ = window.hide();
                 }
                 return;
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                let remaining = app.webview_windows();
+                let closed_label = window.label();
+                let any_foreground = remaining
+                    .keys()
+                    .map(String::as_str)
+                    .any(|label| label != closed_label && label != "popover");
+                if !any_foreground && !window_close::should_stay_in_background(app) {
+                    native_chrome::destroy_tray_popover(app);
+                }
             }
             if window.label() != "main" {
                 return;
@@ -1308,14 +1321,10 @@ pub fn run() {
                 };
                 if let Some(blocked) = blocked {
                     api.prevent_exit();
-                    native_chrome::spawn_open_or_focus_main(app, move |window| {
-                        let _ = window.emit("tray-action-failed", blocked);
-                    });
+                    native_chrome::deliver_tray_action_failed(app, blocked);
                 } else if app.state::<host_setup::HostSetup>().background_active() {
                     api.prevent_exit();
-                    native_chrome::spawn_open_or_focus_main(app, |window| {
-                        let _ = window.emit("native-host-exit-blocked", ());
-                    });
+                    native_chrome::deliver_native_host_exit_blocked(app);
                 }
             }
         });
@@ -1365,10 +1374,11 @@ pub(crate) async fn start_worker_setup(
     Ok(())
 }
 
-/// Every worker status the window hears about, the tray hears about too.
+/// Every worker status the window hears about, the tray and popover hear about too.
 pub(crate) fn publish_worker_status(app: &AppHandle, status: worker_setup::SetupStatus) {
     tray::set_worker_status(app, &status);
-    let _ = app.emit_to("main", "worker-setup", status);
+    let _ = app.emit_to("main", "worker-setup", &status);
+    let _ = app.emit_to("popover", "worker-setup", &status);
 }
 
 #[tauri::command]
@@ -1565,14 +1575,14 @@ pub(crate) async fn apply_connected_worker_control(
             // Persist first: a pause that cannot be saved would silently resume after a restart.
             worker_control::save(saved, control)?;
             let status = setup.pause();
-            tray::set_worker_status(app, &status);
+            publish_worker_status(app, status.clone());
             Ok(status)
         }
         worker_control::WorkerControl::Stopped => {
             // Persist first, as for Pause: a stop that cannot be saved must not stop the worker.
             worker_control::save(saved, control)?;
             let status = setup.hold(control).await;
-            tray::set_worker_status(app, &status);
+            publish_worker_status(app, status.clone());
             Ok(status)
         }
         worker_control::WorkerControl::Running => {

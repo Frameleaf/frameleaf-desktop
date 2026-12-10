@@ -278,6 +278,7 @@
         // The pairing is always removed from this computer; revoking it in Manager is best effort.
         const revoked = await invoke<boolean>('disconnect_manager', { password: secret });
         manager = null; status = null; pending = null; operation = null; checkedAt = null; allowManagement = false; allowRecovery = false; backups = []; backupsChecked = false; recoveryIntent = null; recovery = null; selectedBackup = ''; restorePending = null; restoreOperation = null; restoreConfirmation = false; restoreApproved = false; restoreAuthorization = null; authorizedUntil = null;
+        studio.clearInspector();
         notice = revoked ? 'Manager access was revoked and removed from this computer.' : 'Manager access was removed from this computer. Manager did not confirm the revocation, so remove this computer under Desktop access in Manager when you can reach it.';
       } else {
         await invoke('reauthenticate_manager', { password: secret });
@@ -308,6 +309,7 @@
   }
   async function beginReview() {
     if (!manager) return;
+    studio.clearInspector();
     const intent = backupReviewIntent(manager, selectedBackup, recoveryIntent);
     try { localStorage.setItem(backupReviewKey(manager), JSON.stringify(intent)); }
     catch { throw Error('manager_local_state_unavailable'); }
@@ -321,6 +323,7 @@
     try { localStorage.removeItem(backupReviewKey(manager)); }
     catch { throw Error('manager_local_state_unavailable'); }
     recoveryIntent = null; recovery = null; restoreConfirmation = false; restoreApproved = false;
+    studio.clearInspector();
   }
   function saveBackupRestore(value: BackupRestoreIntent) {
     if (!manager) throw Error('manager_pairing_required');

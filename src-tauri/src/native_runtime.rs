@@ -821,6 +821,19 @@ impl VerifiedRuntime {
         }
         absolute_directory(cache)?;
         absolute_directory(private_root)?;
+        struct ScratchGuard {
+            owner: Option<fs::File>,
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    drop(self.owner.take());
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
         let scratch = private_root.join(format!("inference-{}", uuid::Uuid::new_v4()));
         crate::runtime_store::create_private_directory(&scratch)?;
         let owner = match own_scratch(&scratch) {
@@ -830,6 +843,11 @@ impl VerifiedRuntime {
                 return Err(error);
             }
         };
+        let mut scratch_guard = ScratchGuard {
+            owner: Some(owner),
+            path: scratch.clone(),
+            armed: true,
+        };
         // Persist compiled CoreML MLPrograms / OpenVINO GPU kernels across restarts in direct
         // production mode instead of wiping them with every ephemeral scratch directory.
         let xdg_cache = if is_direct {
@@ -838,7 +856,16 @@ impl VerifiedRuntime {
                 .unwrap_or(private_root)
                 .join("ort-cache");
             let _ = crate::runtime_store::private_directory(&persistent_cache);
-            let shader_cache = persistent_cache.join(&self.manifest_sha256[..16]);
+            let keep_name = &self.manifest_sha256[..16];
+            if let Ok(entries) = fs::read_dir(&persistent_cache) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_str() != Some(keep_name) {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+            let shader_cache = persistent_cache.join(keep_name);
             if crate::runtime_store::private_directory(&shader_cache).is_ok() {
                 shader_cache
             } else {
@@ -1046,10 +1073,10 @@ impl VerifiedRuntime {
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_dir_all(&scratch);
                 return Err(error);
             }
         };
+        scratch_guard.armed = false;
         let mut owner = NativeSidecar {
             child,
             tree,
@@ -1058,7 +1085,7 @@ impl VerifiedRuntime {
             stopped: false,
             exit_status: None,
             lease: None,
-            owner: Some(owner),
+            owner: scratch_guard.owner.take(),
             stderr,
         };
         owner

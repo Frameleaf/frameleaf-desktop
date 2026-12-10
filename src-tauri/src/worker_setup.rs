@@ -112,10 +112,16 @@ impl Progress {
         }
         let mut current = self.status.lock().unwrap();
         let paused = self.user_paused.load(Ordering::Acquire);
-        // Do not overwrite an explicit user pause transition (`pausing`) with transient worker states.
-        if paused && current.state == "pausing" && state != "paused" && state != "stopped" {
+        // Do not overwrite an explicit user pause (`pausing` or `paused`) with transient worker states.
+        if paused
+            && matches!(current.state.as_str(), "pausing" | "paused")
+            && state != "paused"
+            && state != "stopped"
+        {
             return;
         }
+        // Keep active_workload and running_tasks intact when already in "working" (e.g. batch refill).
+        let keep_running = current.state == "working" && state == "working";
         let status = SetupStatus {
             state: state.into(),
             code,
@@ -125,7 +131,11 @@ impl Progress {
                 crate::worker_control::WorkerControl::Running
             },
             workloads: current.workloads.clone(),
-            active_workload: None,
+            active_workload: if keep_running {
+                current.active_workload.clone()
+            } else {
+                None
+            },
             models: current.models.clone().map(|mut models| {
                 models.download = None;
                 models
@@ -135,7 +145,11 @@ impl Progress {
             detail: current.detail.clone(),
             concurrent_tasks: current.concurrent_tasks,
             concurrent_limit: current.concurrent_limit.clone(),
-            running_tasks: 0,
+            running_tasks: if keep_running {
+                current.running_tasks
+            } else {
+                0
+            },
             pace: current.pace,
             last_task_ms: current.last_task_ms,
             capacity_ceiling: current.capacity_ceiling,
@@ -1182,15 +1196,15 @@ fn wake_gap_clock(
     }
 }
 #[derive(Clone)]
-struct WakeClock(Arc<Mutex<(std::time::SystemTime, std::time::Instant)>>);
+pub(crate) struct WakeClock(Arc<Mutex<(std::time::SystemTime, std::time::Instant)>>);
 impl WakeClock {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new((
             std::time::SystemTime::now(),
             std::time::Instant::now(),
         ))))
     }
-    fn observe(&self, current: std::time::SystemTime) -> bool {
+    pub(crate) fn observe(&self, current: std::time::SystemTime) -> bool {
         let now_mono = std::time::Instant::now();
         let mut previous = self.0.lock().unwrap();
         let resumed = wake_gap_clock(previous.0, previous.1, current, now_mono);
@@ -1792,10 +1806,19 @@ impl DirectWatch {
                 {
                     let check_elapsed = last_model_check.elapsed();
                     last_model_check = std::time::Instant::now();
-                    // Always let an in-progress session renewal finish its cancel-safe
-                    // OwnedMutexGuard checkpoint; the independent `monitor` task still
-                    // delivers stop signals to the predictor immediately.
-                    let _ = watch_worker.maintain_session().await;
+                    // `maintain_session` runs its actual checkpoint inside a detached spawn
+                    // (`ensure_current_owned`), so cancelling the await here does not interrupt
+                    // a token rotation in flight while keeping shutdown immediate.
+                    let maintained = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut watch_stop_rx) => break,
+                        _ = wait_cancelled(&watch_progress) => {
+                            let _ = watch_tx.send(true);
+                            break;
+                        }
+                        res = watch_worker.maintain_session() => res,
+                    };
+                    let _ = maintained;
                     if *watch_stop_rx.borrow_and_update()
                         || watch_progress.cancelled.load(Ordering::Acquire)
                     {
@@ -2719,7 +2742,7 @@ async fn serve(
         let accelerated_runtime = installed
             .accelerated()
             .map(|runtime| runtime.manifest_sha256().to_owned());
-        tauri::async_runtime::spawn_blocking(move || {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
             let now = std::time::SystemTime::now();
             let _ = crate::model_cache::prune(&models_dir, &referenced, now);
             if let Some(active) = accelerated_runtime {
@@ -2732,7 +2755,8 @@ async fn serve(
                 &set_dir,
                 now,
             );
-        });
+        })
+        .await;
         loop {
             wait_for_capacity(required_memory, &progress, || worker.maintain_session()).await?;
             progress.set("starting-worker", None);
@@ -2768,18 +2792,26 @@ async fn serve(
             let cache_for_start = cache.clone();
             let groups_for_start = direct_groups.clone();
             let start_began = std::time::Instant::now();
-            let (runtime, mut predictor) = tauri::async_runtime::spawn_blocking(move || {
-                let predictor = installed.start_direct(
-                    &groups_for_start,
-                    &cache_for_start,
-                    &scratch,
-                    threads,
-                )?;
-                Ok::<_, String>((installed, predictor))
+            let started = tauri::async_runtime::spawn_blocking(move || {
+                let res =
+                    installed.start_direct(&groups_for_start, &cache_for_start, &scratch, threads);
+                (installed, res)
             })
             .await
-            .map_err(|_| "runtime_start_failed")??;
-            installed = runtime;
+            .map_err(|_| "runtime_start_failed")?;
+            installed = started.0;
+            let mut predictor = match started.1 {
+                Ok(predictor) => predictor,
+                Err((failed_manifest, code)) => {
+                    if failed_manifest
+                        .as_deref()
+                        .is_some_and(|lane| plan.demote_runtime(lane, &code))
+                    {
+                        continue 'direct;
+                    }
+                    return Err(code);
+                }
+            };
             timing.phase("runtime_start", start_began);
             let (timing_data, timing_report) =
                 (paths.data.clone(), timing.report(&paths.app_version));
@@ -2895,10 +2927,17 @@ async fn serve(
                 )
                 .await;
             let (stop_reason, restart_models) = watch.finish().await;
-            let exit_report = predictor.exit_report();
-            let failed_lane = predictor.failed_lane().map(str::to_owned);
-            let in_hand_at_crash = predictor.in_hand_at_crash();
-            let _ = predictor.stop();
+            let (exit_report, failed_lane, in_hand_at_crash) =
+                tauri::async_runtime::spawn_blocking(move || {
+                    let exit_report = predictor.exit_report();
+                    let failed_lane = predictor.failed_lane().map(str::to_owned);
+                    let in_hand_at_crash = predictor.in_hand_at_crash();
+                    let _ = predictor.stop();
+                    drop(predictor);
+                    (exit_report, failed_lane, in_hand_at_crash)
+                })
+                .await
+                .unwrap_or((None, None, 0));
             progress.active(None);
             progress.running(0);
             let (recovered, last_dropped) = {
@@ -2926,6 +2965,41 @@ async fn serve(
             }
             plan.set_crash_record((trouble.at_one, trouble.clean_accelerated));
             check_cancel(&progress.cancelled)?;
+            // Process a GPU crash-out or non-retryable session error BEFORE returning/continuing
+            // on concurrent `restart_models` or `stop_reason` so demotion is never lost after
+            // `judge()` already reset `trouble.at_one`.
+            if let (Some(AfterCrash::Failing), Some(lane)) = (crash, failed_lane.as_deref()) {
+                let code = crashed_out(
+                    crash,
+                    run_result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .or_else(|| last_dropped.clone())
+                        .unwrap_or_else(|| "runtime_process_stopped".into()),
+                );
+                if plan.demote_runtime(lane, &code) {
+                    progress.crashed(exit_report);
+                    if let Some(reason) = stop_reason {
+                        progress.set("paused", Some(reason));
+                    }
+                    continue 'direct;
+                }
+            }
+            if let Err(ref code) = run_result {
+                if matches!(
+                    code.as_str(),
+                    "worker_session_rejected"
+                        | "worker_session_renewal_required"
+                        | "worker_association_changed"
+                        | "worker_device_refused"
+                        | "worker_sign_in_required"
+                        | "server_http_401"
+                        | "server_http_403"
+                ) {
+                    return Err(code.clone());
+                }
+            }
             if restart_models {
                 return Err("worker_models_changed".into());
             }

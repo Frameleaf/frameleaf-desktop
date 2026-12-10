@@ -1364,10 +1364,27 @@ impl WorkerTransport {
             return Ok(Vec::new());
         };
         let reply: DirectClaimResponse = worker_json(response, 16 * 1024 * 1024).await?;
-        if !reply.tasks.is_empty() {
-            return Ok(reply.tasks);
+        let tasks: Vec<DirectTask> = if !reply.tasks.is_empty() {
+            reply.tasks
+        } else {
+            reply.task.into_iter().collect()
+        };
+        for task in &tasks {
+            let valid_id = !task.id.is_empty()
+                && task.id.len() <= 128
+                && task
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            if !valid_id
+                || task.max_input_bytes == 0
+                || task.max_input_bytes > MAX_INPUT
+                || task.config_json.len() > 65_536
+            {
+                return Err("worker_claim_invalid".into());
+            }
         }
-        Ok(reply.task.into_iter().collect())
+        Ok(tasks)
     }
     pub(crate) async fn input_direct(&self, task: &DirectTask) -> Result<Vec<u8>, String> {
         if let Some(inline) = task.decode_inline_input()? {
@@ -1429,9 +1446,8 @@ impl WorkerTransport {
             .await?;
         let ack = worker_json::<Ack>(response, 65_536).await?;
         if ack.accepted {
-            if let Some(expires_at) = ack.expires_at.as_deref() {
-                let _ = task.renew_lease(expires_at, self.now()?);
-            }
+            let expires_at = ack.expires_at.as_deref().ok_or("worker_lease_invalid")?;
+            task.renew_lease(expires_at, self.now()?)?;
         }
         Ok(ack.accepted)
     }
@@ -1633,6 +1649,7 @@ impl WorkerTransport {
         #[cfg(not(test))]
         let streaming_client = Some(
             transport::streaming_client_builder()
+                .pool_idle_timeout(std::time::Duration::from_secs(4))
                 .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .map_err(|_| "network_client_unavailable")?,

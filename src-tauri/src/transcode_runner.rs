@@ -379,25 +379,39 @@ async fn turn(
     if signals.stop_work() {
         return CLAIM_EVERY;
     }
-    let host = blocking(located_host).await.flatten();
+    let Some(host) = unless_stopped(signals, blocking(located_host)).await else {
+        return CLAIM_EVERY;
+    };
+    let host = host.flatten();
     let Some(ready) = host.or_else(|| pack.clone()) else {
         return NO_FFMPEG_RECHECK;
     };
-    let admitted = blocking(crate::resource_policy::sample)
-        .await
-        .is_some_and(|status| status.refusal(START_MEMORY).is_none());
+    let Some(sampled) = unless_stopped(signals, blocking(crate::resource_policy::sample)).await
+    else {
+        return CLAIM_EVERY;
+    };
+    let admitted = sampled.is_some_and(|status| status.refusal(START_MEMORY).is_none());
     if !admitted || signals.stop_work() {
         return CLAIM_EVERY;
     }
-    // Seen through here, because the requests of a job can be dropped part way.
-    if worker.maintain_session().await.is_err() {
+    // `maintain_session` runs its actual checkpoint in a detached spawn, so cancelling the await
+    // does not break token rotation while keeping Stop/Quit responsive.
+    let Some(maintained) = unless_stopped(signals, worker.maintain_session()).await else {
+        return CLAIM_EVERY;
+    };
+    if maintained.is_err() {
         return AFTER_ERROR;
     }
     // The lease is counted from before it was asked for, so never later than the server's.
     let asked = Instant::now();
-    let claim = worker
-        .transcode_json::<Claim>("api/desktop/transcodes/claim", "transcode-claim", "")
-        .await;
+    let Some(claim) = unless_stopped(
+        signals,
+        worker.transcode_json::<Claim>("api/desktop/transcodes/claim", "transcode-claim", ""),
+    )
+    .await
+    else {
+        return CLAIM_EVERY;
+    };
     let task = match claim {
         Ok(Claim { task: Some(task) }) => task,
         Ok(Claim { task: None }) => return CLAIM_EVERY,
@@ -509,7 +523,7 @@ async fn watch(
     // A server from before progress refuses the field: the lease matters more, so it is dropped.
     let mut send_progress = true;
     let mut beat_due = (lease_ends - LEASE) + HEARTBEAT_EVERY;
-    let mut wall = SystemTime::now();
+    let wake_clock = crate::worker_setup::WakeClock::new();
     let mut seconds = 0u32;
     let left = |ends: Instant| ends.saturating_duration_since(Instant::now());
     loop {
@@ -520,12 +534,10 @@ async fn watch(
         if unless_stopped(signals, pause).await.is_none() {
             return GIVE_BACK;
         }
-        let now = SystemTime::now();
-        // The computer slept.
-        if crate::worker_setup::wake_gap(wall, now) {
+        // The computer slept (ignore small backward NTP adjustments).
+        if wake_clock.observe(SystemTime::now()) {
             return GIVE_BACK;
         }
-        wall = now;
         seconds = seconds.wrapping_add(1);
         if seconds.is_multiple_of(5) {
             let Some(status) =

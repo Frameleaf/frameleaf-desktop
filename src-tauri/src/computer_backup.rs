@@ -222,6 +222,8 @@ pub(crate) fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
 pub(crate) fn load_settings() -> Settings {
     let mut settings: Settings = read_json(&settings_path());
     if settings.folders.is_empty() {
@@ -231,7 +233,32 @@ pub(crate) fn load_settings() -> Settings {
 }
 
 pub(crate) fn save_settings(settings: &Settings) -> Result<(), String> {
+    let _guard = SETTINGS_LOCK.lock();
+    let _ = fs::create_dir_all(data_dir());
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(settings_path().with_extension("lock"))
+        .ok();
+    let _held = lock.as_ref().map(|file| file.lock());
     write_json(&settings_path(), settings)
+}
+
+pub(crate) fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let _guard = SETTINGS_LOCK.lock();
+    let _ = fs::create_dir_all(data_dir());
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(settings_path().with_extension("lock"))
+        .ok();
+    let _held = lock.as_ref().map(|file| file.lock());
+    let mut settings = load_settings();
+    change(&mut settings);
+    write_json(&settings_path(), &settings)?;
+    Ok(settings)
 }
 
 /// Documents, Desktop and Downloads on; the photo library found and left out.
@@ -397,6 +424,7 @@ pub(crate) fn load_state() -> State {
 
 pub(crate) fn update_state(change: impl FnOnce(&mut State)) -> State {
     let _guard = STATE_LOCK.lock();
+    let _ = fs::create_dir_all(data_dir());
     // The backup agent is another process writing the same file: one read-change-write at a
     // time across both. The system frees the lock if its holder dies; without one, carry on.
     let lock = fs::OpenOptions::new()
@@ -605,6 +633,16 @@ pub(crate) fn store(
     lease: Option<String>,
     limit: Option<u64>,
 ) -> Result<(S3Store, bool), Refusal> {
+    store_cancelable(cloud, operation, lease, limit, None)
+}
+
+pub(crate) fn store_cancelable(
+    cloud: Arc<Cloud>,
+    operation: &'static str,
+    lease: Option<String>,
+    limit: Option<u64>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(S3Store, bool), Refusal> {
     let first = cloud.grant(operation, lease.as_deref())?;
     let at = prefix(&cloud.link);
     let read_only = first.read_only;
@@ -627,6 +665,7 @@ pub(crate) fn store(
     });
     let mut options = S3Options::new(&first.endpoint, &first.region, &first.bucket, credentials);
     options.prefix = at;
+    options.cancel = cancel;
     if let Some(limit) = limit {
         options.upload_limit = Some(Arc::new(move || Some(limit)));
     }
@@ -814,7 +853,8 @@ fn retention(keep: &str) -> Option<RetentionPolicy> {
 const SKIPPED_FOLDERS: [&str; 3] = ["Caches", "node_modules", ".cache"];
 
 /// Names never worth keeping: caches, the trash and system clutter.
-fn skipped(path: &[String], entry: &engine::SourceEntry) -> bool {
+pub(crate) fn skipped(path: &[String], entry: &engine::SourceEntry) -> bool {
+    let _ = path;
     let name = entry.name.as_str();
     // What a restore that was cut short left beside a file.
     if name.starts_with(engine::RESTORING) {
@@ -830,7 +870,7 @@ fn skipped(path: &[String], entry: &engine::SourceEntry) -> bool {
             | "$RECYCLE.BIN"
             | ".fseventsd"
             | ".Spotlight-V100"
-    ) || (entry.kind == engine::EntryType::Dir && SKIPPED_FOLDERS.contains(&name) && path.len() > 1)
+    ) || (entry.kind == engine::EntryType::Dir && SKIPPED_FOLDERS.contains(&name))
 }
 
 /// A chosen folder. One that is missing can't be listed, so the engine keeps what it held; so does one whose
@@ -1028,55 +1068,57 @@ pub(crate) fn run(options: &RunOptions) -> Result<bool, String> {
     update_state(|state| begin(state, retry, started));
     let outcome = backup_once(&settings, options, started);
     let took = now_ms() - started;
-    update_state(|state| {
-        settle(state, outcome.as_ref().err().map(String::as_str), now_ms());
-        match &outcome {
-            Ok(finished) => {
-                // What it could was kept, but this backup is not all of it.
-                let problem = finished
-                    .partial()
-                    .then(|| "computer_backup_partial".to_string());
-                state.last_success = Some(now_ms());
-                state.offline = false;
-                state.problem = problem.clone();
-                state.partial = finished.folders.clone();
-                state.skipped = finished.problems;
-                record(
-                    state,
-                    RunRecord {
-                        at: now_ms(),
-                        kind: "backup".into(),
-                        ok: problem.is_none(),
-                        files: finished.stats.files,
-                        bytes: finished.stats.stored_bytes,
-                        took_ms: took,
-                        problem,
-                        from: None,
-                        original: None,
-                    },
-                );
+    if link().ok().flatten().is_some() {
+        update_state(|state| {
+            settle(state, outcome.as_ref().err().map(String::as_str), now_ms());
+            match &outcome {
+                Ok(finished) => {
+                    // What it could was kept, but this backup is not all of it.
+                    let problem = finished
+                        .partial()
+                        .then(|| "computer_backup_partial".to_string());
+                    state.last_success = Some(now_ms());
+                    state.offline = false;
+                    state.problem = problem.clone();
+                    state.partial = finished.folders.clone();
+                    state.skipped = finished.problems;
+                    record(
+                        state,
+                        RunRecord {
+                            at: now_ms(),
+                            kind: "backup".into(),
+                            ok: problem.is_none(),
+                            files: finished.stats.files,
+                            bytes: finished.stats.stored_bytes,
+                            took_ms: took,
+                            problem,
+                            from: None,
+                            original: None,
+                        },
+                    );
+                }
+                Err(code) => {
+                    state.offline = code == cloud::UNREACHABLE;
+                    state.problem = Some(code.clone());
+                    state.partial.clear();
+                    record_failure(
+                        state,
+                        RunRecord {
+                            at: now_ms(),
+                            kind: "backup".into(),
+                            ok: false,
+                            files: 0,
+                            bytes: 0,
+                            took_ms: took,
+                            problem: Some(code.clone()),
+                            from: None,
+                            original: None,
+                        },
+                    );
+                }
             }
-            Err(code) => {
-                state.offline = code == cloud::UNREACHABLE;
-                state.problem = Some(code.clone());
-                state.partial.clear();
-                record_failure(
-                    state,
-                    RunRecord {
-                        at: now_ms(),
-                        kind: "backup".into(),
-                        ok: false,
-                        files: 0,
-                        bytes: 0,
-                        took_ms: took,
-                        problem: Some(code.clone()),
-                        from: None,
-                        original: None,
-                    },
-                );
-            }
-        }
-    });
+        });
+    }
     let _ = fs::remove_file(stop_path());
     outcome.map(|_| true)
 }
@@ -1234,14 +1276,20 @@ fn backup_with_lease(
     cloud: &Arc<Cloud>,
     lease: &str,
     key: &[u8; 32],
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
 ) -> Result<Finished, String> {
     let limit = settings
         .schedule
         .limit_mbps
         .map(|mbps| u64::from(mbps) * 125_000);
-    let (store, read_only) =
-        store(cloud.clone(), "upload", Some(lease.to_string()), limit).map_err(|r| r.code())?;
+    let (store, read_only) = store_cancelable(
+        cloud.clone(),
+        "upload",
+        Some(lease.to_string()),
+        limit,
+        Some(stop.clone()),
+    )
+    .map_err(|r| r.code())?;
     if read_only {
         return Err("computer_backup_read_only".into());
     }
@@ -1400,7 +1448,6 @@ fn backup_with_lease(
         .ok()
         .map(|top| top.iter().map(|entry| entry.name.clone()).collect());
     let top = top.unwrap_or_default();
-    let mut places = settings.places.clone();
     let unread = unread_folders(&result.problems);
     // Where a folder that was not there was before still holds.
     let was_mounted: Mounts = chosen
@@ -1430,20 +1477,26 @@ fn backup_with_lease(
             })
             .collect();
     });
+    let mut added_places = Vec::new();
     for folder in &chosen {
         // One that was never read is not a place anything came from.
         if !unread.contains(folder.name.as_str())
-            && !places
+            && !settings
+                .places
                 .iter()
                 .any(|(name, path)| name == &folder.name && path == &folder.path)
         {
-            places.push((folder.name.clone(), folder.path.clone()));
+            added_places.push((folder.name.clone(), folder.path.clone()));
         }
     }
-    if places != settings.places {
-        let mut current = load_settings();
-        current.places = places;
-        let _ = save_settings(&current);
+    if !added_places.is_empty() {
+        let _ = update_settings(|current| {
+            for (name, path) in &added_places {
+                if !current.places.iter().any(|(n, p)| n == name && p == path) {
+                    current.places.push((name.clone(), path.clone()));
+                }
+            }
+        });
     }
     Ok(Finished {
         manifest: descriptor.manifest.object_key,
@@ -1489,13 +1542,60 @@ impl Store for PruneStore {
 }
 
 fn prune(cloud: &Arc<Cloud>, key: &[u8; 32], policy: RetentionPolicy) -> Result<(), String> {
+    if stop_path().exists() {
+        return Err("computer_backup_stopped".into());
+    }
     let lease = uuid::Uuid::new_v4().to_string();
     cloud.take_lease(&lease, "prune").map_err(|r| r.code())?;
+    update_state(|state| state.lease = Some(lease.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let keeper = {
+        let (cloud, lease, stop, done) = (cloud.clone(), lease.clone(), stop.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut renewed = Instant::now();
+            let mut last_heartbeat = Instant::now();
+            while !done.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop_path().exists() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                if renewed.elapsed() >= Duration::from_secs(60) {
+                    renewed = Instant::now();
+                    if let Err(refusal) = cloud.renew_lease(&lease) {
+                        if refusal.code == "lease-lost" {
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                if last_heartbeat.elapsed() >= Duration::from_secs(15) {
+                    last_heartbeat = Instant::now();
+                    update_state(|state| {
+                        if let Some(running) = state.running.as_mut() {
+                            running.heartbeat = now_ms();
+                        }
+                    });
+                }
+            }
+        })
+    };
     let result = (|| {
-        let (upload, _) =
-            store(cloud.clone(), "upload", Some(lease.clone()), None).map_err(|r| r.code())?;
-        let (prune, _) =
-            store(cloud.clone(), "prune", Some(lease.clone()), None).map_err(|r| r.code())?;
+        let (upload, _) = store_cancelable(
+            cloud.clone(),
+            "upload",
+            Some(lease.clone()),
+            None,
+            Some(stop.clone()),
+        )
+        .map_err(|r| r.code())?;
+        let (prune, _) = store_cancelable(
+            cloud.clone(),
+            "prune",
+            Some(lease.clone()),
+            None,
+            Some(stop.clone()),
+        )
+        .map_err(|r| r.code())?;
         let store: Arc<dyn Store> = Arc::new(PruneStore { upload, prune });
         let mut repository = Repository::open(store, key).map_err(|e| engine_code(&e))?;
         engine::prune(
@@ -1507,7 +1607,11 @@ fn prune(cloud: &Arc<Cloud>, key: &[u8; 32], policy: RetentionPolicy) -> Result<
         )
         .map_err(|e| engine_code(&e))
     })();
-    cloud.release_lease(&lease);
+    done.store(true, Ordering::SeqCst);
+    let _ = keeper.join();
+    if cloud.release_lease(&lease) {
+        update_state(|state| state.lease = None);
+    }
     result.map(drop)
 }
 
@@ -1719,7 +1823,7 @@ impl Browser {
                         "{stem} (before restore {date}{suffix}){extension}"
                     ))
                 })
-                .find(|candidate| !candidate.exists())
+                .find(|candidate| fs::symlink_metadata(candidate).is_err())
                 .expect("a free name")
         };
         for item in items {
@@ -1770,7 +1874,8 @@ fn restorer(again: bool) -> Restorer {
     }
 }
 
-/// A top folder back in its own place: each thing it held is restored into that place.
+/// A top folder back in its own place: restored in a single pass so trees are decoded once and
+/// interrupted temp files are tidied properly.
 fn restore_folder_contents(
     repository: &Repository,
     snapshot: &engine::Snapshot,
@@ -1779,20 +1884,8 @@ fn restore_folder_contents(
     aside: &dyn Fn(&Path) -> PathBuf,
     again: bool,
 ) -> Result<engine::RestoreResult, String> {
-    let restore = restorer(again);
-    fs::create_dir_all(place).map_err(|_| "computer_backup_restore_failed")?;
-    let mut total = engine::RestoreResult::default();
-    for entry in engine::list_folder(repository, snapshot, path).map_err(|e| engine_code(&e))? {
-        let mut child = path.to_vec();
-        let at = place.join(&entry.name);
-        child.push(entry.name);
-        match restore(repository, snapshot, &child, place, Some(aside)) {
-            Ok(result) => total.add(result),
-            Err(error) if error.ends_restore() => return Err(engine_code(&error)),
-            Err(_) => total.failed.push(at),
-        }
-    }
-    Ok(total)
+    engine::restore_contents(repository, snapshot, path, place, Some(aside), again)
+        .map_err(|e| engine_code(&e))
 }
 
 // ---------------------------------------------------------------- the agent

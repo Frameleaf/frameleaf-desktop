@@ -9,11 +9,11 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use tauri::{Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 const STATUS_EVENT: &str = "computer-backup-status";
 
-fn emit_status(window: &WebviewWindow) {
+pub(crate) fn emit_status(window: &WebviewWindow) {
     let _ = tauri::Manager::app_handle(window).emit(STATUS_EVENT, ());
 }
 
@@ -99,7 +99,8 @@ fn measure_queue() -> &'static mpsc::Sender<(String, tauri::AppHandle)> {
             .name("computer-backup-measure".into())
             .spawn(move || {
                 while let Ok((path, app)) = rx.recv() {
-                    let source = frameleaf_backup_core::fs_source(path.clone());
+                    let raw = frameleaf_backup_core::fs_source(path.clone());
+                    let source = frameleaf_backup_core::filter_source(&raw, backup::skipped);
                     let (files, bytes) = frameleaf_backup_core::measure_source(&source, &[]);
                     if let Ok(mut done) = MEASURED.lock() {
                         done.push((path, Sizes { files, bytes }));
@@ -195,12 +196,13 @@ fn view(state: &ComputerBackup, app: &tauri::AppHandle) -> Result<View, String> 
 }
 
 #[tauri::command]
-pub async fn computer_backup_status(
-    window: WebviewWindow,
-    state: State<'_, ComputerBackup>,
-) -> Result<View, String> {
+pub async fn computer_backup_status(window: WebviewWindow, app: AppHandle) -> Result<View, String> {
     crate::require_local(&window)?;
-    view(&state, tauri::Manager::app_handle(&window))
+    blocking(move || {
+        let state = app.state::<ComputerBackup>();
+        view(&state, &app)
+    })
+    .await
 }
 
 /// Usage, plan storage and any deletion hold, asked of Cloud when the page opens.
@@ -507,8 +509,19 @@ pub async fn computer_backup_download_kit(
         let path = file
             .into_path()
             .map_err(|_| "computer_backup_folder_invalid")?;
-        std::fs::write(path, recovery_kit(&code, &platform::computer_name()))
-            .map_err(|_| "computer_backup_storage_failed")?;
+        let content = recovery_kit(&code, &platform::computer_name());
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut file = opts
+                .open(&path)
+                .map_err(|_| "computer_backup_storage_failed")?;
+            file.write_all(content.as_bytes())
+                .map_err(|_| "computer_backup_storage_failed")?;
+        }
         Ok(true)
     })
     .await

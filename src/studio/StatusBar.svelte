@@ -37,7 +37,8 @@
 
   async function copyServerUrl() {
     try {
-      await navigator.clipboard?.writeText(connection.server);
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable');
+      await navigator.clipboard.writeText(connection.server);
       studio.toast(`Copied ${host}`, 'accent');
     } catch {
       studio.toast('Could not copy address', 'warn');
@@ -63,7 +64,7 @@
     {#if storageText}
       <span class="status-muted tnum status-storage">{storageText}</span>
     {/if}
-    <button class="status-pill" class:on={studio.activityOpen} type="button" onclick={ontoggleActivity}>
+    <button class="status-pill" class:on={studio.activityOpen} aria-pressed={studio.activityOpen} type="button" onclick={ontoggleActivity}>
       <Icon name="activity" size={12} />
       <span>Activity</span>
       <kbd>{mac ? '⌘J' : 'Ctrl+J'}</kbd>

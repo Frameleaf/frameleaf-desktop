@@ -450,9 +450,16 @@ impl HostSetup {
         manifest: String,
         app: &tauri::AppHandle,
     ) -> Result<View, String> {
-        let owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
-        if owner.is_some() {
-            return Err("native_host_stop_required".into());
+        let mut owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
+        if let Some(running) = owner.as_mut() {
+            if matches!(running.manager.tree_exited(), Ok(true)) {
+                #[cfg(unix)]
+                crate::manager_host::forget_owned_process(&running.configuration.data);
+                *owner = None;
+                self.active.store(false, Ordering::Release);
+            } else {
+                return Err("native_host_stop_required".into());
+            }
         }
         let installation = Installation::read(&manifest)?;
         self.cancel.store(false, Ordering::Release);
@@ -546,6 +553,13 @@ impl HostSetup {
             if let Some(running) = owner.as_mut() {
                 if running.manager.has_exited()? {
                     let record = Some(running.installation.clone());
+                    let tree_gone = matches!(running.manager.tree_exited(), Ok(true));
+                    if tree_gone {
+                        #[cfg(unix)]
+                        crate::manager_host::forget_owned_process(&running.configuration.data);
+                        *owner = None;
+                        self.active.store(false, Ordering::Release);
+                    }
                     self.set(
                         "needs-attention",
                         Some("native_manager_exited".into()),
@@ -616,9 +630,16 @@ impl HostSetup {
     where
         F: FnOnce(&Installation) -> Result<(), String> + Send + 'static,
     {
-        let owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
-        if owner.is_some() {
-            return Err("native_host_stop_required".into());
+        let mut owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
+        if let Some(running) = owner.as_mut() {
+            if matches!(running.manager.tree_exited(), Ok(true)) {
+                #[cfg(unix)]
+                crate::manager_host::forget_owned_process(&running.configuration.data);
+                *owner = None;
+                self.active.store(false, Ordering::Release);
+            } else {
+                return Err("native_host_stop_required".into());
+            }
         }
         self.active.store(true, Ordering::Release);
         self.set("provisioning", None, Some(installation.clone()));
@@ -643,9 +664,13 @@ impl HostSetup {
     pub(crate) async fn start(&self, manifest: String) -> Result<View, String> {
         let mut owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
         if let Some(running) = owner.as_mut() {
-            if !running.manager.has_exited()? {
+            if !running.manager.tree_exited()? {
                 return Err("native_manager_already_running".into());
             }
+            #[cfg(unix)]
+            crate::manager_host::forget_owned_process(&running.configuration.data);
+            *owner = None;
+            self.active.store(false, Ordering::Release);
         }
         if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err("host_install_platform_unsupported".into());
@@ -797,7 +822,15 @@ impl HostSetup {
     async fn stop_with(&self, in_order: bool, alone_suffices: bool) -> Result<View, String> {
         let mut owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
         let Some(running) = owner.as_mut() else {
-            return Ok(self.snapshot());
+            let current = self.snapshot();
+            if alone_suffices
+                && current.state == "needs-attention"
+                && current.code.as_deref() == Some("native_manager_exited")
+            {
+                self.stopped(&mut owner, current.installation);
+                return Ok(self.snapshot());
+            }
+            return Ok(current);
         };
         let record = Some(running.installation.clone());
         self.set("stopping", None, record.clone());
@@ -2471,10 +2504,12 @@ fn launch(
         // Downstream shared setup helpers may create missing leaves; keep both existing objects pinned.
         #[cfg(windows)]
         let _profiles = [pin_profile_leaf(&state)?, pin_profile_leaf(&data)?];
-        // On Windows the pin above is this same admission of the state folder, still held.
+        // On Windows the pin above is this same admission of both folders, still held.
         #[cfg(unix)]
-        require_leaf(&state)?;
-        require_leaf(&data)?;
+        {
+            require_leaf(&state)?;
+            require_leaf(&data)?;
+        }
         // Where this library last listened. A record that cannot be read refuses the start.
         let recorded = crate::manager_local::recorded(&data)?;
         // A Manager left running by a crashed run of this app still holds this library. Stop

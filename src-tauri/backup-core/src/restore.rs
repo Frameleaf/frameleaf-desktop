@@ -150,11 +150,45 @@ fn set_times(file: &File, mtime: i64) -> std::io::Result<()> {
 /// What is being put back has this name, and a number, until it is whole.
 pub const RESTORING: &str = ".frameleaf-restore-";
 
-/// A name this system keeps as it is written. Windows drops a dot or space at the end, and reads a colon as
-/// something else.
+/// A name this system keeps as it is written. Windows drops a dot or space at the end, reserves
+/// DOS device names, and rejects control characters and certain punctuation.
 fn fits(name: &str) -> bool {
-    !cfg!(windows)
-        || !(name.ends_with(['.', ' ']) || name.contains([':', '<', '>', '"', '|', '?', '*']))
+    if !cfg!(windows) {
+        return true;
+    }
+    if name.ends_with(['.', ' '])
+        || name
+            .bytes()
+            .any(|b| b <= 0x1f || matches!(b, b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    !matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Removes what an earlier try that was cut short left in `folder`.
@@ -255,7 +289,7 @@ impl Restorer<'_> {
                 if existing.as_ref().is_some_and(|info| !info.is_dir()) {
                     self.clear(place)?;
                 }
-                let made = !existing.is_some_and(|info| info.is_dir());
+                let made = !existing.as_ref().is_some_and(|info| info.is_dir());
                 if made {
                     // Made writable for the one restoring, whatever its stored mode, so a read-only folder can be
                     // filled. Set after it is made: the mode given to mkdir is cut down by the umask, chmod's is not.
@@ -279,7 +313,7 @@ impl Restorer<'_> {
                         if let Err(error) = self.put(&child, &at) {
                             if error.ends_restore() {
                                 if made {
-                                    let _ = chmod(place, entry.mode);
+                                    let _ = chmod(place, entry.mode & !0o6000);
                                 }
                                 return Err(error);
                             }
@@ -289,7 +323,7 @@ impl Restorer<'_> {
                 }
                 own(place, entry);
                 if made {
-                    chmod(place, entry.mode)?;
+                    let _ = chmod(place, entry.mode & !0o6000);
                 }
                 if let Ok(folder) = File::open(place) {
                     let _ = set_times(&folder, entry.mtime);
@@ -343,10 +377,10 @@ impl Restorer<'_> {
                     Ok(bytes)
                 });
                 self.result.bytes += put.inspect_err(|_| drop(fs::remove_file(&made)))?;
-                // Set outright, after ownership and times: the mode a file is made with is cut down by the umask,
-                // and a read-only file could not have its times set on every system afterwards.
-                chmod(place, entry.mode)?;
                 self.result.files += 1;
+                // Set outright, after ownership and times: strip setuid/setgid bits, and do not
+                // treat an unsupported chmod (e.g. exFAT/SMB) as a failed restore after swap.
+                let _ = chmod(place, entry.mode & !0o6000);
             }
         }
         Ok(())
@@ -363,7 +397,7 @@ pub fn restore(
     target: &Path,
     aside: Option<&dyn Fn(&Path) -> PathBuf>,
 ) -> Result<RestoreResult> {
-    restore_to(repository, snapshot, path, target, aside, false)
+    restore_to(repository, snapshot, path, target, aside, false, false)
 }
 
 /// As `restore`, and what an earlier try put back is left as it is.
@@ -374,7 +408,19 @@ pub fn restore_again(
     target: &Path,
     aside: Option<&dyn Fn(&Path) -> PathBuf>,
 ) -> Result<RestoreResult> {
-    restore_to(repository, snapshot, path, target, aside, true)
+    restore_to(repository, snapshot, path, target, aside, true, false)
+}
+
+/// Puts the contents of a snapshot folder directly into `target` in a single pass.
+pub fn restore_contents(
+    repository: &Repository,
+    snapshot: &Snapshot,
+    path: &[String],
+    target: &Path,
+    aside: Option<&dyn Fn(&Path) -> PathBuf>,
+    again: bool,
+) -> Result<RestoreResult> {
+    restore_to(repository, snapshot, path, target, aside, again, true)
 }
 
 fn restore_to(
@@ -384,6 +430,7 @@ fn restore_to(
     target: &Path,
     aside: Option<&dyn Fn(&Path) -> PathBuf>,
     again: bool,
+    into_target: bool,
 ) -> Result<RestoreResult> {
     for segment in path {
         if !safe_name(segment) {
@@ -415,6 +462,11 @@ fn restore_to(
             None => break,
         }
     }
+    if let Ok(info) = fs::symlink_metadata(at) {
+        if info.file_type().is_symlink() || !info.is_dir() {
+            return Err(invalid("The restore destination is not a folder"));
+        }
+    }
     for folder in missing.iter().rev() {
         fs::create_dir(folder)?;
         #[cfg(unix)]
@@ -432,8 +484,8 @@ fn restore_to(
         again,
         result: RestoreResult::default(),
     };
-    // Everything goes straight into `target`; one file or folder keeps its own name inside it.
-    let place = if path.is_empty() {
+    // Everything (or `into_target`) goes straight into `target`; otherwise one file or folder keeps its own name inside it.
+    let place = if path.is_empty() || into_target {
         target.to_path_buf()
     } else {
         target.join(&start.name)

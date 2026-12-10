@@ -16,19 +16,33 @@
   } = $props();
 
   let canvas = $state<HTMLCanvasElement>();
+  let measuredWidth = $state(200);
+
+  $effect(() => {
+    const el = canvas;
+    if (!el) return;
+    measuredWidth = el.clientWidth || 200;
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(entries => {
+      const next = Math.round(entries[0]?.contentRect.width ?? el.clientWidth);
+      if (next > 0 && next !== measuredWidth) measuredWidth = next;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
 
   $effect(() => {
     const el = canvas;
     const data = values.length >= 2 ? values : [0, 0];
+    const width = measuredWidth || 200;
     if (!el) return;
     const dpr = window.devicePixelRatio || 1;
-    const width = el.clientWidth || 200;
     const height = 42;
     el.width = width * dpr;
     el.height = height * dpr;
     const ctx = el.getContext('2d');
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
     const max = Math.max(...data, 1);
@@ -39,17 +53,23 @@
       height - 5 - ((v - min) / span) * (height - 12),
     ]);
 
-    const grad = ctx.createLinearGradient(0, 0, 0, height);
-    grad.addColorStop(0, `${color}3d`);
-    grad.addColorStop(1, `${color}00`);
-
+    ctx.save();
     ctx.beginPath();
     ctx.moveTo(pts[0]![0]!, height);
     for (const [x, y] of pts) ctx.lineTo(x!, y!);
     ctx.lineTo(pts[pts.length - 1]![0]!, height);
     ctx.closePath();
-    ctx.fillStyle = grad;
+    if (/^#[0-9a-fA-F]{6}$/.test(color)) {
+      const grad = ctx.createLinearGradient(0, 0, 0, height);
+      grad.addColorStop(0, `${color}3d`);
+      grad.addColorStop(1, `${color}00`);
+      ctx.fillStyle = grad;
+    } else {
+      ctx.globalAlpha = 0.16;
+      ctx.fillStyle = color;
+    }
     ctx.fill();
+    ctx.restore();
 
     ctx.beginPath();
     pts.forEach(([x, y], idx) => (idx ? ctx.lineTo(x!, y!) : ctx.moveTo(x!, y!)));

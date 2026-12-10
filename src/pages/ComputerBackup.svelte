@@ -130,7 +130,7 @@
 
   // Periodic background refresh: every 10s while enabled and idle, or retrying after initial load failure (view === null).
   $effect(() => {
-    if (!native || hidden || isRunning || (view !== null && !isEnabled)) return;
+    if (!native || hidden || isRunning || isConnecting || (view !== null && !isEnabled)) return;
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 10_000);
     return () => clearInterval(timer);
   });
@@ -223,6 +223,7 @@
   });
   function show(id: Tab) {
     savedTab = null;
+    if (studio.inspector?.id.startsWith('restore-')) studio.clearInspector();
     if (id === 'restore') { void openRestore(); return; }
     tab = id;
     if (id === 'folders') on = Object.fromEntries((view?.folders ?? []).map(f => [f.id, f.on]));
@@ -272,7 +273,9 @@
   let where = $state<'original' | 'other'>('original');
   const count = $derived(Object.keys(ticked).length);
   async function openRestore() {
-    tab = 'restore';
+    if (!takeover) tab = 'restore';
+    ticked = {};
+    if (studio.inspector?.id.startsWith('restore-')) studio.clearInspector();
     await act(async () => {
       dates = await invoke<BackupDate[]>('computer_backup_backups');
       chosen = dates[0]?.key ?? '';

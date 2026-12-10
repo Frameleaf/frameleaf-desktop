@@ -117,8 +117,16 @@ pub(crate) fn merge(found: &mut Vec<DiscoveredServer>, server: DiscoveredServer)
 }
 
 fn browse() -> Result<Vec<DiscoveredServer>, String> {
-    let daemon = ServiceDaemon::new().map_err(|_| "discovery_unavailable")?;
+    struct DaemonGuard(ServiceDaemon);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.stop_browse(SERVICE_TYPE);
+            let _ = self.0.shutdown();
+        }
+    }
+    let daemon = DaemonGuard(ServiceDaemon::new().map_err(|_| "discovery_unavailable")?);
     let receiver = daemon
+        .0
         .browse(SERVICE_TYPE)
         .map_err(|_| "discovery_unavailable")?;
     let deadline = Instant::now() + BROWSE_FOR;
@@ -138,8 +146,7 @@ fn browse() -> Result<Vec<DiscoveredServer>, String> {
             Err(_) => break,
         }
     }
-    let _ = daemon.stop_browse(SERVICE_TYPE);
-    let _ = daemon.shutdown();
+    drop(daemon);
     found.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     Ok(found)
 }

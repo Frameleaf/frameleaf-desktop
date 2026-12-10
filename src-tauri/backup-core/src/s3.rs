@@ -40,6 +40,8 @@ pub struct S3Options {
     pub part_size: usize,
     /// Base deadline for a PUT request, extended for payload size and any upload rate limit.
     pub part_timeout: Duration,
+    /// Optional cancellation flag checked before requests, retries, and throttled upload slices.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl S3Options {
@@ -59,6 +61,7 @@ impl S3Options {
             retry_delays: vec![Duration::from_secs(1), Duration::from_secs(4)],
             part_size: 8 * 1024 * 1024,
             part_timeout: CONTROL_TIMEOUT,
+            cancel: None,
         }
     }
 }
@@ -414,7 +417,9 @@ impl S3Store {
         let mut request = self.client.request(method.parse().expect("a method"), url);
         if method == "PUT" {
             request = request.timeout(self.put_timeout(body));
-        } else if method == "POST" || method == "DELETE" || (method == "GET" && key.is_none()) {
+        } else if method == "GET" && key.is_some() {
+            request = request.timeout(self.options.part_timeout.max(CONTROL_TIMEOUT));
+        } else {
             request = request.timeout(CONTROL_TIMEOUT);
         }
         for (name, value) in &signed {
@@ -495,7 +500,14 @@ impl S3Store {
         headers: &[(&str, &str)],
         body: Option<BodySlice>,
     ) -> Result<Answer> {
-        self.send_cancelable(method, key, query, headers, body, None)
+        self.send_cancelable(
+            method,
+            key,
+            query,
+            headers,
+            body,
+            self.options.cancel.as_ref(),
+        )
     }
 
     fn send_cancelable(
@@ -507,11 +519,21 @@ impl S3Store {
         body: Option<BodySlice>,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Answer> {
-        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let external_cancelled = || {
+            self.options
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        let cancelled =
+            || external_cancelled() || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
         let mut renewed = false;
         let mut attempt = 0;
         loop {
             if cancelled() {
+                if external_cancelled() {
+                    return Err(Error::Stopped);
+                }
                 return Err(Error::S3 {
                     message: format!(
                         "Upload cancelled ({method} {})",
@@ -523,7 +545,13 @@ impl S3Store {
             }
             match self.send_once(renewed, method, key, query, headers, body.as_ref(), cancel) {
                 Ok(answer) => return Ok(answer),
-                Err(SendFailure { error, .. }) if cancelled() => return Err(error),
+                Err(SendFailure { error, .. }) if cancelled() => {
+                    return Err(if external_cancelled() {
+                        Error::Stopped
+                    } else {
+                        error
+                    });
+                }
                 // Expired credentials are asked for again once; that doesn't count as a retry.
                 Err(SendFailure {
                     error:
@@ -676,7 +704,13 @@ impl Store for S3Store {
                     let etags = &etags;
                     let first_error = &first_error;
                     scope.spawn(move || loop {
-                        if failed.load(Ordering::Acquire) {
+                        if failed.load(Ordering::Acquire)
+                            || self
+                                .options
+                                .cancel
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        {
                             return;
                         }
                         let index = next_part.fetch_add(1, Ordering::Relaxed);
@@ -729,6 +763,14 @@ impl Store for S3Store {
             if let Some(err) = first_error.into_inner().unwrap() {
                 return Err(err);
             }
+            if self
+                .options
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(Error::Stopped);
+            }
             let parts: Vec<String> = etags
                 .into_inner()
                 .unwrap()
@@ -765,7 +807,17 @@ impl Store for S3Store {
         })();
         if finished.is_err() {
             // Parts of an upload that never finishes are billed until removed.
-            let _ = self.send("DELETE", Some(key), &[("uploadId", &upload_id)], &[], None);
+            // Use `send_cancelable(..., None)` without external cancel? Wait: aborting the multipart
+            // upload should still run even when cancelled, so use send_once directly or bypass cancel.
+            let _ = self.send_once(
+                false,
+                "DELETE",
+                Some(key),
+                &[("uploadId", &upload_id)],
+                &[],
+                None,
+                None,
+            );
         }
         finished
     }
@@ -796,6 +848,13 @@ impl Store for S3Store {
             }
             let xml = String::from_utf8_lossy(&self.send("GET", None, &query, &[], None)?.body)
                 .into_owned();
+            if !xml.contains("</ListBucketResult>") {
+                return Err(Error::S3 {
+                    message: "The storage provider returned a truncated bucket listing".into(),
+                    status: None,
+                    code: None,
+                });
+            }
             // Object names here are letters, digits, `-`, `_` and `/`, so nothing in them needs XML decoding.
             for item in xml.split("<Contents>").skip(1) {
                 let item = item.split("</Contents>").next().unwrap_or_default();
@@ -808,7 +867,9 @@ impl Store for S3Store {
                             )
                             .ok()
                         })
-                        .map_or(SystemTime::UNIX_EPOCH, SystemTime::from);
+                        // Fail safe if LastModified is missing/unparseable: treat as brand new
+                        // so prune never deletes young packs early.
+                        .map_or_else(SystemTime::now, SystemTime::from);
                     found.push(StoredObject {
                         key: key[prefix.len()..].to_string(),
                         size: tag(item, "Size")
@@ -818,8 +879,14 @@ impl Store for S3Store {
                     });
                 }
             }
-            token = if tag(&xml, "IsTruncated").as_deref() == Some("true") {
-                tag(&xml, "NextContinuationToken")
+            let truncated = tag(&xml, "IsTruncated").as_deref() == Some("true");
+            token = if truncated {
+                let next = tag(&xml, "NextContinuationToken").ok_or_else(|| Error::S3 {
+                    message: "The storage provider truncated a bucket listing without a continuation token".into(),
+                    status: None,
+                    code: None,
+                })?;
+                Some(next)
             } else {
                 None
             };

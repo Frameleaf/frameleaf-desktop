@@ -324,7 +324,19 @@ async fn download(
                 Err(Halt::Fatal(code)) => return Err(code),
             }
         }
-        match verify_file(partial, bytes, sha256, cancel) {
+        let verified = if cancel.load(Ordering::Acquire) {
+            Err("worker_setup_cancelled".to_owned())
+        } else {
+            let partial_path = partial.to_path_buf();
+            let expected_sha = sha256.to_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                let never = AtomicBool::new(false);
+                verify_file(&partial_path, bytes, &expected_sha, &never)
+            })
+            .await
+            .map_err(|_| "model_file_unavailable".to_owned())?
+        };
+        match verified {
             Err(code) if code == "model_file_changed" => {
                 if refetched {
                     return Err("model_download_hash_mismatch".into());

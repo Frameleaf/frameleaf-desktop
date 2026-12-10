@@ -51,9 +51,22 @@ pub fn scrypt_derive(
     if !n.is_power_of_two() || n < 2 {
         return Err(invalid("scrypt's N must be a power of two"));
     }
+    if r == 0 || p == 0 || p > 16 {
+        return Err(invalid("These scrypt parameters cannot be used"));
+    }
     // As Node's maxmem: a blob from elsewhere cannot ask for more memory than escrow itself uses twice over.
-    if 128 * n * u64::from(r) > 256 << 20 {
+    // Compute in u128 so untrusted parameters can never overflow and bypass the cap.
+    let mem = 128u128
+        .saturating_mul(u128::from(n))
+        .saturating_mul(u128::from(r));
+    if mem > (256u128 << 20) {
         return Err(invalid("These scrypt parameters ask for too much memory"));
+    }
+    let work = u128::from(n)
+        .saturating_mul(u128::from(r))
+        .saturating_mul(u128::from(p));
+    if work > (1u128 << 26) {
+        return Err(invalid("These scrypt parameters ask for too much work"));
     }
     let params = scrypt::Params::new(n.trailing_zeros() as u8, r, p, length)
         .map_err(|_| invalid("These scrypt parameters cannot be used"))?;
@@ -118,6 +131,12 @@ pub fn wrap_bucket_key(
 /// The backup key back from a blob and its passphrase; a wrong passphrase or an altered blob is refused.
 pub fn unwrap_bucket_key(blob: &KeyEscrowBlob, passphrase: &str) -> Result<[u8; 32]> {
     let damaged = || invalid("This key copy is damaged.");
+    if blob.version != ESCROW_BLOB_VERSION
+        || blob.kdf.name != "scrypt"
+        || blob.cipher != "aes-256-gcm"
+    {
+        return Err(damaged());
+    }
     let sealed = STANDARD.decode(&blob.ciphertext).map_err(|_| damaged())?;
     let nonce = STANDARD.decode(&blob.nonce).map_err(|_| damaged())?;
     let salt = STANDARD.decode(&blob.kdf.salt).map_err(|_| damaged())?;

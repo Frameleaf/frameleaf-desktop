@@ -1,6 +1,6 @@
 <script lang="ts">
   import ErrorText from './ErrorText.svelte';
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import type { AlbumDestination } from './import-destination';
   import { explainError } from './errors';
@@ -41,6 +41,7 @@
     clearTimeout(timer);
     timer = setTimeout(() => { void search(); }, 250);
   }
+  onDestroy(() => { clearTimeout(timer); });
   const shown = $derived(destination && !albums.some(album => album.id === destination?.id) ? [destination, ...albums] : albums);
 
   async function selectMode(event: Event) {
@@ -48,6 +49,7 @@
     albumMode = control instanceof HTMLInputElement ? control.checked : control.value === 'album';
     onchange?.();
     if (!albumMode) {
+      clearTimeout(timer);
       destination = null;
       return;
     }

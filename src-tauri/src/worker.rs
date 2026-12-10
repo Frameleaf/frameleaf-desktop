@@ -148,7 +148,7 @@ pub fn reserve_proof_batched_at(
     if sequence >= *reserved_until {
         let next_reserved = sequence
             .saturating_add(SEQUENCE_BLOCK_STRIDE)
-            .min(2_147_483_647);
+            .min(2_147_483_648);
         let mut checkpoint = saved.clone();
         checkpoint.next_sequence = next_reserved;
         persist(&checkpoint)?;

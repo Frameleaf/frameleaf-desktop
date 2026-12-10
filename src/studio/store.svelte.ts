@@ -48,6 +48,17 @@ export type TelemetrySnapshot = {
 
 const PREFS_KEY = 'frameleaf.desktop-prefs.v1';
 
+function emptyTelemetry(): TelemetrySnapshot {
+  return {
+    aiItemsPerMin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    transferMbPerSec: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    activeWorkloads: 0,
+    workerState: '',
+    importActive: false,
+    backupActive: false,
+  };
+}
+
 function loadCachedPrefs(): DesktopPreferences {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
@@ -56,20 +67,20 @@ function loadCachedPrefs(): DesktopPreferences {
       return {
         theme: parsed.theme === 'dark' || parsed.theme === 'light' ? parsed.theme : 'system',
         teardownOnClose: parsed.teardownOnClose ?? true,
-        inspectorOpen: parsed.inspectorOpen ?? false,
+        inspectorOpen: parsed.inspectorOpen ?? true,
         notifyImports: parsed.notifyImports ?? true,
       };
     }
   } catch { /* defaults apply */ }
-  return { theme: 'system', teardownOnClose: true, inspectorOpen: false, notifyImports: true };
+  return { theme: 'system', teardownOnClose: true, inspectorOpen: true, notifyImports: true };
 }
 
 let toastSeq = 0;
-let localLogSeq = 10_000;
+let localLogSeq = 0;
 
 class StudioStore {
   prefs = $state<DesktopPreferences>(loadCachedPrefs());
-  inspectorOpen = $state(false);
+  inspectorOpen = $state(this.prefs.inspectorOpen);
   inspector = $state<InspectorItem | null>(null);
   activityOpen = $state(false);
   activityLogs = $state<ActivityEntry[]>([]);
@@ -77,14 +88,8 @@ class StudioStore {
   windowFocused = $state(true);
   dragHover = $state<{ active: boolean; count: number }>({ active: false, count: 0 });
   toasts = $state<StudioToast[]>([]);
-  telemetry = $state<TelemetrySnapshot>({
-    aiItemsPerMin: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    transferMbPerSec: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    activeWorkloads: 0,
-    workerState: '',
-    importActive: false,
-    backupActive: false,
-  });
+  telemetry = $state<TelemetrySnapshot>(emptyTelemetry());
+  private saveChain: Promise<void> = Promise.resolve();
 
   applyTheme(theme: DesktopPreferences['theme']) {
     if (typeof document === 'undefined') return;
@@ -95,44 +100,53 @@ class StudioStore {
     }
   }
 
+  applyRemotePreferences(saved: DesktopPreferences) {
+    this.prefs = saved;
+    this.inspectorOpen = saved.inspectorOpen;
+    this.applyTheme(saved.theme);
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(saved)); } catch { /* ignore */ }
+  }
+
   async syncPreferences() {
     this.applyTheme(this.prefs.theme);
     if (!isTauri()) return;
     try {
       const saved = await invoke<DesktopPreferences>('desktop_preferences_get');
-      if (saved) {
-        this.prefs = saved;
-        this.inspectorOpen = saved.inspectorOpen;
-        this.applyTheme(saved.theme);
-        try { localStorage.setItem(PREFS_KEY, JSON.stringify(saved)); } catch { /* ignore */ }
-      }
+      if (saved) this.applyRemotePreferences(saved);
     } catch { /* synthetic test harness may omit this command */ }
   }
 
-  async savePreferences(patch: Partial<DesktopPreferences>): Promise<boolean> {
-    const prev = this.prefs;
-    const next: DesktopPreferences = { ...prev, ...patch };
-    this.prefs = next;
-    this.inspectorOpen = next.inspectorOpen;
-    this.applyTheme(next.theme);
-    if (!isTauri()) {
-      try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-      return true;
-    }
-    try {
-      const saved = await invoke<DesktopPreferences>('desktop_preferences_set', { value: next });
-      const committed = saved ?? next;
-      this.prefs = committed;
-      this.inspectorOpen = committed.inspectorOpen;
-      this.applyTheme(committed.theme);
-      try { localStorage.setItem(PREFS_KEY, JSON.stringify(committed)); } catch { /* ignore */ }
-      return true;
-    } catch {
-      this.prefs = prev;
-      this.inspectorOpen = prev.inspectorOpen;
-      this.applyTheme(prev.theme);
-      return false;
-    }
+  savePreferences(patch: Partial<DesktopPreferences>): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      const prev = this.prefs;
+      const prevInspectorOpen = this.inspectorOpen;
+      const touchesInspector = 'inspectorOpen' in patch;
+      const next: DesktopPreferences = { ...prev, ...patch };
+      this.prefs = next;
+      if (touchesInspector) this.inspectorOpen = next.inspectorOpen;
+      this.applyTheme(next.theme);
+      if (!isTauri()) {
+        try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+        return true;
+      }
+      try {
+        const saved = await invoke<DesktopPreferences>('desktop_preferences_set', { value: next });
+        const committed = saved ?? next;
+        this.prefs = committed;
+        if (touchesInspector) this.inspectorOpen = committed.inspectorOpen;
+        this.applyTheme(committed.theme);
+        try { localStorage.setItem(PREFS_KEY, JSON.stringify(committed)); } catch { /* ignore */ }
+        return true;
+      } catch {
+        this.prefs = prev;
+        if (touchesInspector) this.inspectorOpen = prevInspectorOpen;
+        this.applyTheme(prev.theme);
+        return false;
+      }
+    };
+    const result = this.saveChain.then(run, run);
+    this.saveChain = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   toggleInspector(force?: boolean) {
@@ -152,13 +166,21 @@ class StudioStore {
     this.inspector = null;
   }
 
+  resetSession() {
+    this.inspector = null;
+    this.cmdOpen = false;
+    this.dragHover = { active: false, count: 0 };
+    this.telemetry = emptyTelemetry();
+    this.activityLogs = [];
+  }
+
   toggleActivity(force?: boolean) {
     this.activityOpen = force !== undefined ? force : !this.activityOpen;
   }
 
   pushActivity(category: ActivityEntry['category'], level: ActivityEntry['level'], message: string) {
     const entry: ActivityEntry = {
-      id: ++localLogSeq,
+      id: --localLogSeq,
       timestampMs: Date.now(),
       category,
       level,
@@ -176,7 +198,14 @@ class StudioStore {
     if (!isTauri()) return;
     try {
       const recent = await invoke<ActivityEntry[]>('activity_log_recent');
-      if (Array.isArray(recent)) this.activityLogs = recent;
+      if (Array.isArray(recent)) {
+        const merged = new Map<number, ActivityEntry>();
+        for (const entry of this.activityLogs) merged.set(entry.id, entry);
+        for (const entry of recent) merged.set(entry.id, entry);
+        this.activityLogs = [...merged.values()]
+          .sort((a, b) => b.timestampMs - a.timestampMs || b.id - a.id)
+          .slice(0, 200);
+      }
     } catch { /* ignore in synthetic harnesses */ }
   }
 

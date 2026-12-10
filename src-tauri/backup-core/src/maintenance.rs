@@ -6,7 +6,6 @@ use time::OffsetDateTime;
 
 use crate::keys::{blob_id, open_blob};
 use crate::repository::{Location, PackWriter, Repository, PACK_TARGET};
-use crate::store::ByteRange;
 use crate::tree::decode_tree;
 use crate::{parse_id, Error, Id, Result};
 
@@ -344,18 +343,18 @@ pub fn prune(repository: &mut Repository, options: &PruneOptions) -> Result<Prun
     }
     let mut writer = PackWriter::new(options.pack_target);
     for (pack, blobs) in &moves {
+        // Fetch each repacked pack once instead of issuing thousands of serial Range GETs.
+        let pack_bytes = repository.store.get(pack, None)?;
         for (id, location) in blobs {
-            let start = u64::from(location.offset);
-            let blob = repository.store.get(
-                pack,
-                Some(ByteRange::Span {
-                    start,
-                    end: start + u64::from(location.length),
-                }),
-            )?;
+            let start = location.offset as usize;
+            let end = start
+                .checked_add(location.length as usize)
+                .filter(|&end| end <= pack_bytes.len())
+                .ok_or(Error::Unseal)?;
+            let blob = &pack_bytes[start..end];
             // Opened before it is copied, so damage is found here and never carried into a new pack.
-            open_blob(&repository.keys, id, &blob)?;
-            writer.add_sealed(repository, id, &blob)?;
+            open_blob(&repository.keys, id, blob)?;
+            writer.add_sealed(repository, id, blob)?;
         }
     }
     writer.flush(repository)?;

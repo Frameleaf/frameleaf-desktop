@@ -808,6 +808,14 @@ impl AcceleratedPack {
             bytes: delivery.bytes(),
             ..PackStatus::default()
         };
+        struct ActiveGuard<'a>(&'a Mutex<Option<PackStatus>>);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.0.lock() {
+                    *active = None;
+                }
+            }
+        }
         {
             let mut active = self.active.lock().unwrap();
             if active.is_some() {
@@ -815,6 +823,7 @@ impl AcceleratedPack {
             }
             *active = Some(starting.clone());
         }
+        let _active_guard = ActiveGuard(&self.active);
         self.cancel.store(false, Ordering::Release);
         notify(starting);
         let result = self.run(&delivery, &data, &notify).await;
@@ -823,7 +832,7 @@ impl AcceleratedPack {
                 remember_failure(&data, &delivery.0.manifest_sha256, code);
             }
         }
-        *self.active.lock().unwrap() = None;
+        drop(_active_guard);
         let status = status_of(&data, Some(&delivery));
         notify(status.clone());
         Ok(status)
@@ -862,9 +871,15 @@ impl AcceleratedPack {
             }
         };
         fetch_parts(delivery, data, &client, &urls, &self.cancel, &progress).await?;
-        if let Some(status) = self.active.lock().unwrap().as_mut() {
-            status.state = "unpacking".into();
-            notify(status.clone());
+        let unpacking = {
+            let mut active = self.active.lock().unwrap();
+            active.as_mut().map(|status| {
+                status.state = "unpacking".into();
+                status.clone()
+            })
+        };
+        if let Some(snapshot) = unpacking {
+            notify(snapshot);
         }
         let (delivery, data, cancel) = (delivery.clone(), data.to_path_buf(), self.cancel.clone());
         tauri::async_runtime::spawn_blocking(move || {

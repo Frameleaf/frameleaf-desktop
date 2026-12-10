@@ -54,42 +54,34 @@ pub(crate) fn platform() -> String {
 }
 
 /// The name people gave this computer: System Settings › General › Sharing on a Mac.
+/// Cached once per process so status polls never spawn `scutil` repeatedly.
 pub(crate) fn computer_name() -> String {
-    #[cfg(target_os = "macos")]
-    if let Ok(out) = Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-    {
-        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !name.is_empty() {
-            return name.chars().filter(|c| !c.is_control()).take(100).collect();
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        if let Ok(out) = Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name.chars().filter(|c| !c.is_control()).take(100).collect();
+            }
         }
-    }
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "This computer".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(100)
-        .collect()
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "This computer".into())
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect()
+    })
+    .clone()
 }
 
 /// On battery right now. Unknown counts as plugged in, so a desktop never waits.
 pub(crate) fn on_battery() -> bool {
-    #[cfg(target_os = "macos")]
-    return Command::new("pmset")
-        .args(["-g", "batt"])
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("'Battery Power'"));
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-        let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-        // ACLineStatus 0 is offline (on battery); 1 online; 255 unknown.
-        return unsafe { GetSystemPowerStatus(&mut status) } != 0 && status.ACLineStatus == 0;
-    }
-    #[allow(unreachable_code)]
-    false
+    crate::resource_policy::sample_fast().external_power == Some(false)
 }
 
 /// Where `path` really is, when a disk is mounted there itself. Windows needs no check: a folder there whose
@@ -235,6 +227,8 @@ pub(crate) fn install_agent() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let run = format!(
             "\"{}\" {}",
             exe.display(),
@@ -243,19 +237,38 @@ pub(crate) fn install_agent() -> Result<(), String> {
         let args = [
             "/Create", "/F", "/SC", "MINUTE", "/MO", "15", "/TN", TASK, "/TR", &run,
         ];
-        // Elevated: the task runs with this user's highest rights, which VSS needs.
-        let list = args
+        // Quote every argument with spaces or embedded quotes for PowerShell 5.1 Start-Process.
+        let win_quote = |arg: &str| -> String {
+            let escaped = arg.replace('"', "\\\"");
+            if escaped.contains([' ', '\t', '"']) {
+                format!("\"{escaped}\"")
+            } else {
+                escaped
+            }
+        };
+        let joined = args
             .iter()
             .chain(["/RL", "HIGHEST"].iter())
-            .map(|a| format!("'{}'", a.replace('\'', "''")))
+            .map(|a| win_quote(a))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(" ");
+        let ps_arg = joined.replace('\'', "''");
+        // Elevated: the task runs with this user's highest rights, which VSS needs.
         let elevated = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &format!("$p = Start-Process schtasks -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @({list}); exit $p.ExitCode")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$p = Start-Process schtasks -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '{ps_arg}'; exit $p.ExitCode"
+                ),
+            ])
             .status()
             .is_ok_and(|s| s.success());
         if elevated
             || Command::new("schtasks")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(args)
                 .status()
                 .is_ok_and(|s| s.success())
@@ -283,9 +296,27 @@ pub(crate) fn remove_agent() {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("schtasks")
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let deleted = Command::new("schtasks")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/Delete", "/F", "/TN", TASK])
-            .status();
+            .status()
+            .is_ok_and(|s| s.success());
+        if !deleted {
+            let ps_arg = format!("/Delete /F /TN \"{}\"", TASK.replace('\'', "''"));
+            let _ = Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "$p = Start-Process schtasks -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '{ps_arg}'; exit $p.ExitCode"
+                    ),
+                ])
+                .status();
+        }
     }
 }
 
@@ -371,7 +402,10 @@ impl OpenFiles {
 
 #[cfg(windows)]
 fn powershell(script: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .ok()?;

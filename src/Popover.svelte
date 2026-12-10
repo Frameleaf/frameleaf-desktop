@@ -32,52 +32,81 @@
   });
   let copied = $state(false);
   let busy = $state(false);
+  let actionError = $state('');
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function applyTheme(theme: DesktopPreferences['theme'] | undefined) {
+    if (theme === 'dark' || theme === 'light') {
+      document.documentElement.setAttribute('data-theme', theme);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+  }
 
   async function refresh() {
     if (!native) return;
     try {
       view = await invoke<Overview>('popover_overview');
-      const prefs = await invoke<DesktopPreferences>('desktop_preferences_get').catch(() => null);
-      if (prefs?.theme === 'dark' || prefs?.theme === 'light') {
-        document.documentElement.setAttribute('data-theme', prefs.theme);
-      } else {
-        document.documentElement.removeAttribute('data-theme');
-      }
     } catch { /* ignore */ }
   }
 
   onMount(() => {
     void refresh();
     if (!native) return;
+    let disposed = false;
     const unlisten: UnlistenFn[] = [];
+    void invoke<DesktopPreferences>('desktop_preferences_get')
+      .then(prefs => { if (!disposed && prefs) applyTheme(prefs.theme); })
+      .catch(() => {});
     void (async () => {
-      unlisten.push(await listen('popover-refresh', () => { void refresh(); }));
-      unlisten.push(await listen('worker-setup', () => { void refresh(); }));
-      unlisten.push(await listen<DesktopPreferences>('desktop-preferences-changed', event => {
-        if (event.payload.theme === 'system') document.documentElement.removeAttribute('data-theme');
-        else document.documentElement.setAttribute('data-theme', event.payload.theme);
-      }));
+      try {
+        const stopRefresh = await listen('popover-refresh', () => { if (!disposed) void refresh(); });
+        if (disposed) { stopRefresh(); return; }
+        unlisten.push(stopRefresh);
+        const stopWorker = await listen('worker-setup', () => {
+          if (!disposed && !document.hidden) void refresh();
+        });
+        if (disposed) { stopWorker(); return; }
+        unlisten.push(stopWorker);
+        const stopPrefs = await listen<DesktopPreferences>('desktop-preferences-changed', event => {
+          if (!disposed) applyTheme(event.payload.theme);
+        });
+        if (disposed) { stopPrefs(); return; }
+        unlisten.push(stopPrefs);
+      } catch { /* ignore */ }
     })();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 4000);
-    return () => { clearInterval(timer); unlisten.forEach(stop => stop()); };
+    const timer = setInterval(() => { if (!disposed && !document.hidden) void refresh(); }, 4000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      clearTimeout(copiedTimer);
+      unlisten.forEach(stop => stop());
+    };
   });
 
   async function setControl(control: 'running' | 'paused' | 'stopped') {
     if (!native || busy || !view.connected) return;
     busy = true;
+    actionError = '';
     try {
       await invoke('control_worker', { control });
       await refresh();
+    } catch {
+      actionError = 'Could not update AI processing. Open Studio for details.';
     } finally { busy = false; }
   }
 
   async function copyUrl() {
     if (!view.serverUrl) return;
     try {
-      await navigator.clipboard?.writeText(view.serverUrl);
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable');
+      await navigator.clipboard.writeText(view.serverUrl);
       copied = true;
-      setTimeout(() => { copied = false; }, 1600);
-    } catch { /* ignore */ }
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => { copied = false; }, 1600);
+    } catch {
+      actionError = 'Could not copy the library address.';
+    }
   }
 </script>
 
@@ -115,6 +144,9 @@
       <button type="button" class:on={view.workerControl === 'paused'} aria-pressed={view.workerControl === 'paused'} disabled={!view.connected || busy} onclick={() => setControl('paused')}>Paused</button>
       <button type="button" class:on={view.workerControl === 'stopped'} aria-pressed={view.workerControl === 'stopped'} disabled={!view.connected || busy} onclick={() => setControl('stopped')}>Off</button>
     </div>
+    {#if actionError}
+      <div class="pop-stat danger-text" role="alert">{actionError}</div>
+    {/if}
   </section>
 
   <section class="pop-section">

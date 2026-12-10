@@ -181,6 +181,8 @@ pub(crate) async fn send_notified(
         if let Some(wake) = wake {
             loop {
                 let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
@@ -401,6 +403,8 @@ async fn pause(
         let wait = async {
             loop {
                 let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
@@ -480,7 +484,7 @@ async fn parts_listing(
     if response.headers().contains_key("upload-limit") {
         policy.cap(limits(&response)?.0);
     }
-    let listing: PartsListing = transport::json(response).await?;
+    let listing: PartsListing = transport::json_limit(response, 4 * 1024 * 1024).await?;
     if listing.size != Some(size) {
         return Err("source_upload_response_invalid".into());
     }
@@ -620,6 +624,9 @@ async fn put_parts(
                 let message = error_text(response).await;
                 if message.contains("\"deleted_by_owner\"") {
                     return Err("source_item_deleted_by_owner".into());
+                }
+                if message.contains("\"photo_source_managed_original_unavailable\"") {
+                    return Err(transport::ITEM_HELD.into());
                 }
                 if message.contains("active request") || message.contains("admission expired") {
                     busy += 1;

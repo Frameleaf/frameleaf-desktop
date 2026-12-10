@@ -189,7 +189,9 @@ fn directory(path: &Path, user: &[u8], mode: DirectoryMode) -> Result<Vec<File>,
             if error.kind() == std::io::ErrorKind::NotFound
                 && !matches!(
                     mode,
-                    DirectoryMode::ExistingOnly | DirectoryMode::ExistingNode
+                    DirectoryMode::ExistingOnly
+                        | DirectoryMode::ExistingNode
+                        | DirectoryMode::ExistingLibrary
                 ) =>
         {
             let security = descriptor(user)?;
@@ -245,7 +247,7 @@ fn directory(path: &Path, user: &[u8], mode: DirectoryMode) -> Result<Vec<File>,
         entries,
         depth: 0,
         state: super::state_directory(0, path.file_name()),
-        library: false,
+        library: matches!(mode, DirectoryMode::ExistingLibrary),
     }];
     // Entries seen outside and inside the library.
     let (mut outside, mut inside) = (0usize, 0usize);
@@ -359,6 +361,12 @@ pub(crate) fn pin_private_directory(path: &Path) -> Result<Vec<File>, String> {
     let user = current_user()?;
     directory(path, &user, DirectoryMode::ExistingOnly)
 }
+/// Pin an existing moved media library root so entries past `INVENTORY_LIMIT` use the
+/// `Walk::Listed` fast path just like `state/media`.
+pub(crate) fn pin_private_library_directory(path: &Path) -> Result<Vec<File>, String> {
+    let user = current_user()?;
+    directory(path, &user, DirectoryMode::ExistingLibrary)
+}
 /// `private_directory`, keeping the admitted directory and its ancestors pinned: one
 /// admission where a caller would otherwise admit and then pin.
 pub(crate) fn private_directory_pinned(path: &Path) -> Result<Vec<File>, String> {
@@ -377,6 +385,8 @@ enum DirectoryMode {
     ExistingOnly,
     /// Existing only, and only the directory itself: see `pin_private_child`.
     ExistingNode,
+    /// Existing moved library root: inspects ACLs with `library = true` past `INVENTORY_LIMIT`.
+    ExistingLibrary,
 }
 
 #[cfg(test)]

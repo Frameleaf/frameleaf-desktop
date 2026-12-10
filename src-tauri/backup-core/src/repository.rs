@@ -333,14 +333,28 @@ impl Repository {
 
     /// A pack's own list of what it holds. This, not the index, is the authority.
     pub fn read_trailer(&self, pack: &str) -> Result<Vec<PackEntry>> {
-        let footer = self.store.get(pack, Some(ByteRange::Suffix(PACK_FOOTER)))?;
+        let footer = match self.store.get(pack, Some(ByteRange::Suffix(PACK_FOOTER))) {
+            Ok(bytes) => bytes,
+            // A 0-byte or truncated object returns HTTP 416 InvalidRange for suffix ranges.
+            Err(Error::S3 {
+                status: Some(416), ..
+            }) => return Err(Error::Unseal),
+            Err(error) => return Err(error),
+        };
         if footer.len() as u64 != PACK_FOOTER || &footer[4..] != PACK_MAGIC {
             return Err(Error::Unseal);
         }
         let length = u64::from(u32::from_be_bytes(footer[..4].try_into().unwrap()));
-        let tail = self
+        let tail = match self
             .store
-            .get(pack, Some(ByteRange::Suffix(PACK_FOOTER + length)))?;
+            .get(pack, Some(ByteRange::Suffix(PACK_FOOTER + length)))
+        {
+            Ok(bytes) => bytes,
+            Err(Error::S3 {
+                status: Some(416), ..
+            }) => return Err(Error::Unseal),
+            Err(error) => return Err(error),
+        };
         if (tail.len() as u64) < PACK_FOOTER + length {
             return Err(Error::Unseal);
         }

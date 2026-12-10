@@ -44,8 +44,10 @@
   onMount(() => {
     let unlisten: UnlistenFn | undefined;
     if (native) void (async () => {
-      unlisten = await listen<WatchedFolder[]>('folder-watch', event => { if (alive) folders = event.payload; });
-      if (!alive) { unlisten(); return; }
+      try {
+        unlisten = await listen<WatchedFolder[]>('folder-watch', event => { if (alive) folders = event.payload; });
+        if (!alive) { unlisten(); return; }
+      } catch { /* ignore */ }
       await run(async () => {
         [folders, options] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<Options>('folder_options')]);
       });

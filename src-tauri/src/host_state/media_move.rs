@@ -83,6 +83,15 @@ struct Target {
 
 impl Target {
     fn open(profile: &Path, path: &Path) -> Result<Self, String> {
+        Self::open_inner(profile, path, true)
+    }
+
+    #[cfg(windows)]
+    fn open_shallow(profile: &Path, path: &Path) -> Result<Self, String> {
+        Self::open_inner(profile, path, false)
+    }
+
+    fn open_inner(profile: &Path, path: &Path, recursive: bool) -> Result<Self, String> {
         if !path.is_absolute() || path.starts_with(profile) || profile.starts_with(path) {
             return Err(INVALID.into());
         }
@@ -94,8 +103,14 @@ impl Target {
         {
             return Err(INVALID.into());
         }
+        #[cfg(not(windows))]
+        let _ = recursive;
         #[cfg(windows)]
-        let pins = crate::windows_protection::pin_private_directory(path)?;
+        let pins = if recursive {
+            crate::windows_protection::pin_private_directory(path)?
+        } else {
+            crate::windows_protection::pin_private_child(path)?
+        };
         #[cfg(windows)]
         crate::host_storage::check_cleanup(path)?;
         let directory = Dir::from_std_file(crate::host_storage::directory(path)?);
@@ -516,13 +531,13 @@ impl MediaReference {
     #[cfg(windows)]
     pub(crate) fn resolve(&self, profile: &Path) -> Result<PinnedMedia, String> {
         let parent = self.path.parent().ok_or(INVALID)?;
-        let target = Target::open(profile, parent)?;
+        let target = Target::open_shallow(profile, parent)?;
         let name = self
             .path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(INVALID)?;
-        let pins = crate::windows_protection::pin_private_directory(&self.path)?;
+        let pins = crate::windows_protection::pin_private_library_directory(&self.path)?;
         if identity(&target.directory)? != self.parent_identity
             || identity(&child(&target.directory, name)?)? != self.identity
         {

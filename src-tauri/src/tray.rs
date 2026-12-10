@@ -498,11 +498,45 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
             } = event
             {
                 let (x, y) = match rect.position {
-                    tauri::Position::Physical(pos) => (pos.x as f64, pos.y as f64),
+                    tauri::Position::Physical(pos) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let scale = tray
+                                .app_handle()
+                                .primary_monitor()
+                                .ok()
+                                .flatten()
+                                .map(|m| m.scale_factor())
+                                .filter(|s| s.is_finite() && *s > 0.0)
+                                .unwrap_or(1.0);
+                            (pos.x as f64 / scale, pos.y as f64 / scale)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            (pos.x as f64, pos.y as f64)
+                        }
+                    }
                     tauri::Position::Logical(pos) => (pos.x, pos.y),
                 };
                 let (w, h) = match rect.size {
-                    tauri::Size::Physical(sz) => (sz.width as f64, sz.height as f64),
+                    tauri::Size::Physical(sz) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let scale = tray
+                                .app_handle()
+                                .primary_monitor()
+                                .ok()
+                                .flatten()
+                                .map(|m| m.scale_factor())
+                                .filter(|s| s.is_finite() && *s > 0.0)
+                                .unwrap_or(1.0);
+                            (sz.width as f64 / scale, sz.height as f64 / scale)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            (sz.width as f64, sz.height as f64)
+                        }
+                    }
                     tauri::Size::Logical(sz) => (sz.width, sz.height),
                 };
                 crate::native_chrome::toggle_tray_popover(
@@ -578,8 +612,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                     }
                 };
                 if let Err(code) = result {
-                    let _ = app.emit_to("main", "tray-action-failed", code);
-                    show_main(&app);
+                    crate::native_chrome::deliver_tray_action_failed(&app, code);
                 }
             });
         }
@@ -594,8 +627,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                     None => Ok(()),
                 };
                 if let Err(code) = opened {
-                    let _ = app.emit_to("main", "tray-action-failed", code);
-                    show_main(&app);
+                    crate::native_chrome::deliver_tray_action_failed(&app, code);
                 }
             });
         }
@@ -603,8 +635,7 @@ fn on_menu(app: &AppHandle, id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(code) = pause_worker_for_hour(&app).await {
-                    let _ = app.emit_to("main", "tray-action-failed", code);
-                    show_main(&app);
+                    crate::native_chrome::deliver_tray_action_failed(&app, code);
                 }
             });
         }
@@ -625,11 +656,10 @@ fn on_menu(app: &AppHandle, id: &str) {
             tauri::async_runtime::spawn(async move {
                 match crate::apply_worker_control(&app, control).await {
                     Ok(status) => {
-                        let _ = app.emit_to("main", "worker-setup", status);
+                        crate::publish_worker_status(&app, status);
                     }
                     Err(code) => {
-                        let _ = app.emit_to("main", "tray-action-failed", code);
-                        show_main(&app);
+                        crate::native_chrome::deliver_tray_action_failed(&app, code);
                     }
                 }
                 refresh(&app).await;
