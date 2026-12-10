@@ -889,6 +889,15 @@ impl Runtimes {
     pub(crate) fn runtime(&self, provider: &str) -> Result<&InstalledRuntime, String> {
         Ok(&self.lane(provider)?.installed)
     }
+    /// Every installed lane (processor, plus accelerated when present) supports direct sidecar
+    /// startup (`--spec` without `--qualification-report`).
+    pub(crate) fn supports_direct_mode(&self) -> bool {
+        self.cpu.installed.supports_direct_mode()
+            && self
+                .accelerated
+                .as_ref()
+                .is_none_or(|lane| lane.installed.supports_direct_mode())
+    }
     pub(crate) fn attestation(&self, provider: &str) -> Result<&RuntimeAttestation, String> {
         Ok(&self.lane(provider)?.attestation)
     }

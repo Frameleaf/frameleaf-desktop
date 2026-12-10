@@ -2386,6 +2386,13 @@ async fn prepare_on(
     );
     outcome
 }
+/// Defense-in-depth: an older runtime pack whose `native_runtime.py` rejects `--spec` without
+/// `--qualification-report` exits immediately with `native_binding_pair_required`. Fall back to
+/// the qualification loop rather than demoting GPUs or failing setup.
+fn exit_report_requires_qualification(report: Option<&str>) -> bool {
+    report.is_some_and(|detail| detail.contains("native_binding_pair_required"))
+}
+
 /// The AI work of one setup, from its models to its tasks.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
@@ -2601,9 +2608,10 @@ async fn serve(
 
     // Production direct workflow: register ready models directly on the server and launch
     // pipelined multi-lane sidecar(s) with ZERO qualification challenges, ZERO benchmarks, and
-    // ZERO hourly re-verification. Falls back to the legacy qualification loop only if talking
-    // to an older server that does not expose `/api/desktop/worker/ready` (404/405).
-    'direct: loop {
+    // ZERO hourly re-verification. Falls back to the legacy qualification loop when the installed
+    // runtime pack does not support direct startup (`--spec` without `--qualification-report`),
+    // or when talking to an older server that does not expose `/api/desktop/worker/ready` (404/405).
+    'direct: while installed.supports_direct_mode() {
         let groups = plan.groups();
         progress.update(|status| status.providers = plan.providers());
         let mut direct_groups = Vec::new();
@@ -2956,6 +2964,9 @@ async fn serve(
                 .unwrap_or((None, None, 0));
             progress.active(None);
             progress.running(0);
+            if exit_report_requires_qualification(exit_report.as_deref()) {
+                break 'direct;
+            }
             let (recovered, last_dropped) = {
                 let mut state = direct_trouble.lock().unwrap();
                 trouble.at_one = state.trouble.at_one;
@@ -7244,5 +7255,29 @@ mod tests {
             .expect("watcher did not exit cleanly");
         assert_eq!(reason.as_deref(), Some("user_paused"));
         assert!(!restart);
+    }
+
+    #[test]
+    fn direct_mode_gating_and_cli_mismatch_fallback() {
+        assert!(crate::native_runtime::supports_direct_mode(
+            "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d"
+        ));
+        assert!(crate::native_runtime::supports_direct_mode(
+            "da044eba26913a6ee8339ac51071cc03bd244479"
+        ));
+        // Epoch 16 runtime packs predate direct zero-qualification startup and must use qualification.
+        assert!(!crate::native_runtime::supports_direct_mode(
+            "eab833240036a10b33c1eff5155be154793143cc"
+        ));
+        assert!(!crate::native_runtime::supports_direct_mode(
+            "8f59d32af167975a3469c53fa7d8f7dc96ae0aeb"
+        ));
+        assert!(exit_report_requires_qualification(Some(
+            "exit status: 2: usage: native_runtime.py ... | native_runtime.py: error: native_binding_pair_required"
+        )));
+        assert!(!exit_report_requires_qualification(Some(
+            "exit status: 1: RuntimeError: out of memory"
+        )));
+        assert!(!exit_report_requires_qualification(None));
     }
 }
