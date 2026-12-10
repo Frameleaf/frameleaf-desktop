@@ -93,7 +93,8 @@ fn same(before: &Entry, now: &SourceEntry) -> bool {
     before.kind == EntryType::File
         && match (&before.key, &now.key) {
             (Some(before), Some(now)) => before == now,
-            _ => before.size == now.size && before.mtime == now.mtime,
+            (None, None) => before.size == now.size && before.mtime == now.mtime,
+            _ => false,
         }
 }
 
@@ -438,7 +439,7 @@ pub fn backup(
             // A stopped run keeps what it has when storage is still reachable: the next run adopts
             // these packs and sends none of it again. Never let a flush failure mask `Error::Stopped`.
             if matches!(error, Error::Stopped) {
-                let _ = run.data.flush(run.repository);
+                let _ = run.data.flush_checkpoint(run.repository);
             }
             return Err(error);
         }

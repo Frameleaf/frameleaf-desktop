@@ -2048,6 +2048,7 @@ impl DirectPredictor {
                                                 // and hand sibling leases back as `cancelled`.
                                                 let mut first_crash = None;
                                                 if matches!(report, WorkerFailure::ModelUnavailable)
+                                                    && code != "runtime_prediction_overloaded"
                                                 {
                                                     if let Some(lock) =
                                                         task_lane_crash.get(lane_index)

@@ -497,19 +497,50 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let (x, y) = match rect.position {
-                    tauri::Position::Physical(pos) => {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let scale = tray
-                                .app_handle()
+                #[cfg(target_os = "macos")]
+                let macos_scale = {
+                    let monitors = tray.app_handle().available_monitors().unwrap_or_default();
+                    let raw_pos = match rect.position {
+                        tauri::Position::Physical(pos) => Some((pos.x as f64, pos.y as f64)),
+                        tauri::Position::Logical(_) => None,
+                    };
+                    let matched = raw_pos.and_then(|(px, py)| {
+                        monitors.iter().find(|m| {
+                            let s = m.scale_factor();
+                            if !s.is_finite() || s <= 0.0 {
+                                return false;
+                            }
+                            let mp = m.position();
+                            let ms = m.size();
+                            let lx = px / s;
+                            let ly = py / s;
+                            let mx = mp.x as f64 / s;
+                            let my = mp.y as f64 / s;
+                            let mw = ms.width as f64 / s;
+                            let mh = ms.height as f64 / s;
+                            lx >= mx - 4.0
+                                && lx <= mx + mw + 4.0
+                                && ly >= my - 4.0
+                                && ly <= my + mh + 4.0
+                        })
+                    });
+                    matched
+                        .map(|m| m.scale_factor())
+                        .or_else(|| {
+                            tray.app_handle()
                                 .primary_monitor()
                                 .ok()
                                 .flatten()
                                 .map(|m| m.scale_factor())
-                                .filter(|s| s.is_finite() && *s > 0.0)
-                                .unwrap_or(1.0);
-                            (pos.x as f64 / scale, pos.y as f64 / scale)
+                        })
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .unwrap_or(1.0)
+                };
+                let (x, y) = match rect.position {
+                    tauri::Position::Physical(pos) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            (pos.x as f64 / macos_scale, pos.y as f64 / macos_scale)
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
@@ -522,15 +553,10 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<()> {
                     tauri::Size::Physical(sz) => {
                         #[cfg(target_os = "macos")]
                         {
-                            let scale = tray
-                                .app_handle()
-                                .primary_monitor()
-                                .ok()
-                                .flatten()
-                                .map(|m| m.scale_factor())
-                                .filter(|s| s.is_finite() && *s > 0.0)
-                                .unwrap_or(1.0);
-                            (sz.width as f64 / scale, sz.height as f64 / scale)
+                            (
+                                sz.width as f64 / macos_scale,
+                                sz.height as f64 / macos_scale,
+                            )
                         }
                         #[cfg(not(target_os = "macos"))]
                         {

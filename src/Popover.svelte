@@ -50,17 +50,32 @@
     } catch { /* ignore */ }
   }
 
+  async function syncPrefs() {
+    if (!native) return;
+    try {
+      const prefs = await invoke<DesktopPreferences>('desktop_preferences_get');
+      if (prefs) applyTheme(prefs.theme);
+    } catch { /* ignore */ }
+  }
+
   onMount(() => {
     void refresh();
     if (!native) return;
     let disposed = false;
     const unlisten: UnlistenFn[] = [];
-    void invoke<DesktopPreferences>('desktop_preferences_get')
-      .then(prefs => { if (!disposed && prefs) applyTheme(prefs.theme); })
-      .catch(() => {});
     void (async () => {
       try {
-        const stopRefresh = await listen('popover-refresh', () => { if (!disposed) void refresh(); });
+        const stopPrefs = await listen<DesktopPreferences>('desktop-preferences-changed', event => {
+          if (!disposed) applyTheme(event.payload.theme);
+        });
+        if (disposed) { stopPrefs(); return; }
+        unlisten.push(stopPrefs);
+        const stopRefresh = await listen('popover-refresh', () => {
+          if (!disposed) {
+            void refresh();
+            void syncPrefs();
+          }
+        });
         if (disposed) { stopRefresh(); return; }
         unlisten.push(stopRefresh);
         const stopWorker = await listen('worker-setup', () => {
@@ -68,11 +83,7 @@
         });
         if (disposed) { stopWorker(); return; }
         unlisten.push(stopWorker);
-        const stopPrefs = await listen<DesktopPreferences>('desktop-preferences-changed', event => {
-          if (!disposed) applyTheme(event.payload.theme);
-        });
-        if (disposed) { stopPrefs(); return; }
-        unlisten.push(stopPrefs);
+        if (!disposed) void syncPrefs();
       } catch { /* ignore */ }
     })();
     const timer = setInterval(() => { if (!disposed && !document.hidden) void refresh(); }, 4000);
@@ -101,6 +112,7 @@
     try {
       if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable');
       await navigator.clipboard.writeText(view.serverUrl);
+      actionError = '';
       copied = true;
       clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => { copied = false; }, 1600);

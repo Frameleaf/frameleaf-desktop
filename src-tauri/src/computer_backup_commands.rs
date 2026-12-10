@@ -7,7 +7,6 @@ use crate::computer_backup_platform as platform;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
@@ -642,7 +641,38 @@ pub(crate) fn dates(browser: &Browser) -> Vec<BackupDate> {
         .collect()
 }
 
-static RESTORE_RUNNING: AtomicBool = AtomicBool::new(false);
+struct RestoreGate {
+    restoring: bool,
+    updating: bool,
+}
+
+static RESTORE_GATE: Mutex<RestoreGate> = Mutex::new(RestoreGate {
+    restoring: false,
+    updating: false,
+});
+
+/// Reserves restore exclusion while a desktop update installs so a restore cannot start in the gap
+/// before installer launch / process exit. Released automatically if installation fails.
+pub(crate) struct UpdateRestoreGuard;
+impl Drop for UpdateRestoreGuard {
+    fn drop(&mut self) {
+        let mut gate = RESTORE_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.updating = false;
+    }
+}
+
+pub(crate) fn lock_for_update() -> Result<UpdateRestoreGuard, String> {
+    let mut gate = RESTORE_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if gate.restoring {
+        return Err("update_computer_backup_restore_active".into());
+    }
+    gate.updating = true;
+    Ok(UpdateRestoreGuard)
+}
 
 /// Nothing else may use the opened backups, or end what opened them, while files are put back.
 pub(crate) fn no_restore() -> Result<(), String> {
@@ -654,7 +684,10 @@ pub(crate) fn no_restore() -> Result<(), String> {
 
 /// Files are being put back: quitting would end it half way.
 pub(crate) fn restore_running() -> bool {
-    RESTORE_RUNNING.load(Ordering::Acquire)
+    RESTORE_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .restoring
 }
 
 /// Runs a restore on its own thread, and notes it.
@@ -669,11 +702,23 @@ pub(crate) async fn run_restore(
     struct Running;
     impl Drop for Running {
         fn drop(&mut self) {
-            RESTORE_RUNNING.store(false, Ordering::Release);
+            let mut gate = RESTORE_GATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.restoring = false;
         }
     }
-    if RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
-        return Err("computer_backup_restore_running".into());
+    {
+        let mut gate = RESTORE_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gate.restoring {
+            return Err("computer_backup_restore_running".into());
+        }
+        if gate.updating {
+            return Err("media_copy_busy".into());
+        }
+        gate.restoring = true;
     }
     let running = Running;
     blocking(move || {

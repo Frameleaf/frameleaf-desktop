@@ -568,7 +568,11 @@ pub(crate) async fn offline_album_save_original(
     };
     require_local_photos(&window)?;
     let path = path.into_path().map_err(|_| "offline_album_save_failed")?;
-    let _permit = native.operation.try_lock().map_err(|_| BUSY)?;
+    let _permit = tokio::select! {
+        biased;
+        _ = cancelled.changed() => return Err("offline_album_cancelled".into()),
+        permit = native.operation.lock() => permit,
+    };
     let saved = native.saved()?;
     let cache = Cache::open(&base, &saved, false)?.ok_or("offline_album_none")?;
     let access = tokio::select! {

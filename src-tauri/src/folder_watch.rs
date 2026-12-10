@@ -42,7 +42,18 @@ pub(crate) struct FolderWatches {
 }
 impl FolderWatches {
     pub(crate) fn live(&self) -> Option<ImportView> {
-        self.jobs.iter().find_map(SourceJobs::live)
+        let mut fallback = None;
+        for job in &self.jobs {
+            if let Some(view) = job.live() {
+                if view.upload_remaining.is_some() {
+                    return Some(view);
+                }
+                if fallback.is_none() {
+                    fallback = Some(view);
+                }
+            }
+        }
+        fallback
     }
 }
 impl Default for FolderWatches {
@@ -462,9 +473,9 @@ pub(crate) async fn stop_watches(app: &AppHandle) {
     }
 }
 pub(crate) async fn park_watches(app: &AppHandle) {
-    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
-        *timed = None;
-    }
+    // Keep `timed` intact across `park_watches`: it is already bound to `photo_session_scope`
+    // so it cannot resume a different library, while preserving "Pause for 1 Hour" if library
+    // activation fails and rolls back.
     for job in &app.state::<FolderWatches>().jobs {
         job.park().await;
     }
@@ -615,10 +626,10 @@ pub(crate) async fn add_watched_folder(
             .find(|slot| matches!(load(slot), Ok(None)))
             .ok_or("folder_watch_limit")?;
         let destination = import_album::approve(saved, album).await?;
-        let existing_paths: Vec<String> = SLOTS
-            .into_iter()
+        let existing_paths: Vec<String> = std::iter::once(source_consent::CREDENTIAL)
+            .chain(SLOTS)
             .filter_map(|s| load(s).ok().flatten())
-            .filter(|consent| consent.require(saved, &identity).is_ok())
+            .filter(|consent| consent.watch && consent.require(saved, &identity).is_ok())
             .map(|consent| consent.view().path)
             .collect();
         let mut consent = app.state::<source_consent::SourceConsent>().approve(

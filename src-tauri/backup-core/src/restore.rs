@@ -445,7 +445,7 @@ fn restore_to(
     };
     let start = find(repository, snapshot, path)?
         .ok_or_else(|| invalid("No such file or folder in this backup"))?;
-    if !path.is_empty() && (!safe_name(&start.name) || !fits(&start.name)) {
+    if !path.is_empty() && (!safe_name(&start.name) || (!into_target && !fits(&start.name))) {
         return Err(invalid(
             "This backup holds a name that cannot be restored safely",
         ));
@@ -462,7 +462,12 @@ fn restore_to(
             None => break,
         }
     }
-    if let Ok(info) = fs::symlink_metadata(at) {
+    if into_target && missing.is_empty() {
+        // User-configured original-place roots may be symlinks to real folders; follow only the root.
+        if !fs::metadata(at).is_ok_and(|info| info.is_dir()) {
+            return Err(invalid("The restore destination is not a folder"));
+        }
+    } else if let Ok(info) = fs::symlink_metadata(at) {
         if info.file_type().is_symlink() || !info.is_dir() {
             return Err(invalid("The restore destination is not a folder"));
         }
@@ -484,12 +489,39 @@ fn restore_to(
         again,
         result: RestoreResult::default(),
     };
-    // Everything (or `into_target`) goes straight into `target`; otherwise one file or folder keeps its own name inside it.
-    let place = if path.is_empty() || into_target {
-        target.to_path_buf()
+    if into_target && start.kind == EntryType::Dir {
+        // Restore only the children into `target` without applying synthetic container metadata
+        // (such as `mtime=0`, `uid=0`, `gid=0`) to the user's real destination directory.
+        if again {
+            tidy(target);
+        }
+        if let Some(tree) = &start.tree {
+            for child in read_tree(repository, tree)? {
+                if !safe_name(&child.name) {
+                    restorer.result.failed.push(target.to_path_buf());
+                    continue;
+                }
+                let at = target.join(&child.name);
+                if !fits(&child.name) {
+                    restorer.result.failed.push(at);
+                    continue;
+                }
+                if let Err(error) = restorer.put(&child, &at) {
+                    if error.ends_restore() {
+                        return Err(error);
+                    }
+                    restorer.result.failed.push(at);
+                }
+            }
+        }
     } else {
-        target.join(&start.name)
-    };
-    restorer.put(&start, &place)?;
+        // Everything goes straight into `target`; otherwise one file or folder keeps its own name inside it.
+        let place = if path.is_empty() || into_target {
+            target.to_path_buf()
+        } else {
+            target.join(&start.name)
+        };
+        restorer.put(&start, &place)?;
+    }
     Ok(restorer.result)
 }

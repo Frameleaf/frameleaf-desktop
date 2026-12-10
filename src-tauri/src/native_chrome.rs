@@ -193,6 +193,7 @@ impl PreferencesStore {
 enum PendingMainEvent {
     TrayActionFailed(String),
     NativeHostExitBlocked,
+    #[cfg(target_os = "macos")]
     MenuAction(String),
 }
 
@@ -226,14 +227,21 @@ impl PendingNavigation {
     fn flush_early(&self, window: &WebviewWindow) {
         let mut immediate = Vec::new();
         if let Ok(mut guard) = self.events.lock() {
-            let mut keep = Vec::new();
-            for item in guard.drain(..) {
-                match item {
-                    PendingMainEvent::MenuAction(_) => keep.push(item),
-                    other => immediate.push(other),
+            #[cfg(target_os = "macos")]
+            {
+                let mut keep = Vec::new();
+                for item in guard.drain(..) {
+                    match item {
+                        PendingMainEvent::MenuAction(_) => keep.push(item),
+                        other => immediate.push(other),
+                    }
                 }
+                *guard = keep;
             }
-            *guard = keep;
+            #[cfg(not(target_os = "macos"))]
+            {
+                immediate.extend(guard.drain(..));
+            }
         }
         for item in immediate {
             emit_pending_event(window, item);
@@ -241,20 +249,25 @@ impl PendingNavigation {
     }
 
     fn flush_menu(&self, window: &WebviewWindow) {
-        let mut menu_actions = Vec::new();
-        if let Ok(mut guard) = self.events.lock() {
-            let mut keep = Vec::new();
-            for item in guard.drain(..) {
-                match item {
-                    PendingMainEvent::MenuAction(_) => menu_actions.push(item),
-                    other => keep.push(other),
+        #[cfg(target_os = "macos")]
+        {
+            let mut menu_actions = Vec::new();
+            if let Ok(mut guard) = self.events.lock() {
+                let mut keep = Vec::new();
+                for item in guard.drain(..) {
+                    match item {
+                        PendingMainEvent::MenuAction(_) => menu_actions.push(item),
+                        other => keep.push(other),
+                    }
                 }
+                *guard = keep;
             }
-            *guard = keep;
+            for item in menu_actions {
+                emit_pending_event(window, item);
+            }
         }
-        for item in menu_actions {
-            emit_pending_event(window, item);
-        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
     }
 }
 
@@ -266,6 +279,7 @@ fn emit_pending_event(window: &WebviewWindow, event: PendingMainEvent) {
         PendingMainEvent::NativeHostExitBlocked => {
             let _ = window.emit("native-host-exit-blocked", ());
         }
+        #[cfg(target_os = "macos")]
         PendingMainEvent::MenuAction(action) => {
             let _ = window.emit("menu-action", action);
         }
@@ -413,12 +427,12 @@ impl TelemetryStore {
         let setup = app.state::<crate::worker_setup::WorkerSetup>().status();
         let activity = crate::window_close::activity(app);
         let completed_tasks = setup.completed_tasks;
-        let live_import = app
-            .state::<crate::source_import::SourceJobs>()
-            .live()
-            .or_else(|| app.state::<crate::drop_import::DropImport>().jobs.live())
-            .or_else(|| app.state::<crate::folder_watch::FolderWatches>().live());
-        let current_transfer = live_import.and_then(|view| {
+        let live_candidates = [
+            app.state::<crate::source_import::SourceJobs>().live(),
+            app.state::<crate::drop_import::DropImport>().jobs.live(),
+            app.state::<crate::folder_watch::FolderWatches>().live(),
+        ];
+        let current_transfer = live_candidates.into_iter().flatten().find_map(|view| {
             view.upload_remaining
                 .map(|remaining| (view.source_id, remaining))
         });

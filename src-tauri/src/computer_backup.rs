@@ -1068,7 +1068,7 @@ pub(crate) fn run(options: &RunOptions) -> Result<bool, String> {
     update_state(|state| begin(state, retry, started));
     let outcome = backup_once(&settings, options, started);
     let took = now_ms() - started;
-    if link().ok().flatten().is_some() {
+    if !matches!(link(), Ok(None)) {
         update_state(|state| {
             settle(state, outcome.as_ref().err().map(String::as_str), now_ms());
             match &outcome {

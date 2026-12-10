@@ -575,6 +575,14 @@ impl PackWriter {
     }
 
     pub fn flush(&mut self, repository: &mut Repository) -> Result<()> {
+        self.flush_with(repository, false)
+    }
+
+    pub fn flush_checkpoint(&mut self, repository: &mut Repository) -> Result<()> {
+        self.flush_with(repository, true)
+    }
+
+    fn flush_with(&mut self, repository: &mut Repository, checkpoint: bool) -> Result<()> {
         if self.entries.is_empty() {
             return Ok(());
         }
@@ -588,7 +596,12 @@ impl PackWriter {
         body.extend_from_slice(&trailer);
         body.extend_from_slice(&(trailer.len() as u32).to_be_bytes());
         body.extend_from_slice(PACK_MAGIC);
-        if let Err(error) = repository.store.put(&pack, &body) {
+        let written = if checkpoint {
+            repository.store.put_checkpoint(&pack, &body)
+        } else {
+            repository.store.put(&pack, &body)
+        };
+        if let Err(error) = written {
             // Kept as they were, so a caller may flush again.
             body.truncate(body.len() - trailer.len() - PACK_FOOTER as usize);
             self.parts = body;

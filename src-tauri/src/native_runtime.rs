@@ -857,14 +857,6 @@ impl VerifiedRuntime {
                 .join("ort-cache");
             let _ = crate::runtime_store::private_directory(&persistent_cache);
             let keep_name = &self.manifest_sha256[..16];
-            if let Ok(entries) = fs::read_dir(&persistent_cache) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name.to_str() != Some(keep_name) {
-                        let _ = fs::remove_dir_all(entry.path());
-                    }
-                }
-            }
             let shader_cache = persistent_cache.join(keep_name);
             if crate::runtime_store::private_directory(&shader_cache).is_ok() {
                 shader_cache

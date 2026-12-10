@@ -151,7 +151,6 @@ class StudioStore {
 
   toggleInspector(force?: boolean) {
     const next = force !== undefined ? force : !this.inspectorOpen;
-    this.inspectorOpen = next;
     void this.savePreferences({ inspectorOpen: next });
   }
 

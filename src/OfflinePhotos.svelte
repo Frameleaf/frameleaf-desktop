@@ -140,7 +140,7 @@
       const payload = event.payload;
       if (payload && typeof payload === 'object' && payload.busy) {
         if (payload.progress) progress = payload.progress;
-      } else if (payload && typeof payload === 'object' && Array.isArray(payload.albums)) {
+      } else if (payload && typeof payload === 'object' && Array.isArray(payload.albums) && payload.albums.length > 0) {
         applyStatus(payload);
       } else {
         void refresh();

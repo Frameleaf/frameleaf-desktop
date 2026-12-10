@@ -2745,6 +2745,22 @@ async fn serve(
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let now = std::time::SystemTime::now();
             let _ = crate::model_cache::prune(&models_dir, &referenced, now);
+            let ort_cache = data_dir.join("ort-cache");
+            if let Ok(entries) = std::fs::read_dir(&ort_cache) {
+                let cpu_prefix = &active_runtime[..active_runtime.len().min(16)];
+                let accel_prefix = accelerated_runtime
+                    .as_deref()
+                    .map(|sha| &sha[..sha.len().min(16)]);
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let keep = name.to_str().is_some_and(|s| {
+                        s == cpu_prefix || accel_prefix.is_some_and(|accel| s == accel)
+                    });
+                    if !keep {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
             if let Some(active) = accelerated_runtime {
                 crate::provider_selection::reclaim_superseded(&data_dir, &bundle_dir, &active);
             }

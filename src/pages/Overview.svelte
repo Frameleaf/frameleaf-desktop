@@ -98,6 +98,13 @@
         heading: loading ? 'Checking your library status' : 'Backup protection has not been confirmed yet',
       };
     }
+    if (!backup) {
+      return {
+        warn: false,
+        eyebrow: `Connected · ${connectionTransport(connection.server)}`,
+        heading: 'Your library is ready',
+      };
+    }
     return {
       warn: false,
       eyebrow: `All systems normal · ${connectionTransport(connection.server)}`,

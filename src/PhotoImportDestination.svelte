@@ -50,6 +50,7 @@
     onchange?.();
     if (!albumMode) {
       clearTimeout(timer);
+      loaded = false;
       destination = null;
       return;
     }

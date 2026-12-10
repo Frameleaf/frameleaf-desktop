@@ -70,6 +70,9 @@ pub type UploadLimit = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 const SLICE: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound on full-object / range GET transfers (30 minutes), allowing 64 MiB packs at slow links
+/// while still preventing an indefinitely wedged socket.
+const OBJECT_GET_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Assumed floor transfer speed (64 KiB/s) when sizing PUT deadlines without a lower upload limit.
 const MIN_PUT_RATE: u64 = 64 * 1024;
 /// Upper bound on computed PUT deadlines so extreme rate limits cannot overflow `Duration`.
@@ -358,6 +361,7 @@ impl S3Store {
         headers: &[(&str, &str)],
         body: Option<&BodySlice>,
         cancel: Option<&Arc<AtomicBool>>,
+        external_cancel: Option<&Arc<AtomicBool>>,
     ) -> std::result::Result<Answer, SendFailure> {
         let object_path = key.map_or(String::new(), |key| {
             format!(
@@ -418,7 +422,7 @@ impl S3Store {
         if method == "PUT" {
             request = request.timeout(self.put_timeout(body));
         } else if method == "GET" && key.is_some() {
-            request = request.timeout(self.options.part_timeout.max(CONTROL_TIMEOUT));
+            request = request.timeout(self.options.part_timeout.max(OBJECT_GET_TIMEOUT));
         } else {
             request = request.timeout(CONTROL_TIMEOUT);
         }
@@ -437,6 +441,7 @@ impl S3Store {
                 limit: self.options.upload_limit.clone(),
                 divisor,
                 cancel: cancel.cloned(),
+                external_cancel: external_cancel.cloned(),
             };
             request = request.body(reqwest::blocking::Body::sized(reader, len));
         }
@@ -448,7 +453,7 @@ impl S3Store {
             },
             retry_after: None,
         };
-        let response = request.send().map_err(|_| unreachable())?;
+        let mut response = request.send().map_err(|_| unreachable())?;
         let status = response.status().as_u16();
         let header = |name: &str| {
             response
@@ -460,7 +465,19 @@ impl S3Store {
         let version_id = header("x-amz-version-id").filter(|value| value != "null");
         let etag = header("etag");
         let retry_after = parse_retry_after(header("retry-after").as_deref());
-        let body = response.bytes().map_err(|_| unreachable())?.to_vec();
+        let mut body = Vec::new();
+        let mut buf = [0u8; SLICE];
+        loop {
+            if is_cancelled(cancel.map(Arc::as_ref), external_cancel.map(Arc::as_ref)) {
+                return Err(unreachable());
+            }
+            match response.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(unreachable()),
+            }
+        }
         if !(200..300).contains(&status) {
             let code = tag(&String::from_utf8_lossy(&body), "Code");
             // Never a header and never a key: only the status and the provider's short code.
@@ -500,16 +517,10 @@ impl S3Store {
         headers: &[(&str, &str)],
         body: Option<BodySlice>,
     ) -> Result<Answer> {
-        self.send_cancelable(
-            method,
-            key,
-            query,
-            headers,
-            body,
-            self.options.cancel.as_ref(),
-        )
+        self.send_cancelable(method, key, query, headers, body, None, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_cancelable(
         &self,
         method: &str,
@@ -518,13 +529,12 @@ impl S3Store {
         headers: &[(&str, &str)],
         body: Option<BodySlice>,
         cancel: Option<&Arc<AtomicBool>>,
+        respect_external: bool,
     ) -> Result<Answer> {
-        let external_cancelled = || {
-            self.options
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-        };
+        let external = respect_external
+            .then_some(self.options.cancel.as_ref())
+            .flatten();
+        let external_cancelled = || external.is_some_and(|flag| flag.load(Ordering::Acquire));
         let cancelled =
             || external_cancelled() || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
         let mut renewed = false;
@@ -543,7 +553,16 @@ impl S3Store {
                     code: None,
                 });
             }
-            match self.send_once(renewed, method, key, query, headers, body.as_ref(), cancel) {
+            match self.send_once(
+                renewed,
+                method,
+                key,
+                query,
+                headers,
+                body.as_ref(),
+                cancel,
+                external,
+            ) {
                 Ok(answer) => return Ok(answer),
                 Err(SendFailure { error, .. }) if cancelled() => {
                     return Err(if external_cancelled() {
@@ -579,11 +598,15 @@ impl S3Store {
                     }
                     let delay = jitter_delay(self.options.retry_delays[attempt]);
                     let wait = retry_after.map_or(delay, |ra| ra.max(delay));
-                    if sleep_or_cancel(wait, cancel.map(Arc::as_ref)) {
-                        return Err(Error::S3 {
-                            status,
-                            message,
-                            code,
+                    if sleep_or_cancel(wait, cancel.map(Arc::as_ref), external.map(Arc::as_ref)) {
+                        return Err(if external_cancelled() {
+                            Error::Stopped
+                        } else {
+                            Error::S3 {
+                                status,
+                                message,
+                                code,
+                            }
                         });
                     }
                     attempt += 1;
@@ -594,14 +617,23 @@ impl S3Store {
     }
 }
 
-fn sleep_or_cancel(duration: Duration, cancel: Option<&AtomicBool>) -> bool {
-    let Some(cancel) = cancel else {
+fn is_cancelled(cancel: Option<&AtomicBool>, external: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        || external.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn sleep_or_cancel(
+    duration: Duration,
+    cancel: Option<&AtomicBool>,
+    external: Option<&AtomicBool>,
+) -> bool {
+    if cancel.is_none() && external.is_none() {
         sleep(duration);
         return false;
-    };
+    }
     let deadline = Instant::now() + duration;
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if is_cancelled(cancel, external) {
             return true;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -622,15 +654,12 @@ struct Throttled {
     limit: Option<UploadLimit>,
     divisor: u64,
     cancel: Option<Arc<AtomicBool>>,
+    external_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Read for Throttled {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self
-            .cancel
-            .as_deref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
+        if is_cancelled(self.cancel.as_deref(), self.external_cancel.as_deref()) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "upload cancelled",
@@ -652,7 +681,11 @@ impl Read for Throttled {
                 if let Some(ahead) =
                     (self.started + self.allowance).checked_duration_since(Instant::now())
                 {
-                    if sleep_or_cancel(ahead, self.cancel.as_deref()) {
+                    if sleep_or_cancel(
+                        ahead,
+                        self.cancel.as_deref(),
+                        self.external_cancel.as_deref(),
+                    ) {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
                             "upload cancelled",
@@ -666,20 +699,30 @@ impl Read for Throttled {
     }
 }
 
-impl Store for S3Store {
-    fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>> {
+impl S3Store {
+    fn put_with(&self, key: &str, body: &[u8], respect_external: bool) -> Result<Option<String>> {
         if body.len() <= self.options.part_size {
             return Ok(self
-                .send(
+                .send_cancelable(
                     "PUT",
                     Some(key),
                     &[],
                     &[],
                     Some(BodySlice::from_bytes(body)),
+                    None,
+                    respect_external,
                 )?
                 .version_id);
         }
-        let started = self.send("POST", Some(key), &[("uploads", "")], &[], None)?;
+        let started = self.send_cancelable(
+            "POST",
+            Some(key),
+            &[("uploads", "")],
+            &[],
+            None,
+            None,
+            respect_external,
+        )?;
         let upload_id =
             tag(&String::from_utf8_lossy(&started.body), "UploadId").ok_or_else(|| Error::S3 {
                 message: "The storage provider did not start an upload".into(),
@@ -705,11 +748,12 @@ impl Store for S3Store {
                     let first_error = &first_error;
                     scope.spawn(move || loop {
                         if failed.load(Ordering::Acquire)
-                            || self
-                                .options
-                                .cancel
-                                .as_ref()
-                                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || (respect_external
+                                && self
+                                    .options
+                                    .cancel
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Acquire)))
                         {
                             return;
                         }
@@ -733,6 +777,7 @@ impl Store for S3Store {
                                     divisor: workers as u64,
                                 }),
                                 Some(&failed),
+                                respect_external,
                             )
                             .and_then(|answer| {
                                 answer.etag.ok_or_else(|| Error::S3 {
@@ -763,11 +808,12 @@ impl Store for S3Store {
             if let Some(err) = first_error.into_inner().unwrap() {
                 return Err(err);
             }
-            if self
-                .options
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            if respect_external
+                && self
+                    .options
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 return Err(Error::Stopped);
             }
@@ -788,12 +834,14 @@ impl Store for S3Store {
                 })
                 .collect();
             let complete_xml = format!("<CompleteMultipartUpload>{list}</CompleteMultipartUpload>");
-            let done = self.send(
+            let done = self.send_cancelable(
                 "POST",
                 Some(key),
                 &[("uploadId", &upload_id)],
                 &[],
                 Some(BodySlice::from_bytes(complete_xml.as_bytes())),
+                None,
+                respect_external,
             )?;
             // S3 can answer 200 and still report a failure in the body.
             if let Some(code) = tag(&String::from_utf8_lossy(&done.body), "Code") {
@@ -807,19 +855,28 @@ impl Store for S3Store {
         })();
         if finished.is_err() {
             // Parts of an upload that never finishes are billed until removed.
-            // Use `send_cancelable(..., None)` without external cancel? Wait: aborting the multipart
-            // upload should still run even when cancelled, so use send_once directly or bypass cancel.
-            let _ = self.send_once(
-                false,
+            // Ignore cooperative stop here so cleanup still runs, while retaining retries & credential renewal.
+            let _ = self.send_cancelable(
                 "DELETE",
                 Some(key),
                 &[("uploadId", &upload_id)],
                 &[],
                 None,
                 None,
+                false,
             );
         }
         finished
+    }
+}
+
+impl Store for S3Store {
+    fn put(&self, key: &str, body: &[u8]) -> Result<Option<String>> {
+        self.put_with(key, body, true)
+    }
+
+    fn put_checkpoint(&self, key: &str, body: &[u8]) -> Result<Option<String>> {
+        self.put_with(key, body, false)
     }
 
     fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Vec<u8>> {

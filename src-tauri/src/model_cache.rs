@@ -329,12 +329,23 @@ async fn download(
         } else {
             let partial_path = partial.to_path_buf();
             let expected_sha = sha256.to_owned();
-            tauri::async_runtime::spawn_blocking(move || {
-                let never = AtomicBool::new(false);
-                verify_file(&partial_path, bytes, &expected_sha, &never)
-            })
-            .await
-            .map_err(|_| "model_file_unavailable".to_owned())?
+            let blocking_cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let verify_cancel = blocking_cancel.clone();
+            let mut handle = tauri::async_runtime::spawn_blocking(move || {
+                verify_file(&partial_path, bytes, &expected_sha, &verify_cancel)
+            });
+            loop {
+                tokio::select! {
+                    res = &mut handle => {
+                        break res.map_err(|_| "model_file_unavailable".to_owned())?;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if cancel.load(Ordering::Acquire) {
+                            blocking_cancel.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
         };
         match verified {
             Err(code) if code == "model_file_changed" => {

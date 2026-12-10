@@ -256,8 +256,7 @@
       try {
         unlisten.push(await listen<SetupStatus>('worker-setup', event => { setup = event.payload; }));
         unlisten.push(await listen<string>('tray-open-page', event => {
-          if (connection) {
-            addingLibrary = false;
+          if (connection && !addingLibrary) {
             queuedTrayPage = null;
             go(event.payload, true);
             void invoke('take_pending_page').catch(() => {});
@@ -340,6 +339,7 @@
   }
   function connected(view: Connection) {
     const revision = ++libraryRevision;
+    const navRevision = navigationRevision;
     librariesOpen = false; addingLibrary = false;
     keptSignIn = null;
     summaryRequest += 1; connection = view; setup = null; summary = null; summaryStepUp = noStepUp; failure = ''; notice = ''; page = 'overview'; staleSignIn = false; connectionLocked = false;
@@ -349,7 +349,7 @@
       if (libraryRevision !== revision || !connection) return;
       const pendingTarget = queuedTrayPage ?? (native ? await invoke<string | null>('take_pending_page').catch(() => null) : null);
       queuedTrayPage = null;
-      if (libraryRevision === revision && pendingTarget && availablePage(pendingTarget, isAdmin)) {
+      if (libraryRevision === revision && navigationRevision === navRevision && pendingTarget && availablePage(pendingTarget, isAdmin)) {
         go(pendingTarget, true);
       }
     })();
