@@ -15,6 +15,7 @@
   import Sheet from '../Sheet.svelte';
   import ErrorText from '../ErrorText.svelte';
   import ComputerBackupTakeover from './ComputerBackupTakeover.svelte';
+  import { studio } from '../studio/store.svelte';
   import { explainError } from '../errors';
   import {
     credentialStore, formatBytes, health, nextBackup, ownerCheck, partialFolders, partialLine, pills, progress, protectedTotals, restoredLine, retryLine, runRow, shownPath, when,
@@ -431,6 +432,16 @@
 
 {#snippet restoreFiles()}
   <div>
+    {#if dates.length > 1}
+      <div class="snapshot-strip" aria-label="Recent backup snapshots">
+        {#each dates.slice(0, 6) as date (date.key)}
+          <button type="button" class="snap-chip" class:on={chosen === date.key} onclick={() => { chosen = date.key; ticked = {}; items = []; void act(() => browse(path).catch(() => browse([]))); }}>
+            <b>{when(date.time)}</b>
+            <small class="tnum">{formatBytes(date.bytes)}</small>
+          </button>
+        {/each}
+      </div>
+    {/if}
     <div class="group">
       <div class="row">
         {@render row('restart', 'As it was on', 'Every backup is a date you can open. Folders show what they held then.')}
@@ -451,7 +462,23 @@
     {#each items as item (item.name)}
       {@const at = [...path, item.name]}
       {@const id = at.join('/')}
-      <div class="row">
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="row row-selectable" onclick={() => studio.inspect({
+        id: `restore-${id}`,
+        eyebrow: item.folder ? 'Backed-up folder' : 'Backed-up file',
+        title: item.name,
+        subtitle: item.folder ? 'Encrypted snapshot folder' : `Changed ${when(item.changed)}`,
+        tone: 'blue',
+        path: at.join('/'),
+        facts: [
+          { label: 'Size', value: item.folder ? 'Folder' : formatBytes(item.size) },
+          { label: 'Snapshot', value: dates.find(d => d.key === chosen) ? when(dates.find(d => d.key === chosen)!.time) : 'Latest' },
+        ],
+        actions: item.folder
+          ? [{ label: 'Open folder', primary: true, run: () => void act(() => browse(at)) }]
+          : [{ label: id in ticked ? 'Deselect file' : 'Select for restore', primary: true, run: () => { const next = { ...ticked }; if (id in next) delete next[id]; else next[id] = at; ticked = next; } }],
+      })}>
         <input type="checkbox" checked={id in ticked} aria-label={`Select ${item.name}`} onchange={event => {
           const next = { ...ticked };
           if ((event.currentTarget as HTMLInputElement).checked) next[id] = at; else delete next[id];
@@ -467,7 +494,7 @@
         {:else}
           <span class="ic" aria-hidden="true"><Icon name="copy" /></span>
           <span class="l"><b>{item.name}</b><small>Changed {when(item.changed)}</small></span>
-          <span class="muted">{formatBytes(item.size)}</span>
+          <span class="muted tnum">{formatBytes(item.size)}</span>
         {/if}
       </div>
     {:else}
@@ -475,7 +502,7 @@
     {/each}
   </div>
   <div class="actions end">
-    <span class="muted">{count ? `${count} selected` : 'Nothing selected'}</span>
+    <span class="muted tnum">{count ? `${count} selected` : 'Nothing selected'}</span>
     {#if count}<button class="btn quiet" onclick={() => { ticked = {}; }}>Clear selection</button>{/if}
     <span class="sp"></span>
     <button class="btn primary" disabled={!count || busy} onclick={() => { where = 'original'; sheet = 'restore'; }}>Restore…</button>
@@ -487,15 +514,17 @@
     <h1 id="cb-title" data-tauri-drag-region>Computer backup</h1>
     <span class="pill {pill[0]}"><i aria-hidden="true"></i>{pill[1]}</span>
     <span class="sp" data-tauri-drag-region></span>
-    {#if !off && !step && !takeover}
+  </header>
+  {#if !off && !step && !takeover}
+    <div class="subbar">
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div class="seg" role="tablist" aria-label="Computer backup" onkeydown={tabKey}>
         {#each TABS as [id, label] (id)}
           <button role="tab" data-tab={id} aria-selected={tab === id} aria-controls="cb-panel" tabindex={tab === id ? 0 : -1} class:on={tab === id} onclick={() => choose(id)}>{label}</button>
         {/each}
       </div>
-    {/if}
-  </header>
+    </div>
+  {/if}
   <div class="body" id="cb-panel" role={!off && !step && !takeover ? 'tabpanel' : undefined} aria-label={!off && !step && !takeover ? TABS.find(([id]) => id === tab)?.[1] : undefined}>
     <AppBanners />
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} /></p><span class="sp"></span><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}

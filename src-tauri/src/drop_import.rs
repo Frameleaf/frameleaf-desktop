@@ -117,7 +117,48 @@ fn session(saved: &SavedConnection) -> [u8; 32] {
     Sha256::digest(saved.token.as_bytes()).into()
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DropHover {
+    active: bool,
+    count: usize,
+}
+
 pub(crate) fn native_event(window: &WebviewWindow, event: &DragDropEvent) {
+    match event {
+        DragDropEvent::Enter { paths, .. } => {
+            if crate::require_local(window).is_ok() {
+                let _ = window.emit(
+                    "photo-drop-hover",
+                    DropHover {
+                        active: true,
+                        count: paths.len(),
+                    },
+                );
+            }
+            return;
+        }
+        DragDropEvent::Leave => {
+            let _ = window.emit(
+                "photo-drop-hover",
+                DropHover {
+                    active: false,
+                    count: 0,
+                },
+            );
+            return;
+        }
+        DragDropEvent::Drop { .. } => {
+            let _ = window.emit(
+                "photo-drop-hover",
+                DropHover {
+                    active: false,
+                    count: 0,
+                },
+            );
+        }
+        _ => return,
+    }
     let DragDropEvent::Drop { paths, .. } = event else {
         return;
     };
@@ -158,10 +199,7 @@ pub(crate) fn launch_event(app: &AppHandle, selection: FileSelection) {
         .pending
         .lock()
         .is_ok_and(|mut pending| pending.enqueue_launch(selection));
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    if let Some(window) = crate::native_chrome::open_or_focus_main(app) {
         if queued {
             let _ = window.emit("photo-drop-pending", "ready");
         }

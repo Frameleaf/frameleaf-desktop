@@ -6,6 +6,9 @@
   import Icon from '../Icon.svelte';
   import AiLibrary from './AiLibrary.svelte';
   import StepUp from '../StepUp.svelte';
+  import StorageMap from '../studio/StorageMap.svelte';
+  import Sparkline from '../studio/Sparkline.svelte';
+  import { studio } from '../studio/store.svelte';
   import type { StepUpRequest } from '../sign-in-steps';
   import { workerView, workloadReason } from '../mode-state';
   import { workloadProvider, acceleratedPackView, type AcceleratedPack } from '../ai-processing';
@@ -39,6 +42,66 @@
   const storage = $derived(libraryHeadroom(summary?.storage));
   const backup = $derived(backupHealth(summary));
   const healthChecked = $derived(relativeTime(summary?.attention?.checkedAt));
+  const aiPaceReadout = $derived.by(() => {
+    const p = setup?.pace;
+    if (p && p.seconds > 0) return `${Math.round((p.tasks * 60) / p.seconds)} / min`;
+    return setup?.state === 'working' ? 'Working' : setup?.control === 'paused' ? 'Paused' : setup?.control === 'stopped' ? 'Off' : 'Idle';
+  });
+  const transferReadout = $derived.by(() => {
+    const last = studio.telemetry.transferMbPerSec.at(-1) ?? 0;
+    return last > 0 ? `${last} MB/s` : 'Idle';
+  });
+
+  $effect(() => {
+    if (section === 'ai') {
+      studio.inspect({
+        id: 'ai-overview',
+        eyebrow: 'Local AI processing',
+        title: worker.headline,
+        subtitle: worker.detail,
+        tone: 'ai',
+        facts: [
+          { label: 'Control', value: control === 'running' ? 'On' : control === 'paused' ? 'Paused' : 'Off', tone: control === 'running' ? 'ai' : 'muted' },
+          { label: 'Tasks finished', value: worker.finished ?? '0' },
+          { label: 'Pace', value: aiPaceReadout, tone: 'ai' },
+          { label: 'Verified models', value: setup?.models ? formatBytes(setup.models.verifiedBytes) : '—' },
+        ],
+        note: 'Runs in an isolated local process on this computer. Closing the Studio window frees unified memory for AI processing.',
+      });
+    } else {
+      studio.inspect({
+        id: 'server-overview',
+        eyebrow: 'Connected library',
+        title: hostOf(connection.server),
+        subtitle: `Signed in as ${connection.name} · ${connectionTransport(connection.server)}`,
+        tone: 'accent',
+        facts: [
+          { label: 'Status', value: connectionPill.label, tone: connectionPill.tone === 'ok' ? 'ok' : 'warn' },
+          { label: 'Local AI', value: aiPaceReadout, tone: 'ai' },
+          { label: 'Backup health', value: backup?.label ?? '—', tone: backup?.tone === 'ok' ? 'ok' : 'muted' },
+          { label: 'Library drive', value: storage.usedPercent !== null ? `${storage.usedPercent}% used` : 'Checking…' },
+        ],
+        actions: [{ label: 'Open Photos', primary: true, run: () => void photos() }],
+      });
+    }
+  });
+
+  function inspectWorkload(workload: { workload: string; state: string; modelNames: string[]; code: string | null }) {
+    const pill = workloadPill(workload.state);
+    const provider = workloadProvider(setup?.providers, workload.workload);
+    studio.inspect({
+      id: `workload-${workload.workload}`,
+      eyebrow: 'AI workload',
+      title: workloadName(workload.workload),
+      subtitle: workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail,
+      tone: 'ai',
+      facts: [
+        { label: 'State', value: pill.label, tone: pill.tone === 'ok' ? 'ok' : 'muted' },
+        { label: 'Accelerator', value: provider || 'Processor' },
+      ],
+      note: workload.state === 'unavailable' && workloadReason(workload.code) ? workloadReason(workload.code)! : pill.detail,
+    }, true);
+  }
 
   // Photo sources summary (read-only here; the Photo sources page owns the actions).
   type Consent = { id: string; name: string; path: string; registered: boolean; allowDownload: boolean };
@@ -194,6 +257,43 @@
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} reference={failureReference} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={onstepupclose} />{/key}{/if}
     {#if section === 'all'}
+      <!-- Expressive Ambient Health Hero -->
+      <div class="studio-hero" class:warn={attention.length > 0}>
+        <div class="studio-hero-top">
+          <div class="studio-hero-copy">
+            <div class="studio-eyebrow">
+              <span class="live-dot" aria-hidden="true"></span>
+              {attention.length ? `${attention.length} ${attention.length === 1 ? 'item needs' : 'items need'} your attention` : `All systems normal · ${connectionTransport(connection.server)}`}
+            </div>
+            <h2>{attention.length ? 'Your photos are safe — review the items below' : 'Your photos are safe and ready'}</h2>
+            <p>{hostOf(connection.server)} · Signed in as {connection.name}{summary?.me?.isAdmin ? ' · Administrator' : ''}</p>
+          </div>
+          <div class="studio-hero-actions">
+            <button class="btn" disabled={busy} onclick={onsignout}>Sign out…</button>
+          </div>
+        </div>
+        <div class="studio-hero-stats">
+          <button type="button" class="hero-stat" onclick={() => onopen('ai')}>
+            <span>Local AI worker</span>
+            <b class="tnum"><i class="dot-ai" aria-hidden="true"></i>{aiPaceReadout}</b>
+          </button>
+          <button type="button" class="hero-stat" onclick={() => onopen('backups')}>
+            <span>Backup health</span>
+            <b class="tnum">{backup?.label ?? 'Checking…'}</b>
+          </button>
+          <button type="button" class="hero-stat" onclick={() => onopen('manager')}>
+            <span>Server version</span>
+            <b class="tnum">{summary?.version?.releaseVersion ? `Update ${summary.version.releaseVersion}` : 'Up to date'}</b>
+          </button>
+        </div>
+      </div>
+
+      <!-- Live Telemetry Sparklines -->
+      <div class="spark-grid">
+        <Sparkline label="AI throughput" readout={aiPaceReadout} sub={worker.headline} values={studio.telemetry.aiItemsPerMin} color="#8f8af7" onclick={() => onopen('ai')} />
+        <Sparkline label="Import & sync" readout={transferReadout} sub={consent ? consent.name : 'No active folder copy'} values={studio.telemetry.transferMbPerSec} color="#14a9a3" onclick={() => onopen('sources')} />
+      </div>
+
       {#if attention.length}
         <div>
           <div class="group-head"><h2 class="group-title">Needs attention</h2></div>
@@ -211,22 +311,6 @@
         </div>
       {/if}
       <div>
-        <div class="group-head"><h2 class="group-title">Server</h2></div>
-        <div class="group">
-          <div class="row">
-            <span class="ic" aria-hidden="true"><Icon name="server" /></span>
-            <span class="l"><b>{hostOf(connection.server)}</b><small>Signed in as {connection.name} · {connectionTransport(connection.server)}{summary?.me?.isAdmin ? ' · Administrator' : ''}</small></span>
-            <button class="btn" disabled={busy} onclick={onsignout}>Sign out…</button>
-          </div>
-          {#if summary?.storage || summary?.version}
-            <div class="kv two">
-              <div><span>Server version</span><b>{summary?.version?.releaseVersion ? `Update available: ${summary.version.releaseVersion}` : 'Up to date'}</b><small class="muted" style="display:block;font-size:12px;margin-top:3px">{summary?.version?.checkedAt ? `Checked ${relativeTime(summary.version.checkedAt)}` : 'Not checked yet'}</small></div>
-              <div><span>This computer</span><b>{connection.features.worker ? 'Can help with AI processing' : 'AI help needs a server update'}</b><small class="muted" style="display:block;font-size:12px;margin-top:3px">{connection.features.sources ? 'Can copy photo folders to your server' : 'Copying photo folders needs a server update'}</small></div>
-            </div>
-          {/if}
-        </div>
-      </div>
-      <div>
         <div class="group-head"><h2 class="group-title">Server health</h2></div>
         <div class="group">
           <div class="row" class:top={storage.usedPercent !== null}>
@@ -235,6 +319,7 @@
               <b>Library drive</b>
               <small style={storage.usedPercent !== null ? 'margin-bottom:8px' : ''}>{storage.capacity ?? (loading ? 'Checking…' : 'Available space is unknown.')}{storage.usedPercent !== null ? ` · ${storage.usedPercent}% used` : ''}</small>
               {#if storage.usedPercent !== null}<span class="progress" role="progressbar" aria-valuenow={storage.usedPercent} aria-valuemin="0" aria-valuemax="100" aria-label="Library drive used"><span style="width:{storage.usedPercent}%"></span></span>{/if}
+              <StorageMap storage={summary?.storage} modelBytes={setup?.models?.verifiedBytes ?? 0} {onopen} />
             </span>
           </div>
           {#if backup}
@@ -244,6 +329,25 @@
               <span class="pill {backup.tone}"><i aria-hidden="true"></i>{backup.label}</span>
             </div>
           {/if}
+        </div>
+      </div>
+    {:else}
+      <!-- Expressive --fl-ai Indigo Studio Banner -->
+      <div class="studio-hero ai-hero">
+        <div class="studio-hero-top">
+          <div class="studio-hero-copy">
+            <div class="studio-eyebrow ai-eyebrow">
+              <Icon name="sparkle" size={13} />
+              Local hardware-accelerated AI
+            </div>
+            <h2>{worker.headline}</h2>
+            <p>{worker.detail}</p>
+          </div>
+          <div class="ai-hero-metrics">
+            <div><span>Pace</span><b class="tnum">{aiPaceReadout}</b></div>
+            <div><span>Finished</span><b class="tnum">{worker.finished ?? '0'}</b></div>
+            <div><span>Models</span><b class="tnum">{setup?.models ? formatBytes(setup.models.verifiedBytes) : '—'}</b></div>
+          </div>
         </div>
       </div>
     {/if}
@@ -261,7 +365,7 @@
       </div>
       <div class="group" role="group" aria-label="Computer processing status">
         <div class="row">
-          <span class="ic" aria-hidden="true"><Icon name="ai" /></span>
+          <span class="ic ai-ic" aria-hidden="true"><Icon name="sparkle" /></span>
           <span class="l"><b>{worker.headline}</b><small><ErrorText text={worker.detail} reference={worker.reference} /></small>{#if worker.diagnostic}<details class="more"><summary>Details</summary><p>{worker.diagnostic}</p></details>{/if}</span>
           <span class="pill {worker.pill.tone}"><i aria-hidden="true"></i>{worker.pill.label}</span>
           {#if worker.action === 'download-models'}<button class="btn" disabled={busy || !native} onclick={() => prepareModels(true)}>Download models</button>{/if}
@@ -320,7 +424,9 @@
         {/if}
         {#each setup?.workloads ?? [] as workload (workload.workload)}
           {@const pill = workloadPill(workload.state)}
-          <div class="row">
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="row row-selectable" onclick={() => inspectWorkload(workload)}>
             <span class="l"><b>{workloadName(workload.workload)}</b><small>{workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail}{workload.modelNames?.length && workload.state !== 'ready' ? ` · ${pill.detail}` : ''}{workload.state === 'unavailable' && workloadReason(workload.code) ? ` · ${workloadReason(workload.code)}` : ''}{workload.state !== 'unavailable' && workloadProvider(setup?.providers, workload.workload) ? ` · ${workloadProvider(setup?.providers, workload.workload)}` : ''}</small></span>
             <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
           </div>

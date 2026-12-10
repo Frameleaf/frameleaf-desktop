@@ -50,8 +50,8 @@ pub(crate) struct SetupStatus {
 #[derive(Clone, Copy, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Pace {
-    tasks: u32,
-    seconds: u32,
+    pub(crate) tasks: u32,
+    pub(crate) seconds: u32,
 }
 /// How far back the pace looks.
 const PACE_WINDOW: Duration = Duration::from_secs(5 * 60);

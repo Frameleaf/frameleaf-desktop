@@ -111,21 +111,44 @@ fn tray_host_present() -> bool {
     true
 }
 
+/// Whether the app should stay alive in the background when no visible windows remain.
+pub(crate) fn should_stay_in_background(app: &AppHandle) -> bool {
+    let tray = tray_available(app);
+    matches!(
+        close_action(cfg!(target_os = "macos"), tray, activity(app)),
+        CloseAction::Hide
+    )
+}
+
 /// Handles a close request for the main window. Returns whether the close was prevented.
 pub(crate) fn on_close_requested(window: &Window) -> bool {
     let app = window.app_handle();
     let tray = tray_available(app);
+    let teardown = app
+        .state::<crate::native_chrome::PreferencesStore>()
+        .get(app)
+        .teardown_on_close;
     match close_action(cfg!(target_os = "macos"), tray, activity(app)) {
         // With Photos or a sign-in window still open the app goes on running, and nothing can
         // open a main window that was closed: it is hidden, for the tray to bring back.
         CloseAction::Close if tray && app.webview_windows().len() > 1 => {
-            let _ = window.hide();
+            if teardown {
+                let _ = window.destroy();
+            } else {
+                let _ = window.hide();
+            }
             tell_once(app);
             true
         }
         CloseAction::Close => false,
         CloseAction::Hide => {
-            let _ = window.hide();
+            if teardown {
+                // Destroy the heavy Studio WebView to reclaim ~100+ MB RAM for local AI;
+                // ExitRequested (with code: None) prevents process exit while in background.
+                let _ = window.destroy();
+            } else {
+                let _ = window.hide();
+            }
             if tray {
                 tell_once(app);
             }

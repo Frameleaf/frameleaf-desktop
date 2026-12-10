@@ -8,12 +8,14 @@ fn main() {
         println!("cargo:rerun-if-changed=src/finder_import.m");
         println!("cargo:rerun-if-changed=src/macos_quit.m");
         println!("cargo:rerun-if-changed=src/macos_user_presence.m");
+        println!("cargo:rerun-if-changed=src/macos_window.m");
         cc::Build::new()
             .files([
                 "src/macos_keychain.m",
                 "src/finder_import.m",
                 "src/macos_quit.m",
                 "src/macos_user_presence.m",
+                "src/macos_window.m",
             ])
             .flag("-fobjc-arc")
             .compile("frameleaf_keychain");
@@ -161,6 +163,16 @@ fn main() {
             "cloud_email_complete",
             "connect_cloud_server",
             "connect_cloud_server_step",
+            "desktop_preferences_get",
+            "desktop_preferences_set",
+            "activity_log_recent",
+            "diagnostic_bundle_text",
+            "telemetry_snapshot",
+            "show_context_menu",
+            "open_studio_window",
+            "open_popover_preview",
+            "quit_desktop_app",
+            "popover_overview",
         ]),
     ))
     .expect("build desktop ACL");

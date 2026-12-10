@@ -33,6 +33,7 @@
   import Icon from './Icon.svelte';
   import MediaCopy from './MediaCopy.svelte';
   import Sheet from './Sheet.svelte';
+  import { studio } from './studio/store.svelte';
   let { focus = 'manager', embedded = false, onback = undefined, onstate = undefined }: { focus?: 'manager' | 'backups'; embedded?: boolean; onback?: (() => void) | undefined; onstate?: ((paired: boolean) => void) | undefined } = $props();
   const native = isTauri();
   let manager = $state<ManagerView | null>(null);
@@ -478,7 +479,21 @@
                 {#each backups as backup (backup.id)}
                   {@const pill = reviewPill(backup.id)}
                   {@const reviewing = recoveryIntent?.snapshot === backup.id}
-                  <tr>
+                  <tr onclick={() => studio.inspect({
+                    id: `backup-${backup.id}`,
+                    eyebrow: 'Database recovery point',
+                    title: formatWhen(backup.time, now),
+                    subtitle: `Reference ${shortId(backup.id)}`,
+                    tone: pill.tone === 'ok' ? 'accent' : 'muted',
+                    facts: [
+                      { label: 'Status', value: pill.label, tone: pill.tone === 'ok' ? 'ok' : 'muted' },
+                      { label: 'Snapshot ID', value: shortId(backup.id), selectable: true },
+                    ],
+                    note: 'Database recovery points cover metadata, albums, and people. Original photos and videos remain separate on your library drive.',
+                    actions: !reviewing && !busy && !expired && !deviceChanged && !recoveryIntent
+                      ? [{ label: 'Review recovery point', primary: true, run: () => void reviewBackup(backup.id) }]
+                      : undefined,
+                  })}>
                     <td title={`Reference ${shortId(backup.id)}`}>{formatWhen(backup.time, now)}</td>
                     <td><span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span></td>
                     <td class="right">

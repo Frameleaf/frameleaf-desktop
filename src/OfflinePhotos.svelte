@@ -219,14 +219,33 @@
     try { await invoke('offline_album_browse_library'); }
     catch (error) { message = explain(error); }
   }
+  function onKeydown(event: KeyboardEvent) {
+    if (!album || !album.items.length || busy) return;
+    if (event.key === 'Escape' && selected) {
+      event.preventDefault();
+      closeMedia();
+      return;
+    }
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      const idx = selected ? album.items.findIndex(i => i.id === selected!.id) : -1;
+      const next = event.key === 'ArrowRight'
+        ? (idx + 1) % album.items.length
+        : (idx <= 0 ? album.items.length - 1 : idx - 1);
+      if (album.items[next]) {
+        event.preventDefault();
+        void open(album.items[next]!);
+      }
+    }
+  }
   const originals = (count: number) => `${count.toLocaleString()} ${count === 1 ? 'original' : 'originals'}`;
 </script>
 
-<main class="page offline" aria-labelledby="offline-title">
-  <header class="toolbar">
+<svelte:window onkeydown={onKeydown} />
+<main class="page offline dark-viewer" aria-labelledby="offline-title">
+  <header class="toolbar" data-tauri-drag-region>
     {#if album}<button class="btn quiet" onclick={() => { albumId = ''; closeMedia(); }}><Icon name="back" />All offline albums</button>{/if}
-    <h1 id="offline-title">{album ? album.name || 'Untitled album' : 'Offline albums'}</h1>
-    <span class="sp"></span>
+    <h1 id="offline-title" data-tauri-drag-region>{album ? album.name || 'Untitled album' : 'Offline albums'}</h1>
+    <span class="sp" data-tauri-drag-region></span>
     <button class="btn" onclick={browse}>Back to Photos</button>
   </header>
   <div class="body">
@@ -275,13 +294,19 @@
         </section>
       {/if}
       <div>
-        <div class="group-head"><h2 class="group-title">Originals</h2></div>
-        <ul class="group items">
+        <div class="group-head"><h2 class="group-title">Originals</h2><span class="muted" style="font-size:12px">Use ← / → arrows to step through</span></div>
+        <ul class="offline-grid">
           {#each album.items as item (item.id)}
-            <li class="row">
-              <span class="ic" class:dim={selected?.id !== item.id} aria-hidden="true"><Icon name={item.mime.startsWith('video/') ? 'video' : 'photo'} /></span>
-              <span class="l"><b>{item.name || 'Original'}</b><small>{item.mime.startsWith('video/') ? 'Video' : item.mime.startsWith('image/') ? 'Photo' : 'File'}</small></span>
-              <button class="btn" disabled={busy} aria-label={`Open ${item.name || 'original'}`} aria-pressed={selected?.id === item.id} onclick={() => open(item)}>Open</button>
+            <li>
+              <button class="media-tile" class:on={selected?.id === item.id} disabled={busy} aria-label={`Open ${item.name || 'original'}`} aria-pressed={selected?.id === item.id} onclick={() => open(item)}>
+                <span class="media-tile-art" class:video={item.mime.startsWith('video/')} aria-hidden="true">
+                  <Icon name={item.mime.startsWith('video/') ? 'video' : 'photo'} size={24} />
+                </span>
+                <span class="media-tile-meta">
+                  <b>{item.name || 'Original'}</b>
+                  <small>{item.mime.startsWith('video/') ? 'Video' : item.mime.startsWith('image/') ? 'Photo' : 'File'}</small>
+                </span>
+              </button>
             </li>
           {/each}
         </ul>
@@ -333,8 +358,29 @@
 
 <style>
   .offline { height: 100vh; }
-  .offline .body { width: 100%; max-width: 880px; margin: 0 auto; }
+  .dark-viewer {
+    --canvas: #08090b;
+    --panel: #141619;
+    --raised: #1e2126;
+    --raised-strong: #2a2e35;
+    --border: rgba(255, 255, 255, 0.09);
+    --toolbar-border: rgba(255, 255, 255, 0.08);
+    --text: #f1f1f2;
+    --text-soft: #d5d8de;
+    --muted: #979ba2;
+    background: var(--canvas);
+    color: var(--text);
+  }
+  .offline .body { width: 100%; max-width: 1040px; margin: 0 auto; }
   .items { list-style: none; margin: 0; padding: 0; }
-  .viewer .stage { border-top: 1px solid var(--border); padding: 14px; text-align: center; }
-  .viewer img, .viewer video { display: block; margin: 0 auto; max-width: 100%; max-height: 60vh; }
+  .viewer .stage { border-top: 1px solid var(--border); padding: 18px; text-align: center; background: #040507; }
+  .viewer img, .viewer video { display: block; margin: 0 auto; max-width: 100%; max-height: 58vh; border-radius: 8px; }
+  .offline-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 12px; }
+  .media-tile { width: 100%; display: flex; flex-direction: column; gap: 10px; padding: 10px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); text-align: left; color: inherit; transition: border-color 140ms ease, transform 120ms ease, background-color 140ms ease; }
+  .media-tile:hover:not(:disabled) { background: var(--raised); border-color: rgba(255, 255, 255, 0.2); }
+  .media-tile.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .media-tile-art { height: 96px; border-radius: 8px; display: flex; align-items: center; justify-content: center; background: linear-gradient(145deg, rgba(34, 197, 94, 0.16), rgba(20, 169, 163, 0.12)); color: var(--accent-ink); }
+  .media-tile-art.video { background: linear-gradient(145deg, rgba(76, 141, 255, 0.2), rgba(109, 106, 248, 0.16)); color: #a5b4fc; }
+  .media-tile-meta b { display: block; font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .media-tile-meta small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
 </style>

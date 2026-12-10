@@ -43,6 +43,7 @@ mod media_copy;
 pub mod ml_transport;
 mod model_cache;
 pub mod model_catalogue;
+mod native_chrome;
 pub mod native_predictor;
 pub mod native_runtime;
 mod offline_albums;
@@ -1005,14 +1006,16 @@ pub fn run() {
             }
             #[cfg(not(windows))]
             let _ = args;
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
+            if let Some(window) = native_chrome::open_or_focus_main(app) {
                 let _ = window.set_focus();
             }
         }))
         .manage(DesktopState::default())
         .manage(ManagerLock::default())
         .manage(window_placement::WindowPlacement::default())
+        .manage(native_chrome::PreferencesStore::default())
+        .manage(native_chrome::ActivityLog::default())
+        .manage(native_chrome::TelemetryStore::default())
         .manage(offline_albums::OfflineAlbums::default())
         .manage(host_setup::HostSetup::default())
         .manage(worker_setup::WorkerSetup::default())
@@ -1029,12 +1032,20 @@ pub fn run() {
         .manage(reconnect::Reconnect::default())
         .manage(computer_backup_commands::ComputerBackup::default())
         .setup(|app| {
+            let prefs = app.state::<native_chrome::PreferencesStore>().get(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 let placement = app.state::<window_placement::WindowPlacement>();
                 placement.restore(&window);
+                native_chrome::apply_window_material(&window, &prefs.theme, false);
                 let _ = window.show();
                 placement.remember(&window);
             }
+            app.state::<native_chrome::ActivityLog>().push(
+                app.handle(),
+                "app",
+                "info",
+                "Frameleaf Desktop Studio started",
+            );
             // A sign-out that was cut short before it wiped the Photos data finishes here.
             photo_session::clear_if_owed(app.handle());
             file_manager_import::setup(app.handle());
@@ -1053,9 +1064,12 @@ pub fn run() {
             }
             updates::observe_restart(app.handle());
             #[cfg(target_os = "macos")]
-            if let Err(error) = window_close::guard_app_quit(app.handle()) {
+            if let Err(error) = native_chrome::install_app_menu(app.handle()) {
                 eprintln!("app menu unavailable: {error}");
+                let _ = window_close::guard_app_quit(app.handle());
             }
+            #[cfg(not(target_os = "macos"))]
+            native_chrome::install_context_menu_handler(app.handle());
             // Dock Quit and a logout, restart or shutdown go through the exit guard too.
             #[cfg(target_os = "macos")]
             if let Err(error) = macos_quit::install(app.handle()) {
@@ -1200,7 +1214,17 @@ pub fn run() {
             cloud_account::email::cloud_email_start,
             cloud_account::email::cloud_email_complete,
             cloud_account::connect_cloud_server,
-            cloud_account::connect_cloud_server_step
+            cloud_account::connect_cloud_server_step,
+            native_chrome::desktop_preferences_get,
+            native_chrome::desktop_preferences_set,
+            native_chrome::activity_log_recent,
+            native_chrome::diagnostic_bundle_text,
+            native_chrome::telemetry_snapshot,
+            native_chrome::show_context_menu,
+            native_chrome::open_studio_window,
+            native_chrome::open_popover_preview,
+            native_chrome::quit_desktop_app,
+            native_chrome::popover_overview
         ])
         .on_webview_event(|webview, event| {
             if webview.label() == "main" {
@@ -1212,11 +1236,20 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            if window.label() == "popover" {
+                if matches!(event, tauri::WindowEvent::Focused(false)) {
+                    let _ = window.hide();
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
             let placement = window.state::<window_placement::WindowPlacement>();
             match event {
+                tauri::WindowEvent::Focused(focused) => {
+                    let _ = window.emit("window-focus-changed", *focused);
+                }
                 tauri::WindowEvent::DragDrop(event) => {
                     if let Some(main) = window.get_webview_window("main") {
                         drop_import::native_event(&main, event);
@@ -1243,10 +1276,7 @@ pub fn run() {
         .run(|app, event| {
             #[cfg(target_os = "macos")]
             if matches!(event, tauri::RunEvent::Reopen { .. }) {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                let _ = native_chrome::open_or_focus_main(app);
             }
             // The app is going: hand a held AI lease back to the server (`fail`, `cancelled`) so
             // another computer gets the task now instead of when the lease runs out.
@@ -1261,8 +1291,12 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 host_commands::session_ending(app);
             }
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 app.state::<window_placement::WindowPlacement>().save(app);
+                if code.is_none() && window_close::should_stay_in_background(app) {
+                    api.prevent_exit();
+                    return;
+                }
                 let blocked = if app.state::<media_copy::MediaCopy>().is_active() {
                     Some("media_copy_exit_blocked")
                 } else if computer_backup_commands::restore_running() {
@@ -1272,16 +1306,12 @@ pub fn run() {
                 };
                 if let Some(blocked) = blocked {
                     api.prevent_exit();
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                    if let Some(window) = native_chrome::open_or_focus_main(app) {
                         let _ = window.emit("tray-action-failed", blocked);
                     }
                 } else if app.state::<host_setup::HostSetup>().background_active() {
                     api.prevent_exit();
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                    if let Some(window) = native_chrome::open_or_focus_main(app) {
                         let _ = window.emit("native-host-exit-blocked", ());
                     }
                 }

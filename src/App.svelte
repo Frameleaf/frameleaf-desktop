@@ -10,6 +10,12 @@
   import Welcome from './pages/Welcome.svelte';
   import Overview from './pages/Overview.svelte';
   import PhotoDrop from './PhotoDrop.svelte';
+  import InspectorPane from './studio/InspectorPane.svelte';
+  import ActivityDrawer from './studio/ActivityDrawer.svelte';
+  import StatusBar from './studio/StatusBar.svelte';
+  import CommandPalette, { type CommandItem } from './studio/CommandPalette.svelte';
+  import DropOverlay from './studio/DropOverlay.svelte';
+  import { studio, type ActivityEntry, type DesktopPreferences } from './studio/store.svelte';
   import { initials, hostOf } from './ui-state';
   import { connectionError, errorCopy } from './errors';
   import StepUp from './StepUp.svelte';
@@ -31,6 +37,7 @@
     cloud: () => import('./pages/Cloud.svelte'),
     wallet: () => import('./pages/Wallet.svelte'),
     remote: () => import('./pages/Remote.svelte'),
+    preferences: () => import('./pages/Preferences.svelte'),
   };
   const pageIndex = Object.fromEntries(pages.map((id, index) => [id, index + 1])) as Record<Page, number>;
 
@@ -210,6 +217,7 @@
     if (!connection && keptSignIn === 'reconnecting') void restoreSaved(false, true);
   }
   onMount(() => {
+    void studio.syncPreferences();
     if (!native) return;
     let disposed = false;
     void checkUpdate()
@@ -219,6 +227,9 @@
     const updateTimer = setInterval(() => {
       if (!installingUpdate) void checkUpdate().then(version => { if (!disposed) updateVersion = version; }).catch(() => {});
     }, 6 * 60 * 60 * 1000);
+    const telemetryTimer = setInterval(() => {
+      if (!disposed && connection && !document.hidden) void studio.refreshTelemetry();
+    }, 2500);
     const unlisten: UnlistenFn[] = [];
     void (async () => {
       busy = true;
@@ -226,6 +237,22 @@
         unlisten.push(await listen<SetupStatus>('worker-setup', event => { setup = event.payload; }));
         unlisten.push(await listen<string>('tray-open-page', event => { if (connection) go(event.payload, true); }));
         unlisten.push(await listen<{ status: string }[]>('folder-watch', event => { folderNeeds = event.payload.filter(folder => folder.status === 'needs-you').length; }));
+        unlisten.push(await listen<boolean>('window-focus-changed', event => { studio.windowFocused = event.payload; }));
+        unlisten.push(await listen<{ active: boolean; count: number }>('photo-drop-hover', event => { studio.dragHover = event.payload; }));
+        unlisten.push(await listen<ActivityEntry>('activity-log-entry', event => { studio.prependServerActivity(event.payload); }));
+        unlisten.push(await listen<DesktopPreferences>('desktop-preferences-changed', event => {
+          studio.prefs = event.payload;
+          studio.applyTheme(event.payload.theme);
+        }));
+        unlisten.push(await listen<string>('menu-action', event => {
+          if (event.payload === 'app-preferences' && connection) go('preferences', true);
+          else if (event.payload === 'file-open-photos' && connection) void photos();
+          else if (event.payload === 'file-offline-albums' && connection) void offlinePhotos();
+          else if (event.payload === 'view-command-palette' && connection) studio.cmdOpen = !studio.cmdOpen;
+          else if (event.payload === 'view-toggle-inspector' && connection) studio.toggleInspector();
+          else if (event.payload === 'view-toggle-activity' && connection) studio.toggleActivity();
+          else if (event.payload === 'view-refresh' && connection) void loadSummary();
+        }));
         unlisten.push(await listen<string>('tray-action-failed', event => {
           if (event.payload === 'media_copy_exit_blocked') {
             notice = explain(event.payload);
@@ -244,10 +271,12 @@
         const host = await invoke<{ backgroundActive: boolean }>('local_host_status');
         hostActive = host.backgroundActive;
         await restoreSaved();
+        void studio.loadActivity();
+        if (connection) void studio.refreshTelemetry();
       } catch (error) { failure = explain(error); }
       finally { busy = false; importReady = !disposed; }
     })();
-    return () => { disposed = true; clearInterval(updateTimer); unlisten.forEach(stop => stop()); };
+    return () => { disposed = true; clearInterval(updateTimer); clearInterval(telemetryTimer); unlisten.forEach(stop => stop()); };
   });
   async function installUpdate() {
     if (!updateVersion || installingUpdate) return;
@@ -349,11 +378,24 @@
   }
   function keydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || document.querySelector('dialog:modal')) return;
+    if (event.key === 'Escape' && studio.cmdOpen) {
+      event.preventDefault();
+      studio.cmdOpen = false;
+      return;
+    }
     if (event.key === 'Escape' && accountMenu) {
       event.preventDefault();
       accountMenu = false;
       accountButton?.focus();
       return;
+    }
+    const mod = mac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+    if (connection && mod && !event.altKey && !event.shiftKey) {
+      const k = event.key.toLowerCase();
+      if (k === 'k') { event.preventDefault(); studio.cmdOpen = !studio.cmdOpen; return; }
+      if (k === 'i') { event.preventDefault(); studio.toggleInspector(); return; }
+      if (k === 'j') { event.preventDefault(); studio.toggleActivity(); return; }
+      if (k === ',') { event.preventDefault(); go('preferences', true); return; }
     }
     if (!connection || (event.target instanceof HTMLElement &&
       (event.target.isContentEditable || event.target.closest('input, textarea, select')))) return;
@@ -362,9 +404,35 @@
     event.preventDefault();
     go(target, true);
   }
+  const modKey = mac ? '⌘' : 'Ctrl+';
+  const paletteCommands = $derived<CommandItem[]>([
+    { id: 'go-overview', group: 'Navigate', label: 'Overview', shortcut: `${modKey}1`, run: () => go('overview', true) },
+    { id: 'go-folders', group: 'Navigate', label: 'Folders to back up', shortcut: `${modKey}2`, run: () => go('folders', true) },
+    { id: 'go-sources', group: 'Navigate', label: 'Photo sources', shortcut: `${modKey}3`, run: () => go('sources', true) },
+    { id: 'go-ai', group: 'Navigate', label: 'AI processing', shortcut: `${modKey}5`, run: () => go('ai', true) },
+    { id: 'go-cb', group: 'Navigate', label: 'Computer backup', shortcut: `${modKey}6`, run: () => go('computer-backup', true) },
+    { id: 'go-mgr', group: 'Navigate', label: 'Manager', shortcut: `${modKey}7`, run: () => go('manager', true) },
+    { id: 'go-bak', group: 'Navigate', label: 'Recovery points', shortcut: `${modKey}8`, run: () => go('backups', true) },
+    ...(isAdmin ? [
+      { id: 'go-cloud', group: 'Frameleaf Cloud', label: 'Account & plan', shortcut: `${modKey}9`, run: () => go('cloud', true) },
+      { id: 'go-wallet', group: 'Frameleaf Cloud', label: 'AI credit', run: () => go('wallet', true) },
+      { id: 'go-remote', group: 'Frameleaf Cloud', label: 'Remote access', run: () => go('remote', true) },
+    ] : []),
+    { id: 'go-prefs', group: 'App', label: 'Preferences', shortcut: `${modKey},`, run: () => go('preferences', true) },
+    { id: 'act-photos', group: 'Actions', label: 'Open Photos window', shortcut: `${modKey}O`, run: () => { void photos(); } },
+    { id: 'act-offline', group: 'Actions', label: 'Open Offline albums', run: () => { void offlinePhotos(); } },
+    { id: 'act-refresh', group: 'Actions', label: 'Refresh library status', shortcut: `${modKey}R`, run: () => { void loadSummary(); studio.toast('Refreshing library status…', 'muted'); } },
+    { id: 'view-inspector', group: 'View', label: studio.inspectorOpen ? 'Hide Inspector pane' : 'Show Inspector pane', shortcut: `${modKey}I`, run: () => studio.toggleInspector() },
+    { id: 'view-activity', group: 'View', label: studio.activityOpen ? 'Hide Live activity drawer' : 'Show Live activity drawer', shortcut: `${modKey}J`, run: () => studio.toggleActivity() },
+    { id: 'theme-cycle', group: 'Appearance', label: `Switch theme (current: ${studio.prefs.theme})`, run: () => {
+      const next = studio.prefs.theme === 'dark' ? 'light' : studio.prefs.theme === 'light' ? 'system' : 'dark';
+      void studio.savePreferences({ theme: next });
+      studio.toast(`Theme: ${next}`, 'accent');
+    } },
+  ]);
   let folderNeeds = $state(0);
   const nav: { section: string; items: { id: Page; label: string; icon: string }[]; admin?: boolean }[] = [
-    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'folders', label: 'Folders to back up', icon: 'folder' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'catalogs', label: 'Catalogs', icon: 'catalog' }, { id: 'ai', label: 'AI processing', icon: 'ai' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
+    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'folders', label: 'Folders to back up', icon: 'folder' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'catalogs', label: 'Catalogs', icon: 'catalog' }, { id: 'ai', label: 'AI processing', icon: 'sparkle' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
     { section: 'Server', items: [{ id: 'manager', label: 'Manager', icon: 'server' }, { id: 'backups', label: 'Recovery points', icon: 'backup' }] },
     { section: 'Frameleaf Cloud', admin: true, items: [{ id: 'cloud', label: 'Account & plan', icon: 'cloud' }, { id: 'wallet', label: 'AI credit', icon: 'wallet' }, { id: 'remote', label: 'Remote access', icon: 'globe' }] },
   ];
@@ -398,97 +466,148 @@
 <svelte:head><title>Frameleaf</title></svelte:head>
 <svelte:window onkeydown={keydown} ononline={networkBack} onfocus={windowFocus} onpointerdown={event => { if (accountMenu && !(event.target as Element | null)?.closest?.('.acct-wrap')) accountMenu = false; }} />
 <a class="skip-link" href="#main-content" onclick={event => { event.preventDefault(); focusContent(); }}>Skip to main content</a>
-<div class="app">
+<div class="app" class:window-blurred={!studio.windowFocused}>
   {#if connection && !addingLibrary}
     <nav class="sidebar" aria-label="Sidebar">
       <div class="drag" data-tauri-drag-region></div>
-      <div class="brand" data-tauri-drag-region><img src={mark} alt="" />Frameleaf</div>
+      <div class="brand" data-tauri-drag-region>
+        <img src={mark} alt="" />
+        <span>Frameleaf</span>
+        <button class="icon-btn sidebar-inspect-btn" type="button" title="Toggle Inspector ({modKey}I)" aria-label="Toggle Inspector" aria-pressed={studio.inspectorOpen} onclick={() => studio.toggleInspector()}>
+          <Icon name="inspector" size={14} />
+        </button>
+      </div>
+      <div class="sidebar-cmd-wrap">
+        <button class="sidebar-cmd" type="button" onclick={() => { studio.cmdOpen = true; }}>
+          <Icon name="search" size={13} />
+          <span>Quick actions…</span>
+          <kbd>{modKey}K</kbd>
+        </button>
+      </div>
       <div class="nav-list">
         {#each nav as group (group.section)}
           {#if !group.admin || isAdmin}
             <div class="sec">{group.section}</div>
             {#each group.items as item (item.id)}
-              <button class="nav-item" class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pageIndex[item.id] <= 9 ? `${mac ? 'Meta' : 'Control'}+${pageIndex[item.id]}` : undefined} onpointerenter={() => { void ensurePage(item.id); }} onfocus={() => { void ensurePage(item.id); }} onclick={event => go(item.id, event.detail === 0)}>
+              <button class="nav-item" class:ai-item={item.id === 'ai'} class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pageIndex[item.id] <= 9 ? `${mac ? 'Meta' : 'Control'}+${pageIndex[item.id]}` : undefined} onpointerenter={() => { void ensurePage(item.id); }} onfocus={() => { void ensurePage(item.id); }} onclick={event => go(item.id, event.detail === 0)}>
                 <Icon name={item.icon} />{item.label}
                 {#if item.id === 'manager' && managerPaired}<span class="dot" aria-label="Paired"></span>{/if}
                 {#if item.id === 'catalogs'}<span class="soon">April</span>{/if}
+                {#if item.id === 'ai' && setup?.state === 'working'}<span class="ai-pill">Live</span>{/if}
                 {#if item.id === 'folders' && folderNeeds}<span class="badge" aria-label="{folderNeeds} {folderNeeds === 1 ? 'folder needs' : 'folders need'} you">{folderNeeds}</span>{/if}
                 {#if item.id === 'overview' && attentionCount}<span class="badge" aria-label="{attentionCount} items need attention">{attentionCount}</span>{/if}
               </button>
             {/each}
           {/if}
         {/each}
-        <div class="acct-wrap" style="margin-top:auto;position:relative">
-          <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; if (accountMenu) void tick().then(() => moveInMenu('first')); }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
-            <span class="av" aria-hidden="true">{initials(connection.name)}</span>
-            <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
+        <div class="sidebar-footer">
+          <button class="nav-item" class:on={page === 'preferences'} aria-current={page === 'preferences' ? 'page' : undefined} onclick={event => go('preferences', event.detail === 0)}>
+            <Icon name="settings" />Preferences
+            <span class="nav-kbd">{modKey},</span>
           </button>
-          <div id="account-actions" class="acct-menu" role="menu" aria-label="Account" tabindex="-1" hidden={!accountMenu} onkeydown={menuKey}>
-            <div class="acct-info">{connection.name}{summary?.me?.email ? ` · ${summary.me.email}` : ''}<br />{connection.server}{isAdmin ? ' · Administrator' : ''}</div>
-            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
-            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
-            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
-            <button role="menuitemcheckbox" aria-checked={betaUpdates} onclick={toggleBeta} disabled={!native}>Beta updates{#if betaUpdates}<span aria-hidden="true"> ✓</span>{/if}</button>
-            <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
+          <div class="acct-wrap" style="position:relative">
+            <button class="acct" aria-haspopup="menu" aria-controls="account-actions" aria-expanded={accountMenu} bind:this={accountButton} onclick={() => { accountMenu = !accountMenu; if (accountMenu) void tick().then(() => moveInMenu('first')); }} onkeydown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); accountMenu = true; void tick().then(() => moveInMenu(event.key === 'ArrowDown' ? 'first' : 'last')); } }}>
+              <span class="av" aria-hidden="true">{initials(connection.name)}</span>
+              <span class="who"><b>{connection.name}</b><small>{hostOf(connection.server)}</small></span>
+            </button>
+            <div id="account-actions" class="acct-menu" role="menu" aria-label="Account" tabindex="-1" hidden={!accountMenu} onkeydown={menuKey}>
+              <div class="acct-info">{connection.name}{summary?.me?.email ? ` · ${summary.me.email}` : ''}<br />{connection.server}{isAdmin ? ' · Administrator' : ''}</div>
+              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void photos(); }} disabled={busy || connection.state === 'identity-changed'}>Open Photos</button>
+              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); void offlinePhotos(); }} disabled={busy || connection.state === 'identity-changed'}>Offline albums</button>
+              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); librariesOpen = true; }} disabled={busy || !native}>Your libraries…</button>
+              <button role="menuitemcheckbox" aria-checked={betaUpdates} onclick={toggleBeta} disabled={!native}>Beta updates{#if betaUpdates}<span aria-hidden="true"> ✓</span>{/if}</button>
+              <button role="menuitem" onclick={() => { accountMenu = false; accountButton?.focus(); signOutSheet = true; }} disabled={busy}>Sign out…</button>
+            </div>
           </div>
         </div>
       </div>
     </nav>
   {/if}
-  <main id="main-content" class="content" tabindex="-1" bind:this={content}>
-    {#if !native}<p class="preview" role="status">Desktop setup preview. Open the installed app to connect securely.</p>{/if}
-    {#key libraryRevision}
-    {#if native && importReady}
-      {#key !!connection}
-        <PhotoDrop connected={!!connection} />
-      {/key}
-    {/if}
-    {#if kept.panel && !addingLibrary}
-      <div class="welcome">
-        <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf</h1></header>
-        <div class="wrap" data-saved-sign-in={keptSignIn}>
-          <div class="logo"><img src={mark} alt="" /><span>Frameleaf</span></div>
-          {#if anyBanner}<div class="banners">{@render banners()}</div>{/if}
-          <h2 tabindex="-1" bind:this={keptTitle}>{kept.panel.title}</h2>
-          <p class="sub" role="status">{kept.panel.detail}</p>
-          {#if verify?.hint}<p class="sub" role="status">{verify.hint}</p>{/if}
-          {#if verify && keptOffer}
-            {#key keptOffer.transaction}<StepUp offer={keptOffer} retry={() => { void restoreSaved(true); }} onclose={() => { keptOffer = null; keptOfferAsked = false; }} />{/key}
+  <div class="studio-shell">
+    <div class="studio-split">
+      <div class="studio-main-col">
+        <main id="main-content" class="content" tabindex="-1" bind:this={content}>
+          {#if !native}<p class="preview" role="status">Desktop setup preview. Open the installed app to connect securely.</p>{/if}
+          {#key libraryRevision}
+          {#if native && importReady}
+            {#key !!connection}
+              <PhotoDrop connected={!!connection} />
+            {/key}
           {/if}
-          <div class="actions kept-actions">
-            <button class="btn" class:primary={!verify?.verifyHere && !verify?.signOutFirst} disabled={busy} onclick={retryKept}>{kept.panel.retry}</button>
-            <button class="btn" disabled={busy} onclick={offlinePhotos}>Offline albums</button>
-            <button class="btn" class:quiet={!verify?.signOutFirst} class:primary={verify?.signOutFirst} disabled={busy} onclick={() => { signOutSheet = true; }}>Sign out…</button>
-            {#if native && !hostActive}<button class="btn quiet" disabled={busy} onclick={() => { librariesOpen = true; }}>Your libraries…</button>{/if}
-          </div>
-        </div>
+          {#if kept.panel && !addingLibrary}
+            <div class="welcome">
+              <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf</h1></header>
+              <div class="wrap" data-saved-sign-in={keptSignIn}>
+                <div class="logo"><img src={mark} alt="" /><span>Frameleaf</span></div>
+                {#if anyBanner}<div class="banners">{@render banners()}</div>{/if}
+                <h2 tabindex="-1" bind:this={keptTitle}>{kept.panel.title}</h2>
+                <p class="sub" role="status">{kept.panel.detail}</p>
+                {#if verify?.hint}<p class="sub" role="status">{verify.hint}</p>{/if}
+                {#if verify && keptOffer}
+                  {#key keptOffer.transaction}<StepUp offer={keptOffer} retry={() => { void restoreSaved(true); }} onclose={() => { keptOffer = null; keptOfferAsked = false; }} />{/key}
+                {/if}
+                <div class="actions kept-actions">
+                  <button class="btn" class:primary={!verify?.verifyHere && !verify?.signOutFirst} disabled={busy} onclick={retryKept}>{kept.panel.retry}</button>
+                  <button class="btn" disabled={busy} onclick={offlinePhotos}>Offline albums</button>
+                  <button class="btn" class:quiet={!verify?.signOutFirst} class:primary={verify?.signOutFirst} disabled={busy} onclick={() => { signOutSheet = true; }}>Sign out…</button>
+                  {#if native && !hostActive}<button class="btn quiet" disabled={busy} onclick={() => { librariesOpen = true; }}>Your libraries…</button>{/if}
+                </div>
+              </div>
+            </div>
+          {:else if !connection || addingLibrary}
+            <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} addLibrary={addingLibrary} oncanceladd={addingLibrary ? () => { addingLibrary = false; } : undefined} onlibraries={native && !hostActive && !addingLibrary ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
+          {:else if page === 'overview' || page === 'ai'}
+            <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
+          {:else if page === 'folders'}
+            {#if loadedPages.folders}{@const FoldersPage = loadedPages.folders}<FoldersPage />{/if}
+          {:else if page === 'catalogs'}
+            {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage onopen={(target: string) => go(target, true)} />{/if}
+          {:else if page === 'sources'}
+            {#if loadedPages.sources}{@const SourcesPage = loadedPages.sources}<SourcesPage />{/if}
+          {:else if page === 'computer-backup'}
+            {#if loadedPages['computer-backup']}{@const ComputerBackupPage = loadedPages['computer-backup']}<ComputerBackupPage {native} />{/if}
+          {:else if page === 'manager'}
+            {#if loadedPages.manager}{@const ManagerPage = loadedPages.manager}{#key managerRevision}<ManagerPage onstate={(paired: boolean) => { managerPaired = paired; }} />{/key}{/if}
+          {:else if page === 'backups'}
+            {#if loadedPages.backups}{@const BackupsPage = loadedPages.backups}{#key managerRevision}<BackupsPage onstate={(paired: boolean) => { managerPaired = paired; }} />{/key}{/if}
+          {:else if page === 'cloud'}
+            {#if loadedPages.cloud}{@const CloudPage = loadedPages.cloud}<CloudPage {native} />{/if}
+          {:else if page === 'wallet'}
+            {#if loadedPages.wallet}{@const WalletPage = loadedPages.wallet}<WalletPage {native} />{/if}
+          {:else if page === 'remote'}
+            {#if loadedPages.remote}{@const RemotePage = loadedPages.remote}<RemotePage {native} {summary} {connection} onrefresh={loadSummary} />{/if}
+          {:else if page === 'preferences'}
+            {#if loadedPages.preferences}{@const PreferencesPage = loadedPages.preferences}<PreferencesPage {betaUpdates} ontoggleBeta={toggleBeta} onopenPopover={() => { void invoke('open_popover_preview').catch(() => {}); }} />{/if}
+          {/if}
+          {/key}
+        </main>
+        {#if connection && !addingLibrary}
+          <ActivityDrawer open={studio.activityOpen} onclose={() => studio.toggleActivity(false)} />
+        {/if}
       </div>
-    {:else if !connection || addingLibrary}
-      <Welcome {native} {hostActive} {cloudAccount} librariesBusy={busy} addLibrary={addingLibrary} oncanceladd={addingLibrary ? () => { addingLibrary = false; } : undefined} onlibraries={native && !hostActive && !addingLibrary ? () => { librariesOpen = true; } : undefined} onlocked={() => { connectionLocked = true; }} onconnected={connected} oncloudaccount={account => { cloudAccount = account; }} onhostactive={active => { hostActive = active; }} onmanagerchange={() => { managerRevision += 1; }} {managerRevision} onmanagerstate={paired => { managerPaired = paired; }} />
-    {:else if page === 'overview' || page === 'ai'}
-      <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
-    {:else if page === 'folders'}
-      {#if loadedPages.folders}{@const FoldersPage = loadedPages.folders}<FoldersPage />{/if}
-    {:else if page === 'catalogs'}
-      {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage onopen={(target: string) => go(target, true)} />{/if}
-    {:else if page === 'sources'}
-      {#if loadedPages.sources}{@const SourcesPage = loadedPages.sources}<SourcesPage />{/if}
-    {:else if page === 'computer-backup'}
-      {#if loadedPages['computer-backup']}{@const ComputerBackupPage = loadedPages['computer-backup']}<ComputerBackupPage {native} />{/if}
-    {:else if page === 'manager'}
-      {#if loadedPages.manager}{@const ManagerPage = loadedPages.manager}{#key managerRevision}<ManagerPage onstate={(paired: boolean) => { managerPaired = paired; }} />{/key}{/if}
-    {:else if page === 'backups'}
-      {#if loadedPages.backups}{@const BackupsPage = loadedPages.backups}{#key managerRevision}<BackupsPage onstate={(paired: boolean) => { managerPaired = paired; }} />{/key}{/if}
-    {:else if page === 'cloud'}
-      {#if loadedPages.cloud}{@const CloudPage = loadedPages.cloud}<CloudPage {native} />{/if}
-    {:else if page === 'wallet'}
-      {#if loadedPages.wallet}{@const WalletPage = loadedPages.wallet}<WalletPage {native} />{/if}
-    {:else if page === 'remote'}
-      {#if loadedPages.remote}{@const RemotePage = loadedPages.remote}<RemotePage {native} {summary} {connection} onrefresh={loadSummary} />{/if}
+      {#if connection && !addingLibrary}
+        <InspectorPane open={studio.inspectorOpen} onclose={() => studio.toggleInspector(false)} />
+      {/if}
+    </div>
+    {#if connection && !addingLibrary}
+      <StatusBar {connection} {setup} {summary} {mac} onopen={target => go(target, true)} ontoggleActivity={() => studio.toggleActivity()} />
     {/if}
-    {/key}
-  </main>
+  </div>
+  {#if studio.toasts.length}
+    <div class="toast-stack" aria-live="polite">
+      {#each studio.toasts as t (t.id)}
+        <div class="toast tone-{t.tone}">
+          <span class="toast-dot" aria-hidden="true"></span>
+          <span>{t.message}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
+  <DropOverlay />
 </div>
+{#if connection && !addingLibrary}
+  <CommandPalette open={studio.cmdOpen} commands={paletteCommands} onclose={() => { studio.cmdOpen = false; }} />
+{/if}
 {#if librariesOpen}<LibrarySwitcher onclose={() => { librariesOpen = false; }} onactivate={connected} onadd={() => { librariesOpen = false; addingLibrary = true; }} />{/if}
 {#if signOutSheet}
   <Sheet title={connection ? `Sign out of “${hostOf(connection.server)}”?` : 'Clear the saved sign-in?'} kind="warning" {busy} error={failure} onclose={() => { signOutSheet = false; }} onsubmit={signOut}>
