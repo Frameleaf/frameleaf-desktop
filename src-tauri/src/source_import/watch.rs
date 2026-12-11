@@ -295,32 +295,49 @@ fn prepare_batch(
         .collect();
     let mut new = Vec::new();
     let mut latest = HashSet::new();
+    // FL-1039: a Photos library backs up only what the library shows; never a hidden photo.
+    let mut shown = crate::catalogs::shown(&journal.root, approval.root(), consent);
+    let pin = if shown.is_some() {
+        Pin::Library(Some(approval.root_identity()))
+    } else {
+        Pin::Watched(approval.root_identity())
+    };
     // The folder is streamed: stop as soon as one batch of unverified files is collected.
-    let mut scan = crate::photo_sources::scan_until(
-        approval.root(),
-        Pin::Watched(approval.root_identity()),
-        &mut |file| {
-            let key = file_key_bytes(&file)?;
-            if !sealed.contains(&key) && !set_aside.contains(&key) && !verified_bytes.contains(&key)
-            {
-                // Wait for a second scan so a file still being written is not imported immediately.
-                if observed.contains(&key) {
-                    new.push(file);
-                }
-                latest.insert(key);
-                if latest.len() >= BATCH_FILES {
-                    return Ok(false);
-                }
+    let mut scan = crate::photo_sources::scan_until(approval.root(), pin, &mut |file| {
+        if shown
+            .as_ref()
+            .is_some_and(|shown| !shown.files.contains(&file.relative))
+        {
+            return Ok(true);
+        }
+        let key = file_key_bytes(&file)?;
+        if !sealed.contains(&key) && !set_aside.contains(&key) && !verified_bytes.contains(&key) {
+            // Wait for a second scan so a file still being written is not imported immediately.
+            if observed.contains(&key) {
+                new.push(file);
             }
-            Ok(true)
-        },
-    )?;
+            latest.insert(key);
+            if latest.len() >= BATCH_FILES {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
     if scan.inventory.truncated {
         return Err("source_inventory_partial".into());
     }
     *observed = latest;
     if new.is_empty() {
         return Ok(false);
+    }
+    // FL-1039: the library as it is now, not as last read: a photo hidden since isn't backed up,
+    // and when the library can't be read nothing is.
+    if let Some(shown) = shown.as_mut() {
+        shown.current()?;
+        new.retain(|file| shown.files.contains(&file.relative));
+        if new.is_empty() {
+            return Ok(false);
+        }
     }
     new.sort_by(|a, b| a.relative.cmp(&b.relative));
     scan.files = new;

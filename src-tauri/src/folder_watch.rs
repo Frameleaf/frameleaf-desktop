@@ -690,13 +690,21 @@ async fn add(
 
 /// FL-1038: picks a catalog's folder to back up, as Choose Folder does: the folder is looked
 /// through here, without holding the library.
-pub(crate) async fn select_for_catalog(app: &AppHandle, path: &Path) -> Result<String, String> {
+pub(crate) async fn select_for_catalog(
+    app: &AppHandle,
+    path: &Path,
+    catalog: &source_consent::CatalogMarker,
+) -> Result<String, String> {
     let generation = app.state::<source_consent::SourceConsent>().generation()?;
     let (picked, path) = (app.clone(), path.to_path_buf());
+    let library = catalog.app == crate::catalog_read::App::Photos.server_id();
     let selected = tauri::async_runtime::spawn_blocking(move || {
-        picked
-            .state::<source_consent::SourceConsent>()
-            .select(generation, path)
+        let consent = picked.state::<source_consent::SourceConsent>();
+        if library {
+            consent.select_library(generation, path)
+        } else {
+            consent.select(generation, path)
+        }
     })
     .await
     .map_err(|_| "source_inventory_failed")??;

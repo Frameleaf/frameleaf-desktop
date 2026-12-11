@@ -140,6 +140,8 @@ fn main() {
             "catalog_list",
             "read_catalog_again",
             "show_catalog",
+            "review_catalog_again",
+            "open_catalog_access",
             "keep_offline_status",
             "keep_offline_set_rules",
             "keep_offline_set_options",

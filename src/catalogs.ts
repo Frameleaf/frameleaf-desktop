@@ -1,14 +1,15 @@
-// FL-1038: the Catalogs page. What each state shows, from what the backend read
+// FL-1038 / FL-1039: the Catalogs page. What each state shows, from what the backend read
 // (src-tauri/src/catalogs.rs). Copy follows the approved FL-800 mock (the FL-1038 / FL-1039 states).
 import type { FolderStatus, WatchedFolder } from './folder-watch.ts';
 
-export type CatalogApp = 'lightroom';
+export type CatalogApp = 'lightroom' | 'captureone' | 'photos';
 export type Counts = { found: number; missing: number; keywords: number; collections: number; smart: number; variants: number };
 export type CatalogRoot = { path: string; name: string; photos: number; present: boolean; drive: string | null };
-export type MissingGroup = { where: string; count: number; reason: 'drive' | 'moved'; drive: string | null };
-/** A catalog chosen for review: what Frameleaf found in it. */
+export type MissingGroup = { where: string; count: number; reason: 'drive' | 'moved' | 'icloud' | 'referenced'; drive: string | null };
+/** A catalog chosen for review: what Frameleaf found in it. `permission`: macOS hasn't let Frameleaf read it yet. */
 export type CatalogSummary = {
   app: CatalogApp; name: string; path: string; snapshot: boolean; counts: Counts; roots: CatalogRoot[]; missing: MissingGroup[];
+  permission?: boolean;
 };
 /**
  * A catalog being read in, or read: its last read, the watched folder of each of its folders, why a
@@ -19,32 +20,44 @@ export type CatalogRecord = CatalogSummary & {
   lastRead: number | null; verifiedAtRead: number; brought: number;
 };
 export type Tone = 'ok' | 'wait' | 'off' | 'bad';
-export type PageState = 'empty' | 'review' | 'locked' | 'reading' | 'done';
+export type PageState = 'empty' | 'review' | 'locked' | 'permission' | 'reading' | 'done';
 type Line = { title: string; sub: string };
 
 export const READ_FOOT = 'Frameleaf reads your catalog where it is. Your photos aren’t moved or changed, and the catalog keeps working in its own app.';
 const DRIVE_NOTE = 'They’re skipped, and everything else comes across as usual. They’re picked up on the next read once the drive is connected.';
 const MOVED_NOTE = 'They’re skipped, and everything else comes across as usual. They’re picked up on the next read once they’re back where the catalog expects them.';
+const ICLOUD_NOTE = 'They’re skipped, and everything else comes across as usual. They’re picked up on the next read once Photos has downloaded them. To bring them all down, turn on Download Originals to this Mac in the Photos settings.';
 
 const n = (value: number) => value.toLocaleString('en-US');
 const plural = (value: number, one: string, many: string) => `${n(value)} ${value === 1 ? one : many}`;
 
-/** The catalogs Frameleaf reads, in the mock's order. `ready` until FL-1039 turns the others on. */
+/** The catalogs Frameleaf reads, in the mock's order. Capture One sessions aren't read (FL-1039). */
 export const CATALOGS = [
   { id: 'lightroom', name: 'Lightroom Classic', detail: 'Ratings, flags, keywords and collections from a .lrcat catalog', ready: true, mac: false },
-  { id: 'captureone', name: 'Capture One', detail: 'Ratings, colour tags, keywords and albums from a catalog or session', ready: false, mac: false },
-  { id: 'photos', name: 'Apple Photos', detail: 'Albums, favourites and keywords from your Photos library', ready: false, mac: true },
+  { id: 'captureone', name: 'Capture One', detail: 'Ratings, colour tags, keywords and albums from a catalog', ready: true, mac: false },
+  { id: 'photos', name: 'Apple Photos', detail: 'Albums, keywords and captions from your Photos library', ready: true, mac: true },
 ] as const;
 
+const skippedSaved = (title: string, smart: number) => ({
+  title, sub: 'They are saved searches, not lists of photos, so there is nothing to bring over.',
+  known: smart ? `${smart === 1 ? '1 is' : `${n(smart)} are`} skipped. They are saved searches, not lists of photos, so there is nothing to bring over.` : undefined,
+});
+
 const APPS: Record<CatalogApp, {
-  appName: string; noun: string; kind: string; collections: [string, string]; then: string; brings: Line[];
-  skipped: (counts: Counts) => (Line & { known?: string })[];
+  appName: string; noun: string; kind: string; found: [string, (folders: number) => string]; missing: string;
+  keywordsNote: string; collections: [string, string]; items: [string, string]; then: string; brings: Line[];
+  skipped: (counts: Counts) => (Line & { known?: string })[]; foot: string;
 }> = {
   lightroom: {
     appName: 'Lightroom Classic',
     noun: 'Catalog',
     kind: 'Lightroom Classic catalog',
+    found: ['Photos found', folders => `In ${plural(folders, 'folder', 'folders')}`],
+    missing: 'Missing or offline',
+    keywordsNote: 'With their hierarchy',
     collections: ['Collections', 'Become albums'],
+    items: ['photo', 'photos'],
+    foot: READ_FOOT,
     then: 'Adding ratings, keywords and collections',
     brings: [
       { title: 'Star ratings', sub: '1 to 5 stars, on the same photos in your library.' },
@@ -55,10 +68,7 @@ const APPS: Record<CatalogApp, {
       { title: 'Captions and titles', sub: 'Shown with each photo as its description and title.' },
     ],
     skipped: counts => [
-      {
-        title: 'Smart collections', sub: 'They are saved searches, not lists of photos, so there is nothing to bring over.',
-        known: counts.smart ? `${counts.smart === 1 ? '1 is' : `${n(counts.smart)} are`} skipped. They are saved searches, not lists of photos, so there is nothing to bring over.` : undefined,
-      },
+      skippedSaved('Smart collections', counts.smart),
       { title: 'Develop settings', sub: 'Your edits stay in Lightroom Classic. Your library gets each photo as the camera made it.' },
       {
         title: 'Virtual copies', sub: 'The original is imported once; virtual copies are noted.',
@@ -66,41 +76,96 @@ const APPS: Record<CatalogApp, {
       },
     ],
   },
+  captureone: {
+    appName: 'Capture One',
+    noun: 'Catalog',
+    kind: 'Capture One catalog',
+    found: ['Photos found', folders => `In ${plural(folders, 'folder', 'folders')}`],
+    missing: 'Missing or offline',
+    keywordsNote: 'With their hierarchy',
+    collections: ['Albums', 'Stay albums'],
+    items: ['photo', 'photos'],
+    foot: READ_FOOT,
+    then: 'Adding ratings, colour tags, keywords and albums',
+    brings: [
+      { title: 'Star ratings', sub: '1 to 5 stars, on the same photos in your library.' },
+      { title: 'Colour tags', sub: 'Each colour tag you set in Capture One, on the same photos.' },
+      { title: 'Keywords with their hierarchy', sub: 'A keyword inside another, like Clients > Harbour Hotel, stays inside it.' },
+      { title: 'Albums', sub: 'Each album comes across with the same photos in it.' },
+    ],
+    skipped: counts => [
+      skippedSaved('Smart albums', counts.smart),
+      { title: 'Adjustments', sub: 'Your edits stay in Capture One. Your library gets each photo as the camera made it.' },
+      {
+        title: 'Variants', sub: 'The original is imported once; extra variants are noted.',
+        known: counts.variants ? `The original is imported once; ${counts.variants === 1 ? '1 extra variant is' : `${n(counts.variants)} extra variants are`} noted.` : undefined,
+      },
+    ],
+  },
+  photos: {
+    appName: 'Photos',
+    noun: 'Library',
+    kind: 'Apple Photos library',
+    found: ['Photos and videos found', () => 'In your Photos library'],
+    missing: 'Not on this Mac',
+    keywordsNote: 'On the same photos',
+    collections: ['Albums', 'Stay albums'],
+    items: ['photo or video', 'photos and videos'],
+    foot: 'Frameleaf reads your Photos library where it is. Your photos aren’t moved or changed, and Photos keeps working as before.',
+    then: 'Adding albums, keywords and captions',
+    brings: [
+      { title: 'Albums', sub: 'Each album comes across with the same photos and videos in it.' },
+      { title: 'Keywords', sub: 'On the same photos in your library.' },
+      { title: 'Captions and titles', sub: 'Shown with each photo as its description and title.' },
+    ],
+    skipped: counts => [
+      skippedSaved('Smart Albums', counts.smart),
+      { title: 'Edits made in Photos', sub: 'Your edits stay in Photos. Your library gets each original as the camera made it.' },
+      { title: 'Live Photo motion and RAW pairs', sub: 'Each photo comes across as its still. The moving part of a Live Photo and the RAW of a RAW and JPEG pair stay in Photos.' },
+      { title: 'Shared albums', sub: 'Photos others share with you stay theirs, and stay in Photos.' },
+    ],
+  },
 };
 
 export function appCopy(app: CatalogApp) {
   const copy = APPS[app];
-  return { appName: copy.appName, noun: copy.noun, kind: copy.kind, brings: copy.brings, then: copy.then };
+  return { appName: copy.appName, noun: copy.noun, kind: copy.kind, brings: copy.brings, then: copy.then, foot: copy.foot };
 }
 
 /** The review's four counts under the catalog's row. */
 export function tiles(catalog: CatalogSummary): { label: string; value: string; note: string }[] {
-  const [collections, collectionsNote] = APPS[catalog.app].collections;
+  const copy = APPS[catalog.app];
+  const [collections, collectionsNote] = copy.collections;
   return [
-    { label: 'Photos found', value: n(catalog.counts.found), note: `In ${plural(catalog.roots.length, 'folder', 'folders')}` },
-    { label: 'Missing or offline', value: n(catalog.counts.missing), note: 'Skipped for now' },
-    { label: 'Keywords', value: n(catalog.counts.keywords), note: 'With their hierarchy' },
+    { label: copy.found[0], value: n(catalog.counts.found), note: copy.found[1](catalog.roots.length) },
+    { label: copy.missing, value: n(catalog.counts.missing), note: 'Skipped for now' },
+    { label: 'Keywords', value: n(catalog.counts.keywords), note: copy.keywordsNote },
     { label: collections, value: n(catalog.counts.collections), note: collectionsNote },
   ];
 }
 
 /** Not brought over: each line, with its count once the catalog has been counted. */
 export function skippedRows(catalog: CatalogSummary): Line[] {
-  return APPS[catalog.app].skipped(catalog.counts).map(row => ({ title: row.title, sub: row.known ?? row.sub }));
+  return APPS[catalog.app].skipped(catalog.counts).map(row => ({ title: row.title, sub: (!catalog.permission && row.known) || row.sub }));
 }
 
-export function missingTitle(count: number): string {
+export function missingTitle(count: number, app: CatalogApp = 'lightroom'): string {
+  if (app === 'photos') return count === 1 ? '1 original isn’t on this Mac' : `${n(count)} originals aren’t on this Mac`;
   return count === 1 ? '1 file is missing or offline' : `${n(count)} files are missing or offline`;
 }
 export function missingNote(groups: MissingGroup[]): string {
+  if (groups.some(group => group.reason === 'icloud')) return ICLOUD_NOTE;
   return groups.some(group => group.reason === 'drive') ? DRIVE_NOTE : MOVED_NOTE;
 }
 export function missingReason(group: MissingGroup, app: CatalogApp): string {
+  if (group.reason === 'icloud') return 'the original is kept in iCloud, not on this Mac';
+  if (group.reason === 'referenced') return 'the original is kept outside the Photos library';
   if (group.reason === 'moved') return `moved or renamed outside ${APPS[app].appName}`;
   return group.drive ? `the drive “${group.drive}” isn’t connected` : 'its drive isn’t connected';
 }
 export function missingLine(group: MissingGroup, app: CatalogApp): string {
-  return `${plural(group.count, 'file', 'files')} · ${missingReason(group, app)}`;
+  const [one, many] = app === 'photos' ? ['original', 'originals'] : ['file', 'files'];
+  return `${plural(group.count, one, many)} · ${missingReason(group, app)}`;
 }
 
 export function lockedMessage(catalog: CatalogSummary): string {
@@ -131,7 +196,7 @@ export function recordState(record: CatalogRecord, folders: WatchedFolder[]): 'r
 }
 
 export function pageState(review: CatalogSummary | null, records: CatalogRecord[], folders: WatchedFolder[]): PageState {
-  if (review) return review.snapshot ? 'locked' : 'review';
+  if (review) return review.permission ? 'permission' : review.snapshot ? 'locked' : 'review';
   if (records.some(record => recordState(record, folders) === 'reading')) return 'reading';
   return records.length ? 'done' : 'empty';
 }
@@ -139,6 +204,7 @@ export function pageState(review: CatalogSummary | null, records: CatalogRecord[
 const pills: Record<Exclude<PageState, 'empty'>, [Tone, string]> = {
   review: ['off', 'Ready to read'],
   locked: ['off', 'Read from a snapshot'],
+  permission: ['off', 'Needs permission'],
   reading: ['wait', 'Reading'],
   done: ['ok', 'Up to date'],
 };
@@ -174,6 +240,7 @@ export function rootRow(root: CatalogRoot, state: PageState, record: CatalogReco
   const folder = record ? folders.find(item => item.id === record.sources[root.path]) : undefined;
   const problem = record?.problems[root.path] ?? null;
   let pill: [Tone, string];
+  const count = state === 'permission' ? '' : ` · ${plural(root.photos, 'photo', 'photos')}`;
   if (offline) pill = ['off', 'Drive not connected'];
   else if (problem === 'catalog_folder_not_backed_up') pill = ['off', 'Not backed up'];
   else if (problem && !NOTES.has(problem)) pill = ['bad', 'Needs you'];
@@ -183,7 +250,7 @@ export function rootRow(root: CatalogRoot, state: PageState, record: CatalogReco
   else pill = ['off', 'Next'];
   return {
     icon: root.drive ? 'drive' : 'folder',
-    sub: `${root.path} · ${plural(root.photos, 'photo', 'photos')}${offline ? ' · backed up when the drive is connected' : ''}`,
+    sub: `${root.path}${count}${offline ? ' · backed up when the drive is connected' : ''}`,
     pill,
     problem,
   };
@@ -201,8 +268,9 @@ export function lastRead(ms: number): string {
 }
 /** "47,894 photos, 1,946 keywords and 84 collections brought in" */
 export function broughtLine(record: CatalogRecord): string {
-  const collections = APPS[record.app].collections[0].toLowerCase();
-  return `${plural(record.brought, 'photo', 'photos')}, ${plural(record.counts.keywords, 'keyword', 'keywords')} and ${n(record.counts.collections)} ${record.counts.collections === 1 ? collections.replace(/s$/, '') : collections} brought in`;
+  const copy = APPS[record.app];
+  const collections = copy.collections[0].toLowerCase();
+  return `${plural(record.brought, ...copy.items)}, ${plural(record.counts.keywords, 'keyword', 'keywords')} and ${n(record.counts.collections)} ${record.counts.collections === 1 ? collections.replace(/s$/, '') : collections} brought in`;
 }
 export function doneTitle(records: CatalogRecord[]): string {
   return records.length === 1 ? 'Read into your library' : 'Catalogs you’ve read';
