@@ -316,8 +316,9 @@ async fn supported(client: &reqwest::Client, saved: &SavedConnection) -> Result<
         .await
         .map_err(|_| "catalog_server_unavailable")?;
     match response.status().as_u16() {
+        400 => Ok(()),
         404 | 405 => Err("catalog_server_update_required".into()),
-        _ => Ok(()),
+        _ => Err("catalog_server_unavailable".into()),
     }
 }
 
@@ -378,6 +379,9 @@ async fn read_in(
         if !root.present {
             continue;
         }
+        // Held from the look-up through the add, so a folder removed meanwhile is not added back.
+        let state = app.state::<DesktopState>();
+        let held = hold(state.inner(), saved).await?;
         let watched = folder_watch::folder_source(app, saved, Path::new(&root.path)).is_some();
         if !watched && record.sources.remove(&root.path).is_some() {
             record.approved.remove(&root.path);
@@ -388,8 +392,6 @@ async fn read_in(
                 .insert(root.path, "catalog_folder_not_backed_up".into());
             continue;
         }
-        let state = app.state::<DesktopState>();
-        let held = hold(state.inner(), saved).await?;
         // A folder that can't be added (eight are already backed up, say) is skipped and says
         // why; the others carry on.
         let added =
