@@ -205,6 +205,14 @@ const pills: Record<Exclude<PageState, 'empty'>, [Tone, string]> = {
   reading: ['wait', 'Reading'],
   done: ['ok', 'Up to date'],
 };
+/**
+ * Read Again belongs on the reading view: the last read stopped, or a folder couldn't be added (all
+ * eight in use, say) and can be tried again once that's sorted.
+ */
+export function canRetry(record: CatalogRecord): boolean {
+  return record.error !== null || Object.values(record.problems).some(code => code !== 'catalog_folder_not_backed_up');
+}
+
 /** `needsYou`: a read stopped, and the page says why. */
 export function pagePill(state: PageState, needsYou = false): [Tone, string] | null {
   if (needsYou && (state === 'reading' || state === 'done')) return ['bad', 'Needs you'];

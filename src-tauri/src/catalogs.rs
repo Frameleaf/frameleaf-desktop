@@ -577,6 +577,21 @@ pub(crate) fn start(app: &AppHandle) {
         }
     });
 }
+/// How long a folder that couldn't be added waits before the background read tries it again.
+const RETRY_MS: u64 = 10 * 60 * 1000;
+/// Whether the background read reads a catalog now: never read; a folder's watched folder changed;
+/// its folders verified photos since the last read; or a folder that couldn't be added (all eight
+/// in use, say) is due another try.
+fn due(record: &Record, moved: bool, verified: u64, at: u64) -> bool {
+    let Some(last) = record.last_read else {
+        return true;
+    };
+    let retry = record
+        .problems
+        .values()
+        .any(|code| code != "catalog_folder_not_backed_up");
+    moved || verified > record.verified_at_read || (retry && at.saturating_sub(last) >= RETRY_MS)
+}
 async fn read_due(app: &AppHandle) {
     let Some(saved) = app.state::<DesktopState>().0.lock().await.clone() else {
         return;
@@ -593,11 +608,24 @@ async fn read_due(app: &AppHandle) {
     };
     let mut read = false;
     for mut record in records(&folder) {
-        let sources: Vec<String> = record.sources.values().cloned().collect();
-        let due = record.last_read.is_none()
-            || folder_watch::verified(app, &saved, &sources) > record.verified_at_read;
+        // Each folder's watched folder as it is now: one added again under a new source counts.
+        let mut moved = false;
+        let sources: Vec<String> = record
+            .sources
+            .iter()
+            .map(
+                |(root, source)| match folder_watch::folder_source(app, &saved, Path::new(root)) {
+                    Some(now) if now != *source => {
+                        moved = true;
+                        now
+                    }
+                    _ => source.clone(),
+                },
+            )
+            .collect();
+        let verified = folder_watch::verified(app, &saved, &sources);
         // Read once the folders settle, not while they upload.
-        if !due || folder_watch::uploading(app, &sources) {
+        if !due(&record, moved, verified, now()) || folder_watch::uploading(app, &sources) {
             continue;
         }
         let _ = refresh(app, &saved, &base, &folder, &mut record).await;
@@ -947,6 +975,40 @@ mod tests {
             &ledgers,
         );
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn the_background_read_comes_back_for_moved_folders_new_photos_and_skipped_folders() {
+        let mut record = Record {
+            id: "c".into(),
+            summary: summary(),
+            sources: BTreeMap::from([("/photos".into(), "s1".into())]),
+            approved: BTreeSet::new(),
+            problems: BTreeMap::new(),
+            error: None,
+            backfilled: BTreeSet::new(),
+            sent: BTreeMap::new(),
+            last_read: None,
+            verified_at_read: 10,
+            brought: 0,
+        };
+        assert!(due(&record, false, 0, 0), "never read");
+        record.last_read = Some(1_000);
+        assert!(!due(&record, false, 10, 2_000), "nothing new");
+        assert!(due(&record, false, 11, 2_000), "more verified");
+        // Removed and added again: the new source's photos are read even with fewer verified.
+        assert!(due(&record, true, 3, 2_000), "watched folder replaced");
+        // All eight folders in use when it was read: tried again after a while.
+        record
+            .problems
+            .insert("/photos".into(), "folder_watch_limit".into());
+        assert!(!due(&record, false, 10, 2_000));
+        assert!(due(&record, false, 10, 1_000 + RETRY_MS));
+        // A folder the person left out is not tried again on its own.
+        record
+            .problems
+            .insert("/photos".into(), "catalog_folder_not_backed_up".into());
+        assert!(!due(&record, false, 10, 1_000 + RETRY_MS));
     }
 
     #[test]
