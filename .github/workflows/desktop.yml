@@ -246,7 +246,7 @@ jobs:
   linux-package:
     if: ${{ !inputs.directory_probe }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 60  # ponytail: main already uses ~30 of 40; bundled SQLite and the catalog tests push it over
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
