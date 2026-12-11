@@ -1,4 +1,4 @@
-export const pages = ['overview', 'folders', 'sources', 'catalogs', 'ai', 'computer-backup', 'manager', 'backups', 'cloud', 'wallet', 'remote', 'preferences'] as const;
+export const pages = ['overview', 'folders', 'offline', 'sources', 'catalogs', 'ai', 'computer-backup', 'manager', 'backups', 'cloud', 'wallet', 'remote', 'preferences'] as const;
 export type Page = typeof pages[number];
 const adminPages: readonly Page[] = ['cloud', 'wallet', 'remote'];
 

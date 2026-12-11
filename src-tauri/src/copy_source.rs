@@ -277,6 +277,10 @@ pub(crate) fn root_identity(dir: &Dir) -> Result<String, String> {
     }
 }
 pub(crate) fn available_bytes(dir: &Dir) -> Result<u64, String> {
+    disk_space(dir).map(|(available, _)| available)
+}
+/// The bytes this person can still write to the disk a folder is on, and the size of that disk.
+pub(crate) fn disk_space(dir: &Dir) -> Result<(u64, u64), String> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -285,8 +289,14 @@ pub(crate) fn available_bytes(dir: &Dir) -> Result<u64, String> {
             return Err("source_capacity_unavailable".into());
         }
         let info = unsafe { info.assume_init() };
-        u64::try_from(u128::from(info.f_bavail) * u128::from(info.f_frsize))
-            .map_err(|_| "source_capacity_unavailable".into())
+        let bytes = |blocks: u128| {
+            u64::try_from(blocks * u128::from(info.f_frsize))
+                .map_err(|_| String::from("source_capacity_unavailable"))
+        };
+        Ok((
+            bytes(u128::from(info.f_bavail))?,
+            bytes(u128::from(info.f_blocks))?,
+        ))
     }
     #[cfg(windows)]
     {
@@ -312,18 +322,19 @@ pub(crate) fn available_bytes(dir: &Dir) -> Result<u64, String> {
             path[length + 1] = 0;
         }
         let mut available = 0;
+        let mut total = 0;
         if unsafe {
             windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
                 path.as_ptr(),
                 &mut available,
-                std::ptr::null_mut(),
+                &mut total,
                 std::ptr::null_mut(),
             )
         } == 0
         {
             return Err("source_capacity_unavailable".into());
         }
-        Ok(available)
+        Ok((available, total))
     }
 }
 fn check_capacity(

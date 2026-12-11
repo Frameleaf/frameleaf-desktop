@@ -50,6 +50,18 @@ pub struct Consent {
     pub(crate) watch: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) watch_paused: bool,
+    /// FL-1038: the photo catalog this folder is backed up for, told to the server on registering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) catalog: Option<CatalogMarker>,
+}
+/// FL-1038: a photo catalog as the server knows it (`PhotoSourceCatalog`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CatalogMarker {
+    /// `lightroom-classic`
+    pub app: String,
+    pub catalog_id: String,
+    pub name: String,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +203,7 @@ impl SourceConsent {
             registered: false,
             watch,
             watch_paused: false,
+            catalog: None,
         };
         persist(&consent)?;
         pending.selected = None;
@@ -274,6 +287,7 @@ impl Consent {
             registered: false,
             watch: false,
             watch_paused: false,
+            catalog: None,
         })
     }
 
@@ -332,7 +346,11 @@ impl Consent {
         }
     }
     fn request(&self, saved: &SavedConnection) -> Value {
-        json!({"id":self.approval.source_id(),"deviceId":saved.device_id,"kind":"folder","mode":"copy","name":source_label(&self.name),"scopeFingerprint":self.approval.fingerprint()})
+        let mut request = json!({"id":self.approval.source_id(),"deviceId":saved.device_id,"kind":"folder","mode":"copy","name":source_label(&self.name),"scopeFingerprint":self.approval.fingerprint()});
+        if let Some(catalog) = &self.catalog {
+            request["catalog"] = json!(catalog);
+        }
+        request
     }
     fn accept(&self, saved: &SavedConnection, ack: &Value) -> Result<(), String> {
         let request = self.request(saved);
@@ -346,6 +364,32 @@ impl Consent {
             return Err("source_registration_response_invalid".into());
         }
         Ok(())
+    }
+    /// FL-1645: whether the server still knows this folder but no longer accepts it, which is what
+    /// removing it there (or from another device) leaves. Asked only after a run was answered
+    /// "not found". Registering is idempotent: a server that has the folder answers with it, and
+    /// one that removed it says its identity changed. `None` when the server gave no clear answer.
+    pub(crate) async fn removed_on_server(
+        &self,
+        client: &reqwest::Client,
+        base: &url::Url,
+        saved: &SavedConnection,
+    ) -> Option<bool> {
+        let url = base.join("api/photo-sources").ok()?;
+        let request = client
+            .post(url)
+            .bearer_auth(&saved.token)
+            .timeout(std::time::Duration::from_secs(30))
+            .json(&self.request(saved));
+        // No answer (the server could not be reached) is not a "no".
+        let response = request.send().await.ok()?;
+        // Only the server taking the registration is a "no"; an error page, a restart behind a
+        // proxy or an expired sign-in says nothing about the folder.
+        if response.status().is_success() {
+            return Some(false);
+        }
+        (transport::refused(response).await == (409, "photo_source_identity_changed".to_owned()))
+            .then_some(true)
     }
     pub async fn register(
         &mut self,
@@ -595,6 +639,26 @@ mod tests {
         }
         ack["revokedAt"] = serde_json::json!("2026-10-16T00:00:00Z");
         assert!(consent.accept(&saved(), &ack).is_err());
+        // FL-1038: a folder backed up for a catalog names the catalog, and the server must echo it.
+        let mut consent = consent;
+        consent.catalog = Some(CatalogMarker {
+            app: "lightroom-classic".into(),
+            catalog_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            name: "Taylor Photos.lrcat".into(),
+        });
+        let request = consent.request(&saved());
+        assert_eq!(
+            request["catalog"],
+            serde_json::json!({"app":"lightroom-classic","catalogId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Taylor Photos.lrcat"})
+        );
+        let mut ack = request.clone();
+        ack["revokedAt"] = serde_json::Value::Null;
+        assert!(consent.accept(&saved(), &ack).is_ok());
+        ack.as_object_mut().unwrap().remove("catalog");
+        assert!(consent.accept(&saved(), &ack).is_err());
+        let stored: Consent =
+            serde_json::from_value(serde_json::to_value(&consent).unwrap()).unwrap();
+        assert_eq!(stored.catalog, consent.catalog);
         std::fs::remove_dir(root).unwrap();
     }
     #[test]

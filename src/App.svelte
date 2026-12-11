@@ -29,6 +29,7 @@
   type AnyComponent = Component<any>;
   const pageLoaders: Record<LazyPage, () => Promise<{ default: AnyComponent }>> = {
     folders: () => import('./FoldersToBackUp.svelte'),
+    offline: () => import('./pages/KeepOffline.svelte'),
     sources: () => import('./pages/PhotoSources.svelte'),
     catalogs: () => import('./pages/Catalogs.svelte'),
     'computer-backup': () => import('./pages/ComputerBackup.svelte'),
@@ -461,14 +462,15 @@
   const paletteCommands = $derived<CommandItem[]>([
     { id: 'go-overview', group: 'Navigate', label: 'Overview', shortcut: `${modKey}1`, run: () => go('overview', true) },
     { id: 'go-folders', group: 'Navigate', label: 'Folders to back up', shortcut: `${modKey}2`, run: () => go('folders', true) },
-    { id: 'go-sources', group: 'Navigate', label: 'Photo sources', shortcut: `${modKey}3`, run: () => go('sources', true) },
-    { id: 'go-catalogs', group: 'Navigate', label: 'Catalogs', shortcut: `${modKey}4`, run: () => go('catalogs', true) },
-    { id: 'go-ai', group: 'Navigate', label: 'AI processing', shortcut: `${modKey}5`, run: () => go('ai', true) },
-    { id: 'go-cb', group: 'Navigate', label: 'Computer backup', shortcut: `${modKey}6`, run: () => go('computer-backup', true) },
-    { id: 'go-mgr', group: 'Navigate', label: 'Manager', shortcut: `${modKey}7`, run: () => go('manager', true) },
-    { id: 'go-bak', group: 'Navigate', label: 'Recovery points', shortcut: `${modKey}8`, run: () => go('backups', true) },
+    { id: 'go-offline', group: 'Navigate', label: 'Keep offline', shortcut: `${modKey}3`, run: () => go('offline', true) },
+    { id: 'go-sources', group: 'Navigate', label: 'Photo sources', shortcut: `${modKey}4`, run: () => go('sources', true) },
+    { id: 'go-catalogs', group: 'Navigate', label: 'Catalogs', shortcut: `${modKey}5`, run: () => go('catalogs', true) },
+    { id: 'go-ai', group: 'Navigate', label: 'AI processing', shortcut: `${modKey}6`, run: () => go('ai', true) },
+    { id: 'go-cb', group: 'Navigate', label: 'Computer backup', shortcut: `${modKey}7`, run: () => go('computer-backup', true) },
+    { id: 'go-mgr', group: 'Navigate', label: 'Manager', shortcut: `${modKey}8`, run: () => go('manager', true) },
+    { id: 'go-bak', group: 'Navigate', label: 'Recovery points', shortcut: `${modKey}9`, run: () => go('backups', true) },
     ...(isAdmin ? [
-      { id: 'go-cloud', group: 'Frameleaf Cloud', label: 'Account & plan', shortcut: `${modKey}9`, run: () => go('cloud', true) },
+      { id: 'go-cloud', group: 'Frameleaf Cloud', label: 'Account & plan', run: () => go('cloud', true) },
       { id: 'go-wallet', group: 'Frameleaf Cloud', label: 'AI credit', run: () => go('wallet', true) },
       { id: 'go-remote', group: 'Frameleaf Cloud', label: 'Remote access', run: () => go('remote', true) },
     ] : []),
@@ -487,7 +489,7 @@
   ]);
   let folderNeeds = $state(0);
   const nav: { section: string; items: { id: Page; label: string; icon: string }[]; admin?: boolean }[] = [
-    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'folders', label: 'Folders to back up', icon: 'folder' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'catalogs', label: 'Catalogs', icon: 'catalog' }, { id: 'ai', label: 'AI processing', icon: 'sparkle' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
+    { section: 'My computer', items: [{ id: 'overview', label: 'Overview', icon: 'overview' }, { id: 'folders', label: 'Folders to back up', icon: 'folder' }, { id: 'offline', label: 'Keep offline', icon: 'offline' }, { id: 'sources', label: 'Photo sources', icon: 'sources' }, { id: 'catalogs', label: 'Catalogs', icon: 'catalog' }, { id: 'ai', label: 'AI processing', icon: 'sparkle' }, { id: 'computer-backup', label: 'Computer backup', icon: 'cloud-up' }] },
     { section: 'Server', items: [{ id: 'manager', label: 'Manager', icon: 'server' }, { id: 'backups', label: 'Recovery points', icon: 'backup' }] },
     { section: 'Frameleaf Cloud', admin: true, items: [{ id: 'cloud', label: 'Account & plan', icon: 'cloud' }, { id: 'wallet', label: 'AI credit', icon: 'wallet' }, { id: 'remote', label: 'Remote access', icon: 'globe' }] },
   ];
@@ -547,7 +549,6 @@
               <button class="nav-item" class:ai-item={item.id === 'ai'} class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pageIndex[item.id] <= 9 ? `${mac ? 'Meta' : 'Control'}+${pageIndex[item.id]}` : undefined} onpointerenter={() => { void ensurePage(item.id); }} onfocus={() => { void ensurePage(item.id); }} onclick={event => go(item.id, event.detail === 0)}>
                 <Icon name={item.icon} />{item.label}
                 {#if item.id === 'manager' && managerPaired}<span class="dot" aria-label="Paired"></span>{/if}
-                {#if item.id === 'catalogs'}<span class="soon">April</span>{/if}
                 {#if item.id === 'ai' && setup?.state === 'working'}<span class="ai-pill">Live</span>{/if}
                 {#if item.id === 'folders' && folderNeeds}<span class="badge" aria-label="{folderNeeds} {folderNeeds === 1 ? 'folder needs' : 'folders need'} you">{folderNeeds}</span>{/if}
                 {#if item.id === 'overview' && attentionCount}<span class="badge" aria-label="{attentionCount} items need attention">{attentionCount}</span>{/if}
@@ -615,8 +616,10 @@
             <Overview {connection} {setup} {summary} {native} loading={summaryLoading} stepUp={summaryStepUp.request} onstepupclose={() => { summaryStepUp = stepUpDismissed; }} section={page === 'ai' ? 'ai' : 'all'} onsetup={value => { setup = value; }} onconnection={value => { connection = value; }} onrefresh={loadSummary} onsignout={() => { signOutSheet = true; }} onopen={target => go(target, true)} />
           {:else if page === 'folders'}
             {#if loadedPages.folders}{@const FoldersPage = loadedPages.folders}<FoldersPage />{/if}
+          {:else if page === 'offline'}
+            {#if loadedPages.offline}{@const OfflinePage = loadedPages.offline}<OfflinePage onremote={isAdmin ? () => go('remote', true) : undefined} />{/if}
           {:else if page === 'catalogs'}
-            {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage onopen={(target: string) => go(target, true)} />{/if}
+            {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage />{/if}
           {:else if page === 'sources'}
             {#if loadedPages.sources}{@const SourcesPage = loadedPages.sources}<SourcesPage />{/if}
           {:else if page === 'computer-backup'}

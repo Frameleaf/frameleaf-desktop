@@ -114,6 +114,7 @@ mod native {
         copy.cancel();
         app.state::<crate::source_import::SourceJobs>().stop().await;
         crate::folder_watch::stop_watches(app).await;
+        crate::keep_offline::stop(app);
         app.state::<crate::drop_import::DropImport>().stop().await;
         app.state::<crate::worker_setup::WorkerSetup>().stop().await;
         let host = app.state::<crate::host_setup::HostSetup>();

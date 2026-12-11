@@ -236,7 +236,8 @@ ship; `libappindicator3-1` is not in Debian 12. The AUR package depends on
 containers and fails on an unmet dependency or a missing tray dependency. It
 then runs every binary the package installs in `/usr/bin` with `--version` in
 each container, and fails when one does not load there. `Desktop candidate`
-runs it on every pull request.
+runs it on every push to `main`, manual dispatches, and pull requests that
+change packaging or native build inputs.
 
 ### Linux C library
 
@@ -303,8 +304,10 @@ runs. Each harness run executes one representative job.
 
 ## Build and signing boundaries
 
-`Desktop candidate` tests and builds unsigned shell smoke-test installers
-on Windows, macOS and Linux. Those omit the ML runtime and are not release builds.
+`Desktop candidate` runs cross-platform tests and frontend builds on every pull
+request, and builds unsigned shell smoke-test installers on Windows, macOS and
+Linux on `main`, manual dispatches, and pull requests that change packaging or
+native build inputs. Those omit the ML runtime and are not release builds.
 
 `Installer candidates` is manually dispatched from `main` with a
 `runtime_run_id` from a successful `factory-runtime.yml` main dispatch in this

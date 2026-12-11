@@ -490,6 +490,7 @@ async fn activate(
     let photos_open = app.get_webview_window("photos").is_some();
     app.state::<crate::source_import::SourceJobs>().park().await;
     crate::folder_watch::park_watches(app).await;
+    crate::keep_offline::stop(app);
     app.state::<crate::drop_import::DropImport>().stop().await;
     let setup = app.state::<crate::worker_setup::WorkerSetup>();
     let had_worker_status = !setup.status().state.is_empty();
@@ -521,6 +522,7 @@ async fn activate(
                 let _ = crate::start_worker_setup(app, old, false).await;
             }
             crate::folder_watch::resume_all(app, old, false).await;
+            crate::keep_offline::resume(app, old);
             if photos_open {
                 let _ = crate::open_photos_checked(app, old).await;
             }
@@ -541,6 +543,7 @@ async fn activate(
         view.state = "worker-setup-failed".into();
     }
     crate::folder_watch::resume_all(app, active, false).await;
+    crate::keep_offline::resume(app, active);
     Ok(view)
 }
 

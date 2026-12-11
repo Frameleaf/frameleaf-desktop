@@ -11,7 +11,8 @@ test('Preferences is available to all accounts without shifting 1-9 shortcuts', 
   const base = { metaKey: true, ctrlKey: false, shiftKey: false, altKey: false };
   assert.equal(shortcutPage({ ...base, key: '1' }, true), 'overview');
   assert.equal(shortcutPage({ ...base, key: '2' }, true), 'folders');
-  assert.equal(shortcutPage({ ...base, key: '9' }, true), 'cloud');
+  assert.equal(shortcutPage({ ...base, key: '3' }, true), 'offline');
+  assert.equal(shortcutPage({ ...base, key: '9' }, true), 'backups');
 });
 
 test('every page toolbar carries a native window drag region', () => {
@@ -22,6 +23,7 @@ test('every page toolbar carries a native window drag region', () => {
     'src/pages/Cloud.svelte',
     'src/pages/Wallet.svelte',
     'src/pages/Remote.svelte',
+    'src/pages/KeepOffline.svelte',
     'src/FoldersToBackUp.svelte',
     'src/PhotoSources.svelte',
     'src/ManagerPanel.svelte',
