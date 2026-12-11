@@ -350,7 +350,7 @@ impl Consent {
     /// FL-1645: whether the server still knows this folder but no longer accepts it, which is what
     /// removing it there (or from another device) leaves. Asked only after a run was answered
     /// "not found". Registering is idempotent: a server that has the folder answers with it, and
-    /// one that removed it says its identity changed. `None` when the server gave no answer.
+    /// one that removed it says its identity changed. `None` when the server gave no clear answer.
     pub(crate) async fn removed_on_server(
         &self,
         client: &reqwest::Client,
@@ -365,9 +365,13 @@ impl Consent {
             .json(&self.request(saved));
         // No answer (the server could not be reached) is not a "no".
         let response = request.send().await.ok()?;
-        Some(
-            transport::refused(response).await == (409, "photo_source_identity_changed".to_owned()),
-        )
+        // Only the server taking the registration is a "no"; an error page, a restart behind a
+        // proxy or an expired sign-in says nothing about the folder.
+        if response.status().is_success() {
+            return Some(false);
+        }
+        (transport::refused(response).await == (409, "photo_source_identity_changed".to_owned()))
+            .then_some(true)
     }
     pub async fn register(
         &mut self,

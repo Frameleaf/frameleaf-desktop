@@ -558,8 +558,8 @@ pub(super) async fn run(
                         == Some(true) =>
             {
                 // Kept, so a restart (or a changed option starting every folder) does not
-                // show it as watched again.
-                journal.write(REVOKED_MARK, &true, identity)?;
+                // show it as watched again. Best effort: a full disk must not hide the reason.
+                let _ = journal.write(REVOKED_MARK, &true, identity);
                 return Err(REVOKED.into());
             }
             Err(code) if retryable(&code) => {
@@ -614,13 +614,16 @@ mod tests {
             protocol(409, "", r#"{"message":"photo_source_identity_changed"}"#),
             protocol(200, "", "{}"),
             protocol(404, "", r#"{"message":"Photo source unavailable"}"#),
+            protocol(502, "", "Bad Gateway"),
         ]);
         let at = server.base.clone();
         let ask = || consent.removed_on_server(&client, &at, &saved);
         assert_eq!(ask().await, Some(true));
-        // The server has it, or the sign-in itself is what it cannot find: keep trying.
+        // The server has it: keep trying.
         assert_eq!(ask().await, Some(false));
-        assert_eq!(ask().await, Some(false));
+        // Anything else (the sign-in not found, a proxy while the server restarts) is no answer.
+        assert_eq!(ask().await, None);
+        assert_eq!(ask().await, None);
         let requests = server.requests.lock().unwrap();
         assert!(requests
             .iter()
