@@ -13,7 +13,7 @@
   import type { WatchedFolder } from '../folder-watch';
   import { platformFromUserAgent } from '../ui-state';
   import {
-    CATALOGS, READ_FOOT, appCopy, broughtLine, doneTitle, foldersTitle, lastRead, lockedMessage, missingLine, missingNote, missingTitle,
+    CATALOGS, READ_FOOT, appCopy, canRetry, broughtLine, doneTitle, foldersTitle, lastRead, lockedMessage, missingLine, missingNote, missingTitle,
     pagePill, pageState, readingProgress, recordState, rootRow, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
   } from '../catalogs';
 
@@ -182,9 +182,9 @@
       {@render catalogFolders(review, null)}
     {:else if phase === 'reading' && reading && copy}
       {@const progress = readingProgress(reading, folders)}
-      {#if reading.error}
+      {#if canRetry(reading)}
         <div class="inline-msg" role="status">
-          <p><ErrorText text={explain(reading.error)} /></p>
+          <p>{#if reading.error}<ErrorText text={explain(reading.error)} />{:else}Some folders aren’t backed up yet. Each one says why below.{/if}</p>
           <button class="btn small" disabled={busy} onclick={() => readAgain(reading)}>Read Again</button>
         </div>
       {/if}

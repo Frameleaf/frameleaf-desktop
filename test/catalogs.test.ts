@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  broughtLine, lastRead, lockedMessage, missingLine, missingNote, missingTitle, pagePill, pageState, readingProgress, recordState,
+  broughtLine, canRetry, lastRead, lockedMessage, missingLine, missingNote, missingTitle, pagePill, pageState, readingProgress, recordState,
   rootRow, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
 } from '../src/catalogs.ts';
 import type { WatchedFolder } from '../src/folder-watch.ts';
@@ -91,6 +91,12 @@ test('a read that stopped, and a folder that is not backed up, say so instead of
   const shoots = rootRow(r.roots[1]!, 'reading', r, settled);
   assert.deepEqual([shoots.pill, shoots.problem], [['bad', 'Needs you'], 'folder_watch_limit']);
   assert.deepEqual(rootRow(r.roots[0]!, 'reading', r, settled).pill, ['off', 'Not backed up']);
+  // A folder skipped because all eight were in use keeps Read Again on the reading view; one the
+  // person left out, or nothing wrong, does not.
+  assert.equal(canRetry(r), true);
+  assert.equal(canRetry(record({ problems: { '/Volumes/Studio RAID/Shoots': 'catalog_folder_not_backed_up' } })), false);
+  assert.equal(canRetry(record()), false);
+  assert.equal(canRetry(record({ error: 'catalog_server_unavailable' })), true);
   // A drive that isn't connected says that first.
   assert.deepEqual(rootRow(r.roots[2]!, 'reading', r, settled).pill, ['off', 'Drive not connected']);
 });
