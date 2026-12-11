@@ -40,10 +40,19 @@ fn scratch() -> PathBuf {
     root
 }
 
-/// Windows can't remove a folder while the test still holds it open as a `Dir`, so a scratch
-/// folder that won't go is left for the system to clear.
+/// Removes a scratch folder once the test has closed its handles. Windows can still be holding
+/// one a moment longer (a virus scan, the search indexer), so there it is left for the system to
+/// clear; anywhere else a folder that won't go is a failure.
 fn tidy(root: PathBuf) {
+    #[cfg(windows)]
     let _ = std::fs::remove_dir_all(root);
+    #[cfg(not(windows))]
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Where the mirror keeps the download of `id` under `target`.
+fn part(target: &Path, id: Uuid) -> PathBuf {
+    target.join(part_of(id))
 }
 
 fn entry(path: &str, rules: &[&str], verified: bool) -> Entry {
@@ -261,7 +270,7 @@ fn copies_that_stop_matching_are_listed_with_their_reason_and_keep_their_files()
     let merged = merge(&mut manifest, &plan, &config, &exists);
 
     assert_eq!(merged.orphans, [left_album]);
-    assert_eq!(merged.dropped, ["Garden/2026-04-02 d.jpg"]);
+    assert_eq!(merged.dropped, [unfinished]);
     assert!(!manifest.items.contains_key(&unfinished));
     assert!(!manifest.items.contains_key(&removed_by_hand));
     assert_eq!(manifest.items[&kept].leftover, None);
@@ -359,14 +368,38 @@ fn removing_leftovers_touches_only_listed_files_inside_the_target_folder() {
     assert_eq!(gone, ["Garden/x.jpg", "Garden/z.jpg"]);
     assert!(target.join("Italy/y.jpg").exists());
     assert!(root.join("outside.jpg").exists());
-    // The key names the list the person saw: it changes when the list does.
-    let before = leftover_key(&manifest);
+    // The key names the list the person saw: it changes when the list, a copy's size or the
+    // copy itself does, or when the folder does.
+    let before = leftover_key(&manifest, &target);
+    assert_ne!(leftover_key(&manifest, &root), before);
+    let shown = |manifest: &mut Manifest| {
+        manifest
+            .items
+            .values_mut()
+            .find(|entry| entry.path == "Garden/x.jpg")
+            .unwrap()
+            .size += 1;
+    };
+    shown(&mut manifest);
+    let resized = leftover_key(&manifest, &target);
+    assert_ne!(resized, before);
+    for entry in manifest.items.values_mut() {
+        if entry.path == "Garden/x.jpg" {
+            entry.copy = Some(Uuid::new_v4());
+        }
+    }
+    assert_ne!(leftover_key(&manifest, &target), resized);
     manifest
         .items
         .retain(|_, entry| entry.path != "Garden/x.jpg");
-    assert_ne!(leftover_key(&manifest), before);
+    assert_ne!(leftover_key(&manifest, &target), before);
     assert!(contained("Garden/x.jpg"));
     assert!(!contained("Garden/x.jpg/z") && !contained("./x") && !contained("C:/x"));
+    assert!(
+        !contained(".frameleaf-partial/x.part"),
+        "the mirror's own folder is never a copy"
+    );
+    drop(dir);
     tidy(root);
 }
 
@@ -431,9 +464,9 @@ const PATH: &str = "Italy/2026-06-01 a.jpg";
 async fn an_interrupted_copy_carries_on_from_its_part_file_and_is_checked_whole() {
     let root = scratch();
     let target = root.join("target");
-    std::fs::create_dir_all(target.join("Italy")).unwrap();
-    std::fs::write(target.join(format!("{PATH}.part")), b"01234").unwrap();
+    std::fs::create_dir_all(target.join(PARTIAL)).unwrap();
     let id = Uuid::new_v4();
+    std::fs::write(part(&target, id), b"01234").unwrap();
     let (_server, saved) = library(move |headers, _| {
         assert!(headers.starts_with(&format!("get /api/assets/{id}/original?edited=false ")));
         assert!(headers.contains("\r\nrange: bytes=5-\r\n"), "{headers}");
@@ -458,9 +491,11 @@ async fn an_interrupted_copy_carries_on_from_its_part_file_and_is_checked_whole(
     assert!(matches!(result, Ok(10)));
     assert_eq!(seen.first(), Some(&5));
     assert_eq!(seen.last(), Some(&10));
-    assert!(matches!(download.finish(PATH), Ok(true)));
+    assert!(matches!(download.finish(id, PATH), Ok(true)));
     assert_eq!(std::fs::read(target.join(PATH)).unwrap(), b"0123456789");
-    assert!(!target.join(format!("{PATH}.part")).exists());
+    assert!(!part(&target, id).exists());
+    drop(download);
+    drop(dir);
     tidy(root);
 }
 
@@ -485,8 +520,10 @@ async fn a_copy_that_does_not_match_the_servers_checksum_is_thrown_away() {
         .fetch(id, PATH, &photo(b"0123456789"), &mut |_: u64| {})
         .await;
     assert!(matches!(result, Err(Halt::Skip(code)) if code == CHANGED));
-    assert!(!target.join(format!("{PATH}.part")).exists());
+    assert!(!part(&target, id).exists());
     assert!(!target.join(PATH).exists());
+    drop(download);
+    drop(dir);
     tidy(root);
 }
 
@@ -494,8 +531,10 @@ async fn a_copy_that_does_not_match_the_servers_checksum_is_thrown_away() {
 async fn a_finished_copy_never_replaces_a_file_already_there() {
     let root = scratch();
     std::fs::create_dir_all(root.join("Italy")).unwrap();
+    std::fs::create_dir_all(root.join(PARTIAL)).unwrap();
     std::fs::write(root.join(PATH), b"theirs").unwrap();
-    std::fs::write(root.join(format!("{PATH}.part")), b"ours").unwrap();
+    let id = Uuid::new_v4();
+    std::fs::write(part(&root, id), b"ours").unwrap();
     let (_server, saved) = library(|headers, _| panic!("unexpected request {headers}"));
     let handle = Handle::new(Shared::load(root.join("state"), root.clone()).unwrap());
     let library = Library::connect(&saved).await.ok().unwrap();
@@ -507,8 +546,10 @@ async fn a_finished_copy_never_replaces_a_file_already_there() {
         generation: 0,
         edited: false,
     };
-    assert!(matches!(download.finish(PATH), Ok(false)));
+    assert!(matches!(download.finish(id, PATH), Ok(false)));
     assert_eq!(std::fs::read(root.join(PATH)).unwrap(), b"theirs");
+    drop(download);
+    drop(dir);
     tidy(root);
 }
 
@@ -516,9 +557,9 @@ async fn a_finished_copy_never_replaces_a_file_already_there() {
 async fn a_part_that_is_already_the_whole_file_is_checked_and_kept() {
     let root = scratch();
     let target = root.join("target");
-    std::fs::create_dir_all(target.join("Italy")).unwrap();
-    std::fs::write(target.join(format!("{PATH}.part")), b"0123456789").unwrap();
+    std::fs::create_dir_all(target.join(PARTIAL)).unwrap();
     let id = Uuid::new_v4();
+    std::fs::write(part(&target, id), b"0123456789").unwrap();
     let (_server, saved) = library(move |headers, _| {
         assert!(headers.contains("\r\nrange: bytes=10-\r\n"), "{headers}");
         protocol(416, "Content-Range: bytes */10\r\n", "")
@@ -537,8 +578,9 @@ async fn a_part_that_is_already_the_whole_file_is_checked_and_kept() {
         .fetch(id, PATH, &photo(b"0123456789"), &mut |_: u64| {})
         .await;
     assert!(matches!(result, Ok(10)));
-    assert!(matches!(download.finish(PATH), Ok(true)));
+    assert!(matches!(download.finish(id, PATH), Ok(true)));
     assert_eq!(std::fs::read(target.join(PATH)).unwrap(), b"0123456789");
+    drop(download);
     drop(dir);
     tidy(root);
 }
@@ -672,4 +714,21 @@ async fn nothing_is_copied_from_a_look_made_while_the_sign_in_is_unlocked() {
         drop(server);
         tidy(root);
     }
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_set_aside_before_starting_afresh() {
+    let root = scratch();
+    let record = root.join("copies-0123.json");
+    std::fs::write(&record, b"{ not json").unwrap();
+    assert_eq!(read_record(&record).ok(), Some(Manifest::default()));
+    assert!(!record.exists());
+    let aside: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(aside.len(), 1);
+    assert!(aside[0].starts_with("copies-0123.") && aside[0].ends_with(".broken"));
+    assert_eq!(std::fs::read(root.join(&aside[0])).unwrap(), b"{ not json");
+    tidy(root);
 }

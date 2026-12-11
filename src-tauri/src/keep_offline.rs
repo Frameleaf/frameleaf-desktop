@@ -61,6 +61,15 @@ const REPLY: &str = "keep_offline_response_invalid";
 const UNREACHABLE: &str = "keep_offline_library_unreachable";
 const REMOVE: &str = "keep_offline_remove_failed";
 const LISTED: &str = "keep_offline_leftovers_changed";
+const BROKEN: &str = "keep_offline_record_unreadable";
+/// The mirror's own folder inside the target for downloads in progress, one `<asset id>.part`
+/// each: no copy's name can clash with one, and nothing else in the target is ever a part file.
+const PARTIAL: &str = ".frameleaf-partial";
+
+/// Where the download of `id` is kept until it is checked.
+fn part_of(id: Uuid) -> PathBuf {
+    Path::new(PARTIAL).join(format!("{id}.part"))
+}
 
 fn refused(access: Access) -> &'static str {
     match access {
@@ -656,6 +665,9 @@ struct Entry {
     /// copy only its length can check: it is carried on only from that same version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     validator: Option<String>,
+    /// Names this one placing of the file, so a copy placed again at the same path is told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<Uuid>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,7 +680,7 @@ struct Merged {
     /// Copies whose rules still exist but no longer match them: the server says why.
     orphans: Vec<Uuid>,
     /// Never-finished copies nothing wants any more; their part files go.
-    dropped: Vec<String>,
+    dropped: Vec<Uuid>,
 }
 
 /// Brings the record in line with what the rules match now. Nothing is deleted here: a finished
@@ -698,12 +710,14 @@ fn merge(
                 }
             }
             None => {
-                let folder = safe_name(&wanted.source, "Untitled", 80);
+                let mut folder = safe_name(&wanted.source, "Untitled", 80);
+                // An album named like the mirror's own folder still gets a folder of its own.
+                if folder.eq_ignore_ascii_case(PARTIAL) {
+                    folder = format!("_{folder}");
+                }
                 // A file already at the name may be this copy (a record lost or started afresh):
-                // the copying checks it and takes it, or moves aside. A part file the mirror did
-                // not start is never used, so its name is not taken.
-                let part = |path: &str| exists(&format!("{path}.part"));
-                let path = place(&folder, &wanted.item, *id, &mut taken, &part);
+                // the copying checks it and takes it, or moves aside.
+                let path = place(&folder, &wanted.item, *id, &mut taken, &|_: &str| false);
                 manifest.items.insert(
                     *id,
                     Entry {
@@ -716,6 +730,7 @@ fn merge(
                         album: wanted.album,
                         leftover: None,
                         validator: None,
+                        copy: None,
                     },
                 );
             }
@@ -728,7 +743,7 @@ fn merge(
             return true;
         }
         if !entry.verified {
-            merged.dropped.push(entry.path.clone());
+            merged.dropped.push(*id);
             return false;
         }
         if !exists(&entry.path) {
@@ -752,15 +767,14 @@ fn merge(
 /// Why a copy no longer matches a rule that still exists. `None` when the server can't say now.
 async fn why_gone(library: &Library<'_>, id: Uuid) -> Option<Reason> {
     match library.look(&format!("api/assets/{id}")).await {
-        Ok((StatusCode::OK, Some(seen))) if seen["isTrashed"].as_bool() == Some(true) => {
-            Some(Reason::Deleted)
-        }
-        Ok((StatusCode::OK, _)) => Some(Reason::Left),
+        Ok((StatusCode::OK, Some(seen))) if seen["isTrashed"] == true => Some(Reason::Deleted),
+        Ok((StatusCode::OK, Some(seen))) if seen["isTrashed"] == false => Some(Reason::Left),
         // Only "not found" means it is gone from the library.
         Ok((StatusCode::NOT_FOUND | StatusCode::GONE, _)) => Some(Reason::Deleted),
         // Still in the library, but no longer this account's to copy.
         Ok((StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN, _)) => Some(Reason::Unavailable),
-        // The server can't say now: it is asked again at the next look.
+        // The server can't say now, or said it in a way that can't be read: it is asked again at
+        // the next look.
         _ => None,
     }
 }
@@ -769,6 +783,7 @@ async fn why_gone(library: &Library<'_>, id: Uuid) -> Option<Reason> {
 fn contained(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     parts.len() == 2
+        && !parts[0].eq_ignore_ascii_case(PARTIAL)
         && parts.iter().all(|part| {
             !part.is_empty()
                 && !matches!(*part, "." | "..")
@@ -787,14 +802,21 @@ fn leftover_list(manifest: &Manifest) -> Vec<(Uuid, String, u64)> {
         .collect()
 }
 
-/// Names the list of leftovers, so "Remove Copies" removes the list the person looked at and
-/// not one that grew since.
-fn leftover_key(manifest: &Manifest) -> String {
+/// Names the list of leftovers exactly as the page shows it: the folder, and each copy's photo,
+/// path, size and placing. "Remove Copies" removes only that list, never one that changed since.
+fn leftover_key(manifest: &Manifest, target: &Path) -> String {
     let mut key = Sha256::new();
-    for (id, path, _) in leftover_list(manifest) {
+    key.update(target.to_string_lossy().as_bytes());
+    key.update([0]);
+    for (id, entry) in &manifest.items {
+        if entry.leftover.is_none() {
+            continue;
+        }
         key.update(id.as_bytes());
-        key.update(path.as_bytes());
+        key.update(entry.path.as_bytes());
         key.update([0]);
+        key.update(entry.size.to_be_bytes());
+        key.update(entry.copy.map_or([0; 16], |copy| *copy.as_bytes()));
     }
     format!("{:x}", key.finalize())
 }
@@ -932,14 +954,19 @@ fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
     }
 }
 
-/// A record of copies that can't be read is kept aside as `.broken` and the mirror starts
-/// afresh: copies already on disk are found again by their checksum as it copies.
+/// A record of copies that can't be read is kept aside under a name of its own ending in
+/// `.broken`, and the mirror starts afresh: copies already on disk are found again by their
+/// checksum as it copies. If it can't be kept aside, nothing starts afresh over it.
 fn read_record(path: &Path) -> Result<Manifest, String> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            let _ = std::fs::rename(path, path.with_extension("broken"));
-            Manifest::default()
-        })),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(manifest) => Ok(manifest),
+            Err(_) => {
+                let aside = path.with_extension(format!("{}.broken", Uuid::new_v4().simple()));
+                std::fs::rename(path, aside).map_err(|_| BROKEN)?;
+                Ok(Manifest::default())
+            }
+        },
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Manifest::default()),
         Err(_) => Err(STORE.into()),
     }
@@ -1150,7 +1177,7 @@ fn status(shared: &Shared, disk: Option<(u64, u64)>, target: String, disk_name: 
         total: disk.map(|disk| disk.1),
         seconds_left: None,
         leftovers: Vec::new(),
-        leftover_key: leftover_key(&shared.manifest),
+        leftover_key: leftover_key(&shared.manifest, &shared.target()),
         code: shared.live.code.clone(),
     };
     let mut leftovers: BTreeMap<(Reason, bool, &str), LeftoverView> = BTreeMap::new();
@@ -1321,7 +1348,7 @@ struct Download<'a> {
 }
 
 impl Download<'_> {
-    /// Downloads one original to `<path>.part`, carrying on from the bytes already there, and
+    /// Downloads one original to its part file, carrying on from the bytes already there, and
     /// checks the finished file against the server's checksum. Returns its length.
     async fn fetch(
         &self,
@@ -1331,10 +1358,15 @@ impl Download<'_> {
         progress: &mut (dyn FnMut(u64) + Send),
     ) -> Result<u64, Halt> {
         let dir = self.dir;
-        let part = rel(&format!("{path}.part"));
-        if let Some(folder) = part.parent() {
-            dir.create_dir_all(folder).map_err(|_| Halt::Skip(WRITE))?;
-        }
+        let part = part_of(id);
+        // Its own folder and the copy's, on the same disk, so the finished file is moved into
+        // place without being copied again.
+        dir.create_dir_all(PARTIAL)
+            .and_then(|_| match rel(path).parent() {
+                Some(folder) => dir.create_dir_all(folder),
+                None => Ok(()),
+            })
+            .map_err(|_| Halt::Skip(WRITE))?;
         // The edited version has no checksum the server reports, and an external library's
         // checksum is of the file's path: for those only the length is checked.
         let loose = self.edited || item.external;
@@ -1488,8 +1520,8 @@ impl Download<'_> {
 
     /// Moves a checked part into place. False when a file is already there: the mirror never
     /// writes over a file, its own or anyone's.
-    fn finish(&self, path: &str) -> Result<bool, Halt> {
-        let (part, place) = (rel(&format!("{path}.part")), rel(path));
+    fn finish(&self, id: Uuid, path: &str) -> Result<bool, Halt> {
+        let (part, place) = (part_of(id), rel(path));
         match self.dir.hard_link(&part, self.dir, &place) {
             Ok(()) => {
                 let _ = self.dir.remove_file(&part);
@@ -1528,8 +1560,8 @@ impl Download<'_> {
         }
     }
 
-    /// Gives a copy another name because its own is taken, takes its part file along, and records
-    /// the new name before anything is written under it.
+    /// Gives a copy another name because its own is taken, and records the new name before
+    /// anything is placed under it.
     fn rename(&self, id: Uuid, item: &Item) -> Option<String> {
         let mut shared = self.handle.lock();
         // A change came in: the record may already be another folder's.
@@ -1546,16 +1578,7 @@ impl Download<'_> {
         let folder = old.split('/').next()?;
         let path = place(folder, item, id, &mut taken, &|path| {
             self.dir.symlink_metadata(rel(path)).is_ok()
-                || self
-                    .dir
-                    .symlink_metadata(rel(&format!("{path}.part")))
-                    .is_ok()
         });
-        let _ = self.dir.rename(
-            rel(&format!("{old}.part")),
-            self.dir,
-            rel(&format!("{path}.part")),
-        );
         shared.manifest.items.get_mut(&id)?.path = path.clone();
         shared.save_manifest().ok()?;
         Some(path)
@@ -1693,8 +1716,8 @@ async fn pass(
         shared.live.code = None;
         merged
     };
-    for path in &merged.dropped {
-        let _ = dir.remove_file(rel(&format!("{path}.part")));
+    for id in &merged.dropped {
+        let _ = dir.remove_file(part_of(*id));
     }
     if let Some(library) = &library {
         // ponytail: one request per copy that left a rule, the first 200 in a look; the rest are
@@ -1767,7 +1790,7 @@ async fn pass(
                     },
                 };
             if ours {
-                let _ = dir.remove_file(rel(&format!("{path}.part")));
+                let _ = dir.remove_file(part_of(id));
                 done = Some(meta.len());
             } else {
                 match download.rename(id, item) {
@@ -1778,7 +1801,7 @@ async fn pass(
         }
         if done.is_none() {
             let have = dir
-                .symlink_metadata(rel(&format!("{path}.part")))
+                .symlink_metadata(part_of(id))
                 .map(|meta| meta.len())
                 .unwrap_or(0);
             // A disk that can't say how full it is is not written to.
@@ -1812,12 +1835,12 @@ async fn pass(
             }
             if let Ok(bytes) = result {
                 // Placed without ever replacing a file: a name taken meanwhile gets another.
-                result = match download.finish(&path) {
+                result = match download.finish(id, &path) {
                     Ok(true) => Ok(bytes),
                     Ok(false) => match download.rename(id, item) {
                         Some(renamed) => {
                             path = renamed;
-                            match download.finish(&path) {
+                            match download.finish(id, &path) {
                                 Ok(true) => Ok(bytes),
                                 _ => Err(Halt::Skip(WRITE)),
                             }
@@ -1869,6 +1892,7 @@ async fn pass(
             entry.size = bytes;
             entry.verified = true;
             entry.validator = None;
+            entry.copy = Some(Uuid::new_v4());
         }
         if saved_at.elapsed() >= SAVE_EVERY {
             // A record that stops saving stops the copying: what is on disk is found again later.
@@ -2211,10 +2235,10 @@ pub(crate) async fn keep_offline_remove_leftovers(
     let (handle, _) = session(&window, &app, &state).await?;
     let (dir, target, list) = {
         let shared = handle.lock();
-        if leftover_key(&shared.manifest) != key {
+        let target = shared.target();
+        if leftover_key(&shared.manifest, &target) != key {
             return Err(LISTED.into());
         }
-        let target = shared.target();
         let dir = Dir::open_ambient_dir(&target, ambient_authority()).map_err(|_| FOLDER)?;
         (dir, target, leftover_list(&shared.manifest))
     };
