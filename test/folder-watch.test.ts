@@ -31,6 +31,13 @@ test('a folder that needs you offers exactly one fix', () => {
   for (const status of ['watching', 'uploading', 'waiting', 'paused'] as const) assert.equal(folderRow(folder({ status })).fix, null);
 });
 
+test('a folder removed on the server says so and offers nothing but Remove', () => {
+  const row = folderRow(folder({ status: 'needs-you', reason: 'revoked' }));
+  assert.equal(row.pill, 'Needs you');
+  assert.equal(row.line, 'This folder was removed from Frameleaf on your server. Copies already there stay.');
+  assert.equal(row.fix, null);
+});
+
 test('the toolbar pill and the server banner follow every folder', () => {
   assert.deepEqual(pagePill([]), ['off', 'No folders yet']);
   const three = [folder(), folder({ slot: 'b', status: 'needs-you', reason: 'drive' }), folder({ slot: 'c' })];
@@ -53,7 +60,7 @@ test('where photos go and which icon a folder gets', () => {
 
 test('no queue, hash, job or run wording in the copy', () => {
   const lines = (['watching', 'uploading', 'waiting', 'needs-you', 'paused'] as const)
-    .flatMap(status => [null, 'server', 'metered', 'battery', 'drive', 'access', 'unregistered', 'other'].map(reason => folderRow(folder({ status, reason: reason as WatchedFolder['reason'] }))))
+    .flatMap(status => [null, 'server', 'metered', 'battery', 'drive', 'access', 'unregistered', 'revoked', 'other'].map(reason => folderRow(folder({ status, reason: reason as WatchedFolder['reason'] }))))
     .flatMap(row => [row.line, row.pill, row.fix?.label ?? '']);
   for (const line of lines) assert.doesNotMatch(line, /\b(queue|hash|job|run)s?\b/i);
 });
