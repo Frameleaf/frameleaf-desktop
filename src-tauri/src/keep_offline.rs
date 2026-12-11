@@ -777,13 +777,13 @@ fn remove_leftovers(
             .is_ok_and(|meta| meta.file_type().is_dir());
         match dir.symlink_metadata(rel(&entry.path)) {
             Err(error) if error.kind() == ErrorKind::NotFound => false,
-            Ok(meta) if plain_folder && meta.file_type().is_file() => {
-                if to_bin(&target.join(folder).join(file)) {
-                    false
-                } else {
-                    failed += 1;
-                    true
-                }
+            // Gone from the record once it is in the Bin; anything else stays listed.
+            Ok(meta)
+                if plain_folder
+                    && meta.file_type().is_file()
+                    && to_bin(&target.join(folder).join(file)) =>
+            {
+                false
             }
             _ => {
                 failed += 1;
