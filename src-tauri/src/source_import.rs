@@ -1662,11 +1662,6 @@ impl SourceJobs {
     pub(crate) fn verified_count(base: &Path, consent: &Consent) -> Option<u64> {
         watch::verified_count(base, consent, &credentials::identity().ok()?).ok()
     }
-    /// FL-1038: forgets which files of a stopped watched folder the server verified (see
-    /// `watch::forget_verified`).
-    pub(crate) fn forget_verified(base: &Path, consent: &Consent) -> Result<bool, String> {
-        watch::forget_verified(base, consent, &credentials::identity()?)
-    }
     /// A copy is running, or queued behind the other import.
     pub fn copying(&self) -> bool {
         self.running

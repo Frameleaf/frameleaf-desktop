@@ -44,6 +44,7 @@ const messages: Record<string, string> = {
   catalog_server_update_required: 'Your server needs an update before it can take catalog details. Update Frameleaf on your server, then read the catalog again.',
   catalog_folder_not_backed_up: 'This folder isn’t in Folders to Back Up, so its photos don’t get their catalog details. Add it there to bring them in.',
   catalog_folder_refused: 'Your server didn’t take the details for this folder’s photos. They’re sent again on the next read.',
+  catalog_folder_backed_up_earlier: 'Some of this folder’s photos were backed up before Frameleaf read catalogs, so they don’t get their catalog details. Photos it backs up from now on get theirs.',
   folder_options_unavailable: 'That option couldn’t be saved on this computer. Try again.',
   preferences_save_failed: 'Desktop preferences couldn’t be saved on this computer. Try again.',
   source_on_battery: 'This computer is on battery. New photos upload when it’s plugged in.',

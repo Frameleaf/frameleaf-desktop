@@ -205,12 +205,15 @@ const pills: Record<Exclude<PageState, 'empty'>, [Tone, string]> = {
   reading: ['wait', 'Reading'],
   done: ['ok', 'Up to date'],
 };
+/** Said under a folder, but nothing to do or try again: left out, or backed up before catalogs. */
+const NOTES = new Set(['catalog_folder_not_backed_up', 'catalog_folder_backed_up_earlier']);
+
 /**
  * Read Again belongs on the reading view: the last read stopped, or a folder couldn't be added (all
  * eight in use, say) and can be tried again once that's sorted.
  */
 export function canRetry(record: CatalogRecord): boolean {
-  return record.error !== null || Object.values(record.problems).some(code => code !== 'catalog_folder_not_backed_up');
+  return record.error !== null || Object.values(record.problems).some(code => !NOTES.has(code));
 }
 
 /** `needsYou`: a read stopped, and the page says why. */
@@ -237,7 +240,7 @@ export function rootRow(root: CatalogRoot, state: PageState, record: CatalogReco
   const count = state === 'permission' ? '' : ` · ${plural(root.photos, 'photo', 'photos')}`;
   if (offline) pill = ['off', 'Drive not connected'];
   else if (problem === 'catalog_folder_not_backed_up') pill = ['off', 'Not backed up'];
-  else if (problem) pill = ['bad', 'Needs you'];
+  else if (problem && !NOTES.has(problem)) pill = ['bad', 'Needs you'];
   else if (state !== 'reading') pill = ['ok', 'Will be backed up'];
   else if (folder?.status === 'uploading') pill = ['wait', 'Backing up'];
   else if (folder?.status === 'watching' && (folder.files ?? 0) >= root.photos) pill = ['ok', 'Up to date'];

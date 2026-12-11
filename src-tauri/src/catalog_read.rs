@@ -376,9 +376,12 @@ impl Opened {
             }
             _ => return Err("catalog_unavailable".into()),
         }
-        // Changes not yet folded into the catalog sit in its `-wal`, which an immutable open never
-        // reads: a catalog with one is copied too, even when its app has quit.
-        let pending = std::fs::metadata(beside(path, "-wal")).is_ok_and(|meta| meta.len() > 0);
+        // Changes not yet folded into the catalog sit in its `-wal`, and a write cut short leaves
+        // a `-journal` to roll back; an immutable open reads neither. A catalog with either is
+        // copied too, even when its app has quit.
+        let pending = COMPANIONS
+            .iter()
+            .any(|suffix| std::fs::metadata(beside(path, suffix)).is_ok_and(|meta| meta.len() > 0));
         if !copy && !pending {
             // `immutable=1`: SQLite takes no lock and never creates a journal, WAL or shared-memory
             // file, so the catalog and its folder stay exactly as they were.
@@ -522,12 +525,14 @@ pub(crate) fn label(value: &str, max: usize) -> Option<String> {
         .collect();
     Some(kept.trim().to_string()).filter(|kept| !kept.is_empty())
 }
-/// A caption or title: trimmed, at most `max` UTF-16 units, line breaks kept.
+/// A caption or title: trimmed, no control characters but line breaks and tabs, at most `max`
+/// UTF-16 units.
 fn long_text(value: &str, max: usize) -> Option<String> {
     let mut units = 0;
     let kept: String = value
         .trim()
         .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .take_while(|c| {
             units += c.len_utf16();
             units <= max

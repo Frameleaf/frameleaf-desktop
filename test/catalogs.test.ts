@@ -97,6 +97,11 @@ test('a read that stopped, and a folder that is not backed up, say so instead of
   assert.equal(canRetry(record({ problems: { '/Volumes/Studio RAID/Shoots': 'catalog_folder_not_backed_up' } })), false);
   assert.equal(canRetry(record()), false);
   assert.equal(canRetry(record({ error: 'catalog_server_unavailable' })), true);
+  // A folder backed up before catalogs says so, with nothing to do and nothing to try again.
+  const earlier = record({ problems: { '/Volumes/Studio RAID/Shoots': 'catalog_folder_backed_up_earlier' } });
+  const row = rootRow(earlier.roots[1]!, 'done', earlier, settled);
+  assert.deepEqual([row.pill, row.problem], [['ok', 'Will be backed up'], 'catalog_folder_backed_up_earlier']);
+  assert.equal(canRetry(earlier), false);
   // A drive that isn't connected says that first.
   assert.deepEqual(rootRow(r.roots[2]!, 'reading', r, settled).pill, ['off', 'Drive not connected']);
 });
