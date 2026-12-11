@@ -619,7 +619,8 @@ pub(crate) async fn add_watched_folder(
     album: Option<import_album::Destination>,
 ) -> Result<Vec<WatchedFolder>, String> {
     with_saved(&window, &state, async |saved| {
-        add(&app, saved, &selection_id, album, None).await?;
+        // A folder its server didn't take is kept, and says so on the page.
+        let _ = add(&app, saved, &selection_id, album, None).await?;
         Ok(listed(&app, saved))
     })
     .await
