@@ -56,6 +56,7 @@ fn entry(path: &str, rules: &[&str], verified: bool) -> Entry {
         source: path.split('/').next().unwrap().into(),
         album: true,
         leftover: None,
+        validator: None,
     }
 }
 
@@ -112,6 +113,7 @@ fn a_photo_matching_several_rules_is_kept_once_and_counted_for_each() {
         checksum: sha1(b"photo"),
         size: 10,
         video: false,
+        external: false,
     };
     let id = Uuid::new_v4();
     let mut plan = Plan::default();
@@ -170,8 +172,11 @@ fn names_on_disk_never_leave_their_folder_or_use_reserved_names() {
     assert_eq!(safe_name("Trip.", "x", 120), "Trip");
     let long = format!("{}.jpeg", "a".repeat(300));
     let short = safe_name(&long, "x", 120);
-    assert_eq!(short.chars().count(), 120);
+    assert_eq!(short.len(), 120);
     assert!(short.ends_with(".jpeg"));
+    // File systems count bytes: a name in a script of two-byte letters is cut between them.
+    assert_eq!(safe_name(&"é".repeat(100), "x", 9), "éééé");
+    assert!(safe_name(&format!("{}.jpg", "日".repeat(200)), "x", 154).len() <= 154);
 }
 
 #[test]
@@ -182,6 +187,7 @@ fn a_taken_name_gets_a_piece_of_the_photo_id_and_a_strangers_file_is_never_reuse
         checksum: sha1(b"photo"),
         size: 10,
         video: false,
+        external: false,
     };
     let id = Uuid::parse_str("0f1e2d3c-4b5a-4968-8776-655443322110").unwrap();
     let mut taken = HashSet::new();
@@ -239,6 +245,7 @@ fn copies_that_stop_matching_are_listed_with_their_reason_and_keep_their_files()
             checksum: sha1(b"a"),
             size: 100,
             video: false,
+            external: false,
         },
     );
     let mut italy = rule("italy");
@@ -304,7 +311,9 @@ fn removing_leftovers_touches_only_listed_files_inside_the_target_folder() {
     let target = root.join("Frameleaf Offline");
     std::fs::create_dir_all(target.join("Garden")).unwrap();
     std::fs::create_dir_all(target.join("Italy")).unwrap();
-    std::fs::write(target.join("Garden/x.jpg"), b"x").unwrap();
+    // The size the record has for each copy (100 bytes).
+    std::fs::write(target.join("Garden/x.jpg"), [b'x'; 100]).unwrap();
+    std::fs::write(target.join("Garden/z.jpg"), b"saved over by someone").unwrap();
     std::fs::write(target.join("Italy/y.jpg"), b"y").unwrap();
     std::fs::write(root.join("outside.jpg"), b"o").unwrap();
     let mut manifest = Manifest::default();
@@ -314,6 +323,7 @@ fn removing_leftovers_touches_only_listed_files_inside_the_target_folder() {
         manifest.items.insert(Uuid::new_v4(), entry);
     };
     leftover("Garden/x.jpg");
+    leftover("Garden/z.jpg");
     leftover("../outside.jpg");
     leftover("Garden/../../outside.jpg");
     leftover("outside.jpg");
@@ -332,7 +342,9 @@ fn removing_leftovers_touches_only_listed_files_inside_the_target_folder() {
         removed.lock().unwrap().push(path.to_owned());
         std::fs::remove_file(path).is_ok()
     };
-    let failed = remove_leftovers(&dir, &target, &mut manifest, &to_bin);
+    let list = leftover_list(&manifest);
+    assert_eq!(list.len(), if cfg!(unix) { 6 } else { 5 });
+    let (gone, failed) = remove_leftovers(&dir, &target, &list, &to_bin);
 
     assert_eq!(
         removed.into_inner().unwrap(),
@@ -340,14 +352,19 @@ fn removing_leftovers_touches_only_listed_files_inside_the_target_folder() {
     );
     assert_eq!(failed, if cfg!(unix) { 4 } else { 3 });
     assert!(!target.join("Garden/x.jpg").exists());
+    // A file saved over a copy is somebody's own: the record lets it go and it stays.
+    assert!(target.join("Garden/z.jpg").exists());
+    let mut gone: Vec<_> = gone.into_iter().map(|(_, path)| path).collect();
+    gone.sort();
+    assert_eq!(gone, ["Garden/x.jpg", "Garden/z.jpg"]);
     assert!(target.join("Italy/y.jpg").exists());
     assert!(root.join("outside.jpg").exists());
-    // What could not be removed stays listed; the removed copy is no longer.
-    assert!(manifest
+    // The key names the list the person saw: it changes when the list does.
+    let before = leftover_key(&manifest);
+    manifest
         .items
-        .values()
-        .all(|entry| entry.path != "Garden/x.jpg"));
-    assert_eq!(manifest.items.len(), failed + 1);
+        .retain(|_, entry| entry.path != "Garden/x.jpg");
+    assert_ne!(leftover_key(&manifest), before);
     assert!(contained("Garden/x.jpg"));
     assert!(!contained("Garden/x.jpg/z") && !contained("./x") && !contained("C:/x"));
     tidy(root);
@@ -367,8 +384,10 @@ fn copying_stops_before_the_disk_is_95_percent_full() {
 }
 
 /// A library that answers the sign-in checks, then `reply` for everything else.
-fn library(mut reply: impl FnMut(&str) -> String + Send + 'static) -> (Server, SavedConnection) {
-    let server = Server::handle(move |headers, _| {
+fn library(
+    mut reply: impl FnMut(&str, &[u8]) -> String + Send + 'static,
+) -> (Server, SavedConnection) {
+    let server = Server::handle(move |headers, body| {
         let json = "Content-Type: application/json\r\n";
         if headers.starts_with("GET /api/desktop/capabilities ") {
             protocol(
@@ -379,7 +398,7 @@ fn library(mut reply: impl FnMut(&str) -> String + Send + 'static) -> (Server, S
         } else if headers.starts_with("GET /api/users/me ") {
             protocol(200, json, r#"{"id":"owner"}"#)
         } else {
-            reply(&headers.to_ascii_lowercase())
+            reply(&headers.to_ascii_lowercase(), body)
         }
     });
     let saved = SavedConnection {
@@ -402,6 +421,7 @@ fn photo(bytes: &[u8]) -> Item {
         checksum: sha1(bytes),
         size: bytes.len() as u64,
         video: false,
+        external: false,
     }
 }
 
@@ -414,7 +434,7 @@ async fn an_interrupted_copy_carries_on_from_its_part_file_and_is_checked_whole(
     std::fs::create_dir_all(target.join("Italy")).unwrap();
     std::fs::write(target.join(format!("{PATH}.part")), b"01234").unwrap();
     let id = Uuid::new_v4();
-    let (_server, saved) = library(move |headers| {
+    let (_server, saved) = library(move |headers, _| {
         assert!(headers.starts_with(&format!("get /api/assets/{id}/original?edited=false ")));
         assert!(headers.contains("\r\nrange: bytes=5-\r\n"), "{headers}");
         protocol(206, "Content-Range: bytes 5-9/10\r\n", "56789")
@@ -450,7 +470,7 @@ async fn a_copy_that_does_not_match_the_servers_checksum_is_thrown_away() {
     let target = root.join("target");
     std::fs::create_dir_all(&target).unwrap();
     let id = Uuid::new_v4();
-    let (_server, saved) = library(|_| protocol(200, "", "tampered!!"));
+    let (_server, saved) = library(|_, _| protocol(200, "", "tampered!!"));
     let handle = Handle::new(Shared::load(root.join("state"), target.clone()).unwrap());
     let library = Library::connect(&saved).await.ok().unwrap();
     let dir = Dir::open_ambient_dir(&target, ambient_authority()).unwrap();
@@ -476,7 +496,7 @@ async fn a_finished_copy_never_replaces_a_file_already_there() {
     std::fs::create_dir_all(root.join("Italy")).unwrap();
     std::fs::write(root.join(PATH), b"theirs").unwrap();
     std::fs::write(root.join(format!("{PATH}.part")), b"ours").unwrap();
-    let (_server, saved) = library(|headers| panic!("unexpected request {headers}"));
+    let (_server, saved) = library(|headers, _| panic!("unexpected request {headers}"));
     let handle = Handle::new(Shared::load(root.join("state"), root.clone()).unwrap());
     let library = Library::connect(&saved).await.ok().unwrap();
     let dir = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
@@ -490,4 +510,166 @@ async fn a_finished_copy_never_replaces_a_file_already_there() {
     assert!(matches!(download.finish(PATH), Ok(false)));
     assert_eq!(std::fs::read(root.join(PATH)).unwrap(), b"theirs");
     tidy(root);
+}
+
+#[tokio::test]
+async fn a_part_that_is_already_the_whole_file_is_checked_and_kept() {
+    let root = scratch();
+    let target = root.join("target");
+    std::fs::create_dir_all(target.join("Italy")).unwrap();
+    std::fs::write(target.join(format!("{PATH}.part")), b"0123456789").unwrap();
+    let id = Uuid::new_v4();
+    let (_server, saved) = library(move |headers, _| {
+        assert!(headers.contains("\r\nrange: bytes=10-\r\n"), "{headers}");
+        protocol(416, "Content-Range: bytes */10\r\n", "")
+    });
+    let handle = Handle::new(Shared::load(root.join("state"), target.clone()).unwrap());
+    let library = Library::connect(&saved).await.ok().unwrap();
+    let dir = Dir::open_ambient_dir(&target, ambient_authority()).unwrap();
+    let download = Download {
+        library: &library,
+        dir: &dir,
+        handle: &handle,
+        generation: 0,
+        edited: false,
+    };
+    let result = download
+        .fetch(id, PATH, &photo(b"0123456789"), &mut |_: u64| {})
+        .await;
+    assert!(matches!(result, Ok(10)));
+    assert!(matches!(download.finish(PATH), Ok(true)));
+    assert_eq!(std::fs::read(target.join(PATH)).unwrap(), b"0123456789");
+    drop(dir);
+    tidy(root);
+}
+
+/// A search reply page: one photo of this account's, rated 5 and taken 2 June 2026.
+fn page(next: Option<&str>) -> String {
+    let reply = json!({
+        "assets": {
+            "items": [{
+                "id": Uuid::new_v4(),
+                "ownerId": OWNER,
+                "originalFileName": "IMG_0001.jpg",
+                "checksum": sha1(b"photo"),
+                "visibility": "timeline",
+                "isTrashed": false,
+                "type": "IMAGE",
+                "localDateTime": "2026-06-02T10:00:00.000Z",
+                "exifInfo": { "fileSizeInByte": 10, "rating": 5 },
+                "libraryId": null,
+            }],
+            "nextCursor": next,
+        }
+    });
+    protocol(
+        200,
+        "Content-Type: application/json\r\n",
+        &reply.to_string(),
+    )
+}
+
+fn summer_stars() -> Config {
+    let mut summer = rule("summer");
+    summer.min_rating = Some(4);
+    summer.taken_after = Some("2026-06-01".into());
+    summer.taken_before = Some("2026-08-31".into());
+    Config {
+        rules: vec![summer],
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn the_search_asks_for_exactly_the_rule_a_page_at_a_time() {
+    let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen = bodies.clone();
+    let (_server, saved) = library(move |headers, body| {
+        assert!(
+            headers.starts_with("post /api/search/metadata "),
+            "{headers}"
+        );
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let first = body.get("cursor").is_none();
+        seen.lock().unwrap().push(body);
+        page(if first { Some("next-page") } else { None })
+    });
+    let library = Library::connect(&saved).await.ok().unwrap();
+    let Ok(plan) = plan(&library, &summer_stars()).await else {
+        panic!("the search failed");
+    };
+    assert_eq!(plan.items.len(), 2);
+    assert_eq!(plan.stats["summer"], (2, 20));
+    let mut first = json!({
+        "filter": {
+            "visibility": { "in": ["timeline", "archive"] },
+            "trashedAt": { "eq": null },
+            "type": { "in": ["IMAGE", "VIDEO"] },
+            "rating": { "gte": 4 },
+            "localDateTime": {
+                "gte": "2026-06-01T00:00:00.000Z",
+                "lte": "2026-08-31T23:59:59.999Z",
+            },
+        },
+        "withExif": true,
+        "size": 1000,
+        "orderBy": { "field": "fileCreatedAt", "direction": "asc" },
+    });
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies[0], first);
+    first["cursor"] = "next-page".into();
+    assert_eq!(bodies[1], first);
+    assert_eq!(bodies.len(), 2);
+}
+
+#[tokio::test]
+async fn a_server_that_sends_the_same_page_again_is_not_trusted() {
+    let (_server, saved) = library(|_, _| page(Some("again")));
+    let library = Library::connect(&saved).await.ok().unwrap();
+    assert!(matches!(
+        plan(&library, &summer_stars()).await,
+        Err(Access::Invalid)
+    ));
+}
+
+#[tokio::test]
+async fn nothing_is_copied_from_a_look_made_while_the_sign_in_is_unlocked() {
+    // Unlocked before the search, then unlocked only after it.
+    for unlocked_at in [0, 1] {
+        let root = scratch();
+        let target = root.join("target");
+        let mut asked = 0;
+        let (server, saved) = library(move |headers, _| {
+            if headers.starts_with("get /api/auth/status ") {
+                asked += 1;
+                let elevated = asked > unlocked_at;
+                let reply = json!({ "isElevated": elevated, "pinCode": true, "password": true });
+                return protocol(
+                    200,
+                    "Content-Type: application/json\r\n",
+                    &reply.to_string(),
+                );
+            }
+            assert!(
+                headers.starts_with("post /api/search/metadata "),
+                "{headers}"
+            );
+            page(None)
+        });
+        let handle = Handle::new(Shared::load(root.join("state"), target.clone()).unwrap());
+        handle.lock().config = summer_stars();
+        let wait = pass(&handle, &saved, &|_: bool| {}).await;
+        assert_eq!(wait, UNLOCKED);
+        assert!(handle.lock().manifest.items.is_empty());
+        assert!(!target.exists(), "nothing was made");
+        let searched = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(headers, _)| headers.contains("/api/search/"));
+        assert_eq!(searched, unlocked_at == 1);
+        drop(server);
+        tidy(root);
+    }
 }

@@ -6,7 +6,7 @@ const GB = 1e9;
 const status = (overrides: Partial<OfflineStatus> = {}): OfflineStatus => ({
   state: 'ready', rules: [], includeVideos: true, version: 'original', target: '~/Pictures/Frameleaf Offline', disk: 'Macintosh HD',
   items: 5_904, bytes: 61.3 * GB, videoBytes: 9.8 * GB, copiedItems: 5_904, copiedBytes: 61.3 * GB,
-  free: 212 * GB, total: 500 * GB, secondsLeft: null, leftovers: [], code: null, ...overrides,
+  free: 212 * GB, total: 500 * GB, secondsLeft: null, leftovers: [], leftoverKey: '', code: null, ...overrides,
 });
 const album = (id: string, name: string): Rule => ({ id: `rule-${id}`, albums: [{ id, name }], minRating: null, takenAfter: null, takenBefore: null });
 
@@ -67,6 +67,9 @@ test('each leftover says what it is and why it is still here', () => {
   assert.deepEqual(leftoverRow({ reason: 'deleted', source: '', album: false, folder: null, items: 6, bytes: 74e6 }),
     { title: '6 photos', reason: 'Deleted from your library. The copies here stay until you remove them' });
   assert.equal(leftoverRow({ reason: 'deleted', source: '', album: false, folder: null, items: 1, bytes: 1 }).title, '1 photo');
+  // Still in the library but no longer this account's to copy: not called deleted.
+  assert.deepEqual(leftoverRow({ reason: 'unavailable', source: 'Italy 2026', album: true, folder: 'Italy 2026', items: 3, bytes: 1 }),
+    { title: '3 photos from “Italy 2026”', reason: 'No longer in your rules' });
   assert.equal(leftoverRow({ reason: 'videos', source: 'Italy 2026', album: true, folder: 'Italy 2026', items: 2, bytes: 1 }).title, '2 videos from “Italy 2026”');
 });
 

@@ -219,13 +219,35 @@ impl<'a> Library<'a> {
             .map_err(|_| Access::Invalid)
     }
 
-    /// FL-868: a file from byte `from` on. A server may answer with the whole file (200), the
-    /// rest of it (206) or that there is no such range (416); the caller tells them apart.
+    /// FL-868: what the server says of one thing: its status, and its JSON when it is there.
+    pub(crate) async fn look(
+        &self,
+        path: &str,
+    ) -> Result<(StatusCode, Option<serde_json::Value>), Access> {
+        let url = self.base.join(path).map_err(|_| Access::Invalid)?;
+        let timeout = Duration::from_secs(30);
+        let response = self.send(self.client.get(url), timeout).await?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Ok((status, None));
+        }
+        let value: Option<serde_json::Value> =
+            tokio::time::timeout(timeout, transport::json_limit(response, 1024 * 1024))
+                .await
+                .map_err(|_| Access::Offline)?
+                .ok();
+        Ok((status, value))
+    }
+
+    /// FL-868: a file from byte `from` on, and only if it is still the version `if_range` names
+    /// when one is given. A server may answer with the whole file (200), the rest of it (206) or
+    /// that there is no such range (416); the caller tells them apart.
     pub(crate) async fn ranged(
         &self,
         path: &str,
         query: &[(&str, &str)],
         from: u64,
+        if_range: Option<&str>,
     ) -> Result<Response, Access> {
         let mut request = self
             .client
@@ -233,6 +255,9 @@ impl<'a> Library<'a> {
             .query(query);
         if from > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+            if let Some(version) = if_range {
+                request = request.header(reqwest::header::IF_RANGE, version);
+            }
         }
         let response = self.send(request, Duration::from_secs(30)).await?;
         if !matches!(

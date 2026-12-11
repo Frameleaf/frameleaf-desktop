@@ -20,7 +20,7 @@
   const icons: Record<RuleKind, string> = { album: 'sources', rating: 'star', dates: 'calendar' };
   const empty: OfflineStatus = {
     state: 'off', rules: [], includeVideos: true, version: 'original', target: '', disk: '', items: 0, bytes: 0,
-    videoBytes: 0, copiedItems: 0, copiedBytes: 0, free: null, total: null, secondsLeft: null, leftovers: [], code: null,
+    videoBytes: 0, copiedItems: 0, copiedBytes: 0, free: null, total: null, secondsLeft: null, leftovers: [], leftoverKey: '', code: null,
   };
   let status = $state<OfflineStatus>(empty);
   let busy = $state(false);
@@ -35,6 +35,8 @@
   let from = $state('');
   let to = $state('');
   let adds = $state('');
+  // The leftovers the cleanup sheet showed, so only those are removed.
+  let reviewed = $state<{ key: string; bytes: number }>({ key: '', bytes: 0 });
   let alive = true;
 
   const explain = (error: unknown) => explainError(error, 'That didn’t work. Check the connection to your server and try again.');
@@ -88,13 +90,18 @@
     if (!rule) return null;
     return editing ? status.rules.map(item => item.id === editing ? rule : item) : [...status.rules, rule];
   }
-  // What the sheet would add, asked of the server as the choice changes (not as progress arrives).
-  // A newer choice wins.
+  // What the sheet would add, asked of the server once the choice has settled for a moment (not as
+  // progress arrives). Only the newest answer is shown.
   let asked = 0;
+  let pending: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     if (sheet !== 'rule') return;
     void [kind, stars, from, to, checked, albums, editing];
-    untrack(preview);
+    asked++;
+    adds = '';
+    clearTimeout(pending);
+    pending = setTimeout(() => untrack(preview), 400);
+    return () => clearTimeout(pending);
   });
   function preview() {
     const next = nextRules();
@@ -119,9 +126,13 @@
     if (next.has(id)) next.delete(id); else next.add(id);
     checked = next;
   }
+  function openCleanup() {
+    reviewed = { key: status.leftoverKey, bytes: leftoverBytes };
+    sheet = 'cleanup';
+  }
   async function cleanup() {
     sheet = null;
-    await update(() => invoke<OfflineStatus>('keep_offline_remove_leftovers'));
+    await update(() => invoke<OfflineStatus>('keep_offline_remove_leftovers', { key: reviewed.key }));
   }
 
   const pill = $derived(pagePill(status));
@@ -242,7 +253,7 @@
     <div>
       <div class="group-head">
         <h2 class="group-title">No longer in your rules</h2>
-        {#if status.leftovers.length}<button class="btn" disabled={busy} onclick={() => { sheet = 'cleanup'; }}><Icon name="trash" />Remove These Files…</button>{/if}
+        {#if status.leftovers.length}<button class="btn" disabled={busy} onclick={openCleanup}><Icon name="trash" />Remove These Files…</button>{/if}
       </div>
       <div class="group">
         {#if !status.leftovers.length}
@@ -319,7 +330,7 @@
   </Sheet>
 {:else if sheet === 'cleanup'}
   <Sheet title="Remove these copies from this computer?" {busy} onclose={() => { sheet = null; }} onsubmit={cleanup}>
-    <p>{formatBytes(leftoverBytes)} of copies on this computer go to the {platform === 'windows' ? 'Recycle Bin' : 'Bin'}. Your library isn’t changed.</p>
+    <p>{formatBytes(reviewed.bytes)} of copies on this computer go to the {platform === 'windows' ? 'Recycle Bin' : 'Bin'}. Your library isn’t changed.</p>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; }}>Cancel</button>
       <button class="btn danger" type="submit" disabled={busy}>Remove Copies</button>

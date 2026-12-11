@@ -8,13 +8,13 @@ export type AlbumRef = { id: string; name: string };
 /** A rule as it is saved. Each rule keeps one album, a star rating and up, or a date range. */
 export type Rule = { id: string; albums: AlbumRef[]; minRating: number | null; takenAfter: string | null; takenBefore: string | null };
 export type RuleView = Rule & { kind: RuleKind; label: string; items: number | null; bytes: number | null };
-export type LeftoverReason = 'rule' | 'videos' | 'left' | 'deleted';
+export type LeftoverReason = 'rule' | 'videos' | 'left' | 'deleted' | 'unavailable';
 export type Leftover = { reason: LeftoverReason; source: string; album: boolean; folder: string | null; items: number; bytes: number };
 export type OfflineStatus = {
   state: OfflineState; rules: RuleView[]; includeVideos: boolean; version: 'original' | 'edited';
   target: string; disk: string; items: number; bytes: number; videoBytes: number;
   copiedItems: number; copiedBytes: number; free: number | null; total: number | null;
-  secondsLeft: number | null; leftovers: Leftover[]; code: string | null;
+  secondsLeft: number | null; leftovers: Leftover[]; leftoverKey: string; code: string | null;
 };
 export type AlbumChoice = { id: string; name: string; items: number };
 export type Tone = 'ok' | 'wait' | 'off' | 'bad';
@@ -90,6 +90,9 @@ export function leftoverRow(leftover: Leftover): { title: string; reason: string
       return leftover.album
         ? { title: `${photos} from “${leftover.source}”`, reason: 'Removed from the album in your library' }
         : { title: `${photos} from “${leftover.source}”`, reason: 'No longer match this rule in your library' };
+    case 'unavailable':
+      // Still in the library, but no longer this account's to copy.
+      return { title: `${photos} from “${leftover.source}”`, reason: 'No longer in your rules' };
     default:
       return { title: photos, reason: 'Deleted from your library. The copies here stay until you remove them' };
   }

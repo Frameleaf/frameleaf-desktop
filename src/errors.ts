@@ -27,6 +27,7 @@ const messages: Record<string, string> = {
   keep_offline_access_changed: 'Your server no longer lets this computer read some of these photos. Sign in again if this keeps happening.',
   keep_offline_response_invalid: 'Your server sent an answer Frameleaf didn’t expect. Copying tries again in a few minutes.',
   keep_offline_library_unreachable: 'Your server can’t be reached. Copies already made still open; new ones are copied when it’s back.',
+  keep_offline_leftovers_changed: 'The list of copies changed while you were looking. Check it again, then remove them.',
   keep_offline_remove_failed: 'Some copies couldn’t be moved to the Bin, so they’re still listed. Check that their drive is connected, then try again.',
   folder_already_watched: 'That folder is already being backed up.',
   folder_options_unavailable: 'That option couldn’t be saved on this computer. Try again.',
