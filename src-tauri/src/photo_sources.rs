@@ -933,6 +933,8 @@ mod root_tests {
     fn only_a_photos_library_s_originals_folder_is_read_and_only_for_its_catalog() {
         let parent =
             std::env::temp_dir().join(format!("frameleaf-library-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&parent).unwrap();
+        let parent = std::fs::canonicalize(parent).unwrap();
         let library = parent.join("Test.photoslibrary");
         std::fs::create_dir_all(library.join("originals/A")).unwrap();
         std::fs::create_dir_all(library.join("resources")).unwrap();

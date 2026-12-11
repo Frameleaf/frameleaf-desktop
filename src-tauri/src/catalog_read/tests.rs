@@ -328,6 +328,7 @@ fn tree_state(dir: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
 /// - 3 `Gone/c.jpg`, whose file is not there
 /// - 4 `m.jpg`, managed inside the catalog under `Originals/2026`
 /// - 5 `Lookbook/notes.txt`, not a photo
+///
 /// and a smart album.
 fn capture_one() -> (PathBuf, PathBuf) {
     let dir = temp();
@@ -445,6 +446,7 @@ fn a_capture_one_catalog_open_in_capture_one_is_read_from_a_snapshot() {
 /// - 3 `C/3.jpg`: hidden, with a keyword and caption of its own
 /// - 4 `E/4.heic`: kept in iCloud only, so not on this Mac
 /// - 5 `D/5.jpg`: recently deleted
+///
 /// and a smart album and a deleted album.
 fn photos_library() -> (PathBuf, PathBuf) {
     let dir = temp();

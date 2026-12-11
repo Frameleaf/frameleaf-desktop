@@ -754,6 +754,9 @@ mod tests {
     #[test]
     fn a_photos_library_backs_up_only_what_it_was_last_read_to_show() {
         let base = std::env::temp_dir().join(format!("frameleaf-allowed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        // The app's data folder is a real one, never reached through a link.
+        let base = std::fs::canonicalize(base).unwrap();
         let source = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
         let journal = base.join("photo-imports").join(source);
         // Before the library is read, nothing may go.
