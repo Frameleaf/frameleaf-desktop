@@ -254,6 +254,9 @@ fn keyword_paths(connection: &Connection) -> HashMap<i64, String> {
     paths
 }
 
+/// A collection's name, parent and kind (`creationId`).
+type CollectionRow = (Option<String>, Option<i64>, Option<String>);
+
 /// Collections that become albums, with the sets they sit in, and how many smart collections there are.
 fn collections(connection: &Connection) -> (HashMap<i64, Collection>, u64) {
     let have = columns(connection, "AgLibraryCollection");
@@ -270,7 +273,7 @@ fn collections(connection: &Connection) -> (HashMap<i64, Collection>, u64) {
     let Ok(mut statement) = connection.prepare(&sql) else {
         return (HashMap::new(), 0);
     };
-    let rows: HashMap<i64, (Option<String>, Option<i64>, Option<String>)> = statement
+    let rows: HashMap<i64, CollectionRow> = statement
         .query_map([], |row| {
             Ok((integer(row, 0), text(row, 1), integer(row, 2), text(row, 3)))
         })

@@ -29,6 +29,7 @@ fn slashed(path: &Path) -> String {
 /// - 4 `IMG_4.jpg` in Scotland, whose file is not there (moved outside Lightroom)
 /// - 5 `notes.psd`, not a photo the folder backup copies
 /// - 6 `IMG_6.jpg` on a root folder whose drive isn't connected
+///
 /// and a smart collection holding photo 2.
 fn lightroom(full: bool) -> Fixture {
     let dir = temp();
