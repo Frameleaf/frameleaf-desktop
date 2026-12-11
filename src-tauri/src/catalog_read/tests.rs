@@ -405,6 +405,32 @@ fn changes_still_in_the_wal_are_read_from_a_snapshot_with_or_without_the_app() {
 }
 
 #[test]
+fn a_catalog_left_with_a_journal_is_read_from_a_snapshot() {
+    let fixture = lightroom(false);
+    // An app that stopped mid-write leaves a `-journal`; no lock file.
+    let left = temp();
+    let leftover = left.join("Taylor Photos.lrcat");
+    fs::copy(&fixture.catalog, &leftover).unwrap();
+    fs::write(beside(&leftover, "-journal"), [0u8; 512]).unwrap();
+    let before = fs::read(&leftover).unwrap();
+    let scratch = temp();
+    let found = read(App::Lightroom, &leftover, &scratch).unwrap();
+    assert!(found.snapshot);
+    assert_eq!(fs::read(&leftover).unwrap(), before);
+    assert_eq!(fs::read(beside(&leftover, "-journal")).unwrap(), [0u8; 512]);
+    fs::remove_dir_all(left).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
 fn invisible_characters_are_left_out_of_a_keyword() {
     assert_eq!(label("\u{FEFF}Rome\u{200B}", 255).as_deref(), Some("Rome"));
+}
+
+#[test]
+fn control_characters_are_left_out_of_a_caption_but_line_breaks_stay() {
+    assert_eq!(
+        long_text("Rome\u{0007}\n\tat dusk\u{001B}", 100).as_deref(),
+        Some("Rome\n\tat dusk")
+    );
 }
