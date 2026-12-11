@@ -624,11 +624,12 @@ mod tests {
         // Anything else (the sign-in not found, a proxy while the server restarts) is no answer.
         assert_eq!(ask().await, None);
         assert_eq!(ask().await, None);
-        let requests = server.requests.lock().unwrap();
-        assert!(requests
+        assert!(server
+            .requests
+            .lock()
+            .unwrap()
             .iter()
             .all(|(head, _)| head.starts_with("POST /api/photo-sources ")));
-        drop(requests);
         drop(server);
         // A server that cannot be reached gives no answer, which is not a "no".
         assert_eq!(ask().await, None);
