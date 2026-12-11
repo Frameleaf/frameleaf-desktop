@@ -6,7 +6,6 @@ use std::fs;
 struct Fixture {
     dir: PathBuf,
     catalog: PathBuf,
-    root: PathBuf,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -90,7 +89,7 @@ fn lightroom(full: bool) -> Fixture {
         .unwrap();
     }
     drop(db);
-    Fixture { dir, catalog, root }
+    Fixture { dir, catalog }
 }
 
 /// Every byte and the modification time of the catalog, and the names next to it.
@@ -149,10 +148,15 @@ fn ratings_flags_labels_keywords_collections_and_captions_come_across() {
     // Photo 4's details are read even though its file is missing.
     assert_eq!(photo(&catalog, "4").details.flag, Some(None));
     assert_eq!(catalog.keywords, 2);
-    // What the server is sent for photo 2: an explicit null flag, no empty lists.
+    // What the server is sent: no empty lists, and an explicit null flag for neither pick nor
+    // reject, which takes back an earlier reject.
     assert_eq!(
         serde_json::to_value(&second.details).unwrap(),
-        serde_json::json!({"rating": 0, "flag": null})
+        serde_json::json!({"rating": 0, "flag": "reject"})
+    );
+    assert_eq!(
+        serde_json::to_value(&photo(&catalog, "4").details).unwrap(),
+        serde_json::json!({"rating": 5, "flag": null, "colorLabel": "Green"})
     );
     fs::remove_dir_all(scratch).unwrap();
 }
