@@ -5,7 +5,7 @@ import type { FolderStatus, WatchedFolder } from './folder-watch.ts';
 export type CatalogApp = 'lightroom' | 'captureone' | 'photos';
 export type Counts = { found: number; missing: number; keywords: number; collections: number; smart: number; variants: number };
 export type CatalogRoot = { path: string; name: string; photos: number; present: boolean; drive: string | null };
-export type MissingGroup = { where: string; count: number; reason: 'drive' | 'moved' | 'icloud'; drive: string | null };
+export type MissingGroup = { where: string; count: number; reason: 'drive' | 'moved' | 'icloud' | 'referenced'; drive: string | null };
 /** A catalog chosen for review: what Frameleaf found in it. `permission`: macOS hasn't let Frameleaf read it yet. */
 export type CatalogSummary = {
   app: CatalogApp; name: string; path: string; snapshot: boolean; counts: Counts; roots: CatalogRoot[]; missing: MissingGroup[];
@@ -121,6 +121,8 @@ const APPS: Record<CatalogApp, {
     skipped: counts => [
       skippedSaved('Smart Albums', counts.smart),
       { title: 'Edits made in Photos', sub: 'Your edits stay in Photos. Your library gets each original as the camera made it.' },
+      { title: 'Live Photo motion and RAW pairs', sub: 'Each photo comes across as its still. The moving part of a Live Photo and the RAW of a RAW and JPEG pair stay in Photos.' },
+      { title: 'Shared albums', sub: 'Photos others share with you stay theirs, and stay in Photos.' },
     ],
   },
 };
@@ -157,6 +159,7 @@ export function missingNote(groups: MissingGroup[]): string {
 }
 export function missingReason(group: MissingGroup, app: CatalogApp): string {
   if (group.reason === 'icloud') return 'the original is kept in iCloud, not on this Mac';
+  if (group.reason === 'referenced') return 'the original is kept outside the Photos library';
   if (group.reason === 'moved') return `moved or renamed outside ${APPS[app].appName}`;
   return group.drive ? `the drive “${group.drive}” isn’t connected` : 'its drive isn’t connected';
 }

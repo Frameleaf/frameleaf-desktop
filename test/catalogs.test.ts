@@ -162,6 +162,12 @@ test('FL-1039: Capture One and Photos read with their own words', () => {
   assert.match(missingNote(library.missing), /Download Originals to this Mac/);
   assert.equal(missingLine(library.missing[0]!, 'photos'), '642 originals · the original is kept in iCloud, not on this Mac');
   assert.equal(
+    missingLine({ where: 'Outside the Photos library', count: 3, reason: 'referenced', drive: null }, 'photos'),
+    '3 originals · the original is kept outside the Photos library',
+  );
+  // Live Photo motion, RAW pairs and shared albums are said to stay in Photos.
+  assert.deepEqual(skippedRows(library).map(row => row.title).slice(2), ['Live Photo motion and RAW pairs', 'Shared albums']);
+  assert.equal(
     broughtLine({ ...record(), ...library, brought: 25_838 }),
     '25,838 photos and videos, 138 keywords and 96 albums brought in',
   );

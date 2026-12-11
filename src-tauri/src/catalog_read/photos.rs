@@ -13,11 +13,17 @@
 //! - `ZKEYWORD` (`ZTITLE`), joined to the attributes by `Z_<n>KEYWORDS`.
 //! - `ZGENERICALBUM`: `ZKIND` 2 an album, 4000 a folder, 1507 a smart album; `ZPARENTFOLDER`;
 //!   joined to the assets by `Z_<n>ASSETS`.
+//! - Join tables are found through `Z_PRIMARYKEY`, Core Data's number for each entity, which
+//!   prefixes their column names.
+//! - `ZSAVEDASSETTYPE` 10: the original is kept outside the library (referenced).
+//!   `ZCLOUDLOCALSTATE` 1: the original is in iCloud. `ZCLOUDBATCHPUBLISHDATE`: a photo from a
+//!   shared album, which isn't the person's own and is left out.
 //!
 //! Hidden photos are never read: they never reach the library, and nothing about them is sent.
 //! Favourites aren't sent: the server's catalog details have no favourite yet.
 use super::{
-    columns, integer, link, long_text, nodes, text, tidy, tree_paths, Catalog, Details, Photo,
+    columns, entity_link, integer, link, long_text, nodes, text, tidy, tree_paths, Catalog,
+    Details, Photo,
 };
 use rusqlite::Connection;
 use std::{
@@ -28,6 +34,7 @@ use std::{
 const ALBUM: i64 = 2;
 const SMART_ALBUM: i64 = 1507;
 const FOLDER: i64 = 4000;
+const REFERENCED: i64 = 10;
 
 pub(super) fn database(library: &Path) -> PathBuf {
     library.join("database").join("Photos.sqlite")
@@ -60,6 +67,10 @@ pub(super) fn read(connection: &Connection, library: &Path) -> Result<Catalog, S
         if assets.contains(name) {
             shown.push(format!("coalesce(a.{name}, 0) = {wanted}"));
         }
+    }
+    // A shared album's photos belong to whoever shared them.
+    if assets.contains("ZCLOUDBATCHPUBLISHDATE") {
+        shown.push("a.ZCLOUDBATCHPUBLISHDATE IS NULL".into());
     }
     // Without its hidden flag nothing can be told apart, so nothing is read.
     if !assets.contains("ZHIDDEN") {
@@ -117,11 +128,19 @@ pub(super) fn read(connection: &Connection, library: &Path) -> Result<Catalog, S
     let keyword_names = tree_paths(&nodes(connection, "ZKEYWORD", "ZTITLE", "", ""));
     let mut photo_keywords: HashMap<i64, Vec<String>> = HashMap::new();
     if !keyword_names.is_empty() {
-        for (owner, keyword) in link(
+        let joined = entity_link(
             connection,
-            |name| name.ends_with("ASSETATTRIBUTES"),
-            |name| name.ends_with("KEYWORDS"),
-        ) {
+            (&["AdditionalAssetAttributes"], "ASSETATTRIBUTES"),
+            (&["Keyword"], "KEYWORDS"),
+        )
+        .unwrap_or_else(|| {
+            link(
+                connection,
+                |name| name.ends_with("ASSETATTRIBUTES"),
+                |name| name.ends_with("KEYWORDS"),
+            )
+        });
+        for (owner, keyword) in joined {
             let (Some(asset), Some(levels)) = (asset_of.get(&owner), keyword_names.get(&keyword))
             else {
                 continue;
@@ -173,11 +192,19 @@ pub(super) fn read(connection: &Connection, library: &Path) -> Result<Catalog, S
     let paths = tree_paths(&tree);
     let mut photo_collections: HashMap<i64, Vec<super::Collection>> = HashMap::new();
     let mut albums = BTreeSet::new();
-    for (album, asset) in link(
+    let joined = entity_link(
         connection,
-        |name| name.ends_with("ALBUMS"),
-        |name| name.ends_with("ASSETS"),
-    ) {
+        (&["GenericAlbum", "Album"], "ALBUMS"),
+        (&["Asset", "GenericAsset"], "ASSETS"),
+    )
+    .unwrap_or_else(|| {
+        link(
+            connection,
+            |name| name.ends_with("ALBUMS"),
+            |name| name.ends_with("ASSETS"),
+        )
+    });
+    for (album, asset) in joined {
         if kinds.get(&album) != Some(&ALBUM) {
             continue;
         }
@@ -188,12 +215,32 @@ pub(super) fn read(connection: &Connection, library: &Path) -> Result<Catalog, S
     }
 
     let filter = shown.join(" AND ");
+    let optional = |name: &str| {
+        if assets.contains(name) {
+            format!("a.{name}")
+        } else {
+            "NULL".into()
+        }
+    };
     let sql = format!(
-        "SELECT a.Z_PK, a.ZDIRECTORY, a.ZFILENAME FROM {table} a WHERE {filter} ORDER BY a.Z_PK"
+        "SELECT a.Z_PK, a.ZDIRECTORY, a.ZFILENAME, {}, {} FROM {table} a WHERE {filter} ORDER BY a.Z_PK",
+        optional("ZSAVEDASSETTYPE"),
+        optional("ZCLOUDLOCALSTATE")
     );
+    // Without the cloud column, a missing original is taken to be in iCloud, as Photos keeps
+    // every other original in the library.
+    let cloud_known = assets.contains("ZCLOUDLOCALSTATE");
     let mut statement = connection.prepare(&sql).map_err(failed)?;
     let rows = statement
-        .query_map([], |row| Ok((integer(row, 0), text(row, 1), text(row, 2))))
+        .query_map([], |row| {
+            Ok((
+                integer(row, 0),
+                text(row, 1),
+                text(row, 2),
+                integer(row, 3),
+                integer(row, 4),
+            ))
+        })
         .map_err(failed)?;
     let mut catalog = Catalog {
         roots: vec![originals(library)],
@@ -203,15 +250,26 @@ pub(super) fn read(connection: &Connection, library: &Path) -> Result<Catalog, S
     };
     let mut used = BTreeSet::new();
     for row in rows {
-        let (Some(id), Some(directory), Some(file)) = row.map_err(failed)? else {
+        let (Some(id), directory, Some(file), saved, cloud) = row.map_err(failed)? else {
             continue;
         };
-        // Names from the database stay inside `originals`.
+        let referenced = saved == Some(REFERENCED);
+        // Names from the database stay inside `originals`. A referenced original isn't there:
+        // it's counted, never looked for.
         let safe = |part: &str| {
             !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\\'])
         };
-        if !safe(&directory) || !safe(&file) || !crate::photo_sources::is_media_filename(&file) {
+        let directory = directory.unwrap_or_default();
+        if (!referenced && !safe(&directory))
+            || !safe(&file)
+            || !crate::photo_sources::is_media_filename(&file)
+        {
             continue;
+        }
+        if referenced {
+            catalog.elsewhere.insert(id.to_string(), "referenced");
+        } else if cloud_known && cloud != Some(1) {
+            catalog.elsewhere.insert(id.to_string(), "local");
         }
         let mut details = Details {
             keywords: photo_keywords.remove(&id).unwrap_or_default(),

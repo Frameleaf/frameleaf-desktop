@@ -461,6 +461,41 @@ fn a_capture_one_catalog_reads_without_changing_it() {
 }
 
 #[test]
+fn capture_ones_own_collections_its_trash_and_paths_out_of_a_folder_are_left_out() {
+    let (dir, package) = capture_one();
+    let db = Connection::open(package.join("Studio 2026.cocatalogdb")).unwrap();
+    db.execute_batch(
+        "INSERT INTO ZCOLLECTION VALUES (4, 'Recent Imports', NULL, NULL), (5, 'Import 5 Dec', 4, NULL),
+           (6, 'Trash', NULL, NULL), (7, 'User Collections', NULL, NULL), (8, 'Portfolio', 7, NULL);
+         INSERT INTO ZIMAGEINCOLLECTION VALUES (2, 5, 1), (3, 6, 2), (4, 8, 1);
+         INSERT INTO ZPATHLOCATION VALUES (4, 'Shoots/../../Elsewhere', NULL, NULL);
+         INSERT INTO ZIMAGE VALUES (6, 'x.jpg', 4), (7, '../y.jpg', 1);",
+    )
+    .unwrap();
+    drop(db);
+    let scratch = temp();
+    let catalog = read(App::CaptureOne, &package, &scratch).unwrap();
+    let keys: Vec<&str> = catalog
+        .photos
+        .iter()
+        .map(|photo| photo.key.as_str())
+        .collect();
+    // 2 is in the Trash; 6's folder and 7's name would climb out of their folders.
+    assert_eq!(keys, ["1", "3", "4"]);
+    let names: Vec<&str> = photo(&catalog, "1")
+        .details
+        .collections
+        .iter()
+        .map(|collection| collection.name.as_str())
+        .collect();
+    // Recent Imports isn't an album; a user collection keeps its name without its group.
+    assert_eq!(names, ["Portfolio", "Lookbook"]);
+    assert!(photo(&catalog, "1").details.collections[0].path.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
 fn a_capture_one_catalog_open_in_capture_one_is_read_from_a_snapshot() {
     let (dir, package) = capture_one();
     fs::write(package.join("Studio 2026.cocatalogdb-shm"), b"").unwrap();
@@ -516,7 +551,13 @@ fn photos_library() -> (PathBuf, PathBuf) {
          INSERT INTO ZGENERICALBUM VALUES (1, NULL, 3999, NULL, 0), (2, 'Trips', 4000, 1, 0), (3, 'Italy', 2, 2, 0),
            (4, 'Favourite places', 1507, 1, 0), (5, 'Old', 2, 1, 1);
          CREATE TABLE Z_28ASSETS (Z_28ALBUMS INTEGER, Z_3ASSETS INTEGER, Z_FOK_3ASSETS INTEGER);
-         INSERT INTO Z_28ASSETS VALUES (3, 1, 1), (3, 3, 2), (5, 2, 1);",
+         INSERT INTO Z_28ASSETS VALUES (3, 1, 1), (3, 3, 2), (5, 2, 1);
+         CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER PRIMARY KEY, Z_NAME VARCHAR, Z_SUPER INTEGER, Z_MAX INTEGER);
+         INSERT INTO Z_PRIMARYKEY VALUES (1, 'AdditionalAssetAttributes', 0, 103), (3, 'Asset', 0, 5),
+           (28, 'GenericAlbum', 0, 5), (40, 'Keyword', 0, 2);
+         -- Another relationship whose columns end the same way, which a guess by name would take.
+         CREATE TABLE Z_10KEYWORDS (Z_10ASSETATTRIBUTES INTEGER, Z_12KEYWORDS INTEGER);
+         INSERT INTO Z_10KEYWORDS VALUES (101, 2);",
     )
     .unwrap();
     drop(db);
@@ -714,4 +755,136 @@ fn control_characters_are_left_out_of_a_caption_but_line_breaks_stay() {
         long_text("Rome\u{0007}\n\tat dusk\u{001B}", 100).as_deref(),
         Some("Rome\n\tat dusk")
     );
+}
+
+#[test]
+fn an_older_photos_library_keeps_its_photos_in_zgenericasset() {
+    let (dir, library) = photos_library();
+    let db = Connection::open(library.join("database/Photos.sqlite")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE ZASSET RENAME TO ZGENERICASSET;
+         UPDATE Z_PRIMARYKEY SET Z_NAME = 'GenericAsset' WHERE Z_ENT = 3;",
+    )
+    .unwrap();
+    drop(db);
+    let scratch = temp();
+    let catalog = read(App::Photos, &library, &scratch).unwrap();
+    let keys: Vec<&str> = catalog
+        .photos
+        .iter()
+        .map(|photo| photo.key.as_str())
+        .collect();
+    assert_eq!(keys, ["1", "2", "4"]);
+    assert_eq!(photo(&catalog, "1").details.collections[0].name, "Italy");
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn a_photos_library_that_cant_tell_hidden_photos_is_not_read() {
+    let (dir, library) = photos_library();
+    let db = Connection::open(library.join("database/Photos.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE ZASSET DROP COLUMN ZHIDDEN;")
+        .unwrap();
+    drop(db);
+    let scratch = temp();
+    assert_eq!(
+        read(App::Photos, &library, &scratch).unwrap_err(),
+        "catalog_unreadable"
+    );
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn a_photo_hidden_a_moment_ago_still_in_the_wal_is_not_read() {
+    let (dir, library) = photos_library();
+    let database = library.join("database/Photos.sqlite");
+    // Photos still running: the change is in the `-wal`, not the database.
+    let writer = Connection::open(&database).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             UPDATE ZASSET SET ZHIDDEN = 1 WHERE Z_PK = 2;",
+        )
+        .unwrap();
+    assert!(fs::metadata(beside(&database, "-wal")).unwrap().len() > 0);
+    let before = tree_state(&dir);
+    let scratch = temp();
+    let catalog = read(App::Photos, &library, &scratch).unwrap();
+    let keys: Vec<&str> = catalog
+        .photos
+        .iter()
+        .map(|photo| photo.key.as_str())
+        .collect();
+    assert_eq!(keys, ["1", "4"]);
+    assert_eq!(tree_state(&dir), before);
+    drop(writer);
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn shared_referenced_and_local_only_photos_are_told_apart() {
+    let (dir, library) = photos_library();
+    let db = Connection::open(library.join("database/Photos.sqlite")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE ZASSET ADD COLUMN ZSAVEDASSETTYPE INTEGER;
+         ALTER TABLE ZASSET ADD COLUMN ZCLOUDLOCALSTATE INTEGER;
+         ALTER TABLE ZASSET ADD COLUMN ZCLOUDBATCHPUBLISHDATE REAL;
+         UPDATE ZASSET SET ZSAVEDASSETTYPE = 3, ZCLOUDLOCALSTATE = 1;
+         INSERT INTO ZASSET VALUES (6, 'F', '6.jpg', 0, 0, 0, 0, 3, 1, 700000000),
+           (7, '/Users/t/Pictures/Elsewhere', '7.jpg', 0, 0, 0, 0, 10, 0, NULL),
+           (8, 'G', '8.jpg', 0, 0, 0, 0, 3, 0, NULL);",
+    )
+    .unwrap();
+    drop(db);
+    let scratch = temp();
+    let catalog = read(App::Photos, &library, &scratch).unwrap();
+    let keys: Vec<&str> = catalog
+        .photos
+        .iter()
+        .map(|photo| photo.key.as_str())
+        .collect();
+    // 6 is from a shared album: someone else's photo.
+    assert_eq!(keys, ["1", "2", "4", "7", "8"]);
+    let (summary, present) = summarize(App::Photos, &library, &catalog);
+    assert_eq!(present, [true, true, false, false, false]);
+    let mut reasons: Vec<(&str, u64)> = summary
+        .missing
+        .iter()
+        .map(|group| (group.reason.as_str(), group.count))
+        .collect();
+    reasons.sort();
+    // 4 is in iCloud, 7 is kept outside the library, 8 was on this Mac only and is gone.
+    assert_eq!(reasons, [("icloud", 1), ("moved", 1), ("referenced", 1)]);
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_catalog_frameleaf_isnt_let_into_says_so_and_photos_asks_for_access() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, library) = photos_library();
+    let fixture = lightroom(false);
+    let locked = [library.join("database"), fixture.dir.clone()];
+    let catalog = fixture.catalog.clone();
+    for folder in &locked {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    // Someone who can read anything (root) isn't kept out, and there's nothing to check.
+    let kept_out = fs::metadata(library.join("database/Photos.sqlite")).is_err();
+    let scratch = temp();
+    let photos = read(App::Photos, &library, &scratch).map(drop);
+    let lightroom = read(App::Lightroom, &catalog, &scratch).map(drop);
+    for folder in &locked {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    if kept_out {
+        assert_eq!(photos.unwrap_err(), "catalog_permission_required");
+        assert_eq!(lightroom.unwrap_err(), "catalog_access_denied");
+    }
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
 }

@@ -143,6 +143,10 @@ pub(crate) struct Catalog {
     pub variants: u64,
     /// Read from a copy because the catalog's app has it open.
     pub snapshot: bool,
+    /// FL-1039: where Apple Photos keeps a photo's original, by its key, when the library says:
+    /// `referenced` (outside the library, never looked for) or `local` (on this Mac only, not in
+    /// iCloud). Any other is in iCloud when it isn't in the library.
+    pub elsewhere: HashMap<String, &'static str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -173,8 +177,9 @@ pub(crate) struct MissingGroup {
     #[serde(rename = "where")]
     pub place: String,
     pub count: u64,
-    /// `drive` (its drive isn't connected), `moved` (moved or renamed outside the app) or
-    /// `icloud` (Apple Photos keeps the original in iCloud only).
+    /// `drive` (its drive isn't connected), `moved` (moved or renamed outside the app), `icloud`
+    /// (Apple Photos keeps the original in iCloud only) or `referenced` (Apple Photos uses a file
+    /// kept outside the library).
     pub reason: String,
     pub drive: Option<String>,
 }
@@ -215,10 +220,30 @@ pub(crate) fn read(app: App, path: &Path, scratch: &Path) -> Result<Catalog, Str
         // Photos and its helpers keep the library open whether Photos is running or not, so it
         // is always read from a copy, and that isn't news to the person.
         App::Photos => {
-            let opened = Opened::new(&photos::database(path), true, scratch)?;
+            let opened = Opened::new(&photos::database(path), true, scratch).map_err(|code| {
+                // macOS keeps the Photos library to apps the person has let in.
+                if code == "catalog_access_denied" {
+                    "catalog_permission_required".to_string()
+                } else {
+                    code
+                }
+            })?;
             photos::read(&opened.connection, path)
         }
     }
+}
+
+/// FL-1039: the catalog database's and its companions' sizes and times, to tell it changed since
+/// it was last read. `None` when the database can't be looked at.
+pub(crate) fn stamp(app: App, path: &Path) -> Option<String> {
+    let database = match app {
+        App::Lightroom => path.to_path_buf(),
+        App::CaptureOne => captureone::database(path).ok()?,
+        App::Photos => photos::database(path),
+    };
+    let found = stamps(&database);
+    found[0].as_ref()?;
+    Some(format!("{found:?}"))
 }
 
 /// Which photos are there now, and the review's counts, folders and missing files.
@@ -230,8 +255,11 @@ pub(crate) fn summarize(app: App, path: &Path, catalog: &Catalog) -> (Summary, V
     for photo in &catalog.photos {
         let root = &catalog.roots[photo.root];
         let file = root.join(&photo.relative);
+        let elsewhere = catalog.elsewhere.get(&photo.key).copied();
         // Metadata only: a file kept in the cloud counts as there and is never downloaded here.
-        let here = roots_present[photo.root] && std::fs::symlink_metadata(&file).is_ok();
+        let here = elsewhere != Some("referenced")
+            && roots_present[photo.root]
+            && std::fs::symlink_metadata(&file).is_ok();
         present.push(here);
         if here {
             photos[photo.root] += 1;
@@ -243,15 +271,20 @@ pub(crate) fn summarize(app: App, path: &Path, catalog: &Catalog) -> (Summary, V
             .to_string_lossy()
             .into_owned();
         let drive = drive_name(root);
-        // Photos keeps every original it has on this Mac in the library; one that isn't there
-        // is in iCloud only, and is never downloaded here.
+        // Photos keeps every original it has on this Mac in the library. One that isn't there is
+        // in iCloud only (never downloaded here), kept outside the library, or gone.
         if app == App::Photos {
+            let (place, reason) = match elsewhere {
+                Some("referenced") => ("Outside the Photos library", "referenced"),
+                Some(_) => ("Photos library", "moved"),
+                None => ("iCloud Photos", "icloud"),
+            };
             missing
-                .entry(String::new())
+                .entry(reason.into())
                 .or_insert(MissingGroup {
-                    place: "iCloud Photos".into(),
+                    place: place.into(),
                     count: 0,
-                    reason: "icloud".into(),
+                    reason: reason.into(),
                     drive: None,
                 })
                 .count += 1;
@@ -370,9 +403,8 @@ impl Opened {
     fn new(path: &Path, copy: bool, scratch: &Path) -> Result<Self, String> {
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {}
-            // macOS keeps the Photos library to apps the person has let in.
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err("catalog_permission_required".into())
+                return Err("catalog_access_denied".into())
             }
             _ => return Err("catalog_unavailable".into()),
         }
@@ -407,16 +439,26 @@ impl Opened {
         let target = snapshot.0.join("catalog.db");
         let denied = |error: std::io::Error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
-                "catalog_permission_required"
+                "catalog_access_denied"
             } else {
                 "catalog_snapshot_failed"
             }
         };
+        // Room for the copy, and as much again for SQLite to finish on it what the app had under
+        // way, before anything is copied.
+        let size: u64 = stamps(path).iter().flatten().map(|(bytes, _)| bytes).sum();
+        if crate::host_storage::available_bytes(scratch).is_ok_and(|free| free < size * 2) {
+            return Err("catalog_snapshot_space".into());
+        }
         // A copy taken while the app writes can be torn: the files are compared before and after
-        // copying, copied once more if they changed, and the copy is checked before it is read.
+        // copying, copied again after a short wait if they changed, and the copy is checked
+        // before it is read.
         // ponytail: `-shm` is left behind; SQLite rebuilds it from the WAL copied here.
         let mut steady = false;
-        for _ in 0..2 {
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500 * attempt));
+            }
             let before = stamps(path);
             std::fs::copy(path, &target).map_err(denied)?;
             for suffix in COMPANIONS {
@@ -614,6 +656,54 @@ fn link(
         }
     }
     Vec::new()
+}
+
+/// FL-1039: a Core Data join table found by its entities' numbers in `Z_PRIMARYKEY`: the pairs
+/// of the table with columns `Z_<n><left rel>` and `Z_<m><right rel>`, where `n` and `m` are the
+/// numbers of one of the left and right entity names. `None` when the database has no numbers for
+/// them, to be found by `link` instead.
+fn entity_link(
+    connection: &Connection,
+    left: (&[&str], &str),
+    right: (&[&str], &str),
+) -> Option<Vec<(i64, i64)>> {
+    let mut numbers: HashMap<String, i64> = HashMap::new();
+    if let Ok(mut statement) = connection.prepare("SELECT Z_NAME, Z_ENT FROM Z_PRIMARYKEY") {
+        if let Ok(rows) = statement.query_map([], |row| Ok((text(row, 0), integer(row, 1)))) {
+            for (name, number) in rows.flatten() {
+                if let (Some(name), Some(number)) = (name, number) {
+                    numbers.insert(name, number);
+                }
+            }
+        }
+    }
+    let names = |(entities, relation): (&[&str], &str)| -> Vec<String> {
+        entities
+            .iter()
+            .filter_map(|entity| numbers.get(*entity))
+            .map(|number| format!("Z_{number}{relation}"))
+            .collect()
+    };
+    let (lefts, rights) = (names(left), names(right));
+    if lefts.is_empty() || rights.is_empty() {
+        return None;
+    }
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z\\_%' ESCAPE '\\' ORDER BY name")
+        .ok()?;
+    let tables: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    for table in tables {
+        let have = columns(connection, &table);
+        let a = lefts.iter().find(|name| have.contains(*name));
+        let b = rights.iter().find(|name| have.contains(*name));
+        if let (Some(a), Some(b)) = (a, b) {
+            return Some(pairs(connection, &table, a, b));
+        }
+    }
+    Some(Vec::new())
 }
 
 /// Each node's names from the outermost down, through `parent`: a keyword or album's place in

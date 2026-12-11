@@ -154,7 +154,7 @@
       {#if review.snapshot}<div class="inline-msg" role="status"><p>{lockedMessage(review)}</p></div>{/if}
       {#if review.permission}
         <div class="inline-msg" role="status">
-          <p>Frameleaf needs your permission to read your Photos library. Turn on Frameleaf in Full Disk Access, then come back here. Frameleaf only reads: nothing in Photos is changed, moved or removed.</p>
+          <p>Frameleaf needs your permission to read your Photos library. Turn on Frameleaf in Full Disk Access, then come back here. If it still can’t read your library, quit and reopen Frameleaf. Frameleaf only reads: nothing in Photos is changed, moved or removed.</p>
           <button class="btn small" disabled={busy} onclick={() => run(() => invoke('open_catalog_access'))}>Allow Access…</button>
         </div>
       {/if}

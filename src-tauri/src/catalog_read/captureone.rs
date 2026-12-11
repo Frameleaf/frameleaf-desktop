@@ -56,10 +56,35 @@ pub(super) fn open_in_app(database: &Path) -> bool {
     })
 }
 
-/// The folder a `ZPATHLOCATION` names, on this computer.
-fn folder(package: &Path, mac: Option<String>, windows: Option<String>, relative: &str) -> PathBuf {
+/// Collections Capture One keeps itself, not albums the person made: left out with everything
+/// in them. ponytail: told by their names, as the versions read here keep no kind for them.
+const SYSTEM: [&str; 5] = [
+    "All Images",
+    "Recent Imports",
+    "Recent Captures",
+    "In Catalog",
+    "Trash",
+];
+/// Groups Capture One shows the person's own albums under: left out of an album's path.
+const CONTAINERS: [&str; 2] = ["User Collections", "Catalog Collections"];
+
+/// A name from the catalog that stays one part of a path: no separators, no `..`.
+fn part(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+/// The folder a `ZPATHLOCATION` names, on this computer. `None` for a path that would climb out
+/// of its volume.
+fn folder(
+    package: &Path,
+    mac: Option<String>,
+    windows: Option<String>,
+    relative: &str,
+) -> Option<PathBuf> {
     let relative = relative.replace('\\', "/");
     let relative = relative.trim_matches('/');
+    if !relative.is_empty() && !relative.split('/').all(part) {
+        return None;
+    }
     let root = if cfg!(windows) {
         windows.or(mac)
     } else {
@@ -67,7 +92,7 @@ fn folder(package: &Path, mac: Option<String>, windows: Option<String>, relative
     }
     .filter(|root| !root.trim().is_empty());
     let Some(root) = root else {
-        return package.join(relative);
+        return Some(package.join(relative));
     };
     let base = if Path::new(&root).is_absolute() {
         PathBuf::from(&root)
@@ -75,10 +100,18 @@ fn folder(package: &Path, mac: Option<String>, windows: Option<String>, relative
         // A drive letter: `D:`.
         PathBuf::from(format!("{}\\", root.trim_end_matches(['\\', '/'])))
     } else {
-        // A volume by name; the startup disk is in /Volumes too.
-        Path::new("/Volumes").join(&root)
+        volume(&root)
     };
-    base.join(relative)
+    Some(base.join(relative))
+}
+/// A Mac volume by name. The startup disk ("Macintosh HD") is `/`: its entry in /Volumes is only
+/// a link there, and the folder is backed up by its usual path.
+fn volume(name: &str) -> PathBuf {
+    let mounted = Path::new("/Volumes").join(name);
+    match std::fs::canonicalize(&mounted) {
+        Ok(real) if real == Path::new("/") => real,
+        _ => mounted,
+    }
 }
 
 /// Colour tags by Capture One's number for them.
@@ -128,9 +161,9 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
             })
             .map_err(failed)?;
         for (id, relative, mac, windows) in rows.flatten() {
-            if let Some(id) = id {
-                let relative = relative.unwrap_or_default();
-                folders.insert(id, folder(package, mac, windows, &relative));
+            let relative = relative.unwrap_or_default();
+            if let (Some(id), Some(found)) = (id, folder(package, mac, windows, &relative)) {
+                folders.insert(id, found);
             }
         }
     }
@@ -214,10 +247,29 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
     let paths = tree_paths(&tree);
     let mut photo_collections: HashMap<i64, Vec<super::Collection>> = HashMap::new();
     let mut albums = BTreeSet::new();
+    // Photos in Capture One's Trash are left out altogether.
+    let mut trashed = BTreeSet::new();
     for (collection, image) in
         super::pairs(connection, "ZIMAGEINCOLLECTION", "ZCOLLECTION", "ZIMAGE")
     {
-        if let Some(found) = paths.get(&collection).cloned().and_then(super::collection) {
+        let Some(mut levels) = paths.get(&collection).cloned() else {
+            continue;
+        };
+        if levels
+            .first()
+            .is_some_and(|top| CONTAINERS.contains(&top.as_str()))
+        {
+            levels.remove(0);
+        }
+        match levels.first().map(String::as_str) {
+            Some("Trash") => {
+                trashed.insert(image);
+                continue;
+            }
+            Some(top) if SYSTEM.contains(&top) => continue,
+            _ => {}
+        }
+        if let Some(found) = super::collection(levels) {
             albums.insert(collection);
             photo_collections.entry(image).or_default().push(found);
         }
@@ -240,8 +292,15 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
         })
         .unwrap_or(0) as u64;
 
+    // A version that marks trashed images on the image itself.
+    let in_trash = images
+        .iter()
+        .find(|name| name.contains("TRASH"))
+        .map_or_else(String::new, |name| {
+            format!("WHERE coalesce(i.\"{name}\", 0) = 0")
+        });
     let sql = format!(
-        "SELECT i.Z_PK, i.\"{name}\", i.ZIMAGELOCATION, {}, {} FROM ZIMAGE i ORDER BY i.Z_PK",
+        "SELECT i.Z_PK, i.\"{name}\", i.ZIMAGELOCATION, {}, {} FROM ZIMAGE i {in_trash} ORDER BY i.Z_PK",
         column(&images, "i", "ZRATING"),
         column(&images, "i", "ZCOLORTAG")
     );
@@ -265,7 +324,8 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
         let Some(folder) = folders.get(&location) else {
             continue;
         };
-        if !crate::photo_sources::is_media_filename(&file) {
+        if trashed.contains(&id) || !part(&file) || !crate::photo_sources::is_media_filename(&file)
+        {
             continue;
         }
         let (rating, tag) = first.get(&id).cloned().unwrap_or((rating, tag));

@@ -34,8 +34,13 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 /// The server's limit per request (`PhotoSourceCatalogMetadataDto.items`).
 const BATCH: usize = 500;
 const LEDGER: &str = "verified-items.jsonl";
-/// FL-1039: the originals a Photos library's watched folder may back up.
+/// FL-1039: the originals a Photos library's watched folder may back up, and the library's
+/// database stamp they were read at (`catalog_read::stamp`).
 const ALLOWED: &str = "catalog-allowed.txt";
+const ALLOWED_STAMP: &str = "catalog-allowed.stamp";
+/// FL-1039: how soon a Capture One catalog or the Photos library that changed is read again on its
+/// own, and how often the Photos library is read at most: each read copies its whole database.
+const CHANGED_MS: u64 = 15 * 60 * 1000;
 /// A folder of the catalog that isn't backed up.
 const NOT_BACKED_UP: &str = "catalog_folder_not_backed_up";
 /// A folder backed up before its items were noted: its photos don't get their details.
@@ -65,40 +70,119 @@ pub(crate) fn record_verified(journal: &Path, relative: &str, item: &str) {
 }
 
 /// FL-1039: for a Photos library's watched folder, the only files it may back up: those the
-/// library shows, as last read. Never a hidden photo, so nothing until the library has been read.
-/// `None` for any other folder.
-pub(crate) fn allowed(
+/// library shows. Never a hidden photo, so nothing until the library has been read. `None` for
+/// any other folder. `journal` is the folder's import journal, `root` its folder (`originals`).
+pub(crate) fn shown(
     journal: &Path,
+    root: &Path,
     consent: &crate::source_consent::Consent,
-) -> Option<std::collections::HashSet<String>> {
+) -> Option<Shown> {
     let library = consent
         .catalog
         .as_ref()
         .is_some_and(|catalog| catalog.app == App::Photos.server_id());
-    library.then(|| allowed_in(journal))
+    if !library {
+        return None;
+    }
+    let mut shown = Shown {
+        journal: journal.to_path_buf(),
+        library: root.parent().unwrap_or(root).to_path_buf(),
+        files: allowed_in(journal),
+    };
+    // Photos added since the list was read come in, read again at most every so often.
+    let age = std::fs::metadata(journal.join(ALLOWED_STAMP))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .map_or(u64::MAX, |age| age.as_millis() as u64);
+    if age >= CHANGED_MS && shown.stale() {
+        let _ = shown.refresh();
+    }
+    Some(shown)
 }
-fn allowed_in(journal: &Path) -> std::collections::HashSet<String> {
+/// The files a Photos library's watched folder may back up, as last read.
+pub(crate) struct Shown {
+    journal: PathBuf,
+    library: PathBuf,
+    pub(crate) files: HashSet<String>,
+}
+impl Shown {
+    /// The library changed since the list was read, or can't be looked at.
+    fn stale(&self) -> bool {
+        let now = catalog_read::stamp(App::Photos, &self.library);
+        now.is_none() || std::fs::read_to_string(self.journal.join(ALLOWED_STAMP)).ok() != now
+    }
+    /// Just before files are backed up: the library is read again if it changed since the list
+    /// was, so a photo hidden or deleted since isn't backed up. When it can't be read, nothing is.
+    /// ponytail: a photo hidden after this, while its batch uploads, still goes; as does one
+    /// hidden after it was backed up, which stays in the library.
+    pub(crate) fn current(&mut self) -> Result<(), String> {
+        if self.stale() {
+            self.refresh()?;
+        }
+        Ok(())
+    }
+    fn refresh(&mut self) -> Result<(), String> {
+        let stamp = catalog_read::stamp(App::Photos, &self.library);
+        let base = self
+            .journal
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("catalog_storage_failed")?;
+        let catalog = catalog_read::read(App::Photos, &self.library, &scratch(base)?)?;
+        let files = backed_up(&catalog, 0);
+        write_allowed_in(&self.journal, &files, stamp.as_deref())?;
+        self.files = files.into_iter().map(str::to_string).collect();
+        Ok(())
+    }
+}
+fn allowed_in(journal: &Path) -> HashSet<String> {
     crate::runtime_store::read_bounded(&journal.join(ALLOWED), 256 << 20)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|text| text.lines().map(str::to_string).collect())
         .unwrap_or_default()
 }
-/// Writes the files a Photos library's watched folder may back up, all at once.
-fn write_allowed(base: &Path, source: &str, files: &[&str]) -> Result<(), String> {
+/// The files of a catalog's folder its watched folder backs up: not one Photos keeps outside the
+/// library.
+fn backed_up(catalog: &Catalog, root: usize) -> Vec<&str> {
+    catalog
+        .photos
+        .iter()
+        .filter(|photo| {
+            photo.root == root && catalog.elsewhere.get(&photo.key) != Some(&"referenced")
+        })
+        .map(|photo| photo.relative.as_str())
+        .collect()
+}
+/// Writes the files a Photos library's watched folder may back up, all at once, then the stamp
+/// they were read at.
+fn write_allowed(
+    base: &Path,
+    source: &str,
+    files: &[&str],
+    stamp: Option<&str>,
+) -> Result<(), String> {
     if uuid::Uuid::parse_str(source).is_err() {
         return Err("catalog_storage_failed".into());
     }
     crate::runtime_store::private_directory(&base.join("photo-imports"))?;
     let journal = base.join("photo-imports").join(source);
     crate::runtime_store::private_directory(&journal)?;
-    let temporary = journal.join(format!(".{ALLOWED}.tmp"));
-    std::fs::write(&temporary, files.join("\n"))
-        .and_then(|_| std::fs::rename(&temporary, journal.join(ALLOWED)))
-        .map_err(|_| {
-            let _ = std::fs::remove_file(&temporary);
-            "catalog_storage_failed".into()
-        })
+    write_allowed_in(&journal, files, stamp)
+}
+fn write_allowed_in(journal: &Path, files: &[&str], stamp: Option<&str>) -> Result<(), String> {
+    let write = |name: &str, text: &str| {
+        let temporary = journal.join(format!(".{name}.tmp"));
+        std::fs::write(&temporary, text)
+            .and_then(|_| std::fs::rename(&temporary, journal.join(name)))
+            .map_err(|_| {
+                let _ = std::fs::remove_file(&temporary);
+                "catalog_storage_failed".to_string()
+            })
+    };
+    write(ALLOWED, &files.join("\n"))?;
+    write(ALLOWED_STAMP, stamp.unwrap_or_default())
 }
 
 /// Each verified file of a source (`/`-separated, under its folder) and its newest source item.
@@ -146,6 +230,9 @@ struct Record {
     /// When it was last read, whether or not the read got through.
     #[serde(default)]
     last_attempt: Option<u64>,
+    /// FL-1039: the catalog database's stamp when it was last read through.
+    #[serde(default)]
+    stamp: Option<String>,
     /// ponytail: what changed is told by a digest of what was sent for each photo (by the
     /// catalog's own id), not by the catalog's modification times: the whole catalog is read
     /// again each time, which is seconds even for a large one, and only changes are sent.
@@ -417,6 +504,8 @@ async fn read_in(
     let client = transport::client()?;
     supported(&client, saved).await?;
     let kind = App::parse(&record.summary.app)?;
+    // Taken before the read, so a change made during it is read next time.
+    let stamp = catalog_read::stamp(kind, Path::new(&record.summary.path));
     let (catalog, summary, present) = read(
         kind,
         PathBuf::from(&record.summary.path),
@@ -487,13 +576,7 @@ async fn read_in(
             let Some(source) = record.sources.get(&root.path) else {
                 continue;
             };
-            let files: Vec<&str> = catalog
-                .photos
-                .iter()
-                .filter(|photo| photo.root == index)
-                .map(|photo| photo.relative.as_str())
-                .collect();
-            write_allowed(base, source, &files)?;
+            write_allowed(base, source, &backed_up(&catalog, index), stamp.as_deref())?;
         }
     }
     // Counted before the notes are read, so a file verified meanwhile is read next time.
@@ -586,6 +669,7 @@ async fn read_in(
     if result.is_ok() {
         record.last_read = Some(now());
         record.verified_at_read = verified;
+        record.stamp = stamp;
     }
     result
 }
@@ -612,20 +696,43 @@ fn retryable(code: &str) -> bool {
     code != NOT_BACKED_UP && code != EARLIER
 }
 /// Whether the background read reads a catalog now: never read; a folder's watched folder changed;
-/// its folders verified photos since the last read; or a folder that couldn't be added (all eight
-/// in use, say) is due another try. After a read that stopped, only once it's due another try.
-fn due(record: &Record, moved: bool, verified: u64, at: u64) -> bool {
-    let waited = record
-        .last_attempt
-        .is_none_or(|attempt| at.saturating_sub(attempt) >= RETRY_MS);
+/// its folders verified photos since the last read; a folder that couldn't be added (all eight
+/// in use, say) is due another try; or the catalog itself `changed` a while ago. After a read that
+/// stopped, only once it's due another try. The Photos library at most every `CHANGED_MS`.
+fn due(record: &Record, moved: bool, verified: u64, changed: bool, at: u64) -> bool {
+    let since = |gap: u64| {
+        record
+            .last_attempt
+            .is_none_or(|attempt| at.saturating_sub(attempt) >= gap)
+    };
     if record.error.is_some() {
-        return waited;
+        return since(RETRY_MS);
     }
     if record.last_read.is_none() {
         return true;
     }
+    if record.summary.app == App::Photos.id() && !since(CHANGED_MS) {
+        return false;
+    }
     let retry = record.problems.values().any(|code| retryable(code));
-    moved || verified > record.verified_at_read || (retry && waited)
+    moved
+        || verified > record.verified_at_read
+        || (retry && since(RETRY_MS))
+        || (changed && since(CHANGED_MS))
+}
+/// FL-1039: a Capture One catalog or the Photos library changed since it was last read: photos
+/// added there (a Photos library's new photos are backed up only once it's read) and new details.
+/// ponytail: a Lightroom Classic catalog's own changes wait for its folders' next photos or Read
+/// Again; it changes all the while Lightroom is open.
+fn changed(record: &Record) -> bool {
+    let Ok(kind) = App::parse(&record.summary.app) else {
+        return false;
+    };
+    if kind == App::Lightroom {
+        return false;
+    }
+    let now = catalog_read::stamp(kind, Path::new(&record.summary.path));
+    now.is_some() && now != record.stamp
 }
 /// Files the server has verified across these watched folders.
 fn verified(watched: &[folder_watch::Watched], sources: &[String]) -> u64 {
@@ -691,7 +798,9 @@ async fn read_due(app: &AppHandle) {
             let _ = save(&folder, &record);
         }
         // Read once the folders settle, not while they upload.
-        if !due(&record, moved, verified, now()) || folder_watch::uploading(app, &sources) {
+        if !due(&record, moved, verified, changed(&record), now())
+            || folder_watch::uploading(app, &sources)
+        {
             continue;
         }
         let _ = refresh(app, &saved, &base, &folder, &mut record).await;
@@ -846,6 +955,7 @@ pub(crate) async fn start_catalog(
             problems: BTreeMap::new(),
             error: None,
             last_attempt: None,
+            stamp: None,
             sent: BTreeMap::new(),
             last_read: None,
             verified_at_read: 0,
@@ -1052,6 +1162,7 @@ mod tests {
             problems: BTreeMap::new(),
             error: None,
             last_attempt: None,
+            stamp: None,
             sent: BTreeMap::new(),
             last_read: None,
             verified_at_read: 10,
@@ -1065,13 +1176,80 @@ mod tests {
         record.last_attempt = Some(1_000);
         record.error = Some("catalog_server_unavailable".into());
         // Never read through, and more verified since: still waits.
-        assert!(!due(&record, false, 50, 1_000 + 60_000));
-        assert!(!due(&record, true, 50, 1_000 + RETRY_MS - 1));
-        assert!(due(&record, false, 10, 1_000 + RETRY_MS));
+        assert!(!due(&record, false, 50, false, 1_000 + 60_000));
+        assert!(!due(&record, true, 50, false, 1_000 + RETRY_MS - 1));
+        assert!(due(&record, false, 10, false, 1_000 + RETRY_MS));
         // Read through once before: the same wait.
         record.last_read = Some(500);
-        assert!(!due(&record, false, 50, 1_000 + 60_000));
-        assert!(due(&record, false, 50, 1_000 + RETRY_MS));
+        assert!(!due(&record, false, 50, false, 1_000 + 60_000));
+        assert!(due(&record, false, 50, false, 1_000 + RETRY_MS));
+    }
+
+    #[test]
+    fn a_changed_library_is_read_after_a_while_and_photos_at_most_every_fifteen_minutes() {
+        let mut record = record();
+        record.last_read = Some(1_000);
+        record.last_attempt = Some(1_000);
+        // A Capture One catalog that changed: read again, but not straight away.
+        record.summary.app = "captureone".into();
+        assert!(!due(&record, false, 10, true, 1_000 + 60_000));
+        assert!(due(&record, false, 10, true, 1_000 + CHANGED_MS));
+        assert!(!due(&record, false, 10, false, 1_000 + CHANGED_MS));
+        // The Photos library: not even for new photos within the fifteen minutes.
+        record.summary.app = "photos".into();
+        assert!(!due(&record, false, 50, false, 1_000 + 60_000));
+        assert!(due(&record, false, 50, false, 1_000 + CHANGED_MS));
+    }
+
+    #[test]
+    fn a_photo_hidden_since_the_list_was_read_is_not_backed_up() {
+        let base = std::env::temp_dir().join(format!("frameleaf-shown-{}", uuid::Uuid::new_v4()));
+        let library = base.join("Test.photoslibrary");
+        for file in ["1.jpg", "2.jpg"] {
+            std::fs::create_dir_all(library.join("originals/A")).unwrap();
+            std::fs::write(library.join("originals/A").join(file), file).unwrap();
+        }
+        std::fs::create_dir_all(library.join("database")).unwrap();
+        let journal = base
+            .join("photo-imports")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&journal).unwrap();
+        let db = rusqlite::Connection::open(library.join("database/Photos.sqlite")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY TEXT, ZFILENAME TEXT, ZHIDDEN INTEGER);
+             INSERT INTO ZASSET VALUES (1, 'A', '1.jpg', 0), (2, 'A', '2.jpg', 0);",
+        )
+        .unwrap();
+        let mut shown = Shown {
+            journal: journal.clone(),
+            library: library.clone(),
+            files: HashSet::new(),
+        };
+        // Never read: read now.
+        shown.current().unwrap();
+        let mut files: Vec<&str> = shown.files.iter().map(String::as_str).collect();
+        files.sort();
+        assert_eq!(files, ["A/1.jpg", "A/2.jpg"]);
+        assert_eq!(allowed_in(&journal), shown.files);
+        // Hidden in Photos after the list was read: left out before anything is backed up.
+        db.execute_batch("UPDATE ZASSET SET ZHIDDEN = 1 WHERE Z_PK = 2;")
+            .unwrap();
+        assert!(shown.stale());
+        shown.current().unwrap();
+        assert_eq!(
+            shown.files,
+            HashSet::from(["A/1.jpg".to_string()]),
+            "the list was read again"
+        );
+        assert!(!shown.stale());
+        // The library can't be read: nothing is backed up.
+        drop(db);
+        std::fs::remove_dir_all(library.join("database")).unwrap();
+        assert!(shown.stale());
+        assert!(shown.current().is_err());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1080,10 +1258,10 @@ mod tests {
         record.last_read = Some(1_000);
         // 10 verified across two folders at the last read; one with 6 taken out leaves 4.
         assert!(settle(&mut record, 4));
-        assert!(!due(&record, false, 4, 2_000));
+        assert!(!due(&record, false, 4, false, 2_000));
         // The folder left verifies 2 more: read, though still under the 10 of the last read.
         assert!(!settle(&mut record, 6));
-        assert!(due(&record, false, 6, 2_000));
+        assert!(due(&record, false, 6, false, 2_000));
     }
 
     #[test]
@@ -1108,7 +1286,7 @@ mod tests {
         record.last_read = Some(1_000);
         record.last_attempt = Some(1_000);
         record.problems.insert("/photos".into(), EARLIER.into());
-        assert!(!due(&record, false, 10, 1_000 + RETRY_MS));
+        assert!(!due(&record, false, 10, false, 1_000 + RETRY_MS));
     }
 
     #[test]
@@ -1125,13 +1303,13 @@ mod tests {
         record
             .problems
             .insert("/photos".into(), "folder_watch_limit".into());
-        assert!(!due(&record, false, 10, 2_000));
-        assert!(due(&record, false, 10, 1_000 + RETRY_MS));
+        assert!(!due(&record, false, 10, false, 2_000));
+        assert!(due(&record, false, 10, false, 1_000 + RETRY_MS));
         // A folder the person left out is not tried again on its own.
         record
             .problems
             .insert("/photos".into(), "catalog_folder_not_backed_up".into());
-        assert!(!due(&record, false, 10, 1_000 + RETRY_MS));
+        assert!(!due(&record, false, 10, false, 1_000 + RETRY_MS));
     }
 
     #[test]

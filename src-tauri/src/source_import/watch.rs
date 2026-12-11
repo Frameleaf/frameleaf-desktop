@@ -296,17 +296,17 @@ fn prepare_batch(
     let mut new = Vec::new();
     let mut latest = HashSet::new();
     // FL-1039: a Photos library backs up only what the library shows; never a hidden photo.
-    let allowed = crate::catalogs::allowed(&journal.root, consent);
-    let pin = if allowed.is_some() {
+    let mut shown = crate::catalogs::shown(&journal.root, approval.root(), consent);
+    let pin = if shown.is_some() {
         Pin::Library(Some(approval.root_identity()))
     } else {
         Pin::Watched(approval.root_identity())
     };
     // The folder is streamed: stop as soon as one batch of unverified files is collected.
     let mut scan = crate::photo_sources::scan_until(approval.root(), pin, &mut |file| {
-        if allowed
+        if shown
             .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&file.relative))
+            .is_some_and(|shown| !shown.files.contains(&file.relative))
         {
             return Ok(true);
         }
@@ -329,6 +329,15 @@ fn prepare_batch(
     *observed = latest;
     if new.is_empty() {
         return Ok(false);
+    }
+    // FL-1039: the library as it is now, not as last read: a photo hidden since isn't backed up,
+    // and when the library can't be read nothing is.
+    if let Some(shown) = shown.as_mut() {
+        shown.current()?;
+        new.retain(|file| shown.files.contains(&file.relative));
+        if new.is_empty() {
+            return Ok(false);
+        }
     }
     new.sort_by(|a, b| a.relative.cmp(&b.relative));
     scan.files = new;
