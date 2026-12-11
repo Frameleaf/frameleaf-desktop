@@ -779,15 +779,29 @@ struct Lane {
     /// Predictions its process accepts at once (`predictions_at_once`).
     at_once: usize,
 }
-/// How many predictions one runtime process takes at once. Its server answers a third request
-/// with 503 (uvicorn `limit_concurrency=2` in every released pack), and on CoreML the device
-/// observer proves one call at a time and refuses a second (409). More tasks than this are
-/// still in hand at once, fetching inputs and reporting results: only the prediction waits.
-fn predictions_at_once(provider: &str) -> usize {
+/// How many predictions one runtime process takes at once.
+///
+/// - DirectML sessions are not thread-safe for concurrent `InferenceSession.run()` calls, so its
+///   sidecar enforces `MACHINE_LEARNING_REQUEST_THREADS=1`.
+/// - Direct-mode-capable runtime packs (`supports_direct_mode == true`) skip `MetalObserver` in
+///   `native_runtime` and honor up to 16 request threads, but already-released direct packs set
+///   uvicorn `limit_concurrency=16` — and uvicorn rejects with 503 once `len(connections) >= 16`
+///   (including the incoming and any closing keep-alive sockets). Capping admission at 14 keeps
+///   every lane strictly below that rejection threshold with headroom for keep-alive turnover.
+/// - Older pre-direct packs set `uvicorn limit_concurrency=2`, and on CoreML the device observer
+///   proves one call at a time and refuses a second (409). More tasks than this are still in hand
+///   at once, fetching inputs and reporting results: only the prediction waits.
+fn predictions_at_once(provider: &str, supports_direct_mode: bool, threads: u32) -> usize {
+    if provider == "DmlExecutionProvider" {
+        return 1;
+    }
+    if supports_direct_mode {
+        return threads.clamp(1, 14) as usize;
+    }
     if provider == "CoreMLExecutionProvider" {
         1
     } else {
-        2
+        threads.clamp(1, 2) as usize
     }
 }
 struct BoundRole {
@@ -909,7 +923,11 @@ impl NativePredictor {
                 Lane {
                     child,
                     manifest_sha256: installed.manifest_sha256().into(),
-                    at_once: predictions_at_once(installed.provider()),
+                    at_once: predictions_at_once(
+                        installed.provider(),
+                        installed.supports_direct_mode(),
+                        threads,
+                    ),
                 },
                 *port,
             ));
@@ -1520,7 +1538,7 @@ impl DirectLaneClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(2))
-                .pool_max_idle_per_host(16)
+                .pool_max_idle_per_host(14)
                 .build()
                 .map_err(|_| "runtime_client_failed")?,
             base: format!("http://127.0.0.1:{port}"),
@@ -1638,14 +1656,16 @@ impl DirectPredictor {
         let mut children = Vec::new();
         let mut clients = Vec::new();
         let mut model_to_lane = HashMap::new();
-        // Released packs set uvicorn limit_concurrency=2; with MetalObserver disabled in direct
-        // production mode, every lane safely runs up to 2 concurrent predictions without 503/409.
-        let per_lane = (threads.max(1) as usize).min(2);
         for (installed, port, models) in runtimes {
             if models.is_empty() {
                 continue;
             }
             let manifest = installed.manifest_sha256().to_owned();
+            let per_lane = predictions_at_once(
+                installed.provider(),
+                installed.supports_direct_mode(),
+                threads,
+            );
             let spec_slices: Vec<&[u8]> = models.iter().map(|(_, spec)| spec.as_slice()).collect();
             let child = installed
                 .start_direct_sidecar(&spec_slices, cache, private_root, *port, threads)
@@ -2809,14 +2829,32 @@ mod tests {
     }
     #[test]
     fn a_process_is_sent_no_more_predictions_than_it_accepts() {
-        // CoreML's device observer refuses a second call; every pack's server a third request.
-        assert_eq!(predictions_at_once("CoreMLExecutionProvider"), 1);
+        // Pre-direct packs: CoreML's device observer refuses a second call; every pack's server a third request.
+        assert_eq!(predictions_at_once("CoreMLExecutionProvider", false, 16), 1);
+        assert_eq!(predictions_at_once("DmlExecutionProvider", false, 16), 1);
         for provider in [
             "CPUExecutionProvider",
             "CUDAExecutionProvider",
             "OpenVINOExecutionProvider",
         ] {
-            assert_eq!(predictions_at_once(provider), 2);
+            assert_eq!(predictions_at_once(provider, false, 1), 1);
+            assert_eq!(predictions_at_once(provider, false, 16), 2);
+        }
+        // Direct-mode packs skip MetalObserver in native_runtime and set uvicorn limit_concurrency=16
+        // (rejecting when len(connections) >= 16), so non-DirectML lanes scale up to 14 to stay
+        // strictly below uvicorn's 503 threshold with keep-alive headroom.
+        assert_eq!(predictions_at_once("DmlExecutionProvider", true, 16), 1);
+        for provider in [
+            "CoreMLExecutionProvider",
+            "CPUExecutionProvider",
+            "CUDAExecutionProvider",
+            "OpenVINOExecutionProvider",
+        ] {
+            assert_eq!(predictions_at_once(provider, true, 0), 1);
+            assert_eq!(predictions_at_once(provider, true, 8), 8);
+            assert_eq!(predictions_at_once(provider, true, 14), 14);
+            assert_eq!(predictions_at_once(provider, true, 16), 14);
+            assert_eq!(predictions_at_once(provider, true, 32), 14);
         }
     }
     fn now_ms() -> i64 {
