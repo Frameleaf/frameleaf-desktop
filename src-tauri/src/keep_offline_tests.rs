@@ -495,7 +495,6 @@ async fn an_interrupted_copy_carries_on_from_its_part_file_and_is_checked_whole(
     assert!(matches!(download.finish(id, PATH), Ok(true)));
     assert_eq!(std::fs::read(target.join(PATH)).unwrap(), b"0123456789");
     assert!(!part(&target, id).exists());
-    drop(download);
     drop(dir);
     tidy(root);
 }
@@ -523,7 +522,6 @@ async fn a_copy_that_does_not_match_the_servers_checksum_is_thrown_away() {
     assert!(matches!(result, Err(Halt::Skip(code)) if code == CHANGED));
     assert!(!part(&target, id).exists());
     assert!(!target.join(PATH).exists());
-    drop(download);
     drop(dir);
     tidy(root);
 }
@@ -549,7 +547,6 @@ async fn a_finished_copy_never_replaces_a_file_already_there() {
     };
     assert!(matches!(download.finish(id, PATH), Ok(false)));
     assert_eq!(std::fs::read(root.join(PATH)).unwrap(), b"theirs");
-    drop(download);
     drop(dir);
     tidy(root);
 }
@@ -581,7 +578,6 @@ async fn a_part_that_is_already_the_whole_file_is_checked_and_kept() {
     assert!(matches!(result, Ok(10)));
     assert!(matches!(download.finish(id, PATH), Ok(true)));
     assert_eq!(std::fs::read(target.join(PATH)).unwrap(), b"0123456789");
-    drop(download);
     drop(dir);
     tidy(root);
 }
