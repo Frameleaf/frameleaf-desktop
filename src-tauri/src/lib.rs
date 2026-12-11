@@ -1212,6 +1212,8 @@ pub fn run() {
             catalogs::catalog_list,
             catalogs::read_catalog_again,
             catalogs::show_catalog,
+            catalogs::review_catalog_again,
+            catalogs::open_catalog_access,
             cloud_account::cloud_sign_in,
             cloud_account::cloud_account,
             cloud_account::cloud_sign_out,

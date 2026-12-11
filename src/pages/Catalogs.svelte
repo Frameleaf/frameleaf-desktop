@@ -1,5 +1,5 @@
 <script lang="ts">
-  // FL-1038: Catalogs, per the approved FL-800 mock: choose a catalog, review what comes across,
+  // FL-1038 / FL-1039: Catalogs, per the approved FL-800 mock: choose a catalog, review what comes across,
   // back up its folders (they join Folders to back up) and read its details in; Read Again later.
   // The backend (catalogs.rs) reads the catalog and talks to the server; catalogs.ts says what each
   // state shows.
@@ -49,7 +49,12 @@
         [folders, records] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<CatalogRecord[]>('catalog_list')]);
       });
     })();
-    return () => { alive = false; unlisten?.(); };
+    // Back from the Mac's settings: read the Photos library again if it's now allowed.
+    const back = () => {
+      if (review?.permission && !busy) void run(async () => { review = await invoke<CatalogSummary>('review_catalog_again'); }, true);
+    };
+    window.addEventListener('focus', back);
+    return () => { alive = false; unlisten?.(); window.removeEventListener('focus', back); };
   });
 
   // Once a catalog's folders have backed up new photos, read its details in.
@@ -100,7 +105,7 @@
 {#snippet missingRow(catalog: CatalogSummary)}
   {#if catalog.counts.missing > 0}
     <div class="row">
-      <span class="l"><b>{missingTitle(catalog.counts.missing)}</b><small>{missingNote(catalog.missing)}</small></span>
+      <span class="l"><b>{missingTitle(catalog.counts.missing, catalog.app)}</b><small>{missingNote(catalog.missing)}</small></span>
       <button class="btn" onclick={() => { missing = catalog; }}>Show Missing Files…</button>
     </div>
   {/if}
@@ -119,7 +124,7 @@
         </div>
       {/each}
     </div>
-    <p class="foot">{READ_FOOT}</p>
+    <p class="foot">{appCopy(catalog.app).foot}</p>
   </div>
 {/snippet}
 
@@ -147,13 +152,19 @@
     <span class="sp" data-tauri-drag-region></span>
     {#if review && copy}
       <button class="btn" disabled={busy} onclick={() => { review = null; message = ''; }}>Cancel</button>
-      <button class="btn primary" disabled={busy} onclick={start}>Back Up and Read {copy.noun}</button>
+      <button class="btn primary" disabled={busy || review.permission} onclick={start}>Back Up and Read {copy.noun}</button>
     {/if}
   </header>
   <div class="body">
     {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
     {#if review && copy}
       {#if review.snapshot}<div class="inline-msg" role="status"><p>{lockedMessage(review)}</p></div>{/if}
+      {#if review.permission}
+        <div class="inline-msg" role="status">
+          <p>Frameleaf needs your permission to read your Photos library. Turn on Frameleaf in Full Disk Access, then come back here. Frameleaf only reads: nothing in Photos is changed, moved or removed.</p>
+          <button class="btn small" disabled={busy} onclick={() => run(() => invoke('open_catalog_access'))}>Allow Access…</button>
+        </div>
+      {/if}
       <div>
         <div class="group-head"><h2 class="group-title">From {copy.appName}</h2></div>
         <div class="group">
@@ -162,12 +173,14 @@
             <span class="l"><b>{review.name}</b><small>{copy.kind} · {review.path}</small></span>
             <button class="btn quiet" disabled={busy} onclick={() => show(review!.path)}>Show in {files}</button>
           </div>
-          <div class="tile four">
-            {#each tiles(review) as tile (tile.label)}
-              <div><span>{tile.label}</span><b>{tile.value}</b><small>{tile.note}</small></div>
-            {/each}
-          </div>
-          {@render missingRow(review)}
+          {#if !review.permission}
+            <div class="tile four">
+              {#each tiles(review) as tile (tile.label)}
+                <div><span>{tile.label}</span><b>{tile.value}</b><small>{tile.note}</small></div>
+              {/each}
+            </div>
+            {@render missingRow(review)}
+          {/if}
         </div>
       </div>
       <div>
@@ -224,7 +237,7 @@
                 <b>{record.name}</b>
                 <small>{appCopy(record.app).kind} · {record.path}</small>
                 {#if record.lastRead !== null}<small>Last read {lastRead(record.lastRead)} · {broughtLine(record)}</small>{/if}
-                {#if record.counts.missing > 0}<small>{missingTitle(record.counts.missing)}. They’re picked up on the next read.</small>{/if}
+                {#if record.counts.missing > 0}<small>{missingTitle(record.counts.missing, record.app)}. They’re picked up on the next read.</small>{/if}
               </span>
               <span class="row-side">
                 <span class="pill ok"><i aria-hidden="true"></i>Up to date</span>
@@ -236,7 +249,7 @@
             </div>
           {/each}
         </div>
-        <p class="foot">Read Again reads only what changed since last time. Nothing in your catalog or your folders is changed.</p>
+        <p class="foot">Read Again reads only what changed since last time. Nothing in your {appCopy(records[0].app).noun.toLowerCase()} or your folders is changed.</p>
       </div>
       {@render chooser('Read another catalog', READ_FOOT)}
     {:else}
@@ -253,7 +266,7 @@
 
 {#if missing}
   {@const sheet = missing}
-  <Sheet title={missingTitle(sheet.counts.missing)} wide onclose={() => { missing = null; }} onsubmit={() => { missing = null; }}>
+  <Sheet title={missingTitle(sheet.counts.missing, sheet.app)} wide onclose={() => { missing = null; }} onsubmit={() => { missing = null; }}>
     <p>{missingNote(sheet.missing)}</p>
     <div class="list">
       {#each sheet.missing as group (group.where)}

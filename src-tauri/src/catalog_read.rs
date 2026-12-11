@@ -2,13 +2,16 @@
 //! keywords, caption and collections, and where its file is. The catalog is opened read-only and
 //! immutable, or copied first when its app has it open, so nothing is ever written next to it.
 //! Whatever a catalog version lacks is left out (not brought over), never an error.
+//! FL-1039 adds Capture One catalogs and the Apple Photos library.
 
+mod captureone;
 mod lightroom;
+mod photos;
 
 use rusqlite::{types::ValueRef, Connection, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -16,11 +19,16 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum App {
     Lightroom,
+    CaptureOne,
+    Photos,
 }
 impl App {
     pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
             "lightroom" => Ok(Self::Lightroom),
+            "captureone" => Ok(Self::CaptureOne),
+            // Apple Photos keeps its library this way only on a Mac.
+            "photos" if cfg!(target_os = "macos") || cfg!(test) => Ok(Self::Photos),
             _ => Err("catalog_kind_invalid".into()),
         }
     }
@@ -28,14 +36,58 @@ impl App {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Lightroom => "lightroom",
+            Self::CaptureOne => "captureone",
+            Self::Photos => "photos",
         }
     }
     /// The server's name for the app (`PhotoSourceCatalog.app`).
     pub(crate) fn server_id(self) -> &'static str {
         match self {
             Self::Lightroom => "lightroom-classic",
+            Self::CaptureOne => "capture-one",
+            Self::Photos => "apple-photos",
         }
     }
+}
+
+/// The catalog as the person sees it: a Capture One catalog is its `.cocatalog` package (or, on
+/// Windows, folder), even when the database inside it was the file chosen.
+pub(crate) fn location(app: App, picked: PathBuf) -> PathBuf {
+    match app {
+        App::CaptureOne => captureone::package(&picked),
+        App::Lightroom | App::Photos => picked,
+    }
+}
+
+/// What the review shows before the Photos library can be read: macOS hasn't let Frameleaf in.
+pub(crate) fn needs_permission(app: App, path: &Path) -> Summary {
+    let root = photos::originals(path);
+    Summary {
+        app: app.id().into(),
+        name: shown_name(app, path),
+        path: path.to_string_lossy().into_owned(),
+        snapshot: false,
+        counts: Counts::default(),
+        roots: vec![RootView {
+            name: shown_name(app, path),
+            path: root.to_string_lossy().into_owned(),
+            photos: 0,
+            present: true,
+            drive: drive_name(&root),
+        }],
+        missing: Vec::new(),
+        permission: true,
+    }
+}
+fn shown_name(app: App, path: &Path) -> String {
+    let name = match app {
+        // "Taylor Photos.lrcat", as Lightroom Classic shows it.
+        App::Lightroom => path.file_name(),
+        // "Studio 2026", "Photos Library".
+        App::CaptureOne | App::Photos => path.file_stem(),
+    };
+    name.map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// What the server takes for one photo (`PhotoSourceCatalogItem`, less its `itemId`). A field the
@@ -121,7 +173,8 @@ pub(crate) struct MissingGroup {
     #[serde(rename = "where")]
     pub place: String,
     pub count: u64,
-    /// `drive` (its drive isn't connected) or `moved` (moved or renamed outside the app).
+    /// `drive` (its drive isn't connected), `moved` (moved or renamed outside the app) or
+    /// `icloud` (Apple Photos keeps the original in iCloud only).
     pub reason: String,
     pub drive: Option<String>,
 }
@@ -136,6 +189,9 @@ pub(crate) struct Summary {
     pub counts: Counts,
     pub roots: Vec<RootView>,
     pub missing: Vec<MissingGroup>,
+    /// FL-1039: macOS hasn't let Frameleaf read the Photos library yet; nothing is counted.
+    #[serde(default)]
+    pub permission: bool,
 }
 /// ponytail: the missing-files sheet lists the 50 folders with most missing files; the count covers all.
 const MISSING_GROUPS: usize = 50;
@@ -144,10 +200,23 @@ const MISSING_GROUPS: usize = 50;
 pub(crate) fn read(app: App, path: &Path, scratch: &Path) -> Result<Catalog, String> {
     match app {
         App::Lightroom => {
-            let opened = Opened::new(path, &lightroom::lock_file(path), scratch)?;
+            let opened = Opened::new(path, lightroom::lock_file(path).exists(), scratch)?;
             let mut catalog = lightroom::read(&opened.connection)?;
             catalog.snapshot = opened.snapshot.is_some();
             Ok(catalog)
+        }
+        App::CaptureOne => {
+            let database = captureone::database(path)?;
+            let opened = Opened::new(&database, captureone::open_in_app(&database), scratch)?;
+            let mut catalog = captureone::read(&opened.connection, path)?;
+            catalog.snapshot = opened.snapshot.is_some();
+            Ok(catalog)
+        }
+        // Photos and its helpers keep the library open whether Photos is running or not, so it
+        // is always read from a copy, and that isn't news to the person.
+        App::Photos => {
+            let opened = Opened::new(&photos::database(path), true, scratch)?;
+            photos::read(&opened.connection, path)
         }
     }
 }
@@ -174,6 +243,20 @@ pub(crate) fn summarize(app: App, path: &Path, catalog: &Catalog) -> (Summary, V
             .to_string_lossy()
             .into_owned();
         let drive = drive_name(root);
+        // Photos keeps every original it has on this Mac in the library; one that isn't there
+        // is in iCloud only, and is never downloaded here.
+        if app == App::Photos {
+            missing
+                .entry(String::new())
+                .or_insert(MissingGroup {
+                    place: "iCloud Photos".into(),
+                    count: 0,
+                    reason: "icloud".into(),
+                    drive: None,
+                })
+                .count += 1;
+            continue;
+        }
         let group = missing.entry(folder.clone()).or_insert(MissingGroup {
             place: folder,
             count: 0,
@@ -198,10 +281,7 @@ pub(crate) fn summarize(app: App, path: &Path, catalog: &Catalog) -> (Summary, V
     groups.truncate(MISSING_GROUPS);
     let summary = Summary {
         app: app.id().into(),
-        name: path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        name: shown_name(app, path),
         path: path.to_string_lossy().into_owned(),
         snapshot: catalog.snapshot,
         counts: Counts {
@@ -218,16 +298,21 @@ pub(crate) fn summarize(app: App, path: &Path, catalog: &Catalog) -> (Summary, V
             .enumerate()
             .map(|(index, root)| RootView {
                 path: root.to_string_lossy().into_owned(),
-                name: root
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| root.to_string_lossy().into_owned()),
+                // A Photos library's one folder is the library itself to the person.
+                name: if app == App::Photos {
+                    shown_name(app, path)
+                } else {
+                    root.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+                },
                 photos: photos[index],
                 present: roots_present[index],
                 drive: drive_name(root),
             })
             .collect(),
         missing: groups,
+        permission: false,
     };
     (summary, present)
 }
@@ -261,12 +346,17 @@ impl Drop for Snapshot {
     }
 }
 impl Opened {
-    /// `lock` names the file the app keeps next to the catalog while it has it open.
-    fn new(path: &Path, lock: &Path, scratch: &Path) -> Result<Self, String> {
-        if !path.is_file() {
-            return Err("catalog_unavailable".into());
+    /// `copy`: its app has it open, so a copy is read instead.
+    fn new(path: &Path, copy: bool, scratch: &Path) -> Result<Self, String> {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            // macOS keeps the Photos library to apps the person has let in.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err("catalog_permission_required".into())
+            }
+            _ => return Err("catalog_unavailable".into()),
         }
-        if !lock.exists() {
+        if !copy {
             // `immutable=1`: SQLite takes no lock and never creates a journal, WAL or shared-memory
             // file, so the catalog and its folder stay exactly as they were.
             let mut uri = url::Url::from_file_path(path).map_err(|_| "catalog_unavailable")?;
@@ -291,8 +381,15 @@ impl Opened {
         std::fs::create_dir_all(&folder).map_err(|_| "catalog_snapshot_failed")?;
         let snapshot = Snapshot(folder);
         let copy = snapshot.0.join("catalog.db");
-        std::fs::copy(path, &copy).map_err(|_| "catalog_snapshot_failed")?;
+        std::fs::copy(path, &copy).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "catalog_permission_required"
+            } else {
+                "catalog_snapshot_failed"
+            }
+        })?;
         for suffix in ["-wal", "-journal"] {
+            // ponytail: `-shm` is left behind; SQLite rebuilds it from the WAL copied here.
             let mut companion = path.as_os_str().to_owned();
             companion.push(suffix);
             let companion = PathBuf::from(companion);
@@ -391,6 +488,204 @@ fn long_text(value: &str, max: usize) -> Option<String> {
         .collect();
     Some(kept.trim().to_string()).filter(|kept| !kept.is_empty())
 }
+/// The server takes at most this many keywords and albums per photo, and this deep an album path.
+const MAX_KEYWORDS: usize = 500;
+const MAX_COLLECTIONS: usize = 200;
+const MAX_DEPTH: usize = 16;
+
+/// Sorted, each once, and no more than the server takes.
+fn tidy(details: &mut Details) {
+    details.keywords.sort();
+    details.keywords.dedup();
+    details.keywords.truncate(MAX_KEYWORDS);
+    details.collections.sort();
+    details.collections.dedup();
+    details.collections.truncate(MAX_COLLECTIONS);
+}
+
+/// `(left, right)` id pairs from a join table, or none when the table or a column is missing.
+fn pairs(connection: &Connection, table: &str, left: &str, right: &str) -> Vec<(i64, i64)> {
+    let have = columns(connection, table);
+    if !have.contains(left) || !have.contains(right) {
+        return Vec::new();
+    }
+    let Ok(mut statement) =
+        connection.prepare(&format!("SELECT \"{left}\", \"{right}\" FROM \"{table}\""))
+    else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| Ok((integer(row, 0), integer(row, 1))))
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|pair| Some((pair.0?, pair.1?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// FL-1039: a Core Data catalog's join table, found by its columns because Core Data numbers
+/// them per version (`Z_1KEYWORDS` with `Z_1ASSETATTRIBUTES` and `Z_40KEYWORDS`, say): the
+/// `(left, right)` pairs of the first table with a column `left` accepts and one `right` accepts.
+fn link(
+    connection: &Connection,
+    left: impl Fn(&str) -> bool,
+    right: impl Fn(&str) -> bool,
+) -> Vec<(i64, i64)> {
+    let Ok(mut statement) = connection
+        // Core Data's own join tables (`Z_…`) first.
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z%'
+             ORDER BY substr(name, 1, 2) != 'Z_', name",
+        )
+    else {
+        return Vec::new();
+    };
+    let tables: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    for table in tables {
+        // `Z_FOK_…` columns only keep an order.
+        let have: Vec<String> = columns(connection, &table)
+            .into_iter()
+            .filter(|name| !name.starts_with("Z_FOK"))
+            .collect();
+        let a = have.iter().find(|name| left(name.as_str()));
+        let b = have
+            .iter()
+            .find(|name| right(name.as_str()) && Some(*name) != a);
+        if let (Some(a), Some(b)) = (a, b) {
+            return pairs(connection, &table, a, b);
+        }
+    }
+    Vec::new()
+}
+
+/// Each node's names from the outermost down, through `parent`: a keyword or album's place in
+/// its tree. Nameless nodes (a tree's root) are left out.
+fn tree_paths(nodes: &HashMap<i64, (Option<String>, Option<i64>)>) -> HashMap<i64, Vec<String>> {
+    nodes
+        .keys()
+        .map(|&id| {
+            let mut levels = Vec::new();
+            let mut at = Some(id);
+            // A damaged tree with a loop ends at the depth guard instead of running forever.
+            while let Some((name, parent)) = at.and_then(|id| nodes.get(&id)) {
+                if levels.len() > 64 {
+                    break;
+                }
+                if let Some(level) = name.as_deref().and_then(|name| label(name, 255)) {
+                    levels.push(level);
+                }
+                at = *parent;
+            }
+            levels.reverse();
+            (id, levels)
+        })
+        .collect()
+}
+/// `id → (name, parent)` from a table, or nothing when it lacks those columns.
+fn nodes(
+    connection: &Connection,
+    table: &str,
+    name: &str,
+    parent: &str,
+    filter: &str,
+) -> HashMap<i64, (Option<String>, Option<i64>)> {
+    let have = columns(connection, table);
+    if !have.contains("Z_PK") || !have.contains(name) {
+        return HashMap::new();
+    }
+    let sql = format!(
+        "SELECT t.Z_PK, t.\"{name}\", {} FROM \"{table}\" t {filter}",
+        column(&have, "t", parent)
+    );
+    let Ok(mut statement) = connection.prepare(&sql) else {
+        return HashMap::new();
+    };
+    statement
+        .query_map([], |row| {
+            Ok((integer(row, 0), text(row, 1), integer(row, 2)))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|(id, name, parent)| Some((id?, (name, parent))))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// A collection from its place in the album tree: the innermost name, inside the rest.
+fn collection(mut levels: Vec<String>) -> Option<Collection> {
+    let name = levels.pop()?;
+    // The server keeps the innermost sets when a path is deeper than it takes.
+    let extra = levels.len().saturating_sub(MAX_DEPTH);
+    levels.drain(..extra);
+    Some(Collection { path: levels, name })
+}
+
+/// FL-1039: the folders to back up for a catalog that lists files, not root folders: each
+/// file's folder under the deepest folder they share, split below anything too broad to watch
+/// (a drive's top, the home folder or above it).
+fn group_roots(folders: Vec<PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(first) = folders.first() else {
+        return Vec::new();
+    };
+    let mut shared: Vec<std::path::Component<'_>> = first.components().collect();
+    for folder in &folders[1..] {
+        let same = shared
+            .iter()
+            .zip(folder.components())
+            .take_while(|(a, b)| **a == *b)
+            .count();
+        shared.truncate(same);
+    }
+    let common: PathBuf = shared.iter().collect();
+    let normal = shared
+        .iter()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        .count();
+    let drive_top =
+        drive_name(&common).is_some() && common.parent().is_none_or(|up| drive_name(up).is_none());
+    let broad = normal <= 1 || drive_top || home.is_some_and(|home| home.starts_with(&common));
+    if !broad {
+        return vec![common];
+    }
+    let depth = shared.len();
+    let mut below: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for folder in &folders {
+        match folder.components().nth(depth) {
+            // ponytail: photos right in a broad folder keep it as their root; backing it up is
+            // then refused with the usual message to choose a folder inside it.
+            None => {
+                if !roots.contains(&common) {
+                    roots.push(common.clone());
+                }
+            }
+            Some(next) => below
+                .entry(common.join(next))
+                .or_default()
+                .push(folder.clone()),
+        }
+    }
+    for group in below.into_values() {
+        roots.extend(group_roots(group, home));
+    }
+    roots
+}
+/// Each file's root and its path under it, `/`-separated.
+fn place(roots: &[PathBuf], file: &Path) -> Option<(usize, String)> {
+    roots.iter().enumerate().find_map(|(index, root)| {
+        let relative = file.strip_prefix(root).ok()?;
+        let parts: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        (!parts.is_empty()).then(|| (index, parts.join("/")))
+    })
+}
+
 /// A 0–5 star rating from whatever number the catalog stores.
 fn stars(value: Option<f64>) -> u8 {
     value.map_or(0, |value| value.round().clamp(0.0, 5.0) as u8)

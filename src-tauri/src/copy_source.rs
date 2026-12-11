@@ -593,8 +593,23 @@ impl CopyApproval {
         max_item_bytes: u64,
         allow_download: bool,
     ) -> Result<Self, String> {
+        Self::approve_folder(saved, identity, root, max_item_bytes, allow_download, false)
+    }
+    /// `library`: FL-1039, a Photos library's `originals` folder read for its catalog.
+    pub(crate) fn approve_folder(
+        saved: &SavedConnection,
+        identity: &DeviceIdentity,
+        root: &Path,
+        max_item_bytes: u64,
+        allow_download: bool,
+        library: bool,
+    ) -> Result<Self, String> {
         // Reuse the preview's broad-root and package refusals, without opening media.
-        crate::photo_sources::inventory(root, 1)?;
+        if library {
+            crate::photo_sources::library_inventory(root, 1)?;
+        } else {
+            crate::photo_sources::inventory(root, 1)?;
+        }
         Self::approve_root(
             saved,
             identity,

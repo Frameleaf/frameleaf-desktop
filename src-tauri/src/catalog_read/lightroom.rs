@@ -9,8 +9,8 @@
 //!   nested through `parent`) and `AgLibraryCollectionImage`.
 //! - `AgLibraryIPTC`: `caption`, and `title` where the version keeps it there.
 use super::{
-    column, columns, integer, label, long_text, number, stars, text, Catalog, Collection, Details,
-    Photo,
+    column, columns, integer, label, long_text, number, pairs, stars, text, Catalog, Collection,
+    Details, Photo, MAX_COLLECTIONS, MAX_DEPTH, MAX_KEYWORDS,
 };
 use rusqlite::Connection;
 use std::{
@@ -20,10 +20,6 @@ use std::{
 
 const COLLECTION: &str = "com.adobe.ag.library.collection";
 const SMART_COLLECTION: &str = "com.adobe.ag.library.smart_collection";
-/// The server takes at most this many of each per photo, and this deep a collection path.
-const MAX_KEYWORDS: usize = 500;
-const MAX_COLLECTIONS: usize = 200;
-const MAX_DEPTH: usize = 16;
 
 /// Lightroom Classic keeps `<catalog>.lock` next to a catalog it has open.
 pub(super) fn lock_file(path: &Path) -> PathBuf {
@@ -185,26 +181,6 @@ pub(super) fn read(connection: &Connection) -> Result<Catalog, String> {
     }
     catalog.keywords = used_keywords.len() as u64;
     Ok(catalog)
-}
-
-/// `(left, right)` id pairs from a join table, or none when the table or a column is missing.
-fn pairs(connection: &Connection, table: &str, left: &str, right: &str) -> Vec<(i64, i64)> {
-    let have = columns(connection, table);
-    if !have.contains(left) || !have.contains(right) {
-        return Vec::new();
-    }
-    let Ok(mut statement) = connection.prepare(&format!("SELECT {left}, {right} FROM {table}"))
-    else {
-        return Vec::new();
-    };
-    statement
-        .query_map([], |row| Ok((integer(row, 0), integer(row, 1))))
-        .map(|rows| {
-            rows.flatten()
-                .filter_map(|pair| Some((pair.0?, pair.1?)))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Each keyword's place in the tree, outermost first and `|`-separated: `Places|Italy|Rome`.

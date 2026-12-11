@@ -115,3 +115,46 @@ test('a read catalog says when and what came across', () => {
   const local = new Date(2026, 11, 5, 10, 42).getTime();
   assert.equal(lastRead(local), '5 December at 10:42');
 });
+
+test('FL-1039: Capture One and Photos read with their own words', () => {
+  const studio = summary({
+    app: 'captureone', name: 'Studio 2026', path: '/Users/taylor/Pictures/Capture One/Studio 2026.cocatalog',
+    counts: { found: 21_640, missing: 46, keywords: 612, collections: 37, smart: 9, variants: 64 },
+  });
+  assert.deepEqual(tiles(studio).map(tile => [tile.label, tile.note]), [
+    ['Photos found', 'In 3 folders'], ['Missing or offline', 'Skipped for now'], ['Keywords', 'With their hierarchy'], ['Albums', 'Stay albums'],
+  ]);
+  assert.deepEqual(skippedRows(studio).map(row => row.sub), [
+    '9 are skipped. They are saved searches, not lists of photos, so there is nothing to bring over.',
+    'Your edits stay in Capture One. Your library gets each photo as the camera made it.',
+    'The original is imported once; 64 extra variants are noted.',
+  ]);
+  assert.match(lockedMessage({ ...studio, snapshot: true }), /^“Studio 2026” is open in Capture One/);
+
+  const library = summary({
+    app: 'photos', name: 'Photos Library', path: '/Users/taylor/Pictures/Photos Library.photoslibrary',
+    counts: { found: 26_480, missing: 642, keywords: 138, collections: 96, smart: 7, variants: 0 },
+    roots: [{ path: '/Users/taylor/Pictures/Photos Library.photoslibrary/originals', name: 'Photos Library', photos: 25_838, present: true, drive: null }],
+    missing: [{ where: 'iCloud Photos', count: 642, reason: 'icloud', drive: null }],
+  });
+  assert.deepEqual(tiles(library), [
+    { label: 'Photos and videos found', value: '26,480', note: 'In your Photos library' },
+    { label: 'Not on this Mac', value: '642', note: 'Skipped for now' },
+    { label: 'Keywords', value: '138', note: 'On the same photos' },
+    { label: 'Albums', value: '96', note: 'Stay albums' },
+  ]);
+  assert.equal(missingTitle(642, 'photos'), '642 originals aren’t on this Mac');
+  assert.match(missingNote(library.missing), /Download Originals to this Mac/);
+  assert.equal(missingLine(library.missing[0]!, 'photos'), '642 originals · the original is kept in iCloud, not on this Mac');
+  assert.equal(
+    broughtLine({ ...record(), ...library, brought: 25_838 }),
+    '25,838 photos and videos, 138 keywords and 96 albums brought in',
+  );
+
+  // Before macOS lets Frameleaf in, nothing is counted.
+  const waiting = { ...library, permission: true };
+  assert.equal(pageState(waiting, [], []), 'permission');
+  assert.deepEqual(pagePill('permission'), ['off', 'Needs permission']);
+  assert.equal(skippedRows(waiting)[0]!.sub, 'They are saved searches, not lists of photos, so there is nothing to bring over.');
+  assert.equal(rootRow(waiting.roots[0]!, 'permission', null, []).sub, '/Users/taylor/Pictures/Photos Library.photoslibrary/originals');
+});

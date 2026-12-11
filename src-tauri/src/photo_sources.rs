@@ -55,11 +55,30 @@ pub(crate) enum Pin<'a> {
     /// A dropped folder: the same root, on any volume a camera import may use.
     Dropped(&'a str),
     Camera(&'a MediaIdentity),
+    /// FL-1039: the `originals` folder of an Apple Photos library, read for its catalog only (its
+    /// watched folder backs up just the files the library shows; see `catalogs::allowed`). Like
+    /// `Watched` once approved (`Some`), and the one root that may sit inside a Photos library.
+    Library(Option<&'a str>),
 }
 
 /// A bounded metadata preview, never a content read or a persistent source grant.
 pub fn inventory(root: &Path, limit: usize) -> Result<FolderInventory, String> {
     walk(root, limit, Pin::Unpinned, false, &mut |_| Ok(true)).map(|scan| scan.inventory)
+}
+
+/// FL-1039: the preview of a Photos library's `originals` folder, for its catalog.
+pub(crate) fn library_inventory(root: &Path, limit: usize) -> Result<FolderInventory, String> {
+    walk(root, limit, Pin::Library(None), false, &mut |_| Ok(true)).map(|scan| scan.inventory)
+}
+
+/// `<name>.photoslibrary/originals`, and nothing else inside a Photos library.
+fn library_originals(root: &Path) -> bool {
+    root.file_name().is_some_and(|name| name == "originals")
+        && root.parent().and_then(Path::file_name).is_some_and(|name| {
+            name.to_string_lossy()
+                .to_lowercase()
+                .ends_with(".photoslibrary")
+        })
 }
 
 /// Bind a removable-media preview to the directory that was actually scanned.
@@ -189,12 +208,23 @@ fn walk(
     if !root.is_absolute() || root.parent().is_none() || limit == 0 || limit > MAX_ENTRIES {
         return Err("source_folder_invalid".into());
     }
-    if root.components().any(|part| {
+    let library = matches!(pin, Pin::Library(_));
+    if library && !library_originals(root) {
+        return Err("source_package_requires_provider".into());
+    }
+    let package = |part: std::path::Component<'_>| {
         let value = part.as_os_str().to_string_lossy().to_lowercase();
         [".photoslibrary", ".photolibrary", ".app", ".bundle"]
             .iter()
             .any(|suffix| value.ends_with(suffix))
-    }) {
+    };
+    // A Photos library's own `originals` folder is read only for its catalog.
+    let outside = if library {
+        root.parent().and_then(Path::parent).unwrap_or(root)
+    } else {
+        root
+    };
+    if outside.components().any(package) {
         return Err("source_package_requires_provider".into());
     }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
@@ -206,7 +236,9 @@ fn walk(
     }
     let dir = crate::source_metadata::open_preview_root(root)?;
     let approved_root = match pin {
-        Pin::Watched(expected) | Pin::Dropped(expected) => Some(expected),
+        Pin::Watched(expected) | Pin::Dropped(expected) | Pin::Library(Some(expected)) => {
+            Some(expected)
+        }
         _ => None,
     };
     let media = match pin {
@@ -218,7 +250,7 @@ fn walk(
             return Err("source_root_changed".into());
         }
     }
-    if matches!(pin, Pin::Watched(_)) {
+    if matches!(pin, Pin::Watched(_) | Pin::Library(Some(_))) {
         let directory = dir
             .try_clone()
             .map_err(|_| "source_folder_unavailable")?
@@ -895,6 +927,29 @@ mod root_tests {
         std::os::unix::fs::symlink(&actual, &alias).unwrap();
         assert!(super::covers_home(&actual, &alias));
         assert!(!super::covers_home(&actual.join("Photos"), &alias));
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
+    fn only_a_photos_library_s_originals_folder_is_read_and_only_for_its_catalog() {
+        let parent =
+            std::env::temp_dir().join(format!("frameleaf-library-{}", uuid::Uuid::new_v4()));
+        let library = parent.join("Test.photoslibrary");
+        std::fs::create_dir_all(library.join("originals/A")).unwrap();
+        std::fs::create_dir_all(library.join("resources")).unwrap();
+        std::fs::write(library.join("originals/A/1.jpg"), b"photo").unwrap();
+        let originals = library.join("originals");
+        // A folder chosen in Folders to back up never reaches inside a library.
+        assert_eq!(
+            super::inventory(&originals, 100).err().as_deref(),
+            Some("source_package_requires_provider")
+        );
+        assert_eq!(super::library_inventory(&originals, 100).unwrap().photos, 1);
+        for other in [library.clone(), library.join("resources"), parent.clone()] {
+            assert_eq!(
+                super::library_inventory(&other, 100).err().as_deref(),
+                Some("source_package_requires_provider")
+            );
+        }
         std::fs::remove_dir_all(parent).unwrap();
     }
 }

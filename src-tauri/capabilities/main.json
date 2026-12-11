@@ -97,6 +97,8 @@
     "allow-catalog-list",
     "allow-read-catalog-again",
     "allow-show-catalog",
+    "allow-review-catalog-again",
+    "allow-open-catalog-access",
     "allow-photo-import-history",
     "allow-retry-photo-import",
     "allow-prepare-photo-import",

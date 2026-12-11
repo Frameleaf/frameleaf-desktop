@@ -26,6 +26,8 @@ struct Selection {
     path: PathBuf,
     root: Option<String>,
     media: Option<MediaIdentity>,
+    /// FL-1039: a Photos library's `originals` folder, chosen for its catalog.
+    library: bool,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,17 +103,27 @@ impl SourceConsent {
     }
     pub fn select(&self, generation: u64, path: PathBuf) -> Result<SelectedFolder, String> {
         let inventory = photo_sources::inventory(&path, photo_sources::MAX_ENTRIES)?;
-        self.remember(generation, path, inventory)
+        self.remember(generation, path, inventory, false)
     }
     pub fn select_camera(&self, generation: u64, path: PathBuf) -> Result<SelectedFolder, String> {
         let inventory = photo_sources::camera_inventory(&path, photo_sources::MAX_ENTRIES)?;
-        self.remember(generation, path, inventory)
+        self.remember(generation, path, inventory, false)
+    }
+    /// FL-1039: a Photos library's `originals` folder, for the library's catalog.
+    pub(crate) fn select_library(
+        &self,
+        generation: u64,
+        path: PathBuf,
+    ) -> Result<SelectedFolder, String> {
+        let inventory = photo_sources::library_inventory(&path, photo_sources::MAX_ENTRIES)?;
+        self.remember(generation, path, inventory, true)
     }
     fn remember(
         &self,
         generation: u64,
         path: PathBuf,
         mut inventory: FolderInventory,
+        library: bool,
     ) -> Result<SelectedFolder, String> {
         let mut pending = self
             .pending
@@ -126,6 +138,7 @@ impl SourceConsent {
             path,
             root: inventory.root_identity.take(),
             media: inventory.media_identity.take(),
+            library,
         });
         Ok(SelectedFolder {
             selection_id,
@@ -179,13 +192,14 @@ impl SourceConsent {
                 }
             })?
         } else {
-            CopyApproval::approve(
+            CopyApproval::approve_folder(
                 saved,
                 identity,
                 path,
                 // FL-1268: no per-file ceiling; staging space and the server's limit decide.
                 crate::copy_source::UNLIMITED_ITEM_BYTES,
                 allow_download,
+                selection.library,
             )?
         };
         let name = source_label(

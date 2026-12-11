@@ -26,6 +26,8 @@ use tauri::{AppHandle, State, WebviewWindow};
 /// The server's limit per request (`PhotoSourceCatalogMetadataDto.items`).
 const BATCH: usize = 500;
 const LEDGER: &str = "verified-items.jsonl";
+/// FL-1039: the originals a Photos library's watched folder may back up.
+const ALLOWED: &str = "catalog-allowed.txt";
 /// The catalog chosen on the page and shown for review, until it is read or another is chosen.
 static REVIEW: std::sync::Mutex<Option<(App, PathBuf)>> = std::sync::Mutex::new(None);
 /// One read at a time, so two never send the same photos or overwrite each other's record.
@@ -47,6 +49,43 @@ pub(crate) fn record_verified(journal: &Path, relative: &str, item: &str) {
     let _ = options
         .open(journal.join(LEDGER))
         .and_then(|mut file| writeln!(file, "{line}"));
+}
+
+/// FL-1039: for a Photos library's watched folder, the only files it may back up: those the
+/// library shows, as last read. Never a hidden photo, so nothing until the library has been read.
+/// `None` for any other folder.
+pub(crate) fn allowed(
+    journal: &Path,
+    consent: &crate::source_consent::Consent,
+) -> Option<std::collections::HashSet<String>> {
+    let library = consent
+        .catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.app == App::Photos.server_id());
+    library.then(|| allowed_in(journal))
+}
+fn allowed_in(journal: &Path) -> std::collections::HashSet<String> {
+    crate::runtime_store::read_bounded(&journal.join(ALLOWED), 256 << 20)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+/// Writes the files a Photos library's watched folder may back up, all at once.
+fn write_allowed(base: &Path, source: &str, files: &[&str]) -> Result<(), String> {
+    if uuid::Uuid::parse_str(source).is_err() {
+        return Err("catalog_storage_failed".into());
+    }
+    crate::runtime_store::private_directory(&base.join("photo-imports"))?;
+    let journal = base.join("photo-imports").join(source);
+    crate::runtime_store::private_directory(&journal)?;
+    let temporary = journal.join(format!(".{ALLOWED}.tmp"));
+    std::fs::write(&temporary, files.join("\n"))
+        .and_then(|_| std::fs::rename(&temporary, journal.join(ALLOWED)))
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+            "catalog_storage_failed".into()
+        })
 }
 
 /// Each verified file of a source (`/`-separated, under its folder) and its newest source item.
@@ -297,6 +336,21 @@ async fn refresh(
             save(folder, record)?;
         }
     }
+    // A Photos library's folder backs up what the library shows now, and nothing hidden.
+    if kind == App::Photos {
+        for (index, root) in record.summary.roots.iter().enumerate() {
+            let Some(source) = record.sources.get(&root.path) else {
+                continue;
+            };
+            let files: Vec<&str> = catalog
+                .photos
+                .iter()
+                .filter(|photo| photo.root == index)
+                .map(|photo| photo.relative.as_str())
+                .collect();
+            write_allowed(base, source, &files)?;
+        }
+    }
     // Counted before the notes are read, so a file verified meanwhile is read next time.
     let sources: Vec<String> = record.sources.values().cloned().collect();
     let verified = folder_watch::verified(app, saved, &sources);
@@ -404,6 +458,20 @@ pub(crate) async fn choose_catalog(
             App::Lightroom => dialog
                 .set_title("Choose a Lightroom Classic catalog")
                 .add_filter("Lightroom Classic catalog", &["lrcat"]),
+            // A Mac shows the `.cocatalog` package as one file; on Windows it's a folder, and
+            // the database inside it is the file to choose.
+            App::CaptureOne => dialog
+                .set_title("Choose a Capture One catalog")
+                .add_filter("Capture One catalog", &["cocatalog", "cocatalogdb"]),
+            App::Photos => {
+                let dialog = dialog
+                    .set_title("Choose your Photos library")
+                    .add_filter("Photos library", &["photoslibrary"]);
+                match std::env::var_os("HOME") {
+                    Some(home) => dialog.set_directory(PathBuf::from(home).join("Pictures")),
+                    None => dialog,
+                }
+            }
         };
         dialog.blocking_pick_file()
     })
@@ -412,10 +480,56 @@ pub(crate) async fn choose_catalog(
     let Some(picked) = picked else {
         return Ok(None);
     };
-    let path = picked.into_path().map_err(|_| "catalog_unavailable")?;
-    let (_, summary, _) = read(kind, path.clone(), base).await?;
+    let path = catalog_read::location(kind, picked.into_path().map_err(|_| "catalog_unavailable")?);
+    let summary = review(kind, &path, base).await?;
     *REVIEW.lock().map_err(|_| "catalog_review_required")? = Some((kind, path));
     Ok(Some(summary))
+}
+
+/// The review of a catalog. A Photos library macOS hasn't let Frameleaf read shows that instead.
+async fn review(kind: App, path: &Path, base: PathBuf) -> Result<Summary, String> {
+    match read(kind, path.to_path_buf(), base).await {
+        Ok((_, summary, _)) => Ok(summary),
+        Err(code) if code == "catalog_permission_required" && kind == App::Photos => {
+            Ok(catalog_read::needs_permission(kind, path))
+        }
+        Err(code) => Err(code),
+    }
+}
+
+/// FL-1039: the catalog under review read again, once the person may have let Frameleaf in.
+#[tauri::command]
+pub(crate) async fn review_catalog_again(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Summary, String> {
+    crate::require_local(&window)?;
+    session(&state).await?;
+    let (kind, path) = REVIEW
+        .lock()
+        .map_err(|_| "catalog_review_required")?
+        .clone()
+        .ok_or("catalog_review_required")?;
+    review(kind, &path, crate::import_base(&app)?).await
+}
+
+/// FL-1039: Allow Access…: opens the Mac's Full Disk Access settings, where Frameleaf is let in.
+/// ponytail: Full Disk Access because the library's database is read directly; a PhotoKit
+/// helper would ask for Photos access in place.
+#[tauri::command]
+pub(crate) async fn open_catalog_access(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    crate::require_local(&window)?;
+    app.opener()
+        .open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            None::<&str>,
+        )
+        .map_err(|_| "catalog_unavailable".into())
 }
 
 /// Back Up and Read: backs up the reviewed catalog's folders and reads its details in.
@@ -544,6 +658,7 @@ mod tests {
                 drive: None,
             }],
             missing: Vec::new(),
+            permission: false,
         }
     }
     fn photo(key: &str, relative: &str, rating: u8) -> Photo {
@@ -633,6 +748,24 @@ mod tests {
         assert_eq!(found.get("2024/a.jpg").map(String::as_str), Some("item-3"));
         assert_eq!(found.get("2024/b.jpg").map(String::as_str), Some("item-2"));
         assert!(ledger(&base, "../elsewhere").is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_photos_library_backs_up_only_what_it_was_last_read_to_show() {
+        let base = std::env::temp_dir().join(format!("frameleaf-allowed-{}", uuid::Uuid::new_v4()));
+        let source = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let journal = base.join("photo-imports").join(source);
+        // Before the library is read, nothing may go.
+        assert!(allowed_in(&journal).is_empty());
+        write_allowed(&base, source, &["A/1.heic", "B/2.jpg"]).unwrap();
+        let allowed = allowed_in(&journal);
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed.contains("A/1.heic") && !allowed.contains("C/3.jpg"));
+        // Read again with nothing left to show: nothing may go.
+        write_allowed(&base, source, &[]).unwrap();
+        assert!(allowed_in(&journal).is_empty());
+        assert!(write_allowed(&base, "../elsewhere", &[]).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 }
