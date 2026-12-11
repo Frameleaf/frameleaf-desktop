@@ -50,6 +50,18 @@ pub struct Consent {
     pub(crate) watch: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) watch_paused: bool,
+    /// FL-1038: the photo catalog this folder is backed up for, told to the server on registering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) catalog: Option<CatalogMarker>,
+}
+/// FL-1038: a photo catalog as the server knows it (`PhotoSourceCatalog`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CatalogMarker {
+    /// `lightroom-classic`
+    pub app: String,
+    pub catalog_id: String,
+    pub name: String,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +203,7 @@ impl SourceConsent {
             registered: false,
             watch,
             watch_paused: false,
+            catalog: None,
         };
         persist(&consent)?;
         pending.selected = None;
@@ -274,6 +287,7 @@ impl Consent {
             registered: false,
             watch: false,
             watch_paused: false,
+            catalog: None,
         })
     }
 
@@ -332,7 +346,11 @@ impl Consent {
         }
     }
     fn request(&self, saved: &SavedConnection) -> Value {
-        json!({"id":self.approval.source_id(),"deviceId":saved.device_id,"kind":"folder","mode":"copy","name":source_label(&self.name),"scopeFingerprint":self.approval.fingerprint()})
+        let mut request = json!({"id":self.approval.source_id(),"deviceId":saved.device_id,"kind":"folder","mode":"copy","name":source_label(&self.name),"scopeFingerprint":self.approval.fingerprint()});
+        if let Some(catalog) = &self.catalog {
+            request["catalog"] = json!(catalog);
+        }
+        request
     }
     fn accept(&self, saved: &SavedConnection, ack: &Value) -> Result<(), String> {
         let request = self.request(saved);
@@ -621,6 +639,26 @@ mod tests {
         }
         ack["revokedAt"] = serde_json::json!("2026-10-16T00:00:00Z");
         assert!(consent.accept(&saved(), &ack).is_err());
+        // FL-1038: a folder backed up for a catalog names the catalog, and the server must echo it.
+        let mut consent = consent;
+        consent.catalog = Some(CatalogMarker {
+            app: "lightroom-classic".into(),
+            catalog_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            name: "Taylor Photos.lrcat".into(),
+        });
+        let request = consent.request(&saved());
+        assert_eq!(
+            request["catalog"],
+            serde_json::json!({"app":"lightroom-classic","catalogId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Taylor Photos.lrcat"})
+        );
+        let mut ack = request.clone();
+        ack["revokedAt"] = serde_json::Value::Null;
+        assert!(consent.accept(&saved(), &ack).is_ok());
+        ack.as_object_mut().unwrap().remove("catalog");
+        assert!(consent.accept(&saved(), &ack).is_err());
+        let stored: Consent =
+            serde_json::from_value(serde_json::to_value(&consent).unwrap()).unwrap();
+        assert_eq!(stored.catalog, consent.catalog);
         std::fs::remove_dir(root).unwrap();
     }
     #[test]

@@ -1,6 +1,8 @@
 mod accelerated_pack;
 mod camera_identity;
 mod camera_sources;
+mod catalog_read;
+mod catalogs;
 pub mod cloud_account;
 pub mod computer_backup;
 mod computer_backup_cloud;
@@ -1069,6 +1071,8 @@ pub fn run() {
             if let Ok(base) = import_base(app.handle()) {
                 folder_watch::apply_status_icon(app.handle(), folder_watch::options(&base));
             }
+            // FL-1038: catalogs are read in from here, whichever page is open.
+            catalogs::start(app.handle());
             updates::observe_restart(app.handle());
             #[cfg(target_os = "macos")]
             if let Err(error) = native_chrome::install_app_menu(app.handle()) {
@@ -1211,6 +1215,11 @@ pub fn run() {
             folder_watch::control_all_folders,
             folder_watch::folder_options,
             folder_watch::set_folder_options,
+            catalogs::choose_catalog,
+            catalogs::start_catalog,
+            catalogs::catalog_list,
+            catalogs::read_catalog_again,
+            catalogs::show_catalog,
             keep_offline::keep_offline_status,
             keep_offline::keep_offline_set_rules,
             keep_offline::keep_offline_set_options,
