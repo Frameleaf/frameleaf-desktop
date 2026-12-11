@@ -203,6 +203,7 @@ const messages: Record<string, string> = {
   source_watch_local_required: 'Choose a local folder for automatic import.',
   source_watch_history_full: 'This watched folder reached its import history limit. Existing verified copies are kept.',
   source_run_terminal: 'The server stopped this copy. Remove the folder permission before starting again.',
+  source_revoked: 'This folder was removed from Frameleaf on your server. Copies already there stay.',
   source_item_changed: 'A selected file changed after the scan. This copy is paused; the original and staged data are kept.',
   source_cloud_copy_pending: 'Frameleaf can’t copy from this OneDrive or other cloud-synced folder on Windows. Copy the photos you want into an ordinary folder on this PC, such as Pictures, then choose that folder.',
   source_capacity_unavailable: 'Available storage space could not be checked. Reconnect the photo-source and app-storage volumes, then resume.',

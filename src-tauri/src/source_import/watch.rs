@@ -384,6 +384,31 @@ fn needs_person(code: &str) -> bool {
 }
 /// FL-1645: the folder was removed from Frameleaf on the server. The watcher stops; copies stay.
 pub(crate) const REVOKED: &str = "source_revoked";
+const REVOKED_MARK: &str = "revoked.json";
+/// The server's answer about this folder, unless the person stops the watcher first.
+async fn removed(
+    client: &Client,
+    origin: &url::Url,
+    saved: &SavedConnection,
+    consent: &Consent,
+    cancel: &AtomicBool,
+    wake: &tokio::sync::Notify,
+) -> Option<bool> {
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel, wake) => None,
+        answer = consent.removed_on_server(client, origin, saved) => answer,
+    }
+}
+/// Whether a folder marked as removed stays stopped, given the server's answer now. Only the
+/// server taking the folder again clears the mark; no answer leaves it.
+fn stays_revoked(journal: &Journal, answer: Option<bool>) -> bool {
+    if answer == Some(false) {
+        let _ = std::fs::remove_file(journal.root.join(REVOKED_MARK));
+        return false;
+    }
+    true
+}
 fn retryable(code: &str) -> bool {
     !needs_person(code)
 }
@@ -419,6 +444,14 @@ pub(super) async fn run(
     transfer: &ImportTransfer,
 ) -> Result<(), String> {
     let approval = consent.approval(saved, identity)?;
+    if journal.read::<bool>(REVOKED_MARK, identity).is_ok()
+        && stays_revoked(
+            journal,
+            removed(client, origin, saved, consent, cancel, wake).await,
+        )
+    {
+        return Err(REVOKED.into());
+    }
     let batch = batch(journal)?;
     let mut observed = HashSet::new();
     let mut sealed = Sealed::default();
@@ -521,9 +554,13 @@ pub(super) async fn run(
             // "Not found" for a folder the server removed is final; for anything else it passes.
             Err(code)
                 if code == "server_http_404"
-                    && consent.removed_on_server(client, origin, saved).await =>
+                    && removed(client, origin, saved, consent, cancel, wake).await
+                        == Some(true) =>
             {
-                return Err(REVOKED.into())
+                // Kept, so a restart (or a changed option starting every folder) does not
+                // show it as watched again.
+                journal.write(REVOKED_MARK, &true, identity)?;
+                return Err(REVOKED.into());
             }
             Err(code) if retryable(&code) => {
                 failures += 1;
@@ -571,34 +608,36 @@ mod tests {
     #[tokio::test]
     async fn a_folder_removed_on_the_server_is_told_from_one_the_server_still_has() {
         use crate::copy_upload::tests::{protocol, Server};
-        let (base, saved, _, consent) = watched();
+        let (base, saved, identity, consent) = watched();
         let client = reqwest::Client::new();
         let server = Server::new(vec![
             protocol(409, "", r#"{"message":"photo_source_identity_changed"}"#),
             protocol(200, "", "{}"),
             protocol(404, "", r#"{"message":"Photo source unavailable"}"#),
         ]);
-        assert!(
-            consent
-                .removed_on_server(&client, &server.base, &saved)
-                .await
-        );
+        let at = server.base.clone();
+        let ask = || consent.removed_on_server(&client, &at, &saved);
+        assert_eq!(ask().await, Some(true));
         // The server has it, or the sign-in itself is what it cannot find: keep trying.
-        assert!(
-            !consent
-                .removed_on_server(&client, &server.base, &saved)
-                .await
-        );
-        assert!(
-            !consent
-                .removed_on_server(&client, &server.base, &saved)
-                .await
-        );
+        assert_eq!(ask().await, Some(false));
+        assert_eq!(ask().await, Some(false));
         let requests = server.requests.lock().unwrap();
         assert!(requests
             .iter()
             .all(|(head, _)| head.starts_with("POST /api/photo-sources ")));
         drop(requests);
+        drop(server);
+        // A server that cannot be reached gives no answer, which is not a "no".
+        assert_eq!(ask().await, None);
+
+        // A removed folder stays stopped across restarts until the server takes it again.
+        let journal = Journal::new(&base, consent.source_id()).unwrap();
+        journal.write(REVOKED_MARK, &true, &identity).unwrap();
+        assert!(stays_revoked(&journal, None));
+        assert!(stays_revoked(&journal, Some(true)));
+        assert!(journal.read::<bool>(REVOKED_MARK, &identity).is_ok());
+        assert!(!stays_revoked(&journal, Some(false)));
+        assert!(journal.read::<bool>(REVOKED_MARK, &identity).is_err());
         let _ = fs::remove_dir_all(base);
     }
 
