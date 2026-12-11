@@ -17,6 +17,7 @@ const notErrorCodes = new Set([
   'native_runtime', 'native_qualification', // names of the runtime's two launch modes
   'x86_64', // CPU architecture reported at enrollment
   'email_code', 'recovery_code', // sign-in method names
+  'photo_source_identity_changed', // the server's reply that tells a removed folder apart (FL-1645); never shown
 ]);
 
 // The components that still hold the only copy for some codes. Every other file's copy is in

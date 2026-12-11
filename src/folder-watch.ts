@@ -3,7 +3,7 @@
 import { formatBytes, importProgress, type OverallProgress } from './ui-state.ts';
 
 export type FolderStatus = 'watching' | 'uploading' | 'waiting' | 'needs-you' | 'paused';
-export type FolderReason = 'server' | 'metered' | 'battery' | 'drive' | 'access' | 'unregistered' | 'other';
+export type FolderReason = 'server' | 'metered' | 'battery' | 'drive' | 'access' | 'unregistered' | 'revoked' | 'other';
 export type FolderView = { state: string; total: number; completed: number; logicalBytes: number; code: string | null; overall?: OverallProgress | null };
 export type WatchedFolder = {
   slot: string; id: string; name: string; path: string; album: string | null;
@@ -22,7 +22,7 @@ const pills: Record<FolderStatus, [Tone, string]> = {
   paused: ['off', 'Paused'],
 };
 
-function problem(folder: WatchedFolder): { line: string; fix: Fix } {
+function problem(folder: WatchedFolder): { line: string; fix: Fix | null } {
   switch (folder.reason) {
     case 'drive':
       return folder.drive
@@ -32,6 +32,9 @@ function problem(folder: WatchedFolder): { line: string; fix: Fix } {
       return { line: 'Frameleaf no longer has permission to open this folder. Nothing is lost; backing up carries on once it does.', fix: { label: 'Give Access…', action: 'access' } };
     case 'unregistered':
       return { line: 'Your server hasn’t accepted this folder yet. Nothing is uploaded until it does.', fix: { label: 'Try Again', action: 'resume' } };
+    case 'revoked':
+      // FL-1645: nothing here brings it back, so no fix; Remove… on the row clears it.
+      return { line: 'This folder was removed from Frameleaf on your server. Copies already there stay.', fix: null };
     default:
       return { line: 'Backing up this folder stopped. Nothing is lost; try again, or remove the folder and add it again.', fix: { label: 'Try Again', action: 'resume' } };
   }
