@@ -1,8 +1,8 @@
 <script lang="ts">
   // FL-1038 / FL-1039: Catalogs, per the approved FL-800 mock: choose a catalog, review what comes across,
   // back up its folders (they join Folders to back up) and read its details in; Read Again later.
-  // The backend (catalogs.rs) reads the catalog and talks to the server; catalogs.ts says what each
-  // state shows.
+  // The backend (catalogs.rs) reads the catalog and talks to the server, and reads it in again by
+  // itself as its folders back up (the `catalogs` event); catalogs.ts says what each state shows.
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
@@ -14,7 +14,7 @@
   import { platformFromUserAgent } from '../ui-state';
   import {
     CATALOGS, READ_FOOT, appCopy, broughtLine, doneTitle, foldersTitle, lastRead, lockedMessage, missingLine, missingNote, missingTitle,
-    pagePill, pageState, readingProgress, recordState, rootRow, shouldRead, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
+    pagePill, pageState, readingProgress, recordState, rootRow, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
   } from '../catalogs';
 
   const native = isTauri();
@@ -28,8 +28,6 @@
   let message = $state('');
   let missing = $state<CatalogSummary | null>(null);
   let alive = true;
-  // When each catalog was last read in on its own, so a failing read is not retried in a loop.
-  const tried = new Map<string, number>();
 
   const explain = (error: unknown) => explainError(error, 'That didn’t work. Check the connection to your server and try again.');
   async function run<T>(work: () => Promise<T>, quiet = false): Promise<T | undefined> {
@@ -39,12 +37,13 @@
     finally { busy = false; }
   }
   onMount(() => {
-    let unlisten: UnlistenFn | undefined;
+    const unlisten: UnlistenFn[] = [];
     if (native) void (async () => {
       try {
-        unlisten = await listen<WatchedFolder[]>('folder-watch', event => { if (alive) folders = event.payload; });
-        if (!alive) { unlisten(); return; }
-      } catch { /* The list is read again below. */ }
+        unlisten.push(await listen<WatchedFolder[]>('folder-watch', event => { if (alive) folders = event.payload; }));
+        unlisten.push(await listen<CatalogRecord[]>('catalogs', event => { if (alive) records = event.payload; }));
+        if (!alive) { unlisten.forEach(stop => stop()); return; }
+      } catch { /* The lists are read again below. */ }
       await run(async () => {
         [folders, records] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<CatalogRecord[]>('catalog_list')]);
       });
@@ -54,14 +53,7 @@
       if (review?.permission && !busy) void run(async () => { review = await invoke<CatalogSummary>('review_catalog_again'); }, true);
     };
     window.addEventListener('focus', back);
-    return () => { alive = false; unlisten?.(); window.removeEventListener('focus', back); };
-  });
-
-  // Once a catalog's folders have backed up new photos, read its details in.
-  $effect(() => {
-    if (busy || review) return;
-    const due = records.find(record => shouldRead(record, folders) && Date.now() - (tried.get(record.id) ?? 0) > 60_000);
-    if (due) { tried.set(due.id, Date.now()); void readAgain(due, true); }
+    return () => { alive = false; unlisten.forEach(stop => stop()); window.removeEventListener('focus', back); };
   });
 
   async function choose(kind: string) {
@@ -77,9 +69,10 @@
       records = (await run(() => invoke<CatalogRecord[]>('catalog_list'), true)) ?? records;
     }
   }
-  async function readAgain(record: CatalogRecord, quiet = false) {
-    const list = await run(() => invoke<CatalogRecord[]>('read_catalog_again', { id: record.id }), quiet);
-    if (list) records = list;
+  async function readAgain(record: CatalogRecord) {
+    const list = await run(() => invoke<CatalogRecord[]>('read_catalog_again', { id: record.id }));
+    // A read that stopped keeps what it got to, and why.
+    records = list ?? (await run(() => invoke<CatalogRecord[]>('catalog_list'), true)) ?? records;
   }
   async function show(path: string) { await run(() => invoke('show_catalog', { path })); }
   async function pause(record: CatalogRecord, action: 'pause' | 'resume') {
@@ -94,7 +87,7 @@
   }
 
   const phase = $derived(pageState(review, records, folders));
-  const pill = $derived(pagePill(phase));
+  const pill = $derived(pagePill(phase, records.some(record => record.error !== null)));
   const reading = $derived(records.find(record => recordState(record, folders) === 'reading') ?? null);
   // What the review, locked and reading states describe.
   const shown = $derived<CatalogSummary | null>(review ?? (phase === 'reading' ? reading : null));
@@ -119,7 +112,7 @@
         {@const row = rootRow(root, phase, record, folders)}
         <div class="row">
           <span class="ic" aria-hidden="true"><Icon name={row.icon} /></span>
-          <span class="l"><b>{root.name}</b><small>{row.sub}</small></span>
+          <span class="l"><b>{root.name}</b><small>{row.sub}</small>{#if row.problem}<small><ErrorText text={explain(row.problem)} /></small>{/if}</span>
           <span class="pill {row.pill[0]}"><i aria-hidden="true"></i>{row.pill[1]}</span>
         </div>
       {/each}
@@ -202,6 +195,12 @@
       {@render catalogFolders(review, null)}
     {:else if phase === 'reading' && reading && copy}
       {@const progress = readingProgress(reading, folders)}
+      {#if reading.error}
+        <div class="inline-msg" role="status">
+          <p><ErrorText text={explain(reading.error)} /></p>
+          <button class="btn small" disabled={busy} onclick={() => readAgain(reading)}>Read Again</button>
+        </div>
+      {/if}
       <div>
         <div class="group-head"><h2 class="group-title">{reading.name}</h2></div>
         <div class="group">
@@ -238,9 +237,14 @@
                 <small>{appCopy(record.app).kind} · {record.path}</small>
                 {#if record.lastRead !== null}<small>Last read {lastRead(record.lastRead)} · {broughtLine(record)}</small>{/if}
                 {#if record.counts.missing > 0}<small>{missingTitle(record.counts.missing, record.app)}. They’re picked up on the next read.</small>{/if}
+                {#each record.roots.filter(root => record.problems[root.path]) as root (root.path)}
+                  <small>{root.name}: <ErrorText text={explain(record.problems[root.path])} /></small>
+                {/each}
+                {#if record.error}<small><ErrorText text={explain(record.error)} /></small>{/if}
               </span>
               <span class="row-side">
-                <span class="pill ok"><i aria-hidden="true"></i>Up to date</span>
+                {#if record.error}<span class="pill bad"><i aria-hidden="true"></i>Needs you</span>
+                {:else}<span class="pill ok"><i aria-hidden="true"></i>Up to date</span>{/if}
                 <span class="actions">
                   {#if record.counts.missing > 0}<button class="btn quiet" onclick={() => { missing = record; }}>Show Missing Files…</button>{/if}
                   <button class="btn" disabled={busy} onclick={() => readAgain(record)}>Read Again</button>

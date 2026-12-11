@@ -236,6 +236,32 @@ pub(super) fn verified_count(
     Ok(state.verified.len() as u64 + u64::from(state.segments) * SEGMENT_KEYS as u64)
 }
 
+/// FL-1038: forgets which files of this folder the server verified, so its next pass sends each
+/// one again. Nothing when a batch is under way (false): forgetting then would lose its place.
+/// The folder's job must be stopped.
+pub(super) fn forget_verified(
+    base: &Path,
+    consent: &Consent,
+    identity: &DeviceIdentity,
+) -> Result<bool, String> {
+    let journal = Journal::new(base, consent.source_id())?;
+    let state = WatchState::load(&journal, consent, identity)?;
+    if state.active.is_some() {
+        return Ok(false);
+    }
+    // The state first: segments it no longer counts are only ever written over.
+    match fs::remove_file(journal.root.join(STATE)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err("source_journal_invalid".into())
+        }
+        _ => {}
+    }
+    for index in 0..state.segments {
+        let _ = fs::remove_file(journal.root.join(segment_name(index)));
+    }
+    Ok(true)
+}
+
 pub(super) fn history_run(
     journal: &Journal,
     saved: &SavedConnection,

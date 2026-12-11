@@ -11,9 +11,13 @@ export type CatalogSummary = {
   app: CatalogApp; name: string; path: string; snapshot: boolean; counts: Counts; roots: CatalogRoot[]; missing: MissingGroup[];
   permission?: boolean;
 };
-/** A catalog being read in, or read: its last read and the watched folder of each of its folders. */
+/**
+ * A catalog being read in, or read: its last read, the watched folder of each of its folders, why a
+ * folder isn't backed up (an error code, by folder) and why the last read stopped.
+ */
 export type CatalogRecord = CatalogSummary & {
-  id: string; sources: Record<string, string>; lastRead: number | null; verifiedAtRead: number; brought: number;
+  id: string; sources: Record<string, string>; problems: Record<string, string>; error: string | null;
+  lastRead: number | null; verifiedAtRead: number; brought: number;
 };
 export type Tone = 'ok' | 'wait' | 'off' | 'bad';
 export type PageState = 'empty' | 'review' | 'locked' | 'permission' | 'reading' | 'done';
@@ -188,13 +192,6 @@ export function recordState(record: CatalogRecord, folders: WatchedFolder[]): 'r
   return here > 0 && record.brought === 0 && record.verifiedAtRead === 0 ? 'reading' : 'done';
 }
 
-/** Read the catalog in now: its folders have settled and verified photos since the last read. */
-export function shouldRead(record: CatalogRecord, folders: WatchedFolder[]): boolean {
-  const mine = foldersOf(record, folders);
-  if (mine.length === 0 || mine.some(folder => folder.status === 'uploading' || folder.status === 'waiting')) return false;
-  return record.lastRead === null || verifiedNow(record, folders) > record.verifiedAtRead;
-}
-
 export function pageState(review: CatalogSummary | null, records: CatalogRecord[], folders: WatchedFolder[]): PageState {
   if (review) return review.permission ? 'permission' : review.snapshot ? 'locked' : 'review';
   if (records.some(record => recordState(record, folders) === 'reading')) return 'reading';
@@ -208,7 +205,9 @@ const pills: Record<Exclude<PageState, 'empty'>, [Tone, string]> = {
   reading: ['wait', 'Reading'],
   done: ['ok', 'Up to date'],
 };
-export function pagePill(state: PageState): [Tone, string] | null {
+/** `needsYou`: a read stopped, and the page says why. */
+export function pagePill(state: PageState, needsYou = false): [Tone, string] | null {
+  if (needsYou && (state === 'reading' || state === 'done')) return ['bad', 'Needs you'];
   return state === 'empty' ? null : pills[state];
 }
 
@@ -221,13 +220,16 @@ export function readingProgress(record: CatalogRecord, folders: WatchedFolder[])
 
 /** One row per folder the catalog keeps its photos in. */
 export function rootRow(root: CatalogRoot, state: PageState, record: CatalogRecord | null, folders: WatchedFolder[]): {
-  icon: 'drive' | 'folder'; sub: string; pill: [Tone, string];
+  icon: 'drive' | 'folder'; sub: string; pill: [Tone, string]; problem: string | null;
 } {
   const offline = !root.present;
   const folder = record ? folders.find(item => item.id === record.sources[root.path]) : undefined;
+  const problem = record?.problems[root.path] ?? null;
   let pill: [Tone, string];
   const count = state === 'permission' ? '' : ` · ${plural(root.photos, 'photo', 'photos')}`;
   if (offline) pill = ['off', 'Drive not connected'];
+  else if (problem === 'catalog_folder_not_backed_up') pill = ['off', 'Not backed up'];
+  else if (problem) pill = ['bad', 'Needs you'];
   else if (state !== 'reading') pill = ['ok', 'Will be backed up'];
   else if (folder?.status === 'uploading') pill = ['wait', 'Backing up'];
   else if (folder?.status === 'watching' && (folder.files ?? 0) >= root.photos) pill = ['ok', 'Up to date'];
@@ -236,6 +238,7 @@ export function rootRow(root: CatalogRoot, state: PageState, record: CatalogReco
     icon: root.drive ? 'drive' : 'folder',
     sub: `${root.path}${count}${offline ? ' · backed up when the drive is connected' : ''}`,
     pill,
+    problem,
   };
 }
 export function foldersTitle(roots: CatalogRoot[]): string {

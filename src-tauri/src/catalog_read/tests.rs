@@ -23,9 +23,10 @@ fn slashed(path: &Path) -> String {
 
 /// A catalog with one root folder holding `2024/Rome/` and `2024/Scotland/`:
 /// - 1 `IMG_1.CR2`: 4 stars, pick, Red, keywords Places > Italy > Rome and Food, in collection
-///   "Best" inside the set "Trips", with a title and a caption
+///   "Best" inside the set "Trips" and in the Quick Collection, with a title (in its XMP) and a
+///   caption
 /// - 2 `IMG_2.jpg`: unrated, rejected, no label
-/// - 3 a virtual copy of 1
+/// - 3 a virtual copy of 1, with the keyword Sunset and in the collection "Shortlist"
 /// - 4 `IMG_4.jpg` in Scotland, whose file is not there (moved outside Lightroom)
 /// - 5 `notes.psd`, not a photo the folder backup copies
 /// - 6 `IMG_6.jpg` on a root folder whose drive isn't connected
@@ -70,17 +71,42 @@ fn lightroom(full: bool) -> Fixture {
                (3, 100, 2, 0, 1, NULL, 'Blue'), (4, 102, 5, 0, NULL, NULL, 'Green'), (5, 103, 1, 0, NULL, NULL, ''),
                (6, 104, 3, 0, NULL, NULL, '');
              CREATE TABLE AgLibraryKeyword (id_local INTEGER PRIMARY KEY, name TEXT, parent INTEGER);
-             INSERT INTO AgLibraryKeyword VALUES (1, NULL, NULL), (2, 'Places', 1), (3, 'Italy', 2), (4, 'Rome', 3), (5, 'Food', 1);
+             INSERT INTO AgLibraryKeyword VALUES (1, NULL, NULL), (2, 'Places', 1), (3, 'Italy', 2), (4, 'Rome', 3),
+               (5, 'Food', 1), (6, 'Sunset', 1);
              CREATE TABLE AgLibraryKeywordImage (id_local INTEGER PRIMARY KEY, image INTEGER, tag INTEGER);
-             INSERT INTO AgLibraryKeywordImage VALUES (1, 1, 4), (2, 1, 5), (3, 3, 5);
-             CREATE TABLE AgLibraryCollection (id_local INTEGER PRIMARY KEY, name TEXT, parent INTEGER, creationId TEXT);
-             INSERT INTO AgLibraryCollection VALUES (1, 'Trips', NULL, 'com.adobe.ag.library.group'),
-               (2, 'Best', 1, 'com.adobe.ag.library.collection'),
-               (3, 'Five stars', NULL, 'com.adobe.ag.library.smart_collection');
+             INSERT INTO AgLibraryKeywordImage VALUES (1, 1, 4), (2, 1, 5), (3, 3, 5), (4, 3, 6);
+             CREATE TABLE AgLibraryCollection (id_local INTEGER PRIMARY KEY, name TEXT, parent INTEGER, creationId TEXT,
+               systemOnly REAL);
+             INSERT INTO AgLibraryCollection VALUES (1, 'Trips', NULL, 'com.adobe.ag.library.group', 0),
+               (2, 'Best', 1, 'com.adobe.ag.library.collection', 0),
+               (3, 'Five stars', NULL, 'com.adobe.ag.library.smart_collection', 0),
+               (4, 'quick collection', NULL, 'com.adobe.ag.library.collection', 1),
+               (5, 'Shortlist', NULL, 'com.adobe.ag.library.collection', 0);
              CREATE TABLE AgLibraryCollectionImage (id_local INTEGER PRIMARY KEY, collection INTEGER, image INTEGER);
-             INSERT INTO AgLibraryCollectionImage VALUES (1, 2, 1), (2, 3, 2);
-             CREATE TABLE AgLibraryIPTC (id_local INTEGER PRIMARY KEY, image INTEGER, caption TEXT, title TEXT);
-             INSERT INTO AgLibraryIPTC VALUES (1, 1, '  The Forum at dusk  ', 'Rome');",
+             INSERT INTO AgLibraryCollectionImage VALUES (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 3);
+             CREATE TABLE AgLibraryIPTC (id_local INTEGER PRIMARY KEY, image INTEGER, caption TEXT);
+             INSERT INTO AgLibraryIPTC VALUES (1, 1, '  The Forum at dusk  ');
+             CREATE TABLE Adobe_AdditionalMetadata (id_local INTEGER PRIMARY KEY, image INTEGER, xmp BLOB);",
+        )
+        .unwrap();
+        // Lightroom keeps a photo's XMP compressed after its length; an older version, plain.
+        let xmp = |title: &str| {
+            format!(
+                "<x:xmpmeta><rdf:RDF><rdf:Description><dc:title><rdf:Alt>\
+                 <rdf:li xml:lang=\"x-default\">{title}</rdf:li></rdf:Alt></dc:title>\
+                 </rdf:Description></rdf:RDF></x:xmpmeta>"
+            )
+        };
+        let mut compressed = (xmp("Rome &amp; Ostia").len() as u32)
+            .to_be_bytes()
+            .to_vec();
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, xmp("Rome &amp; Ostia").as_bytes()).unwrap();
+        compressed.extend(encoder.finish().unwrap());
+        db.execute(
+            "INSERT INTO Adobe_AdditionalMetadata VALUES (1, 1, ?1), (2, 2, ?2)",
+            rusqlite::params![compressed, xmp("  ").into_bytes()],
         )
         .unwrap();
     } else {
@@ -130,13 +156,21 @@ fn ratings_flags_labels_keywords_collections_and_captions_come_across() {
             rating: Some(4),
             flag: Some(Some("pick")),
             color_label: Some("Red".into()),
-            keywords: vec!["Food".into(), "Places|Italy|Rome".into()],
-            title: Some("Rome".into()),
+            // Its virtual copy's keyword and collection are its own too.
+            keywords: vec!["Food".into(), "Places|Italy|Rome".into(), "Sunset".into()],
+            title: Some("Rome & Ostia".into()),
             caption: Some("The Forum at dusk".into()),
-            collections: vec![Collection {
-                path: vec!["Trips".into()],
-                name: "Best".into()
-            }],
+            // Not the Quick Collection.
+            collections: vec![
+                Collection {
+                    path: Vec::new(),
+                    name: "Shortlist".into()
+                },
+                Collection {
+                    path: vec!["Trips".into()],
+                    name: "Best".into()
+                }
+            ],
         }
     );
     let second = photo(&catalog, "2");
@@ -145,10 +179,11 @@ fn ratings_flags_labels_keywords_collections_and_captions_come_across() {
     assert_eq!(second.details.color_label, None);
     // The smart collection holding photo 2 is skipped and counted, never an album.
     assert!(second.details.collections.is_empty());
-    assert_eq!((catalog.collections, catalog.smart), (1, 1));
+    assert_eq!(second.details.title, None);
+    assert_eq!((catalog.collections, catalog.smart), (2, 1));
     // Photo 4's details are read even though its file is missing.
     assert_eq!(photo(&catalog, "4").details.flag, Some(None));
-    assert_eq!(catalog.keywords, 2);
+    assert_eq!(catalog.keywords, 3);
     // What the server is sent: no empty lists, and an explicit null flag for neither pick nor
     // reject, which takes back an earlier reject.
     assert_eq!(
@@ -201,8 +236,8 @@ fn missing_and_offline_files_are_listed_never_fatal() {
         Counts {
             found: 4,
             missing: 2,
-            keywords: 2,
-            collections: 1,
+            keywords: 3,
+            collections: 2,
             smart: 1,
             variants: 1
         }
@@ -542,6 +577,78 @@ fn a_photos_library_never_reads_a_hidden_photo_and_changes_nothing() {
 }
 
 #[test]
+fn a_damaged_tree_with_a_loop_ends() {
+    let fixture = lightroom(true);
+    let db = Connection::open(&fixture.catalog).unwrap();
+    // Unnamed levels in a loop, which a count of named levels never stops.
+    db.execute_batch(
+        "INSERT INTO AgLibraryKeyword VALUES (7, 'Loop', 8), (8, NULL, 9), (9, NULL, 8);
+         INSERT INTO AgLibraryKeywordImage VALUES (5, 2, 7);
+         INSERT INTO AgLibraryCollection VALUES (6, NULL, 7, 'com.adobe.ag.library.group', 0),
+           (7, NULL, 6, 'com.adobe.ag.library.group', 0),
+           (8, 'Round', 6, 'com.adobe.ag.library.collection', 0);
+         INSERT INTO AgLibraryCollectionImage VALUES (5, 8, 2);",
+    )
+    .unwrap();
+    drop(db);
+    let scratch = temp();
+    let catalog = read(App::Lightroom, &fixture.catalog, &scratch).unwrap();
+    let second = photo(&catalog, "2");
+    assert_eq!(second.details.keywords, ["Loop"]);
+    assert_eq!(second.details.collections[0].name, "Round");
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+/// The catalog's and its `-wal`'s bytes and modification times.
+fn files(catalog: &Path) -> Vec<(Vec<u8>, std::time::SystemTime)> {
+    [catalog.to_path_buf(), beside(catalog, "-wal")]
+        .iter()
+        .map(|file| {
+            (
+                fs::read(file).unwrap(),
+                fs::metadata(file).unwrap().modified().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn changes_still_in_the_wal_are_read_from_a_snapshot_with_or_without_the_app() {
+    let fixture = lightroom(true);
+    // Lightroom (or anything) still writing: its last change is in the `-wal`, not the catalog.
+    let writer = Connection::open(&fixture.catalog).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             UPDATE Adobe_images SET rating = 1 WHERE id_local = 1;",
+        )
+        .unwrap();
+    assert!(
+        fs::metadata(beside(&fixture.catalog, "-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    // The same files left behind by an app that stopped without folding them in: no lock file.
+    let left = temp();
+    let leftover = left.join("Taylor Photos.lrcat");
+    fs::copy(&fixture.catalog, &leftover).unwrap();
+    fs::copy(beside(&fixture.catalog, "-wal"), beside(&leftover, "-wal")).unwrap();
+    let scratch = temp();
+    for catalog in [&fixture.catalog, &leftover] {
+        let before = files(catalog);
+        let found = read(App::Lightroom, catalog, &scratch).unwrap();
+        assert!(found.snapshot);
+        assert_eq!(photo(&found, "1").details.rating, Some(1));
+        assert_eq!(files(catalog), before);
+    }
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    drop(writer);
+    fs::remove_dir_all(left).unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
 fn folders_to_back_up_are_split_below_anything_too_broad_to_watch() {
     let roots = group_roots(
         vec![
@@ -576,4 +683,9 @@ fn folders_to_back_up_are_split_below_anything_too_broad_to_watch() {
         place(&roots, Path::new("/Users/t/Pictures/A/x/1.jpg")),
         Some((1, "x/1.jpg".into()))
     );
+}
+
+#[test]
+fn invisible_characters_are_left_out_of_a_keyword() {
+    assert_eq!(label("\u{FEFF}Rome\u{200B}", 255).as_deref(), Some("Rome"));
 }

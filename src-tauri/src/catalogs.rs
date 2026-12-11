@@ -6,6 +6,9 @@
 //! A photo is matched to the library through the folder backup: when a file is verified, the
 //! source item it became is noted (`record_verified`), and the catalog's photo under the same root
 //! and relative path is sent with that item's id, which is how the server finds the photo.
+//!
+//! Catalogs are read again here, not by the page (`start`): every minute, a catalog whose folders
+//! have verified photos since its last read is read and what changed is sent.
 use crate::{
     catalog_read::{self, App, Catalog, Summary},
     connection::{normalize_server, SavedConnection},
@@ -17,19 +20,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
 };
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 /// The server's limit per request (`PhotoSourceCatalogMetadataDto.items`).
 const BATCH: usize = 500;
 const LEDGER: &str = "verified-items.jsonl";
 /// FL-1039: the originals a Photos library's watched folder may back up.
 const ALLOWED: &str = "catalog-allowed.txt";
-/// The catalog chosen on the page and shown for review, until it is read or another is chosen.
-static REVIEW: std::sync::Mutex<Option<(App, PathBuf)>> = std::sync::Mutex::new(None);
+/// The catalog chosen on the page and what the review showed, until it is read or another is chosen.
+static REVIEW: std::sync::Mutex<Option<(App, PathBuf, Summary)>> = std::sync::Mutex::new(None);
+const SNAPSHOTS: &str = "catalog-snapshots";
 /// One read at a time, so two never send the same photos or overwrite each other's record.
 static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -120,6 +124,19 @@ struct Record {
     summary: Summary,
     /// Each of the catalog's folders that is backed up, and its watched folder's source id.
     sources: BTreeMap<String, String>,
+    /// The folders the person saw in the review: only these are added to Folders to back up.
+    /// A folder the catalog gains later is listed and left for the person to add.
+    #[serde(default)]
+    approved: BTreeSet<String>,
+    /// Why a folder of the catalog is not backed up (an error code), by folder.
+    #[serde(default)]
+    problems: BTreeMap<String, String>,
+    /// Why the last read stopped, until a read gets through.
+    #[serde(default)]
+    error: Option<String>,
+    /// Watched folders already sent through once more to note their items (`folder_watch::replan`).
+    #[serde(default)]
+    backfilled: BTreeSet<String>,
     /// ponytail: what changed is told by a digest of what was sent for each photo (by the
     /// catalog's own id), not by the catalog's modification times: the whole catalog is read
     /// again each time, which is seconds even for a large one, and only changes are sent.
@@ -137,6 +154,8 @@ pub(crate) struct CatalogView {
     #[serde(flatten)]
     summary: Summary,
     sources: BTreeMap<String, String>,
+    problems: BTreeMap<String, String>,
+    error: Option<String>,
     last_read: Option<u64>,
     verified_at_read: u64,
     brought: u64,
@@ -147,6 +166,8 @@ impl Record {
             id: self.id,
             summary: self.summary,
             sources: self.sources,
+            problems: self.problems,
+            error: self.error,
             last_read: self.last_read,
             verified_at_read: self.verified_at_read,
             brought: self.brought,
@@ -207,7 +228,7 @@ fn list(folder: &Path) -> Vec<CatalogView> {
 }
 
 fn scratch(base: &Path) -> Result<PathBuf, String> {
-    let scratch = base.join("catalog-snapshots");
+    let scratch = base.join(SNAPSHOTS);
     crate::runtime_store::private_directory(&scratch)?;
     Ok(scratch)
 }
@@ -248,6 +269,8 @@ fn changes(
     ledgers: &HashMap<String, HashMap<String, String>>,
 ) -> Vec<(String, String, String, Value)> {
     let mut found = Vec::new();
+    // The server refuses a batch naming one item twice.
+    let mut items = HashSet::new();
     for (photo, here) in catalog.photos.iter().zip(present) {
         let Some(source) = sources.get(&summary.roots[photo.root].path) else {
             continue;
@@ -258,7 +281,7 @@ fn changes(
         else {
             continue;
         };
-        if !here {
+        if !here || !items.insert(item) {
             continue;
         }
         let Ok(mut value) = serde_json::to_value(&photo.details) else {
@@ -293,6 +316,11 @@ async fn post(
         .send()
         .await
         .map_err(|_| "catalog_server_unavailable")?;
+    // Refused for this folder (its source was removed, say): the other folders carry on.
+    let status = response.status().as_u16();
+    if (400..500).contains(&status) && !matches!(status, 401 | 408 | 429) {
+        return Err("catalog_folder_refused".into());
+    }
     let value: Value = transport::json_limit(response, 8 << 20).await?;
     Ok(value["items"]
         .as_array()
@@ -310,8 +338,46 @@ async fn post(
         .unwrap_or_default())
 }
 
-/// Reads the catalog again, backs up any of its folders that has appeared since (a drive that
-/// was connected), and sends what changed for the photos already in the library.
+/// Whether the server takes catalog details: one that does refuses a request with no photos as
+/// invalid (400); one from before catalogs doesn't know the address (404).
+async fn supported(client: &reqwest::Client, saved: &SavedConnection) -> Result<(), String> {
+    let url = normalize_server(&saved.server)?
+        .join(&format!(
+            "api/photo-sources/{}/catalog-metadata",
+            uuid::Uuid::new_v4()
+        ))
+        .map_err(|_| "catalog_server_unavailable")?;
+    let response = client
+        .post(url)
+        .bearer_auth(&saved.token)
+        .json(&json!({ "items": [] }))
+        .send()
+        .await
+        .map_err(|_| "catalog_server_unavailable")?;
+    match response.status().as_u16() {
+        404 | 405 => Err("catalog_server_update_required".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Holds the library while a folder is added or sent through again, as Folders to back up does,
+/// so a switch to another library can't land in between. Fails if it switched during the read.
+async fn hold<'a>(
+    state: &'a DesktopState,
+    saved: &SavedConnection,
+) -> Result<tokio::sync::MutexGuard<'a, Option<SavedConnection>>, String> {
+    let current = state.0.lock().await;
+    let same = current
+        .as_ref()
+        .is_some_and(|now| now.server_id == saved.server_id && now.account_id == saved.account_id);
+    if !same {
+        return Err("sign_in_required".into());
+    }
+    Ok(current)
+}
+
+/// Reads the catalog again and sends what changed for the photos already in the library. Why it
+/// stopped, if it did, is kept with the catalog for the page.
 async fn refresh(
     app: &AppHandle,
     saved: &SavedConnection,
@@ -319,6 +385,21 @@ async fn refresh(
     folder: &Path,
     record: &mut Record,
 ) -> Result<(), String> {
+    let result = read_in(app, saved, base, folder, record).await;
+    record.error = result.as_ref().err().cloned();
+    save(folder, record)?;
+    result
+}
+
+async fn read_in(
+    app: &AppHandle,
+    saved: &SavedConnection,
+    base: &Path,
+    folder: &Path,
+    record: &mut Record,
+) -> Result<(), String> {
+    let client = transport::client()?;
+    supported(&client, saved).await?;
     let kind = App::parse(&record.summary.app)?;
     let (catalog, summary, present) = read(
         kind,
@@ -327,12 +408,58 @@ async fn refresh(
     )
     .await?;
     record.summary = summary;
+    record.problems.clear();
+    let marker = record.marker();
+    // Each folder's watched folder as it is now. One removed from Folders to back up is let go
+    // and not added back; one added there (again) is used. A folder whose drive isn't connected
+    // keeps what it had.
     for root in record.summary.roots.clone() {
-        if root.present && !record.sources.contains_key(&root.path) {
-            let source =
-                folder_watch::add_for_catalog(app, saved, Path::new(&root.path), record.marker())
-                    .await?;
-            record.sources.insert(root.path, source);
+        if !root.present {
+            continue;
+        }
+        let watched = folder_watch::folder_source(app, saved, Path::new(&root.path)).is_some();
+        if !watched && record.sources.remove(&root.path).is_some() {
+            record.approved.remove(&root.path);
+        }
+        if !watched && !record.approved.contains(&root.path) {
+            record
+                .problems
+                .insert(root.path, "catalog_folder_not_backed_up".into());
+            continue;
+        }
+        let state = app.state::<DesktopState>();
+        let held = hold(state.inner(), saved).await?;
+        // A folder that can't be added (eight are already backed up, say) is skipped and says
+        // why; the others carry on.
+        let added =
+            folder_watch::add_for_catalog(app, saved, Path::new(&root.path), marker.clone()).await;
+        drop(held);
+        match added {
+            Ok(source) => {
+                record.sources.insert(root.path, source);
+            }
+            Err(code) => {
+                record.sources.remove(&root.path);
+                record.problems.insert(root.path, code);
+            }
+        }
+        save(folder, record)?;
+    }
+    let sources: Vec<String> = record.sources.values().cloned().collect();
+    // A folder backed up before catalogs noted its items: sent through once more to note them.
+    for source in &sources {
+        if record.backfilled.contains(source)
+            || !ledger(base, source).is_empty()
+            || folder_watch::verified(app, saved, std::slice::from_ref(source)) == 0
+        {
+            continue;
+        }
+        let state = app.state::<DesktopState>();
+        let held = hold(state.inner(), saved).await?;
+        let replanned = folder_watch::replan(app, saved, source).await?;
+        drop(held);
+        if replanned {
+            record.backfilled.insert(source.clone());
             save(folder, record)?;
         }
     }
@@ -352,7 +479,6 @@ async fn refresh(
         }
     }
     // Counted before the notes are read, so a file verified meanwhile is read next time.
-    let sources: Vec<String> = record.sources.values().cloned().collect();
     let verified = folder_watch::verified(app, saved, &sources);
     let ledgers: HashMap<String, HashMap<String, String>> = sources
         .iter()
@@ -373,7 +499,6 @@ async fn refresh(
             .or_default()
             .push((key, digest, value));
     }
-    let client = transport::client()?;
     let mut result = Ok(());
     'send: for (source, items) in by_source {
         for batch in items.chunks(BATCH) {
@@ -392,6 +517,16 @@ async fn refresh(
             .await
             {
                 Ok(answers) => answers,
+                // This folder only: its photos are sent again on the next read.
+                Err(code) if code == "catalog_folder_refused" => {
+                    for (root, mapped) in &record.sources {
+                        if *mapped == source {
+                            record.problems.insert(root.clone(), code.clone());
+                        }
+                    }
+                    break;
+                }
+                // The server can't be reached: nothing more gets through this time.
                 Err(code) => {
                     result = Err(code);
                     break 'send;
@@ -409,7 +544,7 @@ async fn refresh(
             }
         }
     }
-    let keys: std::collections::HashSet<&str> = catalog
+    let keys: HashSet<&str> = catalog
         .photos
         .iter()
         .map(|photo| photo.key.as_str())
@@ -425,8 +560,52 @@ async fn refresh(
         record.last_read = Some(now());
         record.verified_at_read = verified;
     }
-    save(folder, record)?;
     result
+}
+
+/// At launch: clears copies a read cut short left behind, and reads catalogs from here on, every
+/// minute, while their folders have verified photos whose details are still to send.
+pub(crate) fn start(app: &AppHandle) {
+    if let Ok(base) = crate::import_base(app) {
+        let _ = std::fs::remove_dir_all(base.join(SNAPSHOTS));
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            read_due(&app).await;
+        }
+    });
+}
+async fn read_due(app: &AppHandle) {
+    let Some(saved) = app.state::<DesktopState>().0.lock().await.clone() else {
+        return;
+    };
+    // A read the person started is under way.
+    let Ok(_one) = READING.try_lock() else {
+        return;
+    };
+    let Ok(base) = crate::import_base(app) else {
+        return;
+    };
+    let Ok(folder) = store(&base, &saved) else {
+        return;
+    };
+    let mut read = false;
+    for mut record in records(&folder) {
+        let sources: Vec<String> = record.sources.values().cloned().collect();
+        let due = record.last_read.is_none()
+            || folder_watch::verified(app, &saved, &sources) > record.verified_at_read;
+        // Read once the folders settle, not while they upload.
+        if !due || folder_watch::uploading(app, &sources) {
+            continue;
+        }
+        let _ = refresh(app, &saved, &base, &folder, &mut record).await;
+        read = true;
+    }
+    if read {
+        let _ = app.emit_to("main", "catalogs", &list(&folder));
+    }
 }
 
 async fn session(state: &State<'_, DesktopState>) -> Result<SavedConnection, String> {
@@ -482,7 +661,7 @@ pub(crate) async fn choose_catalog(
     };
     let path = catalog_read::location(kind, picked.into_path().map_err(|_| "catalog_unavailable")?);
     let summary = review(kind, &path, base).await?;
-    *REVIEW.lock().map_err(|_| "catalog_review_required")? = Some((kind, path));
+    *REVIEW.lock().map_err(|_| "catalog_review_required")? = Some((kind, path, summary.clone()));
     Ok(Some(summary))
 }
 
@@ -506,12 +685,18 @@ pub(crate) async fn review_catalog_again(
 ) -> Result<Summary, String> {
     crate::require_local(&window)?;
     session(&state).await?;
-    let (kind, path) = REVIEW
+    let (kind, path, _) = REVIEW
         .lock()
         .map_err(|_| "catalog_review_required")?
         .clone()
         .ok_or("catalog_review_required")?;
-    review(kind, &path, crate::import_base(&app)?).await
+    let summary = review(kind, &path, crate::import_base(&app)?).await?;
+    if let Ok(mut review) = REVIEW.lock() {
+        if review.as_ref().is_some_and(|(_, shown, _)| *shown == path) {
+            *review = Some((kind, path, summary.clone()));
+        }
+    }
+    Ok(summary)
 }
 
 /// FL-1039: Allow Access…: opens the Mac's Full Disk Access settings, where Frameleaf is let in.
@@ -542,33 +727,39 @@ pub(crate) async fn start_catalog(
     crate::require_local(&window)?;
     let saved = session(&state).await?;
     let _one = READING.lock().await;
-    let (kind, path) = REVIEW
+    let (_, path, summary) = REVIEW
         .lock()
         .map_err(|_| "catalog_review_required")?
         .clone()
         .ok_or("catalog_review_required")?;
+    // A Photos library macOS hasn't let Frameleaf read yet has nothing to back up.
+    if summary.permission {
+        return Err("catalog_permission_required".into());
+    }
     let base = crate::import_base(&app)?;
     let folder = store(&base, &saved)?;
     let shown = path.to_string_lossy().into_owned();
-    // The same catalog chosen again carries on from its earlier reads.
-    let mut record = match records(&folder)
+    // The same catalog chosen again carries on from its earlier reads. Its review was the read:
+    // the catalog is read once more only to back up and send.
+    let mut record = records(&folder)
         .into_iter()
         .find(|record| record.summary.path == shown)
-    {
-        Some(record) => record,
-        None => {
-            let (_, summary, _) = read(kind, path.clone(), base.clone()).await?;
-            Record {
-                id: uuid::Uuid::new_v4().to_string(),
-                summary,
-                sources: BTreeMap::new(),
-                sent: BTreeMap::new(),
-                last_read: None,
-                verified_at_read: 0,
-                brought: 0,
-            }
-        }
-    };
+        .unwrap_or_else(|| Record {
+            id: uuid::Uuid::new_v4().to_string(),
+            summary: summary.clone(),
+            sources: BTreeMap::new(),
+            approved: BTreeSet::new(),
+            problems: BTreeMap::new(),
+            error: None,
+            backfilled: BTreeSet::new(),
+            sent: BTreeMap::new(),
+            last_read: None,
+            verified_at_read: 0,
+            brought: 0,
+        });
+    record
+        .approved
+        .extend(summary.roots.iter().map(|root| root.path.clone()));
     save(&folder, &record)?;
     if let Ok(mut review) = REVIEW.lock() {
         *review = None;
@@ -588,8 +779,7 @@ pub(crate) async fn catalog_list(
     Ok(list(&store(&crate::import_base(&app)?, &saved)?))
 }
 
-/// Read Again, and the read the page asks for once a catalog's folders are backed up: only what
-/// changed since the last read is sent.
+/// Read Again: only what changed since the last read is sent.
 #[tauri::command]
 pub(crate) async fn read_catalog_again(
     window: WebviewWindow,
@@ -624,7 +814,7 @@ pub(crate) async fn show_catalog(
     let reviewing = REVIEW.lock().ok().and_then(|review| {
         review
             .as_ref()
-            .map(|(_, path)| path.to_string_lossy().into_owned())
+            .map(|(_, path, _)| path.to_string_lossy().into_owned())
     });
     let known = reviewing.as_deref() == Some(path.as_str())
         || records(&store(&crate::import_base(&app)?, &saved)?)
@@ -733,6 +923,30 @@ mod tests {
         let again = changes(&catalog, &summary(), &present, &sources, &sent, &moved);
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].3["itemId"], "item-a2");
+    }
+
+    #[test]
+    fn an_item_is_sent_once_per_read_even_if_two_photos_name_it() {
+        const SOURCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let catalog = Catalog {
+            roots: vec![PathBuf::from("/photos")],
+            photos: vec![photo("1", "a.jpg", 3), photo("2", "a.jpg", 4)],
+            ..Default::default()
+        };
+        let sources = BTreeMap::from([("/photos".to_string(), SOURCE.to_string())]);
+        let ledgers = HashMap::from([(
+            SOURCE.to_string(),
+            HashMap::from([("a.jpg".to_string(), "item-a".to_string())]),
+        )]);
+        let found = changes(
+            &catalog,
+            &summary(),
+            &[true, true],
+            &sources,
+            &BTreeMap::new(),
+            &ledgers,
+        );
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

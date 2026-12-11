@@ -625,14 +625,15 @@ pub(crate) async fn add_watched_folder(
     .await
 }
 
-/// Watches the chosen folder and returns its source id.
+/// Watches the chosen folder. Returns its source id and whether the server took it: one that
+/// didn't is kept, and says so on the page.
 async fn add(
     app: &AppHandle,
     saved: &SavedConnection,
     selection_id: &str,
     album: Option<import_album::Destination>,
     catalog: Option<source_consent::CatalogMarker>,
-) -> Result<String, String> {
+) -> Result<(String, Result<(), String>), String> {
     let identity = credentials::identity()?;
     // A record that can't be read is never overwritten.
     let slot = SLOTS
@@ -670,19 +671,31 @@ async fn add(
             .start(app.clone(), crate::import_base(app)?, saved.clone())
             .await?;
     }
-    Ok(consent.source_id().to_string())
+    Ok((consent.source_id().to_string(), registered))
 }
 
 /// FL-1038: backs up one of a catalog's folders like any folder added here, and returns its
-/// source id. A folder already backed up stays as it is and is used as it is.
+/// source id once the server has taken it. A folder already backed up is used as it is, and
+/// registered now if its server never took it. The caller holds the library (`DesktopState`).
 pub(crate) async fn add_for_catalog(
     app: &AppHandle,
     saved: &SavedConnection,
     path: &Path,
     catalog: source_consent::CatalogMarker,
 ) -> Result<String, String> {
-    if let Some(id) = folder_source(app, saved, path) {
-        return Ok(id);
+    if let Some(known) = find(app, saved, path) {
+        if !known.registered {
+            let mut consent = load(known.slot)?.ok_or("source_approval_required")?;
+            consent.register(saved, &credentials::identity()?).await?;
+            credentials::save(known.slot, &consent)?;
+            if !known.paused {
+                job(app, known.slot)?
+                    .start(app.clone(), crate::import_base(app)?, saved.clone())
+                    .await?;
+            }
+            listed(app, saved);
+        }
+        return Ok(known.id);
     }
     let generation = app.state::<source_consent::SourceConsent>().generation()?;
     let (picked, path) = (app.clone(), path.to_path_buf());
@@ -699,7 +712,15 @@ pub(crate) async fn add_for_catalog(
     .map_err(|_| "source_inventory_failed")??;
     let added = add(app, saved, &selected.selection_id, None, Some(catalog)).await;
     listed(app, saved);
-    added
+    let (source, registered) = added?;
+    registered.map(|()| source)
+}
+
+fn find(app: &AppHandle, saved: &SavedConnection, path: &Path) -> Option<Known> {
+    let wanted = std::fs::canonicalize(path).ok()?;
+    reload(app, saved)
+        .into_iter()
+        .find(|known| std::fs::canonicalize(&known.path).is_ok_and(|known| known == wanted))
 }
 
 /// FL-1038: the source of the watched folder at `path`, if there is one.
@@ -708,11 +729,45 @@ pub(crate) fn folder_source(
     saved: &SavedConnection,
     path: &Path,
 ) -> Option<String> {
-    let wanted = std::fs::canonicalize(path).ok()?;
-    reload(app, saved)
+    find(app, saved, path).map(|known| known.id)
+}
+
+/// FL-1038: whether any of these watched folders is uploading now.
+pub(crate) fn uploading(app: &AppHandle, sources: &[String]) -> bool {
+    current(app)
+        .iter()
+        .any(|folder| folder.status == Status::Uploading && sources.contains(&folder.id))
+}
+
+/// FL-1038: a folder backed up before catalogs noted which library item each file became has no
+/// notes, so a catalog can't name its photos. Its record of verified files is forgotten, and each
+/// file goes through once more: the server already has it, and the item it became is noted.
+/// False when it can't be done now (a pass is under way); the next read tries again. The caller
+/// holds the library (`DesktopState`).
+pub(crate) async fn replan(
+    app: &AppHandle,
+    saved: &SavedConnection,
+    source: &str,
+) -> Result<bool, String> {
+    let Some(known) = reload(app, saved)
         .into_iter()
-        .find(|known| std::fs::canonicalize(&known.path).is_ok_and(|known| known == wanted))
-        .map(|known| known.id)
+        .find(|known| known.id == source)
+    else {
+        return Ok(false);
+    };
+    let job = job(app, known.slot)?;
+    if job.copying() {
+        return Ok(false);
+    }
+    job.stop().await;
+    let base = crate::import_base(app)?;
+    let consent = load(known.slot)?.ok_or("source_approval_required")?;
+    let forgot = SourceJobs::forget_verified(&base, &consent);
+    if known.registered && !known.paused {
+        job.start(app.clone(), base, saved.clone()).await?;
+    }
+    listed(app, saved);
+    forgot
 }
 
 /// FL-1038: files the server has verified across these watched folders.

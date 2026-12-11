@@ -6,13 +6,15 @@
 //! - `AgLibraryFile` → `AgLibraryFolder` (`pathFromRoot`) → `AgLibraryRootFolder` (`absolutePath`).
 //! - `AgLibraryKeyword` (a tree through `parent`; the root has no name) and `AgLibraryKeywordImage`.
 //! - `AgLibraryCollection` (`creationId` says collection, smart collection or collection set,
-//!   nested through `parent`) and `AgLibraryCollectionImage`.
-//! - `AgLibraryIPTC`: `caption`, and `title` where the version keeps it there.
+//!   nested through `parent`; `systemOnly` marks the Quick Collection) and
+//!   `AgLibraryCollectionImage`.
+//! - `AgLibraryIPTC`: `caption`. The title is not kept there: it is read from the photo's XMP
+//!   (`dc:title`) in `Adobe_AdditionalMetadata.xmp`, plain or zlib-compressed after a 4-byte length.
 use super::{
     column, columns, integer, label, long_text, number, pairs, stars, text, Catalog, Collection,
-    Details, Photo, MAX_COLLECTIONS, MAX_DEPTH, MAX_KEYWORDS,
+    Details, Photo, MAX_COLLECTIONS, MAX_DEPTH, MAX_KEYWORDS, MAX_STEPS,
 };
-use rusqlite::Connection;
+use rusqlite::{types::ValueRef, Connection};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -94,6 +96,15 @@ pub(super) fn read(connection: &Connection) -> Result<Catalog, String> {
                     .or_default()
                     .push(found.clone());
             }
+        }
+    }
+    // A virtual copy's keywords and collections belong to the photo it is a copy of.
+    for (copy, master) in pairs(connection, "Adobe_images", "id_local", "masterImage") {
+        if let Some(moved) = photo_keywords.remove(&copy) {
+            photo_keywords.entry(master).or_default().extend(moved);
+        }
+        if let Some(moved) = photo_collections.remove(&copy) {
+            photo_collections.entry(master).or_default().extend(moved);
         }
     }
     let captions = captions(connection);
@@ -211,11 +222,12 @@ fn keyword_paths(connection: &Connection) -> HashMap<i64, String> {
     for &id in nodes.keys() {
         let mut levels = Vec::new();
         let mut at = Some(id);
-        // A damaged tree with a loop ends at the depth guard instead of running forever.
-        while let Some((name, parent)) = at.and_then(|id| nodes.get(&id)) {
-            if levels.len() > 64 {
+        // Every step counts, named or not, so a damaged tree with a loop ends instead of running
+        // forever.
+        for _ in 0..MAX_STEPS {
+            let Some((name, parent)) = at.and_then(|id| nodes.get(&id)) else {
                 break;
-            }
+            };
             // The tree's root has no name.
             if let Some(level) = name.as_deref().and_then(|name| label(name, 255)) {
                 levels.push(level);
@@ -242,9 +254,11 @@ fn collections(connection: &Connection) -> (HashMap<i64, Collection>, u64) {
     {
         return (HashMap::new(), 0);
     }
+    // The Quick Collection (`systemOnly`) is a scratch list, not an album.
     let sql = format!(
-        "SELECT c.id_local, c.name, {}, c.creationId FROM AgLibraryCollection c",
-        column(&have, "c", "parent")
+        "SELECT c.id_local, c.name, {}, c.creationId FROM AgLibraryCollection c WHERE NOT coalesce({}, 0)",
+        column(&have, "c", "parent"),
+        column(&have, "c", "systemOnly")
     );
     let Ok(mut statement) = connection.prepare(&sql) else {
         return (HashMap::new(), 0);
@@ -270,10 +284,10 @@ fn collections(connection: &Connection) -> (HashMap<i64, Collection>, u64) {
                 };
                 let mut path = Vec::new();
                 let mut at = *parent;
-                while let Some((set, parent, _)) = at.and_then(|id| rows.get(&id)) {
-                    if path.len() > 64 {
+                for _ in 0..MAX_STEPS {
+                    let Some((set, parent, _)) = at.and_then(|id| rows.get(&id)) else {
                         break;
-                    }
+                    };
                     if let Some(set) = set.as_deref().and_then(|set| label(set, 255)) {
                         path.push(set);
                     }
@@ -294,34 +308,102 @@ fn collections(connection: &Connection) -> (HashMap<i64, Collection>, u64) {
 
 /// Each photo's title and caption, where the catalog keeps them.
 fn captions(connection: &Connection) -> HashMap<i64, (Option<String>, Option<String>)> {
+    let mut found: HashMap<i64, (Option<String>, Option<String>)> = HashMap::new();
     let have = columns(connection, "AgLibraryIPTC");
-    if !have.contains("image") || !(have.contains("caption") || have.contains("title")) {
-        return HashMap::new();
+    if have.contains("image") && have.contains("caption") {
+        if let Ok(mut statement) = connection.prepare("SELECT image, caption FROM AgLibraryIPTC") {
+            let rows = statement.query_map([], |row| Ok((integer(row, 0), text(row, 1))));
+            for (image, caption) in rows.into_iter().flatten().flatten() {
+                if let (Some(image), Some(caption)) =
+                    (image, caption.and_then(|value| long_text(&value, 10_000)))
+                {
+                    found.entry(image).or_default().1 = Some(caption);
+                }
+            }
+        }
     }
-    let sql = format!(
-        "SELECT t.image, {}, {} FROM AgLibraryIPTC t",
-        column(&have, "t", "title"),
-        column(&have, "t", "caption")
-    );
-    let Ok(mut statement) = connection.prepare(&sql) else {
-        return HashMap::new();
-    };
-    statement
-        .query_map([], |row| Ok((integer(row, 0), text(row, 1), text(row, 2))))
-        .map(|rows| {
-            rows.flatten()
-                .filter_map(|(image, title, caption)| {
-                    Some((
-                        image?,
-                        (
-                            title.as_deref().and_then(|value| long_text(value, 2000)),
-                            caption
-                                .as_deref()
-                                .and_then(|value| long_text(value, 10_000)),
-                        ),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let have = columns(connection, "Adobe_AdditionalMetadata");
+    if have.contains("image") && have.contains("xmp") {
+        if let Ok(mut statement) =
+            connection.prepare("SELECT image, xmp FROM Adobe_AdditionalMetadata")
+        {
+            let rows = statement.query_map([], |row| {
+                let xmp = match row.get_ref(1)? {
+                    ValueRef::Text(bytes) | ValueRef::Blob(bytes) => xmp_text(bytes),
+                    _ => None,
+                };
+                Ok((integer(row, 0), xmp))
+            });
+            for (image, xmp) in rows.into_iter().flatten().flatten() {
+                if let (Some(image), Some(title)) = (image, xmp.as_deref().and_then(xmp_title)) {
+                    found.entry(image).or_default().0 = Some(title);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The XMP packet as text: stored plain, or zlib-compressed after its 4-byte length.
+fn xmp_text(bytes: &[u8]) -> Option<String> {
+    use std::io::Read;
+    if bytes.first() == Some(&b'<') {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let mut text = String::new();
+    flate2::read::ZlibDecoder::new(bytes.get(4..)?)
+        .take(1 << 20)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// The photo's title, `dc:title`'s first entry.
+/// ponytail: found by its tags, not an XML parser; XMP written by Lightroom has one shape.
+fn xmp_title(xmp: &str) -> Option<String> {
+    let start = xmp.find("<dc:title")?;
+    let block = &xmp[start..start + xmp[start..].find("</dc:title>")?];
+    let item = block.find("<rdf:li")?;
+    let open = item + block[item..].find('>')? + 1;
+    let close = open + block[open..].find("</rdf:li>")?;
+    long_text(&unescape(&block[open..close]), 2000)
+}
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';').filter(|end| *end <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let character = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .map(|hex| u32::from_str_radix(hex, 16))
+                .or_else(|| entity.strip_prefix('#').map(str::parse::<u32>))
+                .and_then(Result::ok)
+                .and_then(char::from_u32),
+        };
+        match character {
+            Some(character) => {
+                out.push(character);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
