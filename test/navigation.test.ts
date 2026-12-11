@@ -21,8 +21,10 @@ test('uses Command on macOS and Control on Windows and Linux for number shortcut
   assert.equal(shortcutPage({ ...event, metaKey: true, ctrlKey: true }, true), null);
   assert.equal(shortcutPage({ ...event, metaKey: true, shiftKey: true }, true), null);
   assert.equal(shortcutPage({ ...event, ctrlKey: true, altKey: true }, false), null);
-  assert.equal(shortcutPage({ ...event, key: '3', ctrlKey: true }, false), 'sources');
-  assert.equal(shortcutPage({ ...event, key: '6', ctrlKey: true }, false), 'computer-backup');
-  assert.equal(shortcutPage({ ...event, key: '9', ctrlKey: true }, false), 'cloud');
+  // FL-868: Keep offline sits right after Folders to back up, so everything after it moved down one.
+  assert.equal(shortcutPage({ ...event, key: '3', ctrlKey: true }, false), 'offline');
+  assert.equal(shortcutPage({ ...event, key: '4', ctrlKey: true }, false), 'sources');
+  assert.equal(shortcutPage({ ...event, key: '7', ctrlKey: true }, false), 'computer-backup');
+  assert.equal(shortcutPage({ ...event, key: '9', ctrlKey: true }, false), 'backups');
   assert.equal(shortcutPage({ ...event, key: '0', ctrlKey: true }, false), null);
 });

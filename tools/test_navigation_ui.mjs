@@ -65,11 +65,15 @@ await withBrowser(async ({ browser, origin }) => {
   await page.keyboard.press('Enter');
   assert.equal(await heading('Overview').evaluate(element => element === document.activeElement), true);
 
-  // FL-1926: Folders to back up is second in the approved navigation, so Photo sources moved to 3.
+  // FL-1926 and FL-868: Folders to back up and Keep offline come second and third in the approved
+  // navigation, so Photo sources moved to 4.
   await page.keyboard.press('Meta+2');
   await heading('Folders to back up').waitFor();
   assert.equal(await heading('Folders to back up').evaluate(element => element === document.activeElement), true);
   await page.keyboard.press('Meta+3');
+  await heading('Keep offline').waitFor();
+  assert.equal(await heading('Keep offline').evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Meta+4');
   await heading('Photo sources').waitFor();
   assert.equal(await heading('Photo sources').evaluate(element => element === document.activeElement), true);
   await page.reload();
@@ -123,8 +127,9 @@ await withBrowser(async ({ browser, origin }) => {
   // The beta opt-in survives a restart.
   assert.equal(updateChecks.at(-1), true);
   await sidebar.getByRole('button', { name: 'AI credit' }).waitFor();
-  // Only the first nine pages have a ⌘-number; AI credit and Remote access open from the sidebar.
-  await page.keyboard.press('Meta+9');
+  // Only the first nine pages have a ⌘-number; the Frameleaf Cloud pages open from the sidebar.
+  assert.equal(await sidebar.getByRole('button', { name: 'Account & plan' }).getAttribute('aria-keyshortcuts'), null);
+  await sidebar.getByRole('button', { name: 'Account & plan' }).click();
   await heading('Account & plan').waitFor();
   assert.equal(await sidebar.getByRole('button', { name: 'AI credit' }).getAttribute('aria-keyshortcuts'), null);
   await sidebar.getByRole('button', { name: 'AI credit' }).click();
@@ -159,7 +164,7 @@ await withBrowser(async ({ browser, origin }) => {
   await page.reload();
   await heading('Overview').waitFor();
   assert.equal(await sidebar.getByRole('button', { name: 'AI credit' }).count(), 0);
-  await page.keyboard.press('Meta+7');
+  await page.keyboard.press('Meta+8');
   await heading('Test library').waitFor();
   const authorize = page.getByRole('button', { name: 'Authorize…' });
   await authorize.click();
