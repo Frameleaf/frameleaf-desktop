@@ -783,9 +783,11 @@ struct Lane {
 ///
 /// - DirectML sessions are not thread-safe for concurrent `InferenceSession.run()` calls, so its
 ///   sidecar enforces `MACHINE_LEARNING_REQUEST_THREADS=1`.
-/// - Direct-mode-capable runtime packs (`supports_direct_mode == true`) run uvicorn with
-///   `limit_concurrency=16`, skip `MetalObserver` in `native_runtime`, and honor up to 16 request
-///   threads, so each lane safely runs up to `threads.clamp(1, 16)` concurrent predictions.
+/// - Direct-mode-capable runtime packs (`supports_direct_mode == true`) skip `MetalObserver` in
+///   `native_runtime` and honor up to 16 request threads, but already-released direct packs set
+///   uvicorn `limit_concurrency=16` — and uvicorn rejects with 503 once `len(connections) >= 16`
+///   (including the incoming and any closing keep-alive sockets). Capping admission at 14 keeps
+///   every lane strictly below that rejection threshold with headroom for keep-alive turnover.
 /// - Older pre-direct packs set `uvicorn limit_concurrency=2`, and on CoreML the device observer
 ///   proves one call at a time and refuses a second (409). More tasks than this are still in hand
 ///   at once, fetching inputs and reporting results: only the prediction waits.
@@ -794,7 +796,7 @@ fn predictions_at_once(provider: &str, supports_direct_mode: bool, threads: u32)
         return 1;
     }
     if supports_direct_mode {
-        return threads.clamp(1, 16) as usize;
+        return threads.clamp(1, 14) as usize;
     }
     if provider == "CoreMLExecutionProvider" {
         1
@@ -1536,7 +1538,7 @@ impl DirectLaneClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(2))
-                .pool_max_idle_per_host(16)
+                .pool_max_idle_per_host(14)
                 .build()
                 .map_err(|_| "runtime_client_failed")?,
             base: format!("http://127.0.0.1:{port}"),
@@ -2838,8 +2840,9 @@ mod tests {
             assert_eq!(predictions_at_once(provider, false, 1), 1);
             assert_eq!(predictions_at_once(provider, false, 16), 2);
         }
-        // Direct-mode packs raise uvicorn limit_concurrency=16 and skip MetalObserver in native_runtime,
-        // so non-DirectML lanes scale up to the configured threads (clamped at 16).
+        // Direct-mode packs skip MetalObserver in native_runtime and set uvicorn limit_concurrency=16
+        // (rejecting when len(connections) >= 16), so non-DirectML lanes scale up to 14 to stay
+        // strictly below uvicorn's 503 threshold with keep-alive headroom.
         assert_eq!(predictions_at_once("DmlExecutionProvider", true, 16), 1);
         for provider in [
             "CoreMLExecutionProvider",
@@ -2849,8 +2852,9 @@ mod tests {
         ] {
             assert_eq!(predictions_at_once(provider, true, 0), 1);
             assert_eq!(predictions_at_once(provider, true, 8), 8);
-            assert_eq!(predictions_at_once(provider, true, 16), 16);
-            assert_eq!(predictions_at_once(provider, true, 32), 16);
+            assert_eq!(predictions_at_once(provider, true, 14), 14);
+            assert_eq!(predictions_at_once(provider, true, 16), 14);
+            assert_eq!(predictions_at_once(provider, true, 32), 14);
         }
     }
     fn now_ms() -> i64 {
