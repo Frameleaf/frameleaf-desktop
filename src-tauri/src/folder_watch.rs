@@ -690,7 +690,11 @@ async fn add(
 
 /// FL-1038: picks a catalog's folder to back up, as Choose Folder does: the folder is looked
 /// through here, without holding the library.
-pub(crate) async fn select_for_catalog(app: &AppHandle, path: &Path) -> Result<String, String> {
+pub(crate) async fn select_for_catalog(
+    app: &AppHandle,
+    path: &Path,
+    catalog: &source_consent::CatalogMarker,
+) -> Result<String, String> {
     let generation = app.state::<source_consent::SourceConsent>().generation()?;
     let (picked, path) = (app.clone(), path.to_path_buf());
     let library = catalog.app == crate::catalog_read::App::Photos.server_id();

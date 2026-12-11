@@ -539,7 +539,7 @@ async fn read_in(
             }
             if watched.is_none() && selection.is_empty() {
                 drop(held);
-                match folder_watch::select_for_catalog(app, path).await {
+                match folder_watch::select_for_catalog(app, path, &marker).await {
                     Ok(picked) => selection = picked,
                     Err(code) => break Some(Err(code)),
                 }
@@ -1204,6 +1204,8 @@ mod tests {
     #[test]
     fn a_photo_hidden_since_the_list_was_read_is_not_backed_up() {
         let base = std::env::temp_dir().join(format!("frameleaf-shown-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
         let library = base.join("Test.photoslibrary");
         for file in ["1.jpg", "2.jpg"] {
             std::fs::create_dir_all(library.join("originals/A")).unwrap();
@@ -1292,13 +1294,16 @@ mod tests {
     #[test]
     fn the_background_read_comes_back_for_moved_folders_new_photos_and_skipped_folders() {
         let mut record = record();
-        assert!(due(&record, false, 0, 0), "never read");
+        assert!(due(&record, false, 0, false, 0), "never read");
         record.last_read = Some(1_000);
         record.last_attempt = Some(1_000);
-        assert!(!due(&record, false, 10, 2_000), "nothing new");
-        assert!(due(&record, false, 11, 2_000), "more verified");
+        assert!(!due(&record, false, 10, false, 2_000), "nothing new");
+        assert!(due(&record, false, 11, false, 2_000), "more verified");
         // Removed and added again: the new source's photos are read even with fewer verified.
-        assert!(due(&record, true, 3, 2_000), "watched folder replaced");
+        assert!(
+            due(&record, true, 3, false, 2_000),
+            "watched folder replaced"
+        );
         // All eight folders in use when it was read: tried again after a while.
         record
             .problems
@@ -1338,14 +1343,14 @@ mod tests {
         let journal = base.join("photo-imports").join(source);
         // Before the library is read, nothing may go.
         assert!(allowed_in(&journal).is_empty());
-        write_allowed(&base, source, &["A/1.heic", "B/2.jpg"]).unwrap();
+        write_allowed(&base, source, &["A/1.heic", "B/2.jpg"], None).unwrap();
         let allowed = allowed_in(&journal);
         assert_eq!(allowed.len(), 2);
         assert!(allowed.contains("A/1.heic") && !allowed.contains("C/3.jpg"));
         // Read again with nothing left to show: nothing may go.
-        write_allowed(&base, source, &[]).unwrap();
+        write_allowed(&base, source, &[], None).unwrap();
         assert!(allowed_in(&journal).is_empty());
-        assert!(write_allowed(&base, "../elsewhere", &[]).is_err());
+        assert!(write_allowed(&base, "../elsewhere", &[], None).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 }
