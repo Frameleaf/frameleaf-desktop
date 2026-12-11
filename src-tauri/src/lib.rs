@@ -26,6 +26,7 @@ pub mod host_install;
 pub mod host_runtime;
 mod host_setup;
 mod host_state;
+mod keep_offline;
 #[cfg(windows)]
 pub use host_state::media_move as windows_library_move;
 mod host_storage;
@@ -712,6 +713,7 @@ pub(crate) async fn restore_saved(
     }
     // Every watched folder, the first included, starts unless it is already running.
     folder_watch::resume_all(app, &saved, checking).await;
+    keep_offline::resume(app, &saved);
     *current = Some(saved);
     if !checking {
         // A different session: media copies listed for the previous one can no longer start.
@@ -749,6 +751,7 @@ async fn stop_connection_work(app: &AppHandle) {
     app.state::<media_copy::MediaCopy>().cancel();
     app.state::<source_import::SourceJobs>().stop().await;
     folder_watch::stop_watches(app).await;
+    keep_offline::stop(app);
     app.state::<drop_import::DropImport>()
         .reset_for_restore()
         .await;
@@ -767,6 +770,8 @@ async fn sign_out(
     app.state::<media_copy::MediaCopy>().cancel();
     app.state::<source_import::SourceJobs>().stop().await;
     folder_watch::stop_watches(&app).await;
+    // The offline copies are the person's own files and stay; only the mirror stops.
+    keep_offline::stop(&app);
     app.state::<drop_import::DropImport>().stop().await;
     app.state::<source_consent::SourceConsent>().clear()?;
     app.state::<worker_setup::WorkerSetup>().stop().await;
@@ -1022,6 +1027,7 @@ pub fn run() {
         .manage(source_consent::SourceConsent::default())
         .manage(source_import::SourceJobs::default())
         .manage(folder_watch::FolderWatches::default())
+        .manage(keep_offline::KeepOffline::default())
         .manage(source_import::ImportTransfer::default())
         .manage(drop_import::DropImport::default())
         .manage(media_copy::MediaCopy::default())
@@ -1205,6 +1211,15 @@ pub fn run() {
             folder_watch::control_all_folders,
             folder_watch::folder_options,
             folder_watch::set_folder_options,
+            keep_offline::keep_offline_status,
+            keep_offline::keep_offline_set_rules,
+            keep_offline::keep_offline_set_options,
+            keep_offline::keep_offline_choose_folder,
+            keep_offline::keep_offline_control,
+            keep_offline::keep_offline_albums,
+            keep_offline::keep_offline_preview,
+            keep_offline::keep_offline_remove_leftovers,
+            keep_offline::keep_offline_show,
             cloud_account::cloud_sign_in,
             cloud_account::cloud_account,
             cloud_account::cloud_sign_out,

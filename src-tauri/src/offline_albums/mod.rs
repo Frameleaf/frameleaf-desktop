@@ -1,7 +1,7 @@
 mod cache;
 mod playback;
 pub(crate) use playback::serve;
-mod remote;
+pub(crate) mod remote;
 
 use crate::{connection::SavedConnection, credentials, DesktopState};
 pub(crate) use cache::CleanupScope;

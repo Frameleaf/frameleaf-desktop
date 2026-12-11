@@ -20,7 +20,7 @@ use uuid::Uuid;
 pub(super) const MAX_ITEMS: usize = 1_000;
 pub(super) const CHUNK: usize = 1024 * 1024;
 
-pub(super) enum Access {
+pub(crate) enum Access {
     Offline,
     Denied,
     Invalid,
@@ -38,7 +38,7 @@ impl From<Access> for String {
 
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Media {
+pub(crate) struct Media {
     pub id: Uuid,
     pub name: String,
     pub mime: String,
@@ -47,7 +47,7 @@ pub(super) struct Media {
 
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Plan {
+pub(crate) struct Plan {
     pub id: Uuid,
     pub name: String,
     pub items: Vec<Media>,
@@ -133,13 +133,13 @@ fn shared_client() -> Result<Client, Access> {
         .map_err(|_| Access::Invalid)
 }
 
-pub(super) struct Library<'a> {
+pub(crate) struct Library<'a> {
     client: Client,
     base: Url,
     saved: &'a SavedConnection,
 }
 impl<'a> Library<'a> {
-    pub async fn connect(saved: &'a SavedConnection) -> Result<Self, Access> {
+    pub(crate) async fn connect(saved: &'a SavedConnection) -> Result<Self, Access> {
         if saved.server_id.is_empty() || saved.account_id.is_empty() {
             return Err(Access::Denied);
         }
@@ -174,13 +174,73 @@ impl<'a> Library<'a> {
         let request = self
             .client
             .get(self.base.join(path).map_err(|_| Access::Invalid)?)
-            .bearer_auth(&self.saved.token)
             .query(query);
-        let response = tokio::time::timeout(header_timeout, request.send())
+        let response = self.send(request, header_timeout).await?;
+        classify_status(response.status())?;
+        Ok(response)
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        header_timeout: Duration,
+    ) -> Result<Response, Access> {
+        tokio::time::timeout(
+            header_timeout,
+            request.bearer_auth(&self.saved.token).send(),
+        )
+        .await
+        .map_err(|_| Access::Offline)?
+        .map_err(|error| classify_connection(&error))
+    }
+
+    /// The account this library was checked against.
+    pub(crate) fn account(&self) -> &str {
+        &self.saved.account_id
+    }
+
+    /// FL-868: a list or a search (with `body`), whose reply can be far larger than an album page.
+    pub(crate) async fn fetch<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, Access> {
+        let url = self.base.join(path).map_err(|_| Access::Invalid)?;
+        let request = match body {
+            Some(body) => self.client.post(url).json(body),
+            None => self.client.get(url),
+        };
+        let timeout = Duration::from_secs(30);
+        let response = self.send(request, timeout).await?;
+        classify_status(response.status())?;
+        tokio::time::timeout(timeout, transport::json_limit(response, 16 * 1024 * 1024))
             .await
             .map_err(|_| Access::Offline)?
-            .map_err(|error| classify_connection(&error))?;
-        classify_status(response.status())?;
+            .map_err(|_| Access::Invalid)
+    }
+
+    /// FL-868: a file from byte `from` on. A server may answer with the whole file (200), the
+    /// rest of it (206) or that there is no such range (416); the caller tells them apart.
+    pub(crate) async fn ranged(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        from: u64,
+    ) -> Result<Response, Access> {
+        let mut request = self
+            .client
+            .get(self.base.join(path).map_err(|_| Access::Invalid)?)
+            .query(query);
+        if from > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+        }
+        let response = self.send(request, Duration::from_secs(30)).await?;
+        if !matches!(
+            response.status(),
+            StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+        ) {
+            classify_status(response.status())?;
+        }
         Ok(response)
     }
 
@@ -385,12 +445,12 @@ impl Asset {
     }
 }
 
-enum Checksum {
+pub(crate) enum Checksum {
     Sha1(sha1::Sha1, Vec<u8>),
     Sha256(Sha256, Vec<u8>),
 }
 impl Checksum {
-    fn new(value: &str) -> Option<Self> {
+    pub(crate) fn new(value: &str) -> Option<Self> {
         let expected = STANDARD.decode(value).ok()?;
         match expected.len() {
             20 => Some(Self::Sha1(sha1::Sha1::new(), expected)),
@@ -398,13 +458,13 @@ impl Checksum {
             _ => None,
         }
     }
-    fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Sha1(hash, _) => hash.update(bytes),
             Self::Sha256(hash, _) => hash.update(bytes),
         }
     }
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         match self {
             Self::Sha1(hash, expected) => hash.finalize()[..] == expected,
             Self::Sha256(hash, expected) => hash.finalize()[..] == expected,

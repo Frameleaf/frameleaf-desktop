@@ -9,6 +9,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_quit.m");
         println!("cargo:rerun-if-changed=src/macos_user_presence.m");
         println!("cargo:rerun-if-changed=src/macos_window.m");
+        println!("cargo:rerun-if-changed=src/macos_trash.m");
         cc::Build::new()
             .files([
                 "src/macos_keychain.m",
@@ -16,6 +17,7 @@ fn main() {
                 "src/macos_quit.m",
                 "src/macos_user_presence.m",
                 "src/macos_window.m",
+                "src/macos_trash.m",
             ])
             .flag("-fobjc-arc")
             .compile("frameleaf_keychain");
@@ -133,6 +135,15 @@ fn main() {
             "control_all_folders",
             "folder_options",
             "set_folder_options",
+            "keep_offline_status",
+            "keep_offline_set_rules",
+            "keep_offline_set_options",
+            "keep_offline_choose_folder",
+            "keep_offline_control",
+            "keep_offline_albums",
+            "keep_offline_preview",
+            "keep_offline_remove_leftovers",
+            "keep_offline_show",
             "manager_view",
             "manager_certificate_fingerprint",
             "pair_manager",

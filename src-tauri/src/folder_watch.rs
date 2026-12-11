@@ -223,7 +223,7 @@ fn classify(known: &Known, view: Option<&ImportView>, exists: bool) -> (Status, 
 }
 
 /// The drive a folder is on, by the name people see, when it is not the startup disk.
-fn drive_name(path: &str) -> Option<String> {
+pub(crate) fn drive_name(path: &str) -> Option<String> {
     if let Some(rest) = path.strip_prefix("/Volumes/") {
         return rest.split('/').next().map(str::to_owned);
     }

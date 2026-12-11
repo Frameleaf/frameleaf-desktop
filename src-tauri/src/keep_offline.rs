@@ -1,0 +1,2007 @@
+//! FL-868: Keep offline. A person adds rules (these albums, a star rating and up, a date range)
+//! and this computer keeps a real-file copy of the matching originals in a folder they choose.
+//! The mirror only ever adds: it never deletes a copy or anything in the library on its own. A
+//! copy that stops matching is listed under "No longer in your rules" until the person removes it.
+//!
+//! ponytail: there is no sync stream here. The rules are asked of the server's search again at
+//! start, when they change and every 15 minutes, and the answer is compared with the local
+//! record. Upgrade path: follow the server's sync stream and acknowledge it, so a change arrives
+//! in seconds and a large library is not asked again in full.
+
+use crate::{
+    connection::SavedConnection,
+    offline_albums::remote::{Access, Checksum, Library},
+    DesktopState,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use reqwest::{Response, StatusCode};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{btree_map, BTreeMap, HashSet},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const DIR: &str = "keep-offline";
+const CONFIG: &str = "rules.json";
+const PAGE: usize = 250;
+/// Copying stops before the disk it writes to is fuller than this.
+const FULL_PERCENT: u128 = 95;
+const REPLAN: Duration = Duration::from_secs(15 * 60);
+/// How soon to look again when the server did not answer or a download broke off.
+const RETRY: Duration = Duration::from_secs(60);
+
+const STORE: &str = "keep_offline_unavailable";
+const FOLDER: &str = "keep_offline_folder_unavailable";
+const INVALID: &str = "keep_offline_rule_invalid";
+const WRITE: &str = "keep_offline_write_failed";
+const CHANGED: &str = "keep_offline_original_changed";
+const DENIED: &str = "keep_offline_access_changed";
+const REPLY: &str = "keep_offline_response_invalid";
+const UNREACHABLE: &str = "keep_offline_library_unreachable";
+const REMOVE: &str = "keep_offline_remove_failed";
+
+fn refused(access: Access) -> &'static str {
+    match access {
+        Access::Offline => UNREACHABLE,
+        Access::Denied => DENIED,
+        Access::Invalid => REPLY,
+    }
+}
+
+// --------------------------------------------------------------------------- rules
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AlbumRef {
+    id: Uuid,
+    name: String,
+}
+
+/// One row of the list. Every condition a rule sets must hold; the page makes rules of one kind
+/// each (an album, a rating, a date range), as the approved mock shows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Rule {
+    id: String,
+    albums: Vec<AlbumRef>,
+    min_rating: Option<u8>,
+    /// The first and last day taken, as `YYYY-MM-DD` on the clock where the photo was taken.
+    taken_after: Option<String>,
+    taken_before: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Version {
+    #[default]
+    Original,
+    Edited,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Config {
+    rules: Vec<Rule>,
+    include_videos: bool,
+    version: Version,
+    /// The folder the copies go to; none means `Pictures/Frameleaf Offline`.
+    target: Option<String>,
+    paused: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            include_videos: true,
+            version: Version::Original,
+            target: None,
+            paused: false,
+        }
+    }
+}
+
+fn valid_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let number = |range: std::ops::Range<usize>| {
+        value
+            .get(range)
+            .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+    };
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && number(0..4).is_some()
+        && number(5..7).is_some_and(|month| (1..=12).contains(&month))
+        && number(8..10).is_some_and(|day| (1..=31).contains(&day))
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// "1 June" or "1 June 2026" from a checked `YYYY-MM-DD`.
+fn spoken(date: &str, year: bool) -> String {
+    let month = date[5..7].parse::<usize>().unwrap_or(1).clamp(1, 12);
+    let day = date[8..10].trim_start_matches('0');
+    match year {
+        true => format!("{day} {} {}", MONTHS[month - 1], &date[..4]),
+        false => format!("{day} {}", MONTHS[month - 1]),
+    }
+}
+
+/// Server text with nothing a terminal or a file name could trip on.
+fn clean(value: &str) -> String {
+    value
+        .chars()
+        .filter(|char| !char.is_control())
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+impl Rule {
+    fn valid(&self) -> bool {
+        let dates = [&self.taken_after, &self.taken_before];
+        !self.id.is_empty()
+            && self.id.len() <= 64
+            && self
+                .id
+                .chars()
+                .all(|char| char.is_ascii_alphanumeric() || char == '-')
+            && self.albums.len() <= 50
+            && self
+                .albums
+                .iter()
+                .all(|album| !clean(&album.name).is_empty())
+            && self.min_rating.is_none_or(|stars| (1..=5).contains(&stars))
+            && dates
+                .iter()
+                .all(|date| date.as_deref().is_none_or(valid_date))
+            && !matches!((&self.taken_after, &self.taken_before), (Some(from), Some(to)) if from > to)
+            && (!self.albums.is_empty()
+                || self.min_rating.is_some()
+                || dates.iter().any(|date| date.is_some()))
+    }
+
+    fn kind(&self) -> &'static str {
+        if !self.albums.is_empty() {
+            "album"
+        } else if self.min_rating.is_some() {
+            "rating"
+        } else {
+            "dates"
+        }
+    }
+
+    /// What the row says, and the folder name for a rule with no album.
+    fn label(&self) -> String {
+        let mut parts = Vec::new();
+        match self.albums.as_slice() {
+            [] => {}
+            [album] => parts.push(format!("Album “{}”", album.name)),
+            albums => parts.push(format!(
+                "Albums {}",
+                albums
+                    .iter()
+                    .map(|album| format!("“{}”", album.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+        match self.min_rating {
+            Some(5) => parts.push("Rated 5 stars".to_owned()),
+            Some(1) => parts.push("Rated 1 star and up".to_owned()),
+            Some(stars) => parts.push(format!("Rated {stars} stars and up")),
+            None => {}
+        }
+        match (&self.taken_after, &self.taken_before) {
+            (Some(from), Some(to)) => parts.push(format!(
+                "Taken {} to {}",
+                spoken(from, from[..4] != to[..4]),
+                spoken(to, true)
+            )),
+            (Some(from), None) => parts.push(format!("Taken from {}", spoken(from, true))),
+            (None, Some(to)) => parts.push(format!("Taken up to {}", spoken(to, true))),
+            (None, None) => {}
+        }
+        parts.join(", ")
+    }
+}
+
+// --------------------------------------------------------------------------- what the server says
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Found {
+    id: Uuid,
+    owner_id: Option<String>,
+    original_file_name: Option<String>,
+    checksum: Option<String>,
+    visibility: Option<String>,
+    is_trashed: Option<bool>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    local_date_time: Option<String>,
+    exif_info: Option<Exif>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Exif {
+    file_size_in_byte: Option<u64>,
+    rating: Option<i64>,
+}
+#[derive(Deserialize)]
+struct SearchReply {
+    assets: SearchAssets,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchAssets {
+    items: Vec<Found>,
+    next_cursor: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumRow {
+    id: Uuid,
+    album_name: String,
+    asset_count: Option<u64>,
+    is_locked: Option<bool>,
+    kind: Option<String>,
+}
+/// An album the Add Rule sheet offers.
+#[derive(Clone, Serialize)]
+pub(crate) struct AlbumChoice {
+    id: Uuid,
+    name: String,
+    items: u64,
+}
+
+/// What one matching photo or video needs to be copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Item {
+    name: String,
+    /// The day it was taken, or `undated`.
+    date: String,
+    checksum: String,
+    size: u64,
+    video: bool,
+}
+
+impl Found {
+    /// Only this account's own ordinary photos and videos: never a Locked, hidden or trashed
+    /// one, and never somebody else's, whatever the server sent.
+    fn eligible(self, owner: &str, rule: &Rule, videos: bool) -> Option<(Uuid, Item)> {
+        let video = match self.kind.as_deref() {
+            Some("IMAGE") => false,
+            Some("VIDEO") if videos => true,
+            _ => return None,
+        };
+        if self.owner_id.as_deref() != Some(owner)
+            || self.is_trashed != Some(false)
+            || !matches!(self.visibility.as_deref(), Some("timeline" | "archive"))
+        {
+            return None;
+        }
+        let checksum = self.checksum?;
+        if !STANDARD
+            .decode(&checksum)
+            .is_ok_and(|bytes| matches!(bytes.len(), 20 | 32))
+        {
+            return None;
+        }
+        let date = self
+            .local_date_time
+            .as_deref()
+            .and_then(|value| value.get(..10))
+            .filter(|value| valid_date(value));
+        // The search already narrowed by rating and date; what it sent back is held to the rule
+        // again, and a reply that doesn't say is not taken as a match.
+        let rating = self.exif_info.as_ref().and_then(|exif| exif.rating);
+        if rule
+            .min_rating
+            .is_some_and(|least| rating.is_none_or(|rating| rating < i64::from(least)))
+        {
+            return None;
+        }
+        let dated = rule.taken_after.is_some() || rule.taken_before.is_some();
+        if dated
+            && date.is_none_or(|date| {
+                rule.taken_after.as_deref().is_some_and(|from| date < from)
+                    || rule.taken_before.as_deref().is_some_and(|to| date > to)
+            })
+        {
+            return None;
+        }
+        Some((
+            self.id,
+            Item {
+                name: clean(&self.original_file_name?),
+                date: date.unwrap_or("undated").to_owned(),
+                checksum,
+                size: self
+                    .exif_info
+                    .and_then(|exif| exif.file_size_in_byte)
+                    .unwrap_or(0),
+                video,
+            },
+        ))
+    }
+}
+
+/// The search for one rule, in one album when the rule names albums.
+fn search_body(
+    rule: &Rule,
+    album: Option<Uuid>,
+    videos: bool,
+    cursor: Option<&str>,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut filter = serde_json::Map::new();
+    filter.insert(
+        "visibility".into(),
+        json!({ "in": ["timeline", "archive"] }),
+    );
+    filter.insert("trashedAt".into(), json!({ "eq": null }));
+    filter.insert(
+        "type".into(),
+        match videos {
+            true => json!({ "in": ["IMAGE", "VIDEO"] }),
+            false => json!({ "eq": "IMAGE" }),
+        },
+    );
+    if let Some(album) = album {
+        filter.insert("albumIds".into(), json!({ "any": [album] }));
+    }
+    if let Some(stars) = rule.min_rating {
+        filter.insert("rating".into(), json!({ "gte": stars }));
+    }
+    let mut taken = serde_json::Map::new();
+    if let Some(from) = &rule.taken_after {
+        taken.insert("gte".into(), format!("{from}T00:00:00.000Z").into());
+    }
+    if let Some(to) = &rule.taken_before {
+        taken.insert("lte".into(), format!("{to}T23:59:59.999Z").into());
+    }
+    if !taken.is_empty() {
+        filter.insert("localDateTime".into(), taken.into());
+    }
+    let mut body = json!({
+        "filter": filter,
+        "withExif": true,
+        "size": PAGE,
+        "orderBy": { "field": "fileCreatedAt", "direction": "asc" },
+    });
+    if let Some(cursor) = cursor {
+        body["cursor"] = cursor.into();
+    }
+    body
+}
+
+async fn album_list(library: &Library<'_>) -> Result<Vec<AlbumChoice>, Access> {
+    let rows: Vec<AlbumRow> = library.fetch("api/albums?isOwned=true", None).await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            row.is_locked != Some(true) && row.kind.as_deref().is_none_or(|kind| kind == "album")
+        })
+        .map(|row| AlbumChoice {
+            id: row.id,
+            name: clean(&row.album_name),
+            items: row.asset_count.unwrap_or(0),
+        })
+        .collect())
+}
+
+/// A photo or video the rules want, where its copy goes and which rules want it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wanted {
+    item: Item,
+    /// The album, or the rule's own words when it names no album: the folder the copy goes in.
+    source: String,
+    album: bool,
+    rules: Vec<String>,
+}
+
+#[derive(Default)]
+struct Plan {
+    items: BTreeMap<Uuid, Wanted>,
+    /// How many photos and videos each rule matches, and their bytes.
+    stats: BTreeMap<String, (u64, u64)>,
+}
+impl Plan {
+    /// A photo that matches several rules is kept once, in the first rule's folder.
+    fn add(&mut self, rule: &str, source: &str, album: bool, id: Uuid, item: Item) {
+        let stats = self.stats.entry(rule.to_owned()).or_default();
+        match self.items.entry(id) {
+            btree_map::Entry::Occupied(mut kept) => {
+                let kept = kept.get_mut();
+                if kept.rules.iter().any(|known| known == rule) {
+                    return;
+                }
+                kept.rules.push(rule.to_owned());
+                stats.0 += 1;
+                stats.1 += kept.item.size;
+            }
+            btree_map::Entry::Vacant(slot) => {
+                stats.0 += 1;
+                stats.1 += item.size;
+                slot.insert(Wanted {
+                    item,
+                    source: source.to_owned(),
+                    album,
+                    rules: vec![rule.to_owned()],
+                });
+            }
+        }
+    }
+}
+
+/// Asks the server which of this person's photos and videos each rule matches, a page at a time
+/// until the server has no more: an album of thousands is read in full.
+async fn plan(library: &Library<'_>, config: &Config) -> Result<Plan, Access> {
+    let mut plan = Plan::default();
+    let albums = match config.rules.iter().any(|rule| !rule.albums.is_empty()) {
+        true => album_list(library).await?,
+        false => Vec::new(),
+    };
+    for rule in &config.rules {
+        plan.stats.entry(rule.id.clone()).or_default();
+        let label = rule.label();
+        // An album that is gone or no longer shared matches nothing; its copies become leftovers.
+        let scopes: Vec<Option<&AlbumChoice>> = match rule.albums.is_empty() {
+            true => vec![None],
+            false => rule
+                .albums
+                .iter()
+                .filter_map(|wanted| albums.iter().find(|album| album.id == wanted.id))
+                .map(Some)
+                .collect(),
+        };
+        for album in scopes {
+            let source = album.map_or(label.as_str(), |album| album.name.as_str());
+            let mut cursor: Option<String> = None;
+            loop {
+                let body = search_body(
+                    rule,
+                    album.map(|album| album.id),
+                    config.include_videos,
+                    cursor.as_deref(),
+                );
+                let reply: SearchReply = library.fetch("api/search/metadata", Some(&body)).await?;
+                for found in reply.assets.items {
+                    if let Some((id, item)) =
+                        found.eligible(library.account(), rule, config.include_videos)
+                    {
+                        plan.add(&rule.id, source, album.is_some(), id, item);
+                    }
+                }
+                match reply.assets.next_cursor {
+                    Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+// --------------------------------------------------------------------------- names on disk
+
+/// One path component that is safe on every system this app runs on: no separators, no
+/// characters Windows refuses, no reserved device name, not `.` or `..`, not over-long.
+fn safe_name(value: &str, fallback: &str, limit: usize) -> String {
+    let replaced: String = value
+        .chars()
+        .map(|char| match char {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            char if char.is_control() => '_',
+            char => char,
+        })
+        .collect();
+    let mut name = replaced.trim().trim_end_matches(['.', ' ']).to_owned();
+    if name.chars().count() > limit {
+        let extension = name
+            .rfind('.')
+            .map(|dot| name[dot..].to_owned())
+            .filter(|extension| extension.chars().count() <= 16)
+            .unwrap_or_default();
+        let keep = limit.saturating_sub(extension.chars().count());
+        let stem: String = name[..name.len() - extension.len()]
+            .chars()
+            .take(keep)
+            .collect();
+        name = format!("{}{extension}", stem.trim_end_matches(['.', ' ']));
+    }
+    if name.is_empty() {
+        return fallback.to_owned();
+    }
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.ends_with(|char: char| char.is_ascii_digit() && char != '0'));
+    match reserved {
+        true => format!("_{name}"),
+        false => name,
+    }
+}
+
+/// A manifest path (`folder/file`) as a path under the target folder.
+fn rel(path: &str) -> PathBuf {
+    path.split('/').collect()
+}
+
+/// `<folder>/<YYYY-MM-DD> <original file name>`, with a piece of the photo's id when that name
+/// is already in use: by another copy, or by a file the mirror did not write.
+fn place(
+    folder: &str,
+    item: &Item,
+    id: Uuid,
+    taken: &mut HashSet<String>,
+    exists: &dyn Fn(&str) -> bool,
+) -> String {
+    let file = format!("{} {}", item.date, safe_name(&item.name, "untitled", 120));
+    let (stem, extension) = match file.rfind('.') {
+        Some(dot) if dot > 0 && file.len() - dot <= 17 => file.split_at(dot),
+        _ => (file.as_str(), ""),
+    };
+    let id = id.simple().to_string();
+    let suffixes = [
+        String::new(),
+        format!(" ({})", &id[..8]),
+        format!(" ({id})"),
+        // Somebody's files hold every one of those names: a fresh one cannot clash.
+        format!(" ({})", Uuid::new_v4().simple()),
+    ];
+    let mut path = String::new();
+    for suffix in suffixes {
+        path = format!("{folder}/{stem}{suffix}{extension}");
+        if !taken.contains(&path.to_lowercase()) && !exists(&path) {
+            break;
+        }
+    }
+    taken.insert(path.to_lowercase());
+    path
+}
+
+// --------------------------------------------------------------------------- the local record
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reason {
+    /// The rule that kept it was removed.
+    Rule,
+    /// Videos were turned off.
+    Videos,
+    /// It no longer matches its rule: taken out of the album, re-rated, re-dated.
+    Left,
+    /// It was deleted from the library.
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    /// `folder/file` under the target folder.
+    path: String,
+    size: u64,
+    /// The rules that matched it when it was last seen.
+    rules: Vec<String>,
+    /// The file is complete, checked against the server's checksum and in place.
+    verified: bool,
+    #[serde(default)]
+    video: bool,
+    /// The album or rule its folder is named after.
+    source: String,
+    #[serde(default)]
+    album: bool,
+    /// Why it is under "No longer in your rules". Its file stays until the person removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leftover: Option<Reason>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Manifest {
+    items: BTreeMap<Uuid, Entry>,
+}
+
+#[derive(Default)]
+struct Merged {
+    /// Copies whose rules still exist but no longer match them: the server says why.
+    orphans: Vec<Uuid>,
+    /// Never-finished copies nothing wants any more; their part files go.
+    dropped: Vec<String>,
+}
+
+/// Brings the record in line with what the rules match now. Nothing is deleted here: a finished
+/// copy that is no longer wanted becomes a leftover and keeps its file.
+fn merge(
+    manifest: &mut Manifest,
+    plan: &Plan,
+    config: &Config,
+    exists: &dyn Fn(&str) -> bool,
+) -> Merged {
+    let mut taken: HashSet<String> = manifest
+        .items
+        .values()
+        .map(|entry| entry.path.to_lowercase())
+        .collect();
+    for (id, wanted) in &plan.items {
+        match manifest.items.get_mut(id) {
+            Some(entry) => {
+                entry.rules = wanted.rules.clone();
+                entry.leftover = None;
+                // A copy the person moved or deleted by hand is wanted again, so it is copied again.
+                if entry.verified && !exists(&entry.path) {
+                    entry.verified = false;
+                }
+                if !entry.verified {
+                    entry.size = wanted.item.size;
+                }
+            }
+            None => {
+                let folder = safe_name(&wanted.source, "Untitled", 80);
+                let path = place(&folder, &wanted.item, *id, &mut taken, exists);
+                manifest.items.insert(
+                    *id,
+                    Entry {
+                        path,
+                        size: wanted.item.size,
+                        rules: wanted.rules.clone(),
+                        verified: false,
+                        video: wanted.item.video,
+                        source: wanted.source.clone(),
+                        album: wanted.album,
+                        leftover: None,
+                    },
+                );
+            }
+        }
+    }
+    let rules: HashSet<&str> = config.rules.iter().map(|rule| rule.id.as_str()).collect();
+    let mut merged = Merged::default();
+    manifest.items.retain(|id, entry| {
+        if plan.items.contains_key(id) {
+            return true;
+        }
+        if !entry.verified {
+            merged.dropped.push(entry.path.clone());
+            return false;
+        }
+        if !exists(&entry.path) {
+            // The person already removed this copy themselves.
+            return false;
+        }
+        if entry.leftover.is_none() {
+            if entry.video && !config.include_videos {
+                entry.leftover = Some(Reason::Videos);
+            } else if !entry.rules.iter().any(|rule| rules.contains(rule.as_str())) {
+                entry.leftover = Some(Reason::Rule);
+            } else {
+                merged.orphans.push(*id);
+            }
+        }
+        true
+    });
+    merged
+}
+
+/// Why a copy no longer matches a rule that still exists. `None` when the server can't say now.
+async fn why_gone(library: &Library<'_>, id: Uuid) -> Option<Reason> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Seen {
+        is_trashed: Option<bool>,
+    }
+    match library
+        .fetch::<Seen>(&format!("api/assets/{id}"), None)
+        .await
+    {
+        Ok(seen) if seen.is_trashed == Some(true) => Some(Reason::Deleted),
+        Ok(_) => Some(Reason::Left),
+        Err(Access::Offline) => None,
+        // The server no longer has it for this account.
+        Err(_) => Some(Reason::Deleted),
+    }
+}
+
+/// A record path the mirror wrote: exactly `folder/file`, each one plain name.
+fn contained(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && !matches!(*part, "." | "..")
+                && !part.contains(['\\', ':'])
+                && part.as_bytes().iter().all(|byte| *byte >= 0x20)
+        })
+}
+
+/// "Remove These Files…": the listed leftover copies go to the Bin, and nothing else does. Only
+/// files the record names, only plain files in a plain folder inside the target folder (`dir`,
+/// which cannot be led outside it, checks that first). Returns how many could not be removed.
+fn remove_leftovers(
+    dir: &Dir,
+    target: &Path,
+    manifest: &mut Manifest,
+    to_bin: &dyn Fn(&Path) -> bool,
+) -> usize {
+    let mut failed = 0;
+    manifest.items.retain(|_, entry| {
+        if entry.leftover.is_none() {
+            return true;
+        }
+        let Some((folder, file)) = entry
+            .path
+            .split_once('/')
+            .filter(|_| contained(&entry.path))
+        else {
+            failed += 1;
+            return true;
+        };
+        let plain_folder = dir
+            .symlink_metadata(folder)
+            .is_ok_and(|meta| meta.file_type().is_dir());
+        match dir.symlink_metadata(rel(&entry.path)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Ok(meta) if plain_folder && meta.file_type().is_file() => {
+                if to_bin(&target.join(folder).join(file)) {
+                    false
+                } else {
+                    failed += 1;
+                    true
+                }
+            }
+            _ => {
+                failed += 1;
+                true
+            }
+        }
+    });
+    failed
+}
+
+/// Moves a file to the Bin (the Recycle Bin on Windows), where the person can still get it back.
+#[cfg(target_os = "macos")]
+fn move_to_bin(path: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    extern "C" {
+        fn frameleaf_move_to_trash(path: *const std::ffi::c_char) -> bool;
+    }
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { frameleaf_move_to_trash(path.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn move_to_bin(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    // A list of paths, so it ends in two zeros.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_DELETE as _;
+    operation.pFrom = from.as_ptr();
+    operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as _;
+    unsafe { SHFileOperationW(&mut operation) == 0 && operation.fAnyOperationsAborted == 0 }
+}
+
+/// ponytail: the desktop's own `gio trash`. A Linux desktop without gio keeps the copies and the
+/// page says they couldn't be removed; add the freedesktop.org trash layout if that comes up.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn move_to_bin(path: &Path) -> bool {
+    std::process::Command::new("gio")
+        .arg("trash")
+        .arg("--")
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether `bytes` more may be written to a disk with `free` of `total` bytes left: it has to
+/// fit, and the disk must not end up more than 95% full.
+fn room(free: u64, total: u64, bytes: u64) -> bool {
+    if bytes > free {
+        return false;
+    }
+    let used = u128::from(total.saturating_sub(free - bytes));
+    total == 0 || used * 100 <= u128::from(total) * FULL_PERCENT
+}
+
+// --------------------------------------------------------------------------- state
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Idle,
+    Checking,
+    Copying,
+    Away,
+    Full,
+}
+
+#[derive(Default)]
+struct Live {
+    phase: Phase,
+    /// The server has answered for the rules as they are now.
+    planned: bool,
+    stats: BTreeMap<String, (u64, u64)>,
+    /// Bytes on disk of the copy in progress.
+    part: u64,
+    /// When this run of copying began, and the bytes received since.
+    since: Option<(Instant, u64)>,
+    /// Why the last copy that failed did.
+    code: Option<String>,
+}
+
+struct Shared {
+    /// This library's rules and records.
+    root: PathBuf,
+    /// `Pictures/Frameleaf Offline`.
+    fallback: PathBuf,
+    config: Config,
+    manifest: Manifest,
+    live: Live,
+}
+
+fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| STORE.into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(_) => Err(STORE.into()),
+    }
+}
+
+/// Written beside the file and moved over it, so a quit mid-write leaves the old record whole.
+fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| STORE)?;
+    let draft = path.with_extension("new");
+    std::fs::write(&draft, bytes)
+        .and_then(|_| std::fs::rename(&draft, path))
+        .map_err(|_| STORE.into())
+}
+
+impl Shared {
+    fn load(root: PathBuf, fallback: PathBuf) -> Result<Self, String> {
+        let config: Config = read(&root.join(CONFIG))?;
+        let mut shared = Self {
+            root,
+            fallback,
+            config,
+            manifest: Manifest::default(),
+            live: Live::default(),
+        };
+        shared.manifest = read(&shared.manifest_file())?;
+        Ok(shared)
+    }
+
+    fn target(&self) -> PathBuf {
+        self.config
+            .target
+            .as_ref()
+            .map_or_else(|| self.fallback.clone(), PathBuf::from)
+    }
+
+    /// Each target folder has its own record, so choosing an earlier folder again finds the
+    /// copies already there.
+    fn manifest_file(&self) -> PathBuf {
+        let digest = Sha256::digest(self.target().to_string_lossy().as_bytes());
+        let name: String = digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.root.join(format!("copies-{name}.json"))
+    }
+
+    fn save_manifest(&self) -> Result<(), String> {
+        write(&self.manifest_file(), &self.manifest)
+    }
+
+    fn save_config(&self) -> Result<(), String> {
+        write(&self.root.join(CONFIG), &self.config)
+    }
+}
+
+/// What the page and the mirror share for the library in use.
+#[derive(Clone)]
+struct Handle {
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    /// Goes up whenever the rules, the options or the folder change, so a copy in progress
+    /// stops and the rules are asked again.
+    generation: Arc<AtomicU64>,
+    wake: Arc<Notify>,
+}
+impl Handle {
+    fn new(shared: Shared) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(shared)),
+            stop: Arc::default(),
+            generation: Arc::default(),
+            wake: Arc::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The mirror should stop what it is doing: sign-out, or a change made since `generation`.
+    fn interrupted(&self, generation: u64) -> bool {
+        self.stop.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != generation
+    }
+
+    /// Applies a change the person made, saves it and has the mirror start over.
+    fn change(&self, apply: impl FnOnce(&mut Shared) -> Result<(), String>) -> Result<(), String> {
+        let mut shared = self.lock();
+        apply(&mut shared)?;
+        shared.save_config()?;
+        shared.live.code = None;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        drop(shared);
+        self.wake.notify_one();
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------------------- what the page shows
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuleView {
+    #[serde(flatten)]
+    rule: Rule,
+    kind: &'static str,
+    label: String,
+    /// Unknown until the server has answered for this rule.
+    items: Option<u64>,
+    bytes: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LeftoverView {
+    reason: Reason,
+    source: String,
+    album: bool,
+    /// The folder "Show in Finder" opens; none for deleted photos, which can be in any folder.
+    folder: Option<String>,
+    items: u64,
+    bytes: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    /// off | checking | ready | filling | paused | nospace | away
+    state: &'static str,
+    rules: Vec<RuleView>,
+    include_videos: bool,
+    version: Version,
+    target: String,
+    disk: String,
+    /// What the rules need in all, each photo counted once.
+    items: u64,
+    bytes: u64,
+    video_bytes: u64,
+    copied_items: u64,
+    copied_bytes: u64,
+    free: Option<u64>,
+    total: Option<u64>,
+    seconds_left: Option<u64>,
+    leftovers: Vec<LeftoverView>,
+    code: Option<String>,
+}
+
+fn status(shared: &Shared, disk: Option<(u64, u64)>, target: String, disk_name: String) -> Status {
+    let mut view = Status {
+        state: "ready",
+        rules: shared
+            .config
+            .rules
+            .iter()
+            .map(|rule| {
+                let stats = shared
+                    .live
+                    .stats
+                    .get(&rule.id)
+                    .filter(|_| shared.live.planned);
+                RuleView {
+                    kind: rule.kind(),
+                    label: rule.label(),
+                    items: stats.map(|stats| stats.0),
+                    bytes: stats.map(|stats| stats.1),
+                    rule: rule.clone(),
+                }
+            })
+            .collect(),
+        include_videos: shared.config.include_videos,
+        version: shared.config.version,
+        target,
+        disk: disk_name,
+        items: 0,
+        bytes: 0,
+        video_bytes: 0,
+        copied_items: 0,
+        copied_bytes: 0,
+        free: disk.map(|disk| disk.0),
+        total: disk.map(|disk| disk.1),
+        seconds_left: None,
+        leftovers: Vec::new(),
+        code: shared.live.code.clone(),
+    };
+    let mut leftovers: BTreeMap<(Reason, bool, &str), LeftoverView> = BTreeMap::new();
+    for entry in shared.manifest.items.values() {
+        if let Some(reason) = entry.leftover {
+            // Deleted photos are one row; the others say which album or rule they came from.
+            let source = match reason {
+                Reason::Deleted => "",
+                _ => entry.source.as_str(),
+            };
+            let row = leftovers
+                .entry((reason, entry.album, source))
+                .or_insert_with(|| LeftoverView {
+                    reason,
+                    source: source.to_owned(),
+                    album: entry.album,
+                    folder: match reason {
+                        Reason::Deleted => None,
+                        _ => entry.path.split('/').next().map(str::to_owned),
+                    },
+                    items: 0,
+                    bytes: 0,
+                });
+            row.items += 1;
+            row.bytes += entry.size;
+            continue;
+        }
+        view.items += 1;
+        view.bytes += entry.size;
+        if entry.video {
+            view.video_bytes += entry.size;
+        }
+        if entry.verified {
+            view.copied_items += 1;
+            view.copied_bytes += entry.size;
+        }
+    }
+    view.leftovers = leftovers.into_values().collect();
+    let copying = shared.live.phase == Phase::Copying;
+    if copying {
+        view.copied_bytes = (view.copied_bytes + shared.live.part).min(view.bytes);
+        if let Some((since, received)) = shared.live.since {
+            let seconds = since.elapsed().as_secs();
+            if seconds >= 5 && received > 0 {
+                let left = u128::from(view.bytes - view.copied_bytes);
+                view.seconds_left =
+                    u64::try_from(left * u128::from(seconds) / u128::from(received)).ok();
+            }
+        }
+    }
+    view.state = if shared.config.rules.is_empty() {
+        "off"
+    } else if shared.config.paused {
+        "paused"
+    } else {
+        match shared.live.phase {
+            Phase::Away => "away",
+            Phase::Full => "nospace",
+            Phase::Copying => "filling",
+            _ if !shared.live.planned => "checking",
+            _ => "ready",
+        }
+    };
+    view
+}
+
+/// The nearest folder that exists, for reading the disk of a target not made yet.
+fn nearest(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|ancestor| ancestor.is_dir())
+}
+
+fn disk_of(target: &Path) -> Option<(u64, u64)> {
+    let dir = Dir::open_ambient_dir(nearest(target)?, ambient_authority()).ok()?;
+    crate::copy_source::disk_space(&dir).ok()
+}
+
+/// The disk by the name people see.
+fn disk_name(target: &Path) -> String {
+    if let Some(name) = crate::folder_watch::drive_name(&target.to_string_lossy()) {
+        return name;
+    }
+    // The startup disk is listed in /Volumes as a link to `/`.
+    #[cfg(target_os = "macos")]
+    if let Some(name) = std::fs::read_dir("/Volumes").ok().and_then(|entries| {
+        entries
+            .flatten()
+            .find(|entry| std::fs::read_link(entry.path()).is_ok_and(|to| to == Path::new("/")))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+    }) {
+        return name;
+    }
+    // ponytail: the startup disk's usual name where the system is not asked for the real one;
+    // read the volume label if a renamed disk ever confuses someone.
+    if cfg!(windows) {
+        "Local Disk (C:)".into()
+    } else if cfg!(target_os = "macos") {
+        "Macintosh HD".into()
+    } else {
+        "This computer".into()
+    }
+}
+
+fn snapshot(app: &AppHandle, handle: &Handle) -> Status {
+    let target = handle.lock().target();
+    let disk = disk_of(&target);
+    let shown = match app.path().home_dir() {
+        Ok(home) if !cfg!(windows) => target
+            .strip_prefix(&home)
+            .map(|rest| format!("~/{}", rest.display()))
+            .unwrap_or_else(|_| target.display().to_string()),
+        _ => target.display().to_string(),
+    };
+    status(&handle.lock(), disk, shown, disk_name(&target))
+}
+
+// --------------------------------------------------------------------------- copying
+
+/// Why a copy did not finish.
+enum Halt {
+    /// The server can't be reached: everything copied stays, and copying carries on later.
+    Away,
+    /// The download broke off: what arrived is kept and it carries on from there soon.
+    Soon,
+    /// Sign-out, pause or a change to the rules.
+    Stopped,
+    /// This one file could not be copied; the rest carry on.
+    Skip(&'static str),
+}
+
+/// Where a ranged reply starts and how long the whole file is: `bytes 5-9/10`.
+fn content_range(response: &Response) -> Option<(u64, Option<u64>)> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    Some((range.split_once('-')?.0.parse().ok()?, total.parse().ok()))
+}
+
+/// Runs the bytes of a file under `dir` through `checksum`, off the async threads.
+async fn hash_file(dir: &Dir, path: PathBuf, mut checksum: Checksum) -> Option<Checksum> {
+    let dir = dir.try_clone().ok()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut file = dir.open(&path).ok()?;
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => return Some(checksum),
+                Ok(read) => checksum.update(&buffer[..read]),
+                Err(_) => return None,
+            }
+        }
+    })
+    .await
+    .ok()?
+}
+
+struct Download<'a> {
+    library: &'a Library<'a>,
+    dir: &'a Dir,
+    handle: &'a Handle,
+    generation: u64,
+    /// Ask the server for the edited version.
+    edited: bool,
+}
+
+impl Download<'_> {
+    /// Downloads one original to `<path>.part`, carrying on from the bytes already there, and
+    /// checks the finished file against the server's checksum. Returns its length.
+    async fn fetch(
+        &self,
+        id: Uuid,
+        path: &str,
+        item: &Item,
+        progress: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<u64, Halt> {
+        let dir = self.dir;
+        let part = rel(&format!("{path}.part"));
+        if let Some(folder) = part.parent() {
+            dir.create_dir_all(folder).map_err(|_| Halt::Skip(WRITE))?;
+        }
+        let mut offset = match dir.symlink_metadata(&part) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => return Err(Halt::Skip(WRITE)),
+            Err(_) => 0,
+        };
+        // The edited version has no checksum the server reports, so only its length is checked.
+        let fresh = || match self.edited {
+            true => Ok(None),
+            false => Checksum::new(&item.checksum)
+                .map(Some)
+                .ok_or(Halt::Skip(CHANGED)),
+        };
+        let mut hash = fresh()?;
+        if offset > 0 {
+            if let Some(started) = hash.take() {
+                hash = Some(
+                    hash_file(dir, part.clone(), started)
+                        .await
+                        .ok_or(Halt::Skip(WRITE))?,
+                );
+            }
+        }
+        let mut response = self
+            .library
+            .ranged(
+                &format!("api/assets/{id}/original"),
+                &[("edited", if self.edited { "true" } else { "false" })],
+                offset,
+            )
+            .await
+            .map_err(|access| match access {
+                Access::Offline => Halt::Away,
+                other => Halt::Skip(refused(other)),
+            })?;
+        let mut options = OpenOptions::new();
+        let expected = match response.status() {
+            StatusCode::PARTIAL_CONTENT => match content_range(&response) {
+                Some((start, total)) if start == offset => {
+                    options.append(true);
+                    total
+                }
+                _ => {
+                    let _ = dir.remove_file(&part);
+                    return Err(Halt::Skip(CHANGED));
+                }
+            },
+            StatusCode::RANGE_NOT_SATISFIABLE => {
+                // The part is longer than the file is now: start over at the next look.
+                let _ = dir.remove_file(&part);
+                return Err(Halt::Skip(CHANGED));
+            }
+            _ => {
+                // The whole file, whatever was asked for.
+                offset = 0;
+                hash = fresh()?;
+                options.write(true).create(true).truncate(true);
+                response.content_length()
+            }
+        };
+        let mut file = dir
+            .open_with(&part, &options)
+            .map_err(|_| Halt::Skip(WRITE))?;
+        let mut bytes = offset;
+        progress(bytes);
+        loop {
+            if self.handle.interrupted(self.generation) {
+                return Err(Halt::Stopped);
+            }
+            let chunk = match tokio::time::timeout(Duration::from_secs(30), response.chunk()).await
+            {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                _ => return Err(Halt::Soon),
+            };
+            file.write_all(&chunk).map_err(|_| Halt::Skip(WRITE))?;
+            if let Some(hash) = hash.as_mut() {
+                hash.update(&chunk);
+            }
+            bytes += chunk.len() as u64;
+            progress(bytes);
+        }
+        file.sync_all().map_err(|_| Halt::Skip(WRITE))?;
+        drop(file);
+        if expected.is_some_and(|expected| bytes < expected) {
+            return Err(Halt::Soon);
+        }
+        if bytes == 0
+            || expected.is_some_and(|expected| expected != bytes)
+            || !hash.is_none_or(Checksum::valid)
+        {
+            let _ = dir.remove_file(&part);
+            return Err(Halt::Skip(CHANGED));
+        }
+        Ok(bytes)
+    }
+
+    /// Moves a checked part into place. False when a file is already there: the mirror never
+    /// writes over a file, its own or anyone's.
+    fn finish(&self, path: &str) -> Result<bool, Halt> {
+        let (part, place) = (rel(&format!("{path}.part")), rel(path));
+        match self.dir.hard_link(&part, self.dir, &place) {
+            Ok(()) => {
+                let _ = self.dir.remove_file(&part);
+                Ok(true)
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(_) if self.dir.symlink_metadata(&place).is_ok() => Ok(false),
+            // A disk with no hard links (FAT, some network shares): move it instead.
+            Err(_) => self
+                .dir
+                .rename(&part, self.dir, &place)
+                .map(|_| true)
+                .map_err(|_| Halt::Skip(WRITE)),
+        }
+    }
+
+    /// Gives a copy another name because its own is taken, and takes its part file along.
+    fn rename(&self, id: Uuid, item: &Item) -> Option<String> {
+        let mut shared = self.handle.lock();
+        let mut taken: HashSet<String> = shared
+            .manifest
+            .items
+            .values()
+            .map(|entry| entry.path.to_lowercase())
+            .collect();
+        let old = shared.manifest.items.get(&id)?.path.clone();
+        let folder = old.split('/').next()?;
+        let path = place(folder, item, id, &mut taken, &|path| {
+            self.dir.symlink_metadata(rel(path)).is_ok()
+        });
+        let _ = self.dir.rename(
+            rel(&format!("{old}.part")),
+            self.dir,
+            rel(&format!("{path}.part")),
+        );
+        shared.manifest.items.get_mut(&id)?.path = path.clone();
+        Some(path)
+    }
+}
+
+/// One look: ask the server what the rules match, bring the record in line, then copy what is
+/// missing. Returns how long to wait before the next look.
+async fn pass(
+    handle: &Handle,
+    saved: &SavedConnection,
+    changed: &(dyn Fn(bool) + Sync),
+) -> Duration {
+    let generation = handle.generation.load(Ordering::Acquire);
+    let (config, target) = {
+        let mut shared = handle.lock();
+        if shared.config.paused {
+            shared.live.phase = Phase::Idle;
+            return REPLAN;
+        }
+        if shared.live.phase == Phase::Idle && !shared.live.planned {
+            shared.live.phase = Phase::Checking;
+        }
+        (shared.config.clone(), shared.target())
+    };
+    changed(true);
+    let set = |phase: Phase| handle.lock().live.phase = phase;
+
+    // With no rules nothing is asked of the server: copies already made become leftovers.
+    let library = match config.rules.is_empty() {
+        true => None,
+        false => match Library::connect(saved).await {
+            Ok(library) => Some(library),
+            Err(Access::Offline) => {
+                set(Phase::Away);
+                return RETRY;
+            }
+            Err(other) => {
+                let mut shared = handle.lock();
+                shared.live.phase = Phase::Idle;
+                shared.live.code = Some(refused(other).into());
+                return REPLAN;
+            }
+        },
+    };
+    let wanted = match &library {
+        None => Plan::default(),
+        Some(library) => match plan(library, &config).await {
+            Ok(plan) => plan,
+            Err(Access::Offline) => {
+                set(Phase::Away);
+                return RETRY;
+            }
+            Err(other) => {
+                let mut shared = handle.lock();
+                shared.live.phase = Phase::Idle;
+                shared.live.code = Some(refused(other).into());
+                return REPLAN;
+            }
+        },
+    };
+    let nothing_kept = handle.lock().manifest.items.is_empty();
+    if wanted.items.is_empty() && nothing_kept {
+        // Nothing to copy and nothing copied: the folder is not made until it is needed.
+        let mut shared = handle.lock();
+        if handle.interrupted(generation) {
+            return Duration::ZERO;
+        }
+        shared.live.stats = wanted.stats;
+        shared.live.planned = true;
+        shared.live.phase = Phase::Idle;
+        return REPLAN;
+    }
+    let dir = match std::fs::create_dir_all(&target)
+        .and_then(|_| Dir::open_ambient_dir(&target, ambient_authority()))
+    {
+        Ok(dir) => dir,
+        Err(_) => {
+            let mut shared = handle.lock();
+            shared.live.phase = Phase::Idle;
+            shared.live.code = Some(FOLDER.into());
+            return REPLAN;
+        }
+    };
+    let exists = |path: &str| dir.symlink_metadata(rel(path)).is_ok();
+    let merged = {
+        let mut shared = handle.lock();
+        if handle.interrupted(generation) {
+            return Duration::ZERO;
+        }
+        let merged = merge(&mut shared.manifest, &wanted, &config, &exists);
+        shared.live.stats = wanted.stats.clone();
+        shared.live.planned = true;
+        shared.live.code = None;
+        let _ = shared.save_manifest();
+        merged
+    };
+    for path in &merged.dropped {
+        let _ = dir.remove_file(rel(&format!("{path}.part")));
+    }
+    if let Some(library) = &library {
+        // ponytail: one request per copy that left a rule, the first 200 in a look; the rest are
+        // listed as no longer matching. Ask in batches if whole albums are often emptied.
+        for (index, id) in merged.orphans.iter().enumerate() {
+            let reason = match index < 200 {
+                true => why_gone(library, *id).await,
+                false => Some(Reason::Left),
+            };
+            let mut shared = handle.lock();
+            if handle.interrupted(generation) {
+                return Duration::ZERO;
+            }
+            if let (Some(reason), Some(entry)) = (reason, shared.manifest.items.get_mut(id)) {
+                entry.leftover = Some(reason);
+            }
+        }
+        if !merged.orphans.is_empty() {
+            let _ = handle.lock().save_manifest();
+        }
+    }
+    changed(true);
+    let Some(library) = library else {
+        set(Phase::Idle);
+        return REPLAN;
+    };
+
+    let mut queue: Vec<(Uuid, String, u64)> = handle
+        .lock()
+        .manifest
+        .items
+        .iter()
+        .filter(|(_, entry)| !entry.verified && entry.leftover.is_none())
+        .map(|(id, entry)| (*id, entry.path.clone(), entry.size))
+        .collect();
+    queue.sort_by(|a, b| a.1.cmp(&b.1));
+    let download = Download {
+        library: &library,
+        dir: &dir,
+        handle,
+        generation,
+        edited: config.version == Version::Edited,
+    };
+    let mut copied = 0u32;
+    let mut full = false;
+    for (id, mut path, size) in queue {
+        if handle.interrupted(generation) {
+            let _ = handle.lock().save_manifest();
+            return Duration::ZERO;
+        }
+        let Some(item) = wanted.items.get(&id).map(|wanted| &wanted.item) else {
+            continue;
+        };
+        let mut done = None;
+        if let Ok(meta) = dir.symlink_metadata(rel(&path)) {
+            // A file is already where this copy goes. It is this copy if it checks out (the app
+            // quit before recording it); otherwise it is somebody's file and the copy goes beside it.
+            let ours = match Checksum::new(&item.checksum)
+                .filter(|_| meta.is_file() && !download.edited)
+            {
+                Some(checksum) => hash_file(&dir, rel(&path), checksum)
+                    .await
+                    .is_some_and(Checksum::valid),
+                None => false,
+            };
+            if ours {
+                let _ = dir.remove_file(rel(&format!("{path}.part")));
+                done = Some(meta.len());
+            } else {
+                match download.rename(id, item) {
+                    Some(renamed) => path = renamed,
+                    None => continue,
+                }
+            }
+        }
+        if done.is_none() {
+            let have = dir
+                .symlink_metadata(rel(&format!("{path}.part")))
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            let (free, total) = crate::copy_source::disk_space(&dir).unwrap_or((u64::MAX, 0));
+            if !room(free, total, size.saturating_sub(have)) {
+                full = true;
+                break;
+            }
+            {
+                let mut shared = handle.lock();
+                shared.live.phase = Phase::Copying;
+                shared.live.part = have;
+                shared.live.since.get_or_insert((Instant::now(), 0));
+            }
+            let mut last = have;
+            let mut progress = |bytes: u64| {
+                let mut shared = handle.lock();
+                shared.live.part = bytes;
+                if let Some(since) = shared.live.since.as_mut() {
+                    since.1 += bytes.saturating_sub(last);
+                }
+                last = bytes;
+                drop(shared);
+                changed(false);
+            };
+            let mut result = download.fetch(id, &path, item, &mut progress).await;
+            if let Ok(bytes) = result {
+                // Placed without ever replacing a file: a name taken meanwhile gets another.
+                result = match download.finish(&path) {
+                    Ok(true) => Ok(bytes),
+                    Ok(false) => match download.rename(id, item) {
+                        Some(renamed) => {
+                            path = renamed;
+                            match download.finish(&path) {
+                                Ok(true) => Ok(bytes),
+                                _ => Err(Halt::Skip(WRITE)),
+                            }
+                        }
+                        None => Err(Halt::Skip(WRITE)),
+                    },
+                    Err(halt) => Err(halt),
+                };
+            }
+            match result {
+                Ok(bytes) => done = Some(bytes),
+                Err(halt) => {
+                    let mut shared = handle.lock();
+                    shared.live.part = 0;
+                    let wait = match halt {
+                        Halt::Skip(code) => {
+                            shared.live.code = Some(code.into());
+                            continue;
+                        }
+                        Halt::Away => {
+                            shared.live.phase = Phase::Away;
+                            RETRY
+                        }
+                        Halt::Soon => {
+                            shared.live.phase = Phase::Idle;
+                            RETRY
+                        }
+                        Halt::Stopped => Duration::ZERO,
+                    };
+                    shared.live.since = None;
+                    let _ = shared.save_manifest();
+                    return wait;
+                }
+            }
+        }
+        let mut shared = handle.lock();
+        // A change made meanwhile may have swapped the record for another folder's.
+        if handle.interrupted(generation) {
+            return Duration::ZERO;
+        }
+        shared.live.part = 0;
+        if let (Some(bytes), Some(entry)) = (done, shared.manifest.items.get_mut(&id)) {
+            entry.path = path;
+            entry.size = bytes;
+            entry.verified = true;
+        }
+        copied += 1;
+        if copied.is_multiple_of(25) {
+            let _ = shared.save_manifest();
+        }
+        drop(shared);
+        changed(false);
+    }
+    let mut shared = handle.lock();
+    shared.live.part = 0;
+    shared.live.since = None;
+    shared.live.phase = match full {
+        true => Phase::Full,
+        false => Phase::Idle,
+    };
+    let _ = shared.save_manifest();
+    REPLAN
+}
+
+// --------------------------------------------------------------------------- the running mirror
+
+struct Session {
+    /// The exact sign-in the mirror runs under.
+    key: String,
+    handle: Handle,
+    task: tauri::async_runtime::JoinHandle<()>,
+}
+impl Session {
+    /// Stops at once. A download stops where it is: its part file is carried on from next time.
+    fn end(self) {
+        self.handle.stop.store(true, Ordering::Release);
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct KeepOffline(Mutex<Option<Session>>);
+
+/// The rules and records of one library on one server, kept apart from every other library's.
+/// The sign-in's token is left out, so signing in again finds the same rules and copies.
+fn scope(saved: &SavedConnection) -> String {
+    let mut scope = Sha256::new();
+    for field in [&saved.server_id, &saved.account_id] {
+        scope.update((field.len() as u64).to_be_bytes());
+        scope.update(field.as_bytes());
+    }
+    format!("{:x}", scope.finalize())
+}
+
+fn publish(app: &AppHandle, handle: &Handle) {
+    let _ = app.emit_to("main", "keep-offline", snapshot(app, handle));
+}
+
+async fn run(app: AppHandle, handle: Handle, saved: SavedConnection) {
+    let sent = Mutex::new(Instant::now());
+    // Progress is sent at most twice a second; a change of state at once.
+    let changed = |force: bool| {
+        let mut sent = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !force && sent.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        *sent = Instant::now();
+        drop(sent);
+        publish(&app, &handle);
+    };
+    while !handle.stop.load(Ordering::Acquire) {
+        let wait = pass(&handle, &saved, &changed).await;
+        changed(true);
+        tokio::select! {
+            _ = handle.wake.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Starts the mirror for the library signed in to, or returns the one already running for it.
+fn start(app: &AppHandle, saved: &SavedConnection) -> Result<Handle, String> {
+    let key = crate::connection::photo_session_scope(saved);
+    let state = app.state::<KeepOffline>();
+    let mut session = state
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(running) = session.as_ref().filter(|running| running.key == key) {
+        return Ok(running.handle.clone());
+    }
+    if let Some(other) = session.take() {
+        other.end();
+    }
+    let root = crate::import_base(app)?.join(DIR).join(scope(saved));
+    std::fs::create_dir_all(&root).map_err(|_| STORE)?;
+    let fallback = app
+        .path()
+        .picture_dir()
+        .map_err(|_| FOLDER)?
+        .join("Frameleaf Offline");
+    let handle = Handle::new(Shared::load(root, fallback)?);
+    let task = tauri::async_runtime::spawn(run(app.clone(), handle.clone(), saved.clone()));
+    *session = Some(Session {
+        key,
+        handle: handle.clone(),
+        task,
+    });
+    Ok(handle)
+}
+
+/// At sign-in and launch: the mirror carries on for this library.
+pub(crate) fn resume(app: &AppHandle, saved: &SavedConnection) {
+    let _ = start(app, saved);
+}
+
+/// At sign-out, quit or a change of library: the mirror stops. The copies are the person's own
+/// files and stay where they are.
+pub(crate) fn stop(app: &AppHandle) {
+    let session = app
+        .state::<KeepOffline>()
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(session) = session {
+        session.end();
+    }
+}
+
+// --------------------------------------------------------------------------- commands
+
+async fn session(
+    window: &WebviewWindow,
+    app: &AppHandle,
+    state: &State<'_, DesktopState>,
+) -> Result<(Handle, SavedConnection), String> {
+    crate::require_local(window)?;
+    let current = state.0.lock().await;
+    let saved = current.as_ref().ok_or("sign_in_required")?;
+    Ok((start(app, saved)?, saved.clone()))
+}
+
+#[tauri::command]
+pub(crate) async fn keep_offline_status(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Status, String> {
+    let (handle, _) = session(&window, &app, &state).await?;
+    Ok(snapshot(&app, &handle))
+}
+
+fn checked(rules: &[Rule]) -> Result<(), String> {
+    let ids: HashSet<&str> = rules.iter().map(|rule| rule.id.as_str()).collect();
+    if rules.len() > 200 || ids.len() != rules.len() || !rules.iter().all(Rule::valid) {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+/// The whole list of rules as the page now has it. Taking a rule out deletes nothing: its
+/// copies are listed under "No longer in your rules".
+#[tauri::command]
+pub(crate) async fn keep_offline_set_rules(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    mut rules: Vec<Rule>,
+) -> Result<Status, String> {
+    let (handle, _) = session(&window, &app, &state).await?;
+    checked(&rules)?;
+    for album in rules.iter_mut().flat_map(|rule| rule.albums.iter_mut()) {
+        album.name = clean(&album.name);
+    }
+    handle.change(|shared| {
+        shared.config.rules = rules;
+        shared.live.planned = false;
+        Ok(())
+    })?;
+    Ok(snapshot(&app, &handle))
+}
+
+/// ponytail: copies already made keep the version they were made from when "Copy" changes;
+/// only new copies follow it. Record the version per copy if people expect a switch to redo them.
+#[tauri::command]
+pub(crate) async fn keep_offline_set_options(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    include_videos: bool,
+    version: Version,
+) -> Result<Status, String> {
+    let (handle, _) = session(&window, &app, &state).await?;
+    handle.change(|shared| {
+        shared.config.include_videos = include_videos;
+        shared.config.version = version;
+        shared.live.planned = false;
+        Ok(())
+    })?;
+    Ok(snapshot(&app, &handle))
+}
+
+/// "Change…": the copies go to another folder from now on. Copies already made stay where they
+/// are, with their own record.
+#[tauri::command]
+pub(crate) async fn keep_offline_choose_folder(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Status, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (handle, _) = session(&window, &app, &state).await?;
+    let current = handle.lock().target();
+    let picker = app.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = picker
+            .dialog()
+            .file()
+            .set_title("Choose where to keep your offline copies");
+        if let Some(start) = nearest(&current) {
+            dialog = dialog.set_directory(start);
+        }
+        dialog
+            .blocking_pick_folder()
+            .and_then(|folder| folder.into_path().ok())
+    })
+    .await
+    .map_err(|_| FOLDER)?;
+    if let Some(folder) = chosen {
+        if !folder.is_absolute() || !folder.is_dir() {
+            return Err(FOLDER.into());
+        }
+        handle.change(|shared| {
+            shared.save_manifest()?;
+            shared.config.target = Some(folder.to_string_lossy().into_owned());
+            shared.manifest = read(&shared.manifest_file())?;
+            shared.live = Live::default();
+            Ok(())
+        })?;
+    }
+    Ok(snapshot(&app, &handle))
+}
+
+#[tauri::command]
+pub(crate) async fn keep_offline_control(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    action: String,
+) -> Result<Status, String> {
+    let (handle, _) = session(&window, &app, &state).await?;
+    let paused = match action.as_str() {
+        "pause" => true,
+        "resume" => false,
+        _ => return Err(INVALID.into()),
+    };
+    handle.change(|shared| {
+        shared.config.paused = paused;
+        shared.live.phase = Phase::Idle;
+        shared.live.since = None;
+        Ok(())
+    })?;
+    Ok(snapshot(&app, &handle))
+}
+
+/// The albums the Add Rule sheet lists.
+#[tauri::command]
+pub(crate) async fn keep_offline_albums(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<AlbumChoice>, String> {
+    let (_, saved) = session(&window, &app, &state).await?;
+    let library = Library::connect(&saved).await.map_err(refused)?;
+    Ok(album_list(&library).await.map_err(refused)?)
+}
+
+#[derive(Serialize)]
+pub(crate) struct Preview {
+    items: u64,
+    bytes: u64,
+}
+
+/// What these rules would add to what is already kept, for the Add Rule sheet.
+#[tauri::command]
+pub(crate) async fn keep_offline_preview(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    rules: Vec<Rule>,
+) -> Result<Preview, String> {
+    let (handle, saved) = session(&window, &app, &state).await?;
+    checked(&rules)?;
+    let config = Config {
+        rules,
+        ..handle.lock().config.clone()
+    };
+    let library = Library::connect(&saved).await.map_err(refused)?;
+    let wanted = plan(&library, &config).await.map_err(refused)?;
+    let shared = handle.lock();
+    let mut preview = Preview { items: 0, bytes: 0 };
+    for (id, wanted) in &wanted.items {
+        let kept = shared
+            .manifest
+            .items
+            .get(id)
+            .is_some_and(|entry| entry.leftover.is_none());
+        if !kept {
+            preview.items += 1;
+            preview.bytes += wanted.item.size;
+        }
+    }
+    Ok(preview)
+}
+
+/// "Remove These Files…", once the person has confirmed it.
+#[tauri::command]
+pub(crate) async fn keep_offline_remove_leftovers(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Status, String> {
+    let (handle, _) = session(&window, &app, &state).await?;
+    let failed = {
+        let mut shared = handle.lock();
+        let target = shared.target();
+        let dir = Dir::open_ambient_dir(&target, ambient_authority()).map_err(|_| FOLDER)?;
+        let failed = remove_leftovers(&dir, &target, &mut shared.manifest, &move_to_bin);
+        shared.save_manifest()?;
+        failed
+    };
+    publish(&app, &handle);
+    if failed > 0 {
+        return Err(REMOVE.into());
+    }
+    Ok(snapshot(&app, &handle))
+}
+
+/// Opens the folder of copies, or one of its folders, in the file manager.
+#[tauri::command]
+pub(crate) async fn keep_offline_show(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    folder: Option<String>,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let (handle, _) = session(&window, &app, &state).await?;
+    let mut place = handle.lock().target();
+    if let Some(folder) = folder {
+        // Only a folder the record itself names.
+        let known = handle
+            .lock()
+            .manifest
+            .items
+            .values()
+            .any(|entry| entry.path.split('/').next() == Some(folder.as_str()));
+        if !known {
+            return Err(FOLDER.into());
+        }
+        place.push(folder);
+    }
+    let place = nearest(&place).ok_or(FOLDER)?;
+    app.opener()
+        .open_path(place.to_string_lossy(), None::<&str>)
+        .map_err(|_| FOLDER.into())
+}
+
+#[cfg(test)]
+#[path = "keep_offline_tests.rs"]
+mod tests;
