@@ -66,6 +66,7 @@ fn entry(path: &str, rules: &[&str], verified: bool) -> Entry {
         album: true,
         leftover: None,
         validator: None,
+        copy: None,
     }
 }
 
