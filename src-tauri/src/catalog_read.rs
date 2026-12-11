@@ -419,8 +419,14 @@ impl Opened {
             for suffix in COMPANIONS {
                 let (from, to) = (beside(path, suffix), beside(&target, suffix));
                 let _ = std::fs::remove_file(&to);
+                // A companion SQLite removed mid-copy (a checkpoint) is a change like any other:
+                // the stamps below differ and the copy is taken again.
                 if from.is_file() {
-                    std::fs::copy(from, to).map_err(denied)?;
+                    if let Err(error) = std::fs::copy(&from, to) {
+                        if from.exists() {
+                            return Err(denied(error).into());
+                        }
+                    }
                 }
             }
             if stamps(path) == before {

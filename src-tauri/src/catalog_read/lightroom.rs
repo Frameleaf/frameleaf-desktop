@@ -348,7 +348,7 @@ fn captions(connection: &Connection) -> HashMap<i64, (Option<String>, Option<Str
 fn xmp_text(bytes: &[u8]) -> Option<String> {
     use std::io::Read;
     if bytes.first() == Some(&b'<') {
-        return Some(String::from_utf8_lossy(bytes).into_owned());
+        return Some(String::from_utf8_lossy(&bytes[..bytes.len().min(1 << 20)]).into_owned());
     }
     let mut text = String::new();
     flate2::read::ZlibDecoder::new(bytes.get(4..)?)
@@ -374,7 +374,8 @@ fn unescape(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest.find(';').filter(|end| *end <= 10) else {
+        // Only as far as the longest entity, so a run of stray `&`s stays linear.
+        let Some(end) = rest.bytes().take(11).position(|byte| byte == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
