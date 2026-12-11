@@ -60,6 +60,9 @@ cap-std = "3"
 zip = { version = "=9.3.0", default-features = false }
 tauri-plugin-updater = "=2.14.1"
 tauri-plugin-notification = "=2.6.0"
+# FL-1038: reads photo catalogs (Lightroom Classic, Capture One, Apple Photos), which are SQLite files.
+# Bundled, so every platform reads them with the same SQLite and nothing depends on the system's.
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 # Paused time, for tests of waits too long to sit through.

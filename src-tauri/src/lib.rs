@@ -1,6 +1,8 @@
 mod accelerated_pack;
 mod camera_identity;
 mod camera_sources;
+mod catalog_read;
+mod catalogs;
 pub mod cloud_account;
 pub mod computer_backup;
 mod computer_backup_cloud;
@@ -1205,6 +1207,11 @@ pub fn run() {
             folder_watch::control_all_folders,
             folder_watch::folder_options,
             folder_watch::set_folder_options,
+            catalogs::choose_catalog,
+            catalogs::start_catalog,
+            catalogs::catalog_list,
+            catalogs::read_catalog_again,
+            catalogs::show_catalog,
             cloud_account::cloud_sign_in,
             cloud_account::cloud_account,
             cloud_account::cloud_sign_out,

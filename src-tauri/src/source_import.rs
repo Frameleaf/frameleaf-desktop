@@ -1325,6 +1325,8 @@ async fn execute_with_wake(
             )?;
             gate()?;
             copy.release(saved, identity, &journal.root.join("stage"))?;
+            // FL-1038: which source item this file became, so a catalog read can name it.
+            crate::catalogs::record_verified(&journal.root, &entry.relative, &active.item_id);
             cursor.position += 1;
             cursor.active = None;
             journal.write("cursor.json", &cursor, identity)?;

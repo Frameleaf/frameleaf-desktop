@@ -619,45 +619,105 @@ pub(crate) async fn add_watched_folder(
     album: Option<import_album::Destination>,
 ) -> Result<Vec<WatchedFolder>, String> {
     with_saved(&window, &state, async |saved| {
-        let identity = credentials::identity()?;
-        // A record that can't be read is never overwritten.
-        let slot = SLOTS
-            .into_iter()
-            .find(|slot| matches!(load(slot), Ok(None)))
-            .ok_or("folder_watch_limit")?;
-        let destination = import_album::approve(saved, album).await?;
-        let existing_paths: Vec<String> = std::iter::once(source_consent::CREDENTIAL)
-            .chain(SLOTS)
-            .filter_map(|s| load(s).ok().flatten())
-            .filter(|consent| consent.watch && consent.require(saved, &identity).is_ok())
-            .map(|consent| consent.view().path)
-            .collect();
-        let mut consent = app.state::<source_consent::SourceConsent>().approve(
-            saved,
-            &identity,
-            &selection_id,
-            true,
-            true,
-            destination,
-            |value| {
-                let candidate = value.view().path;
-                if existing_paths.iter().any(|path| path == &candidate) {
-                    return Err("folder_already_watched".into());
-                }
-                credentials::save(slot, value)
-            },
-        )?;
-        // Saved before registering: a server that can't be reached leaves a folder that says so.
-        let registered = consent.register(saved, &identity).await;
-        credentials::save(slot, &consent)?;
-        if registered.is_ok() {
-            job(&app, slot)?
-                .start(app.clone(), crate::import_base(&app)?, saved.clone())
-                .await?;
-        }
+        add(&app, saved, &selection_id, album, None).await?;
         Ok(listed(&app, saved))
     })
     .await
+}
+
+/// Watches the chosen folder and returns its source id.
+async fn add(
+    app: &AppHandle,
+    saved: &SavedConnection,
+    selection_id: &str,
+    album: Option<import_album::Destination>,
+    catalog: Option<source_consent::CatalogMarker>,
+) -> Result<String, String> {
+    let identity = credentials::identity()?;
+    // A record that can't be read is never overwritten.
+    let slot = SLOTS
+        .into_iter()
+        .find(|slot| matches!(load(slot), Ok(None)))
+        .ok_or("folder_watch_limit")?;
+    let destination = import_album::approve(saved, album).await?;
+    let existing_paths: Vec<String> = std::iter::once(source_consent::CREDENTIAL)
+        .chain(SLOTS)
+        .filter_map(|s| load(s).ok().flatten())
+        .filter(|consent| consent.watch && consent.require(saved, &identity).is_ok())
+        .map(|consent| consent.view().path)
+        .collect();
+    let mut consent = app.state::<source_consent::SourceConsent>().approve(
+        saved,
+        &identity,
+        selection_id,
+        true,
+        true,
+        destination,
+        |value| {
+            let candidate = value.view().path;
+            if existing_paths.iter().any(|path| path == &candidate) {
+                return Err("folder_already_watched".into());
+            }
+            credentials::save(slot, value)
+        },
+    )?;
+    consent.catalog = catalog;
+    // Saved before registering: a server that can't be reached leaves a folder that says so.
+    let registered = consent.register(saved, &identity).await;
+    credentials::save(slot, &consent)?;
+    if registered.is_ok() {
+        job(app, slot)?
+            .start(app.clone(), crate::import_base(app)?, saved.clone())
+            .await?;
+    }
+    Ok(consent.source_id().to_string())
+}
+
+/// FL-1038: backs up one of a catalog's folders like any folder added here, and returns its
+/// source id. A folder already backed up stays as it is and is used as it is.
+pub(crate) async fn add_for_catalog(
+    app: &AppHandle,
+    saved: &SavedConnection,
+    path: &Path,
+    catalog: source_consent::CatalogMarker,
+) -> Result<String, String> {
+    if let Some(id) = folder_source(app, saved, path) {
+        return Ok(id);
+    }
+    let generation = app.state::<source_consent::SourceConsent>().generation()?;
+    let (picked, path) = (app.clone(), path.to_path_buf());
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        picked
+            .state::<source_consent::SourceConsent>()
+            .select(generation, path)
+    })
+    .await
+    .map_err(|_| "source_inventory_failed")??;
+    let added = add(app, saved, &selected.selection_id, None, Some(catalog)).await;
+    listed(app, saved);
+    added
+}
+
+/// FL-1038: the source of the watched folder at `path`, if there is one.
+pub(crate) fn folder_source(
+    app: &AppHandle,
+    saved: &SavedConnection,
+    path: &Path,
+) -> Option<String> {
+    let wanted = std::fs::canonicalize(path).ok()?;
+    reload(app, saved)
+        .into_iter()
+        .find(|known| std::fs::canonicalize(&known.path).is_ok_and(|known| known == wanted))
+        .map(|known| known.id)
+}
+
+/// FL-1038: files the server has verified across these watched folders.
+pub(crate) fn verified(app: &AppHandle, saved: &SavedConnection, sources: &[String]) -> u64 {
+    reload(app, saved)
+        .iter()
+        .filter(|known| sources.contains(&known.id))
+        .filter_map(|known| known.files)
+        .sum()
 }
 
 async fn resume(app: &AppHandle, saved: &SavedConnection, slot: &str) -> Result<(), String> {

@@ -1,65 +1,268 @@
 <script lang="ts">
-  // FL-1926: the Catalogs placeholder from the FL-800 mock. FL-1038 (Lightroom Classic) and FL-1039
-  // (Capture One, Apple Photos) turn Choose Catalog… on.
+  // FL-1038: Catalogs, per the approved FL-800 mock: choose a catalog, review what comes across,
+  // back up its folders (they join Folders to back up) and read its details in; Read Again later.
+  // The backend (catalogs.rs) reads the catalog and talks to the server; catalogs.ts says what each
+  // state shows.
+  import { invoke, isTauri } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { onMount } from 'svelte';
+  import ErrorText from '../ErrorText.svelte';
   import Icon from '../Icon.svelte';
+  import Sheet from '../Sheet.svelte';
+  import { explainError } from '../errors';
+  import type { WatchedFolder } from '../folder-watch';
   import { platformFromUserAgent } from '../ui-state';
-  let { onopen }: { onopen: (page: string) => void } = $props();
-  const KEY = 'frameleaf.catalogs.notify';
-  const catalogs = [
-    { id: 'lightroom', name: 'Lightroom Classic', detail: 'Ratings, flags, keywords and collections from a .lrcat catalog' },
-    { id: 'captureone', name: 'Capture One', detail: 'Ratings, colour tags, keywords and albums from a catalog or session' },
-    { id: 'photos', name: 'Apple Photos', detail: 'Albums, favourites and keywords from your Photos library', mac: true },
-  ].filter(catalog => !catalog.mac || platformFromUserAgent(navigator.userAgent) === 'mac');
-  // ponytail: kept on this computer only until FL-1038 has something to announce.
-  let notify = $state(readNotify());
-  function readNotify() {
-    try { return localStorage.getItem(KEY) !== 'off'; } catch { return true; }
+  import {
+    CATALOGS, READ_FOOT, appCopy, broughtLine, doneTitle, foldersTitle, lastRead, lockedMessage, missingLine, missingNote, missingTitle,
+    pagePill, pageState, readingProgress, recordState, rootRow, shouldRead, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
+  } from '../catalogs';
+
+  const native = isTauri();
+  const platform = platformFromUserAgent(navigator.userAgent);
+  const files = platform === 'windows' ? 'Explorer' : 'Finder';
+  const catalogs = CATALOGS.filter(catalog => !catalog.mac || platform === 'mac');
+  let review = $state<CatalogSummary | null>(null);
+  let records = $state<CatalogRecord[]>([]);
+  let folders = $state<WatchedFolder[]>([]);
+  let busy = $state(false);
+  let message = $state('');
+  let missing = $state<CatalogSummary | null>(null);
+  let alive = true;
+  // When each catalog was last read in on its own, so a failing read is not retried in a loop.
+  const tried = new Map<string, number>();
+
+  const explain = (error: unknown) => explainError(error, 'That didn’t work. Check the connection to your server and try again.');
+  async function run<T>(work: () => Promise<T>, quiet = false): Promise<T | undefined> {
+    busy = true; if (!quiet) message = '';
+    try { return await work(); }
+    catch (error) { if (alive) message = explain(error); }
+    finally { busy = false; }
   }
-  function toggle() {
-    notify = !notify;
-    try { localStorage.setItem(KEY, notify ? 'on' : 'off'); } catch { /* The choice holds for this session. */ }
+  onMount(() => {
+    let unlisten: UnlistenFn | undefined;
+    if (native) void (async () => {
+      try {
+        unlisten = await listen<WatchedFolder[]>('folder-watch', event => { if (alive) folders = event.payload; });
+        if (!alive) { unlisten(); return; }
+      } catch { /* The list is read again below. */ }
+      await run(async () => {
+        [folders, records] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<CatalogRecord[]>('catalog_list')]);
+      });
+    })();
+    return () => { alive = false; unlisten?.(); };
+  });
+
+  // Once a catalog's folders have backed up new photos, read its details in.
+  $effect(() => {
+    if (busy || review) return;
+    const due = records.find(record => shouldRead(record, folders) && Date.now() - (tried.get(record.id) ?? 0) > 60_000);
+    if (due) { tried.set(due.id, Date.now()); void readAgain(due, true); }
+  });
+
+  async function choose(kind: string) {
+    const picked = await run(() => invoke<CatalogSummary | null>('choose_catalog', { kind }));
+    if (picked) review = picked;
   }
+  async function start() {
+    const list = await run(() => invoke<CatalogRecord[]>('start_catalog'));
+    if (list) { records = list; review = null; }
+    else if (alive) {
+      // Its folders may have been backed up before the read stopped: show where it got to.
+      review = null;
+      records = (await run(() => invoke<CatalogRecord[]>('catalog_list'), true)) ?? records;
+    }
+  }
+  async function readAgain(record: CatalogRecord, quiet = false) {
+    const list = await run(() => invoke<CatalogRecord[]>('read_catalog_again', { id: record.id }), quiet);
+    if (list) records = list;
+  }
+  async function show(path: string) { await run(() => invoke('show_catalog', { path })); }
+  async function pause(record: CatalogRecord, action: 'pause' | 'resume') {
+    for (const folder of mine(record)) {
+      const list = await run(() => invoke<WatchedFolder[]>('control_watched_folder', { slot: folder.slot, action }));
+      if (list) folders = list;
+    }
+  }
+  function mine(record: CatalogRecord) {
+    const ids = new Set(Object.values(record.sources));
+    return folders.filter(folder => ids.has(folder.id));
+  }
+
+  const phase = $derived(pageState(review, records, folders));
+  const pill = $derived(pagePill(phase));
+  const reading = $derived(records.find(record => recordState(record, folders) === 'reading') ?? null);
+  // What the review, locked and reading states describe.
+  const shown = $derived<CatalogSummary | null>(review ?? (phase === 'reading' ? reading : null));
+  const copy = $derived(shown ? appCopy(shown.app) : null);
+  const paused = $derived(reading ? mine(reading).length > 0 && mine(reading).every(folder => folder.status === 'paused') : false);
 </script>
 
-<section class="page" aria-labelledby="catalogs-heading">
+{#snippet missingRow(catalog: CatalogSummary)}
+  {#if catalog.counts.missing > 0}
+    <div class="row">
+      <span class="l"><b>{missingTitle(catalog.counts.missing)}</b><small>{missingNote(catalog.missing)}</small></span>
+      <button class="btn" onclick={() => { missing = catalog; }}>Show Missing Files…</button>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet catalogFolders(catalog: CatalogSummary, record: CatalogRecord | null)}
+  <div>
+    <div class="group-head"><h2 class="group-title">{foldersTitle(catalog.roots)}</h2></div>
+    <div class="group">
+      {#each catalog.roots as root (root.path)}
+        {@const row = rootRow(root, phase, record, folders)}
+        <div class="row">
+          <span class="ic" aria-hidden="true"><Icon name={row.icon} /></span>
+          <span class="l"><b>{root.name}</b><small>{row.sub}</small></span>
+          <span class="pill {row.pill[0]}"><i aria-hidden="true"></i>{row.pill[1]}</span>
+        </div>
+      {/each}
+    </div>
+    <p class="foot">{READ_FOOT}</p>
+  </div>
+{/snippet}
+
+{#snippet chooser(title: string, foot: string)}
+  <div>
+    {#if title}<div class="group-head"><h2 class="group-title">{title}</h2></div>{/if}
+    <div class="group">
+      {#each catalogs as catalog (catalog.id)}
+        <div class="row">
+          <span class="ic" aria-hidden="true"><Icon name="catalog" /></span>
+          <span class="l"><b>{catalog.name}</b><small>{catalog.detail}</small></span>
+          <button class="btn" disabled={busy || !native || !catalog.ready} onclick={() => choose(catalog.id)}>Choose Catalog…</button>
+        </div>
+      {/each}
+    </div>
+    {#if foot}<p class="foot">{foot}</p>{/if}
+  </div>
+{/snippet}
+
+<section class="page" aria-labelledby="catalogs-heading" aria-busy={busy}>
   <header class="toolbar" data-tauri-drag-region>
     <h1 id="catalogs-heading" data-tauri-drag-region>Catalogs</h1>
-    <span class="pill wait"><i aria-hidden="true"></i>Coming in April</span>
+    {#if pill}<span class="pill {pill[0]}" role="status"><i aria-hidden="true"></i>{pill[1]}</span>{/if}
+    {#if busy}<span class="spin" role="status" aria-label="Working…"></span>{/if}
+    <span class="sp" data-tauri-drag-region></span>
+    {#if review && copy}
+      <button class="btn" disabled={busy} onclick={() => { review = null; message = ''; }}>Cancel</button>
+      <button class="btn primary" disabled={busy} onclick={start}>Back Up and Read {copy.noun}</button>
+    {/if}
   </header>
   <div class="body">
-    <div>
-      <div class="group">
-        <div class="row"><span class="ic" aria-hidden="true"><Icon name="catalog" /></span><span class="l"><b>Bring your ratings, keywords and albums across</b><small>Read a catalog once and its stars, flags, keywords and collections appear on the same photos in your library.</small></span></div>
-      </div>
-      <p class="foot">Frameleaf reads your catalog where it is. Your photos aren’t moved or changed, and the catalog keeps working in its own app.</p>
-    </div>
-    <div>
-      <div class="group-head"><h2 class="group-title">Catalogs Frameleaf will read</h2></div>
-      <div class="group">
-        {#each catalogs as catalog (catalog.id)}
+    {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
+    {#if review && copy}
+      {#if review.snapshot}<div class="inline-msg" role="status"><p>{lockedMessage(review)}</p></div>{/if}
+      <div>
+        <div class="group-head"><h2 class="group-title">From {copy.appName}</h2></div>
+        <div class="group">
           <div class="row">
             <span class="ic" aria-hidden="true"><Icon name="catalog" /></span>
-            <span class="l"><b>{catalog.name}</b><small>{catalog.detail}</small></span>
-            <span class="pill off"><i aria-hidden="true"></i>April</span>
-            <button class="btn" disabled>Choose Catalog…</button>
+            <span class="l"><b>{review.name}</b><small>{copy.kind} · {review.path}</small></span>
+            <button class="btn quiet" disabled={busy} onclick={() => show(review!.path)}>Show in {files}</button>
           </div>
-        {/each}
-      </div>
-    </div>
-    <div>
-      <div class="group-head"><h2 class="group-title">Until then</h2></div>
-      <div class="group">
-        <div class="row">
-          <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
-          <span class="l"><b>Back up the folders your catalog uses</b><small>Your photos are in your library now; their catalog details join them in April.</small></span>
-          <button class="btn" onclick={() => onopen('folders')}>Open Folders to Back Up</button>
-        </div>
-        <div class="row">
-          <span class="l"><b>Tell me when catalogs arrive</b><small>One notification from Frameleaf when it’s ready. Nothing else.</small></span>
-          <button class="toggle" role="switch" aria-checked={notify} aria-label="Tell me when catalogs arrive" onclick={toggle}></button>
+          <div class="tile four">
+            {#each tiles(review) as tile (tile.label)}
+              <div><span>{tile.label}</span><b>{tile.value}</b><small>{tile.note}</small></div>
+            {/each}
+          </div>
+          {@render missingRow(review)}
         </div>
       </div>
-      <p class="foot">Ratings and keywords already saved inside your files, or next to them as .xmp files, come across today.</p>
-    </div>
+      <div>
+        <div class="group-head"><h2 class="group-title">What comes across</h2></div>
+        <div class="group">
+          {#each copy.brings as item (item.title)}
+            <div class="row"><span class="l"><b>{item.title}</b><small>{item.sub}</small></span></div>
+          {/each}
+        </div>
+      </div>
+      <div>
+        <div class="group-head"><h2 class="group-title">Not brought over</h2></div>
+        <div class="group">
+          {#each skippedRows(review) as item (item.title)}
+            <div class="row"><span class="l"><b>{item.title}</b><small>{item.sub}</small></span></div>
+          {/each}
+        </div>
+      </div>
+      {@render catalogFolders(review, null)}
+    {:else if phase === 'reading' && reading && copy}
+      {@const progress = readingProgress(reading, folders)}
+      <div>
+        <div class="group-head"><h2 class="group-title">{reading.name}</h2></div>
+        <div class="group">
+          <div class="row top">
+            <span class="ic" aria-hidden="true"><Icon name="catalog" /></span>
+            <span class="l">
+              <b>{progress.line}</b>
+              <span class="row-progress">
+                <span class="progress" role="progressbar" aria-valuenow={progress.percent} aria-valuemin="0" aria-valuemax="100" aria-label="Backed up"><span style="width:{progress.percent}%"></span></span>
+                <small>Quit any time; it carries on.</small>
+              </span>
+            </span>
+            {#if paused}<button class="btn" disabled={busy} onclick={() => pause(reading, 'resume')}>Resume</button>
+            {:else}<button class="btn" disabled={busy || !mine(reading).length} onclick={() => pause(reading, 'pause')}>Pause</button>{/if}
+          </div>
+          <div class="row">
+            <span class="ic" aria-hidden="true"><Icon name="star" /></span>
+            <span class="l"><b>{copy.then}</b><small>Starts once your photos are in your library.</small></span>
+            <span class="pill off"><i aria-hidden="true"></i>Next</span>
+          </div>
+          {@render missingRow(reading)}
+        </div>
+      </div>
+      {@render catalogFolders(reading, reading)}
+    {:else if phase === 'done'}
+      <div>
+        <div class="group-head"><h2 class="group-title">{doneTitle(records)}</h2></div>
+        <div class="group">
+          {#each records as record (record.id)}
+            <div class="row top">
+              <span class="ic" aria-hidden="true"><Icon name="catalog" /></span>
+              <span class="l">
+                <b>{record.name}</b>
+                <small>{appCopy(record.app).kind} · {record.path}</small>
+                {#if record.lastRead !== null}<small>Last read {lastRead(record.lastRead)} · {broughtLine(record)}</small>{/if}
+                {#if record.counts.missing > 0}<small>{missingTitle(record.counts.missing)}. They’re picked up on the next read.</small>{/if}
+              </span>
+              <span class="row-side">
+                <span class="pill ok"><i aria-hidden="true"></i>Up to date</span>
+                <span class="actions">
+                  {#if record.counts.missing > 0}<button class="btn quiet" onclick={() => { missing = record; }}>Show Missing Files…</button>{/if}
+                  <button class="btn" disabled={busy} onclick={() => readAgain(record)}>Read Again</button>
+                </span>
+              </span>
+            </div>
+          {/each}
+        </div>
+        <p class="foot">Read Again reads only what changed since last time. Nothing in your catalog or your folders is changed.</p>
+      </div>
+      {@render chooser('Read another catalog', READ_FOOT)}
+    {:else}
+      <div>
+        <div class="group">
+          <div class="row"><span class="ic" aria-hidden="true"><Icon name="catalog" /></span><span class="l"><b>Bring your ratings, keywords and albums across</b><small>Read a catalog once and its stars, flags, keywords and collections appear on the same photos in your library.</small></span></div>
+        </div>
+        <p class="foot">{READ_FOOT}</p>
+      </div>
+      {@render chooser('Catalogs Frameleaf will read', '')}
+    {/if}
   </div>
 </section>
+
+{#if missing}
+  {@const sheet = missing}
+  <Sheet title={missingTitle(sheet.counts.missing)} wide onclose={() => { missing = null; }} onsubmit={() => { missing = null; }}>
+    <p>{missingNote(sheet.missing)}</p>
+    <div class="list">
+      {#each sheet.missing as group (group.where)}
+        <div class="row"><span class="l"><b>{group.where}</b><small>{missingLine(group, sheet.app)}</small></span></div>
+      {/each}
+    </div>
+    {#snippet actions()}
+      <button class="btn" type="button" onclick={() => show(sheet.path)}>Show {appCopy(sheet.app).noun} in {files}</button>
+      <button class="btn primary" type="submit">OK</button>
+    {/snippet}
+  </Sheet>
+{/if}

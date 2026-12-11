@@ -547,7 +547,6 @@
               <button class="nav-item" class:ai-item={item.id === 'ai'} class:on={page === item.id} aria-current={page === item.id ? 'page' : undefined} aria-keyshortcuts={pageIndex[item.id] <= 9 ? `${mac ? 'Meta' : 'Control'}+${pageIndex[item.id]}` : undefined} onpointerenter={() => { void ensurePage(item.id); }} onfocus={() => { void ensurePage(item.id); }} onclick={event => go(item.id, event.detail === 0)}>
                 <Icon name={item.icon} />{item.label}
                 {#if item.id === 'manager' && managerPaired}<span class="dot" aria-label="Paired"></span>{/if}
-                {#if item.id === 'catalogs'}<span class="soon">April</span>{/if}
                 {#if item.id === 'ai' && setup?.state === 'working'}<span class="ai-pill">Live</span>{/if}
                 {#if item.id === 'folders' && folderNeeds}<span class="badge" aria-label="{folderNeeds} {folderNeeds === 1 ? 'folder needs' : 'folders need'} you">{folderNeeds}</span>{/if}
                 {#if item.id === 'overview' && attentionCount}<span class="badge" aria-label="{attentionCount} items need attention">{attentionCount}</span>{/if}
@@ -616,7 +615,7 @@
           {:else if page === 'folders'}
             {#if loadedPages.folders}{@const FoldersPage = loadedPages.folders}<FoldersPage />{/if}
           {:else if page === 'catalogs'}
-            {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage onopen={(target: string) => go(target, true)} />{/if}
+            {#if loadedPages.catalogs}{@const CatalogsPage = loadedPages.catalogs}<CatalogsPage />{/if}
           {:else if page === 'sources'}
             {#if loadedPages.sources}{@const SourcesPage = loadedPages.sources}<SourcesPage />{/if}
           {:else if page === 'computer-backup'}
