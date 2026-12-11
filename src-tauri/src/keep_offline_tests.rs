@@ -40,6 +40,12 @@ fn scratch() -> PathBuf {
     root
 }
 
+/// Windows can't remove a folder while the test still holds it open as a `Dir`, so a scratch
+/// folder that won't go is left for the system to clear.
+fn tidy(root: PathBuf) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn entry(path: &str, rules: &[&str], verified: bool) -> Entry {
     Entry {
         path: path.into(),
@@ -344,7 +350,7 @@ fn removing_leftovers_touches_only_listed_files_inside_the_target_folder() {
     assert_eq!(manifest.items.len(), failed + 1);
     assert!(contained("Garden/x.jpg"));
     assert!(!contained("Garden/x.jpg/z") && !contained("./x") && !contained("C:/x"));
-    std::fs::remove_dir_all(root).unwrap();
+    tidy(root);
 }
 
 #[test]
@@ -435,7 +441,7 @@ async fn an_interrupted_copy_carries_on_from_its_part_file_and_is_checked_whole(
     assert!(matches!(download.finish(PATH), Ok(true)));
     assert_eq!(std::fs::read(target.join(PATH)).unwrap(), b"0123456789");
     assert!(!target.join(format!("{PATH}.part")).exists());
-    std::fs::remove_dir_all(root).unwrap();
+    tidy(root);
 }
 
 #[tokio::test]
@@ -461,7 +467,7 @@ async fn a_copy_that_does_not_match_the_servers_checksum_is_thrown_away() {
     assert!(matches!(result, Err(Halt::Skip(code)) if code == CHANGED));
     assert!(!target.join(format!("{PATH}.part")).exists());
     assert!(!target.join(PATH).exists());
-    std::fs::remove_dir_all(root).unwrap();
+    tidy(root);
 }
 
 #[tokio::test]
@@ -483,5 +489,5 @@ async fn a_finished_copy_never_replaces_a_file_already_there() {
     };
     assert!(matches!(download.finish(PATH), Ok(false)));
     assert_eq!(std::fs::read(root.join(PATH)).unwrap(), b"theirs");
-    std::fs::remove_dir_all(root).unwrap();
+    tidy(root);
 }
