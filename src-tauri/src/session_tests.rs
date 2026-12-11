@@ -276,3 +276,33 @@ fn a_sign_in_longer_than_one_windows_credential_is_saved_read_and_removed() {
         "no part of a token is left"
     );
 }
+
+#[test]
+fn photo_session_cookies_omit_secure_attribute_for_plain_http() {
+    let http = url::Url::parse("http://frameleaf-home.local:2283/").unwrap();
+    let cookies = crate::photo_session_cookies(&http, "session-tok").unwrap();
+    assert_eq!(cookies.len(), 3);
+    for cookie in &cookies {
+        assert_eq!(cookie.domain(), Some("frameleaf-home.local"));
+        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(
+            cookie.secure(),
+            None,
+            "plain HTTP cookies must leave secure unset so wry omits NSHTTPCookieSecure on macOS"
+        );
+    }
+    assert_eq!(cookies[0].name(), "immich_access_token");
+    assert_eq!(cookies[0].value(), "session-tok");
+    assert_eq!(cookies[0].http_only(), Some(true));
+    assert_eq!(cookies[1].name(), "immich_is_authenticated");
+    assert_eq!(cookies[1].http_only(), None);
+    assert_eq!(cookies[2].name(), "immich_auth_type");
+    assert_eq!(cookies[2].http_only(), None);
+
+    let https = url::Url::parse("https://photos.example/").unwrap();
+    let secure_cookies = crate::photo_session_cookies(&https, "session-tok").unwrap();
+    for cookie in &secure_cookies {
+        assert_eq!(cookie.domain(), Some("photos.example"));
+        assert_eq!(cookie.secure(), Some(true));
+    }
+}

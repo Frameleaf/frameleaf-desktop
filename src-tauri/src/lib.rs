@@ -898,6 +898,54 @@ pub(crate) async fn open_photos_checked(
     open_photos_window(app, saved)
 }
 
+fn photo_session_cookie(
+    name: &'static str,
+    value: String,
+    domain: &str,
+    secure: bool,
+    http_only: bool,
+) -> tauri::webview::Cookie<'static> {
+    let mut builder = tauri::webview::Cookie::build((name, value))
+        .domain(domain.to_string())
+        .path("/");
+    // Omit `secure` when false rather than calling `.secure(false)`: wry on macOS
+    // passes `Some(false)` as `NSHTTPCookieSecure = "FALSE"`, which Apple's
+    // NSHTTPCookie treats as `isSecure == true` (any non-nil value enables it),
+    // preventing WKWebView from sending or overwriting the cookie over plain HTTP.
+    if secure {
+        builder = builder.secure(true);
+    }
+    if http_only {
+        builder = builder.http_only(true);
+    }
+    builder.build()
+}
+
+pub(crate) fn photo_session_cookies(
+    base: &url::Url,
+    token: &str,
+) -> Result<[tauri::webview::Cookie<'static>; 3], String> {
+    let domain = base.host_str().ok_or("server_address_invalid")?;
+    let secure = base.scheme() == "https";
+    Ok([
+        photo_session_cookie(
+            "immich_access_token",
+            token.to_string(),
+            domain,
+            secure,
+            true,
+        ),
+        photo_session_cookie(
+            "immich_is_authenticated",
+            "true".into(),
+            domain,
+            secure,
+            false,
+        ),
+        photo_session_cookie("immich_auth_type", "password".into(), domain, secure, false),
+    ])
+}
+
 /// Shows the photo window for the signed-in connection, from the window or the tray alike.
 pub(crate) fn open_photos_window(app: &AppHandle, saved: &SavedConnection) -> Result<(), String> {
     let base = normalize_server(&saved.server)?;
@@ -928,29 +976,9 @@ pub(crate) fn open_photos_window(app: &AppHandle, saved: &SavedConnection) -> Re
     // An earlier sign-out that could not wipe its Photos data is made good before a new session.
     photo_session::clear_if_owed(app);
     let result = (|| {
-        let domain = base.host_str().ok_or("server_address_invalid")?;
-        let secure = base.scheme() == "https";
-        let token = tauri::webview::Cookie::build(("immich_access_token", saved.token.clone()))
-            .domain(domain)
-            .path("/")
-            .secure(secure)
-            .http_only(true)
-            .build();
-        photos
-            .set_cookie(token)
-            .map_err(|_| "photo_session_unavailable")?;
-        for (key, value) in [
-            ("immich_is_authenticated", "true"),
-            ("immich_auth_type", "password"),
-        ] {
+        for cookie in photo_session_cookies(&base, &saved.token)? {
             photos
-                .set_cookie(
-                    tauri::webview::Cookie::build((key, value))
-                        .domain(domain)
-                        .path("/")
-                        .secure(secure)
-                        .build(),
-                )
+                .set_cookie(cookie)
                 .map_err(|_| "photo_session_unavailable")?;
         }
         photos
