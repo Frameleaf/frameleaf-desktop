@@ -689,6 +689,9 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 72%, transparent); }
 .sheet .error-text { color: var(--danger); margin-bottom: 12px; }
 .sheet .list { border: 1px solid var(--border); border-radius: 9px; overflow: hidden; margin-bottom: 16px; }
 .sheet .list .row { padding: 8px 12px; min-height: 40px; }
+.sheet .list .row.check { align-items: center; margin: 0; cursor: pointer; }
+.sheet .list .row.check input { margin-top: 0; }
+.sheet .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 
 /* ---------- welcome (full-width, no sidebar) ---------- */
 .welcome { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--canvas); }

@@ -101,6 +101,8 @@ pub(crate) enum Reason {
     Drive,
     Access,
     Unregistered,
+    /// FL-1645: removed from Frameleaf on the server. Nothing to fix here but removing the row.
+    Revoked,
     Other,
 }
 
@@ -216,6 +218,9 @@ fn classify(known: &Known, view: Option<&ImportView>, exists: bool) -> (Status, 
         };
         return (Status::NeedsYou, Some(reason));
     }
+    if code == "source_revoked" {
+        return (Status::NeedsYou, Some(Reason::Revoked));
+    }
     if view.state == "needs-attention" {
         return (Status::NeedsYou, Some(Reason::Other));
     }
@@ -223,7 +228,7 @@ fn classify(known: &Known, view: Option<&ImportView>, exists: bool) -> (Status, 
 }
 
 /// The drive a folder is on, by the name people see, when it is not the startup disk.
-fn drive_name(path: &str) -> Option<String> {
+pub(crate) fn drive_name(path: &str) -> Option<String> {
     if let Some(rest) = path.strip_prefix("/Volumes/") {
         return rest.split('/').next().map(str::to_owned);
     }
@@ -340,6 +345,9 @@ fn problem(folder: &WatchedFolder) -> String {
         (Some(Reason::Access), _) => format!("Frameleaf can’t open “{}”", folder.name),
         (Some(Reason::Unregistered), _) => {
             format!("“{}” isn’t set up with your server yet", folder.name)
+        }
+        (Some(Reason::Revoked), _) => {
+            format!("“{}” was removed on your server", folder.name)
         }
         _ => format!("“{}” needs a look", folder.name),
     }
@@ -1294,6 +1302,14 @@ mod tests {
                 true
             ),
             (Status::NeedsYou, Some(Reason::Other))
+        );
+        assert_eq!(
+            classify(
+                &folder,
+                Some(&view("needs-attention", Some("source_revoked"))),
+                true
+            ),
+            (Status::NeedsYou, Some(Reason::Revoked))
         );
         let paused = Known {
             paused: true,
