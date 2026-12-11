@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   broughtLine, lastRead, lockedMessage, missingLine, missingNote, missingTitle, pagePill, pageState, readingProgress, recordState,
-  rootRow, shouldRead, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
+  rootRow, skippedRows, tiles, type CatalogRecord, type CatalogSummary,
 } from '../src/catalogs.ts';
 import type { WatchedFolder } from '../src/folder-watch.ts';
 
@@ -22,7 +22,7 @@ const summary = (overrides: Partial<CatalogSummary> = {}): CatalogSummary => ({
 });
 const record = (overrides: Partial<CatalogRecord> = {}): CatalogRecord => ({
   ...summary(), id: 'c1', sources: { '/Users/taylor/Pictures/Lightroom masters': 'a', '/Volumes/Studio RAID/Shoots': 'b' },
-  lastRead: Date.UTC(2026, 11, 5, 10, 42), verifiedAtRead: 47_911, brought: 47_894, ...overrides,
+  problems: {}, error: null, lastRead: Date.UTC(2026, 11, 5, 10, 42), verifiedAtRead: 47_911, brought: 47_894, ...overrides,
 });
 const folder = (id: string, overrides: Partial<WatchedFolder> = {}): WatchedFolder => ({
   slot: `slot-${id}`, id, name: id, path: `/${id}`, album: null, status: 'watching', reason: null, drive: null, files: null, view: null, ...overrides,
@@ -80,15 +80,19 @@ test('the page shows the review, the read in progress, or what was read', () => 
   assert.equal(recordState(record({ verifiedAtRead: 0, brought: 0 }), [folder('a'), folder('b')]), 'reading');
 });
 
-test('the catalog is read in once its folders settle with new photos, and not again until more arrive', () => {
-  assert.equal(shouldRead(record(), settled), false);
+test('a read that stopped, and a folder that is not backed up, say so instead of Up to date', () => {
+  // The backend reads the catalog in once its folders verify more photos; the page shows the result.
   const more = [folder('a', { files: 31_950 }), settled[1]!];
   assert.equal(recordState(record(), more), 'reading');
-  assert.equal(shouldRead(record(), more), true);
-  assert.equal(shouldRead(record(), [folder('a', { status: 'uploading', files: 31_950 }), settled[1]!]), false);
-  assert.equal(shouldRead(record({ lastRead: null }), settled), true);
-  // Its folders aren't known yet: nothing to read in.
-  assert.equal(shouldRead(record(), []), false);
+  assert.deepEqual(pagePill('reading', true), ['bad', 'Needs you']);
+  assert.deepEqual(pagePill('done', true), ['bad', 'Needs you']);
+  assert.deepEqual(pagePill('review', true), ['off', 'Ready to read']);
+  const r = record({ problems: { '/Volumes/Studio RAID/Shoots': 'folder_watch_limit', '/Users/taylor/Pictures/Lightroom masters': 'catalog_folder_not_backed_up' } });
+  const shoots = rootRow(r.roots[1]!, 'reading', r, settled);
+  assert.deepEqual([shoots.pill, shoots.problem], [['bad', 'Needs you'], 'folder_watch_limit']);
+  assert.deepEqual(rootRow(r.roots[0]!, 'reading', r, settled).pill, ['off', 'Not backed up']);
+  // A drive that isn't connected says that first.
+  assert.deepEqual(rootRow(r.roots[2]!, 'reading', r, settled).pill, ['off', 'Drive not connected']);
 });
 
 test('reading shows how far the backup has got, folder by folder', () => {
@@ -103,7 +107,7 @@ test('reading shows how far the backup has got, folder by folder', () => {
   assert.equal(offline.sub, '/Volumes/Archive SSD/2019 · 0 photos · backed up when the drive is connected');
   assert.equal(offline.icon, 'drive');
   const review = rootRow(r.roots[0]!, 'review', null, []);
-  assert.deepEqual(review, { icon: 'folder', sub: '/Users/taylor/Pictures/Lightroom masters · 31,902 photos', pill: ['ok', 'Will be backed up'] });
+  assert.deepEqual(review, { icon: 'folder', sub: '/Users/taylor/Pictures/Lightroom masters · 31,902 photos', pill: ['ok', 'Will be backed up'], problem: null });
 });
 
 test('a read catalog says when and what came across', () => {

@@ -1065,6 +1065,8 @@ pub fn run() {
             if let Ok(base) = import_base(app.handle()) {
                 folder_watch::apply_status_icon(app.handle(), folder_watch::options(&base));
             }
+            // FL-1038: catalogs are read in from here, whichever page is open.
+            catalogs::start(app.handle());
             updates::observe_restart(app.handle());
             #[cfg(target_os = "macos")]
             if let Err(error) = native_chrome::install_app_menu(app.handle()) {

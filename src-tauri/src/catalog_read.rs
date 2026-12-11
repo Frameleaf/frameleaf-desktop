@@ -144,7 +144,7 @@ const MISSING_GROUPS: usize = 50;
 pub(crate) fn read(app: App, path: &Path, scratch: &Path) -> Result<Catalog, String> {
     match app {
         App::Lightroom => {
-            let opened = Opened::new(path, &lightroom::lock_file(path), scratch)?;
+            let opened = Opened::new(path, lightroom::lock_file(path).exists(), scratch)?;
             let mut catalog = lightroom::read(&opened.connection)?;
             catalog.snapshot = opened.snapshot.is_some();
             Ok(catalog)
@@ -260,13 +260,36 @@ impl Drop for Snapshot {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+/// A file next to the catalog that SQLite or its app keeps: `-wal`, `-journal`.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut companion = path.as_os_str().to_owned();
+    companion.push(suffix);
+    PathBuf::from(companion)
+}
+const COMPANIONS: [&str; 2] = ["-wal", "-journal"];
+/// A file's size and modification time, when it is there.
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+/// The catalog's and its companions' stamps, to tell a copy taken mid-write.
+fn stamps(path: &Path) -> Vec<Stamp> {
+    std::iter::once(path.to_path_buf())
+        .chain(COMPANIONS.iter().map(|suffix| beside(path, suffix)))
+        .map(|file| {
+            std::fs::metadata(file)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        })
+        .collect()
+}
 impl Opened {
-    /// `lock` names the file the app keeps next to the catalog while it has it open.
-    fn new(path: &Path, lock: &Path, scratch: &Path) -> Result<Self, String> {
+    /// `copy`: the catalog's app has it open (its lock file is there), so a copy is read.
+    fn new(path: &Path, copy: bool, scratch: &Path) -> Result<Self, String> {
         if !path.is_file() {
             return Err("catalog_unavailable".into());
         }
-        if !lock.exists() {
+        // Changes not yet folded into the catalog sit in its `-wal`, which an immutable open never
+        // reads: a catalog with one is copied too, even when its app has quit.
+        let pending = std::fs::metadata(beside(path, "-wal")).is_ok_and(|meta| meta.len() > 0);
+        if !copy && !pending {
             // `immutable=1`: SQLite takes no lock and never creates a journal, WAL or shared-memory
             // file, so the catalog and its folder stay exactly as they were.
             let mut uri = url::Url::from_file_path(path).map_err(|_| "catalog_unavailable")?;
@@ -284,32 +307,45 @@ impl Opened {
                 snapshot: None,
             });
         }
-        // Open in its app: read a copy, with whatever the app has not yet folded into it.
-        // ponytail: a copy taken mid-write can be torn; SQLite then refuses it and the person is
-        // asked to try again, or to quit the app first.
+        // Read a copy, with whatever the app has not yet folded into the catalog.
         let folder = scratch.join(format!("snapshot-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).map_err(|_| "catalog_snapshot_failed")?;
         let snapshot = Snapshot(folder);
-        let copy = snapshot.0.join("catalog.db");
-        std::fs::copy(path, &copy).map_err(|_| "catalog_snapshot_failed")?;
-        for suffix in ["-wal", "-journal"] {
-            let mut companion = path.as_os_str().to_owned();
-            companion.push(suffix);
-            let companion = PathBuf::from(companion);
-            if companion.is_file() {
-                let mut target = copy.as_os_str().to_owned();
-                target.push(suffix);
-                std::fs::copy(companion, PathBuf::from(target))
-                    .map_err(|_| "catalog_snapshot_failed")?;
+        let target = snapshot.0.join("catalog.db");
+        // A copy taken while the app writes can be torn: the files are compared before and after
+        // copying, copied once more if they changed, and the copy is checked before it is read.
+        let mut steady = false;
+        for _ in 0..2 {
+            let before = stamps(path);
+            std::fs::copy(path, &target).map_err(|_| "catalog_snapshot_failed")?;
+            for suffix in COMPANIONS {
+                let (from, to) = (beside(path, suffix), beside(&target, suffix));
+                let _ = std::fs::remove_file(&to);
+                if from.is_file() {
+                    std::fs::copy(from, to).map_err(|_| "catalog_snapshot_failed")?;
+                }
             }
+            if stamps(path) == before {
+                steady = true;
+                break;
+            }
+        }
+        if !steady {
+            return Err("catalog_snapshot_inconsistent".into());
         }
         // The copy is ours, so SQLite may finish what the app had in progress on it.
         let connection = Connection::open_with_flags(
-            copy,
+            &target,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|_| "catalog_unreadable")?;
         check(&connection)?;
+        let health: String = connection
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|_| "catalog_snapshot_inconsistent")?;
+        if health != "ok" {
+            return Err("catalog_snapshot_inconsistent".into());
+        }
         Ok(Self {
             connection,
             snapshot: Some(snapshot),
@@ -370,7 +406,11 @@ pub(crate) fn label(value: &str, max: usize) -> Option<String> {
     let mut units = 0;
     let kept: String = value
         .chars()
-        .filter(|c| !c.is_control())
+        // Control characters, and the invisible ones (zero-width spaces, a byte-order mark) a
+        // keyword pasted from elsewhere can carry.
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
+        })
         .take_while(|c| {
             units += c.len_utf16();
             units <= max
