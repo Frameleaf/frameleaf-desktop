@@ -380,7 +380,7 @@ fn a_capture_one_catalog_reads_without_changing_it() {
     );
     let catalog = read(App::CaptureOne, &package, &scratch).unwrap();
     assert!(!catalog.snapshot);
-    assert_eq!(catalog.roots, [dir.clone()]);
+    assert_eq!(catalog.roots, std::slice::from_ref(&dir));
     let keys: Vec<&str> = catalog
         .photos
         .iter()

@@ -161,10 +161,11 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
                         continue;
                     };
                     variant_image.insert(variant, image);
-                    if first.contains_key(&image) {
-                        variants += 1;
-                    } else {
-                        first.insert(image, (rating, tag));
+                    match first.entry(image) {
+                        std::collections::hash_map::Entry::Occupied(_) => variants += 1,
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert((rating, tag));
+                        }
                     }
                 }
             }
