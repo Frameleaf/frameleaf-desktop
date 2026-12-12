@@ -58,6 +58,7 @@ struct Manifest {
 const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
+    "172bdf687cba1f0a041a9c6d92497af355d4896c",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
