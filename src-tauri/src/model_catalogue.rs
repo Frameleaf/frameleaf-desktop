@@ -693,8 +693,50 @@ fn validate_ocr_output(output: &Value) -> Result<(), String> {
     Ok(())
 }
 #[cfg(test)]
+pub(crate) fn hydrate_catalogue_json(raw: &str) -> Result<Value, String> {
+    let mut value: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let Some(object) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    let Some(fixtures_val) = object.remove("fixtures") else {
+        return Ok(value);
+    };
+    let fixtures = fixtures_val.as_object().ok_or_else(invalid)?;
+    for (hash, encoded_val) in fixtures {
+        let encoded = encoded_val.as_str().ok_or_else(invalid)?;
+        let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+        if !is_digest(hash, 64)
+            || bytes.is_empty()
+            || bytes.len() > 16 * 1024 * 1024
+            || STANDARD.encode(&bytes) != encoded
+            || digest(&bytes) != *hash
+        {
+            return Err(invalid());
+        }
+    }
+    if let Some(profiles) = object.get_mut("profiles").and_then(Value::as_array_mut) {
+        for profile in profiles {
+            if let Some(item) = profile.as_object_mut() {
+                if !item.contains_key("fixtureBase64") {
+                    if let Some(hash) = item
+                        .get("spec")
+                        .and_then(|s| s.get("fixtureSha256"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(encoded) = fixtures.get(hash) {
+                            item.insert("fixtureBase64".into(), encoded.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+#[cfg(test)]
 fn parse_catalogue(raw: &str) -> Result<Vec<ProfileData>, String> {
-    let catalogue: Catalogue = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let hydrated = hydrate_catalogue_json(raw)?;
+    let catalogue: Catalogue = serde_json::from_value(hydrated).map_err(|_| invalid())?;
     if catalogue.schema_version != 1
         || catalogue.epoch == 0
         || catalogue.profiles.is_empty()
@@ -1417,7 +1459,7 @@ mod tests {
     }
     #[test]
     fn pr274_profiles_preserve_every_legacy_profile_and_use_distinct_new_identities() {
-        let catalogue: Value = serde_json::from_str(DATA).unwrap();
+        let catalogue = hydrate_catalogue_json(DATA).unwrap();
         let profiles = catalogue["profiles"].as_array().unwrap();
         let legacy = Value::Array(profiles[..11].to_vec());
         assert_eq!(
@@ -1573,7 +1615,9 @@ mod tests {
         let (epoch20, rest) = rest.split_at(17);
         let (epoch21, rest) = rest.split_at(9);
         let (epoch22, rest) = rest.split_at(77);
-        let (server_builds, epoch29) = rest.split_at(54);
+        let (server_builds, rest) = rest.split_at(54);
+        let (epoch29, rest) = rest.split_at(77);
+        let (epoch30, epoch31) = rest.split_at(9);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1657,8 +1701,12 @@ mod tests {
                 "eab833240036a10b33c1eff5155be154793143cc",
             ),
         ];
-        let originals: Vec<&ProfileData> = profiles
-            [..profiles.len() - epoch22.len() - server_builds.len() - epoch29.len()]
+        let originals: Vec<&ProfileData> = profiles[..profiles.len()
+            - epoch22.len()
+            - server_builds.len()
+            - epoch29.len()
+            - epoch30.len()
+            - epoch31.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -1744,10 +1792,39 @@ mod tests {
                 ),
             ]
         );
+        // Epoch 30: server build c6f2beb66e (assistant planner regex hardening), 9 CLIP profiles.
+        assert_eq!(epoch30.len(), 9);
+        for profile in epoch30 {
+            assert_eq!(
+                profile.runtime_source_revision,
+                "c6f2beb66e7403a957771cbc9397ce12ebe5cb1e"
+            );
+            assert_eq!(profile.workload, "clip");
+            assert!(profile
+                .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
+                .is_ok());
+        }
+        // Epoch 31: concurrent CoreML accelerated twins of the 60 da044eba26 profiles.
+        let da044eba_originals: Vec<_> = epoch29
+            .iter()
+            .filter(|p| p.runtime_source_revision == "da044eba26913a6ee8339ac51071cc03bd244479")
+            .collect();
+        assert_eq!(da044eba_originals.len(), 60);
+        assert_eq!(epoch31.len(), 60);
+        for (twin, original) in epoch31.iter().zip(da044eba_originals.iter()) {
+            assert_eq!(
+                twin.runtime_source_revision,
+                "172bdf687cba1f0a041a9c6d92497af355d4896c"
+            );
+            assert_eq!(twin.model_key, original.model_key);
+            assert_eq!(twin.spec, original.spec);
+            assert_eq!(twin.artifact_bytes, original.artifact_bytes);
+            assert_eq!(challenge(twin), challenge(original));
+        }
     }
     #[test]
     fn current_profiles_preserve_all_released_bindings_and_select_only_the_qualified_source() {
-        let catalogue: Value = serde_json::from_str(DATA).unwrap();
+        let catalogue = hydrate_catalogue_json(DATA).unwrap();
         let profiles = catalogue["profiles"].as_array().unwrap();
         assert_eq!(
             digest(
@@ -1880,7 +1957,7 @@ mod tests {
     #[test]
     fn a_served_profile_is_used_only_for_the_task_runtime_and_key_the_server_named() {
         let source = "f2c451a6bf71ca3f3aec986e07f0852937268e2f";
-        let catalogue: Value = serde_json::from_str(DATA).unwrap();
+        let catalogue = hydrate_catalogue_json(DATA).unwrap();
         let served = |provider: &str| {
             catalogue["profiles"]
                 .as_array()
@@ -2028,7 +2105,7 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var("FRAMELEAF_STAGE_ROOT").unwrap());
         let source = std::env::var("FRAMELEAF_STAGE_SOURCE").unwrap();
         let models = std::env::var("FRAMELEAF_STAGE_MODELS").unwrap();
-        let catalogue: Value = serde_json::from_str(DATA).unwrap();
+        let catalogue = hydrate_catalogue_json(DATA).unwrap();
         let mut staged = 0;
         for value in catalogue["profiles"].as_array().unwrap() {
             if value["runtimeSourceRevision"] != source.as_str()

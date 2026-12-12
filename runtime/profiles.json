@@ -45,7 +45,7 @@
       "targets": [
         "macos-aarch64"
       ],
-      "sourceRevision": "da044eba26913a6ee8339ac51071cc03bd244479"
+      "sourceRevision": "172bdf687cba1f0a041a9c6d92497af355d4896c"
     },
     "cuda-ort": {
       "python": "3.12.13",
@@ -56,7 +56,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "da044eba26913a6ee8339ac51071cc03bd244479"
+      "sourceRevision": "172bdf687cba1f0a041a9c6d92497af355d4896c"
     },
     "openvino-ort": {
       "python": "3.12.13",
@@ -67,7 +67,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "da044eba26913a6ee8339ac51071cc03bd244479"
+      "sourceRevision": "172bdf687cba1f0a041a9c6d92497af355d4896c"
     }
   }
 }

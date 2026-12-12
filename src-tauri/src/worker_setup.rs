@@ -4210,8 +4210,10 @@ mod tests {
         inventory_fixture_with("ViT-B-16-SigLIP-384__webli")
     }
     fn inventory_fixture_with(clip_model: &str) -> serde_json::Value {
-        let catalogue: serde_json::Value =
-            serde_json::from_str(include_str!("../../runtime/model-catalogue.json")).unwrap();
+        let catalogue = crate::model_catalogue::hydrate_catalogue_json(include_str!(
+            "../../runtime/model-catalogue.json"
+        ))
+        .unwrap();
         let workloads = ["clip", "ocr", "face", "enrichment"].map(|workload| {
             let profiles: Vec<_> = catalogue["profiles"].as_array().unwrap().iter().filter(|p|
                 p["workload"] == workload && p["spec"]["provider"] == "CPUExecutionProvider" &&
@@ -7264,6 +7266,9 @@ mod tests {
         ));
         assert!(crate::native_runtime::supports_direct_mode(
             "da044eba26913a6ee8339ac51071cc03bd244479"
+        ));
+        assert!(crate::native_runtime::supports_direct_mode(
+            "172bdf687cba1f0a041a9c6d92497af355d4896c"
         ));
         // Epoch 16 runtime packs predate direct zero-qualification startup and must use qualification.
         assert!(!crate::native_runtime::supports_direct_mode(
