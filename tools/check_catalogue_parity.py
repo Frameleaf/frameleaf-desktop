@@ -9,6 +9,8 @@ matter, every value and the order of the profiles do.
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -45,6 +47,51 @@ def grouped(catalogue):
     return {key: sorted(items) for key, items in groups.items()}
 
 
+def hydrate(catalogue, side):
+    problems = []
+    fixtures = catalogue.get("fixtures")
+    validated = {}
+    if fixtures is not None:
+        if not isinstance(fixtures, dict):
+            return None, [f"{side}: fixtures must be an object"]
+        for digest, encoded in fixtures.items():
+            if not isinstance(digest, str) or not isinstance(encoded, str):
+                problems.append(f"{side}: invalid fixture entry {digest!r}")
+                continue
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+            except Exception:
+                problems.append(f"{side}: invalid base64 for fixture {digest}")
+                continue
+            if (
+                not raw
+                or base64.b64encode(raw).decode("ascii") != encoded
+                or hashlib.sha256(raw).hexdigest() != digest
+            ):
+                problems.append(f"{side}: fixture digest mismatch for {digest}")
+                continue
+            validated[digest] = encoded
+    profiles = []
+    for index, profile in enumerate(catalogue.get("profiles", [])):
+        if "fixtureBase64" in profile:
+            profiles.append(profile)
+            continue
+        digest = profile.get("spec", {}).get("fixtureSha256")
+        if not isinstance(digest, str) or digest not in validated:
+            problems.append(f"{side}: profile #{index} missing fixture {digest!r}")
+            continue
+        hydrated = dict(profile)
+        hydrated["fixtureBase64"] = validated[digest]
+        profiles.append(hydrated)
+    if problems:
+        return None, problems
+    return {
+        "schemaVersion": catalogue.get("schemaVersion"),
+        "epoch": catalogue.get("epoch"),
+        "profiles": profiles,
+    }, []
+
+
 def catalogue_differences(desktop, server):
     problems = []
     for field in ("schemaVersion", "epoch"):
@@ -52,7 +99,13 @@ def catalogue_differences(desktop, server):
             problems.append(
                 f"{field}: desktop {desktop.get(field)!r}, server {server.get(field)!r}"
             )
-    ours, theirs = grouped(desktop), grouped(server)
+    desktop_h, desktop_errors = hydrate(desktop, "desktop")
+    server_h, server_errors = hydrate(server, "server")
+    problems.extend(desktop_errors)
+    problems.extend(server_errors)
+    if desktop_h is None or server_h is None:
+        return problems
+    ours, theirs = grouped(desktop_h), grouped(server_h)
     label = lambda key: f"{key[0]} {key[1]} @{key[2][:8]} {key[3]}"
     for key in sorted(set(theirs) - set(ours)):
         problems.append(f"server only: {label(key)} ({len(theirs[key])})")
@@ -61,7 +114,7 @@ def catalogue_differences(desktop, server):
     for key in sorted(set(ours) & set(theirs)):
         if ours[key] != theirs[key]:
             problems.append(f"differs: {label(key)}")
-    if not problems and canonical(desktop["profiles"]) != canonical(server["profiles"]):
+    if not problems and canonical(desktop_h["profiles"]) != canonical(server_h["profiles"]):
         problems.append("profile order differs")
     return problems
 
