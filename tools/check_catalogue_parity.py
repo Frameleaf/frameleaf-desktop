@@ -76,7 +76,12 @@ def hydrate(catalogue, side):
         if "fixtureBase64" in profile:
             profiles.append(profile)
             continue
-        digest = profile.get("spec", {}).get("fixtureSha256")
+        spec = profile.get("spec") if isinstance(profile, dict) else None
+        has_fixture_ref = isinstance(spec, dict) and "fixtureSha256" in spec
+        if fixtures is None and not has_fixture_ref:
+            profiles.append(profile)
+            continue
+        digest = spec.get("fixtureSha256") if isinstance(spec, dict) else None
         if not isinstance(digest, str) or digest not in validated:
             problems.append(f"{side}: profile #{index} missing fixture {digest!r}")
             continue
