@@ -582,7 +582,7 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
         source=re.compile(re.escape(os.fsencode(home))+rb'/Library/Application Support/app\.frameleaf\.desktop/worker/[^\0]*?\.mlmodelc')
         compiled=os.path.join(home,'Library','Caches',os.path.basename(sys.executable),'com.apple.e5rt.e5bundlecache')
         for bundle in glob.glob(os.path.join(glob.escape(compiled),'*','*')):
-            if os.path.islink(bundle):
+            if any(os.path.islink(path) for path in (compiled,os.path.dirname(bundle),bundle)):
                 continue
             if bundle.endswith('.frameleaf-dead'):
                 shutil.rmtree(bundle,ignore_errors=True)
@@ -633,7 +633,8 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
                 finished=os.path.exists(done)
                 if not finished:
                     remove(folder)
-                os.makedirs(folder,exist_ok=True)
+                # Fails if an unfinished copy could not be removed: it must not be loaded.
+                os.makedirs(folder,exist_ok=finished)
                 self.used=open(folder+'.used','a')
                 fcntl.flock(self.used,fcntl.LOCK_SH)
                 coreml['ModelCacheDirectory']=folder

@@ -491,6 +491,14 @@ def run(mode, expected):
     except RuntimeError: pass
     assert not os.path.exists(folder)
     assert not load(1).reused
+    # One that cannot be removed is not loaded.
+    os.unlink(folder + '.done')
+    os.chmod(folder + '/1/0', 0o500)
+    try: load(1)
+    except FileExistsError: pass
+    else: raise AssertionError('loaded an unfinished copy')
+    finally: os.chmod(folder + '/1/0', 0o700)
+    assert not load(1).reused
     # A model with many input shapes keeps the last few.
     for size in range(3, 9): load(size)
     assert not os.path.exists(folder)
@@ -532,6 +540,11 @@ def run(mode, expected):
     end = time.time() + 10
     while len(os.listdir(copies)) > 3 and time.time() < end: time.sleep(0.01)
     assert sorted(os.listdir(copies)) == ['live', 'other', 'unknown'], os.listdir(copies)
+    linked = os.path.dirname(copies) + '/27A'
+    os.makedirs(os.environ['HOME'] + '/elsewhere/x.frameleaf-dead', exist_ok=True)
+    if not started_before: os.symlink(os.environ['HOME'] + '/elsewhere', linked)
+    sys.modules['__main__'].sweep()
+    assert os.listdir(linked) == ['x.frameleaf-dead']
 "#,
         )
         .unwrap();
