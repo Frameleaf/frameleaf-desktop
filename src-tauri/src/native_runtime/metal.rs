@@ -538,8 +538,8 @@ def run(mode, expected):
     os.utime(unused + '.lock', (0, time.time() - 31 * 86400))
     copies = os.path.expanduser('~/Library/Caches/%s/com.apple.e5rt.e5bundlecache/26B' % os.path.basename(sys.executable))
     end = time.time() + 10
-    while len(os.listdir(copies)) > 3 and time.time() < end: time.sleep(0.01)
-    assert sorted(os.listdir(copies)) == ['live', 'other', 'unknown'], os.listdir(copies)
+    while len(os.listdir(copies)) > 4 and time.time() < end: time.sleep(0.01)
+    assert sorted(os.listdir(copies)) == ['live', 'live-json', 'other', 'unknown'], os.listdir(copies)
     linked = os.path.dirname(copies) + '/27A'
     os.makedirs(os.environ['HOME'] + '/elsewhere/x.frameleaf-dead', exist_ok=True)
     if not started_before: os.symlink(os.environ['HOME'] + '/elsewhere', linked)
@@ -565,6 +565,8 @@ def run(mode, expected):
         for round in ["first", "again"] {
             for (name, source) in [
                 ("dead", Some(worker.join("dead.mlmodelc/model.mil"))),
+                ("dead-json", Some(worker.join("dead.mlmodelc/model.mil"))),
+                ("live-json", Some(worker.join("live.mlmodelc/model.mil"))),
                 ("cut-short.frameleaf-dead", None),
                 ("live", Some(worker.join("live.mlmodelc/model.mil"))),
                 (
@@ -577,7 +579,12 @@ def run(mode, expected):
                 fs::create_dir_all(&folder).unwrap();
                 let mut bytes = b"header\0".to_vec();
                 if let Some(source) = source {
-                    bytes.extend(source.to_str().unwrap().as_bytes());
+                    let source = source.to_str().unwrap();
+                    bytes.extend(if name.ends_with("-json") {
+                        source.replace('/', "\\/").into_bytes()
+                    } else {
+                        source.into()
+                    });
                 }
                 bytes.push(0);
                 fs::write(folder.join("H14C.e5"), bytes).unwrap();

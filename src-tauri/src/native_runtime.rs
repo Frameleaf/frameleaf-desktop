@@ -579,7 +579,9 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
                     for folder in folders(path[:-5]):
                         remove(folder)
         home=os.path.expanduser('~')
-        source=re.compile(re.escape(os.fsencode(home))+rb'/Library/Application Support/app\.frameleaf\.desktop/worker/[^\0]*?\.mlmodelc')
+        # The small copies made for the CPU hold the path as JSON, where a slash is written \/.
+        worker=re.escape(os.fsencode(home)+b'/Library/Application Support/app.frameleaf.desktop/worker/').replace(b'/',rb'\\?/')
+        source=re.compile(worker+rb'[^\0]*?\.mlmodelc')
         compiled=os.path.join(home,'Library','Caches',os.path.basename(sys.executable),'com.apple.e5rt.e5bundlecache')
         for bundle in glob.glob(os.path.join(glob.escape(compiled),'*','*')):
             if any(os.path.islink(path) for path in (compiled,os.path.dirname(bundle),bundle)):
@@ -597,7 +599,7 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
                                 found=source.search(file.read())
                     except OSError:
                         pass
-            if found and not os.path.exists(os.fsdecode(found[0])):
+            if found and not os.path.exists(os.fsdecode(found[0].replace(b'\\/',b'/'))):
                 # Renamed first: a removal cut short may have lost the file that names the model.
                 try:
                     os.rename(bundle,bundle+'.frameleaf-dead')
