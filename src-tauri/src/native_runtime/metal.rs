@@ -469,6 +469,10 @@ def load(size=None, model='model'):
     return session
 def run(mode, expected):
     started_before = sys.argv[1] == 'again'
+    unused = os.environ['XDG_CACHE_HOME'] + '/coreml/unused'
+    end = time.time() + 10
+    while started_before and os.path.exists(unused) and time.time() < end: time.sleep(0.01)
+    assert not os.path.exists(unused)
     assert load().reused == started_before
     first = load(1)
     assert first.reused == started_before
@@ -486,6 +490,10 @@ def run(mode, expected):
     assert not os.path.exists(first.folder)
     assert len([name for name in os.listdir(os.path.dirname(first.folder)) if name.endswith('.done')]) == 5
     load(1)
+    # The next start removes a model nothing loaded for a month.
+    os.makedirs(unused + '/any')
+    open(unused + '.lock', 'w').close()
+    os.utime(unused + '.lock', (0, time.time() - 31 * 86400))
     copies = os.path.expanduser('~/Library/Caches/%s/com.apple.e5rt.e5bundlecache/26B' % os.path.basename(sys.executable))
     end = time.time() + 10
     while os.path.exists(copies + '/dead') and time.time() < end: time.sleep(0.01)
@@ -526,7 +534,8 @@ def run(mode, expected):
                 bytes.push(0);
                 fs::write(folder.join("H14C.e5"), bytes).unwrap();
             }
-            let mut child = Command::new("python3")
+            let mut command = Command::new("python3");
+            command
                 .args(["-I", "-B", "-c", super::super::GATE])
                 .arg("frameleaf-desktop-metal-v1")
                 .arg(&root)
@@ -536,9 +545,9 @@ def run(mode, expected):
                 .env("XDG_CACHE_HOME", root.join("ort-cache"))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::piped());
+            crate::process_tree::configure(&mut command);
+            let mut child = command.spawn().unwrap();
             let mut pipe = child.stdin.take().unwrap();
             pipe.write_all(super::super::START).unwrap();
             let output = child.wait_with_output().unwrap();

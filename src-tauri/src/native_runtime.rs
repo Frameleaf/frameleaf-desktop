@@ -548,9 +548,15 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
     import onnxruntime as ort
     kept=os.path.join(os.environ.get('XDG_CACHE_HOME') or os.getcwd(),'coreml')
     def sweep():
-        for used in glob.glob(os.path.join(glob.escape(kept),'*','any.done')):
-            if time.time()-os.path.getmtime(used)>30*86400:
-                shutil.rmtree(os.path.dirname(used),ignore_errors=True)
+        for path in glob.glob(os.path.join(glob.escape(kept),'*.lock')):
+            import fcntl
+            with open(path) as lock:
+                try:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                if time.time()-os.fstat(lock.fileno()).st_mtime>30*86400:
+                    shutil.rmtree(path[:-5],ignore_errors=True)
         home=os.path.expanduser('~')
         source=re.compile(re.escape(os.fsencode(home))+rb'/Library/Application Support/app\.frameleaf\.desktop/worker/[^\0]*?\.mlmodelc')
         compiled=os.path.join(home,'Library','Caches',os.path.basename(sys.executable),'com.apple.e5rt.e5bundlecache')
@@ -585,9 +591,11 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
             shape=getattr(options.get('sess_options'),'shape','')
             folder=os.path.join(model,hashlib.sha256(shape.encode()).hexdigest()[:16] if shape else 'any')
             done=folder+'.done'
-            os.makedirs(model,exist_ok=True)
-            with open(os.path.join(model,'lock'),'w') as lock:
+            os.makedirs(kept,exist_ok=True)
+            with open(model+'.lock','w') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX)
+                os.makedirs(model,exist_ok=True)
+                os.utime(lock.name)
                 finished=os.path.exists(done)
                 if not finished:
                     shutil.rmtree(folder,ignore_errors=True)
