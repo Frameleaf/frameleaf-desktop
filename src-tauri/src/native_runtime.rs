@@ -511,6 +511,14 @@ const START: &[u8] = b"frameleaf-native-start\n";
 /// On CoreML, onnxruntime's MatMulAddFusion makes Gemm nodes whose weights CoreML stores as program
 /// text: 5.8 GB for the SigLIP2 text model, 462 s to load against a 120 s check. The released
 /// CoreML packs predate the runtime source's own fix, so the app turns the fusion off here.
+///
+/// FL-2079: macOS keeps its own compiled copy of every CoreML model (2.8 GB for that text model)
+/// under the path the model was loaded from, and never removes it. The runtime gives CoreML a new
+/// random folder at each start, and at each new input shape, so every load left another copy
+/// behind: 149 GB in three days. Here each model and shape keeps one folder across restarts. A
+/// folder counts only once its `.done` file exists: CoreML loads a half-written model without an
+/// error. `sweep` removes the copies macOS made of models of this app that are gone, which nothing
+/// can load again; it knows them by the model path inside them and leaves everything else alone.
 const GATE: &str = r#"import os,sys,runpy,threading,signal,time
 expected=b'frameleaf-native-start\n'
 assert sys.stdin.buffer.read(len(expected))==expected
@@ -536,12 +544,78 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
     parent,expected_hash,mode=sys.argv[1:4]
     sys.argv=[mode]+sys.argv[4:]
     sys.path.insert(0,parent)
+    import glob,hashlib,re,shutil
     import onnxruntime as ort
+    kept=os.path.join(os.environ.get('XDG_CACHE_HOME') or os.getcwd(),'coreml')
+    def sweep():
+        for used in glob.glob(os.path.join(glob.escape(kept),'*','any.done')):
+            if time.time()-os.path.getmtime(used)>30*86400:
+                shutil.rmtree(os.path.dirname(used),ignore_errors=True)
+        home=os.path.expanduser('~')
+        source=re.compile(re.escape(os.fsencode(home))+rb'/Library/Application Support/app\.frameleaf\.desktop/worker/[^\0]*?\.mlmodelc')
+        compiled=os.path.join(home,'Library','Caches',os.path.basename(sys.executable),'com.apple.e5rt.e5bundlecache')
+        for bundle in glob.glob(os.path.join(glob.escape(compiled),'*','*')):
+            found=None
+            for folder,_,names in os.walk(bundle):
+                for name in names:
+                    path=os.path.join(folder,name)
+                    try:
+                        if found is None and os.path.getsize(path)<1<<20:
+                            with open(path,'rb') as file:
+                                found=source.search(file.read())
+                    except OSError:
+                        pass
+            if found and not os.path.exists(os.fsdecode(found[0])):
+                shutil.rmtree(bundle,ignore_errors=True)
+    class Options(ort.SessionOptions):
+        shape=''
+        def add_free_dimension_override_by_name(self,name,size):
+            super().add_free_dimension_override_by_name(name,size)
+            self.shape+=f'{name}={size};'
     class Session(ort.InferenceSession):
         def __init__(self,*arguments,**options):
             options.setdefault('disabled_optimizers',['MatMulAddFusion'])
-            super().__init__(*arguments,**options)
+            providers=[dict(value) for value in options.get('provider_options') or []]
+            coreml=next((value for value in providers if '/frameleaf-ml-runtime/' in value.get('ModelCacheDirectory','')),None)
+            if coreml is None:
+                super().__init__(*arguments,**options)
+                return
+            import fcntl
+            model=os.path.join(kept,coreml['ModelCacheDirectory'].split('/frameleaf-ml-runtime/')[1].split('/')[0])
+            shape=getattr(options.get('sess_options'),'shape','')
+            folder=os.path.join(model,hashlib.sha256(shape.encode()).hexdigest()[:16] if shape else 'any')
+            done=folder+'.done'
+            os.makedirs(model,exist_ok=True)
+            with open(os.path.join(model,'lock'),'w') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                finished=os.path.exists(done)
+                if not finished:
+                    shutil.rmtree(folder,ignore_errors=True)
+                os.makedirs(folder,exist_ok=True)
+                coreml['ModelCacheDirectory']=folder
+                options['provider_options']=providers
+                try:
+                    super().__init__(*arguments,**options)
+                except BaseException:
+                    if finished:
+                        os.unlink(done)
+                    raise
+                if not finished:
+                    for copy in ('Data','tmp'):
+                        for path in glob.glob(os.path.join(glob.escape(folder),'*','*','model',copy)):
+                            shutil.rmtree(path,ignore_errors=True)
+                with open(done,'w'):
+                    os.utime(done)
+                shapes=[path for path in glob.glob(os.path.join(glob.escape(model),'*.done')) if path not in (done,os.path.join(model,'any.done'))]
+                old=sorted(shapes,key=os.path.getmtime,reverse=True)[3:]
+                for path in old:
+                    os.unlink(path)
+                    shutil.rmtree(path[:-5],ignore_errors=True)
+            if old:
+                threading.Thread(target=sweep,daemon=True).start()
+    ort.SessionOptions=Options
     ort.InferenceSession=Session
+    threading.Thread(target=sweep,daemon=True).start()
     from frameleaf_desktop_ml.entry import run
     run(mode,expected_hash)
 else:
@@ -996,6 +1070,12 @@ impl VerifiedRuntime {
             )
             .env("MACHINE_LEARNING_MODEL_INTER_OP_THREADS", "1")
             .env("MACHINE_LEARNING_REQUEST_THREADS", request_threads)
+            // FL-2079: one face at a time. A batch takes the shape of the number of faces in the
+            // photo, and CoreML compiles the whole model again for each shape.
+            .envs(
+                (is_direct && self.provider() == "CoreMLExecutionProvider")
+                    .then_some(("MACHINE_LEARNING_MAX_BATCH_SIZE__FACIAL_RECOGNITION", "1")),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

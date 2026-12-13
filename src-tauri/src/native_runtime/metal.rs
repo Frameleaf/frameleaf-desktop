@@ -380,7 +380,7 @@ mod tests {
         fs::write(package.join("__init__.py"), b"").unwrap();
         fs::write(
             root.join("onnxruntime.py"),
-            "class InferenceSession:\n def __init__(self,*arguments,**options):\n  self.options=options\n",
+            "class SessionOptions: pass\nclass InferenceSession:\n def __init__(self,*arguments,**options):\n  self.options=options\n",
         )
         .unwrap();
         fs::write(
@@ -422,6 +422,134 @@ mod tests {
             .unwrap();
         fs::remove_dir_all(root).unwrap();
         assert!(status.success(), "fixed entrypoint failed: {errors}");
+    }
+
+    /// FL-2079: macOS keeps a compiled copy per model path, so the path must not change between
+    /// loads, and copies of this app's deleted models must go without touching any other.
+    #[cfg(unix)]
+    #[test]
+    fn python_gate_reuses_compiled_models_and_removes_only_its_own_dead_copies() {
+        use std::{
+            fs,
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-metal-cache-{}", uuid::Uuid::new_v4()));
+        let package = root.join("frameleaf_desktop_ml");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), b"").unwrap();
+        fs::write(
+            root.join("onnxruntime.py"),
+            r#"import os
+class SessionOptions:
+    def add_free_dimension_override_by_name(self, name, size): pass
+class InferenceSession:
+    def __init__(self, model, provider_options=(), sess_options=None, disabled_optimizers=()):
+        self.folder = provider_options[0]['ModelCacheDirectory']
+        self.reused = os.path.exists(self.folder + '/1/0/model/compiled')
+        os.makedirs(self.folder + '/1/0/model/Data', exist_ok=True)
+        open(self.folder + '/1/0/model/compiled', 'w').close()
+        if model == 'broken': raise RuntimeError(model)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("entry.py"),
+            r#"import os, sys, time, uuid
+import onnxruntime as ort
+def load(size=None, model='model'):
+    options = ort.SessionOptions()
+    if size: options.add_free_dimension_override_by_name('batch', size)
+    folder = f'/scratch/{uuid.uuid4()}/frameleaf-ml-runtime/digest/coreml'
+    session = ort.InferenceSession(model, provider_options=[{'ModelCacheDirectory': folder}, {}], sess_options=options)
+    assert not os.path.exists(session.folder + '/1/0/model/Data') or session.reused
+    return session
+def run(mode, expected):
+    started_before = sys.argv[1] == 'again'
+    assert load().reused == started_before
+    first = load(1)
+    assert first.reused == started_before
+    again = load(1)
+    assert again.reused and again.folder == first.folder
+    assert load(2).folder not in (first.folder, load().folder)
+    # A folder whose load never finished is built again.
+    os.unlink(first.folder + '.done')
+    assert not load(1).reused
+    try: load(1, 'broken')
+    except RuntimeError: pass
+    assert not load(1).reused
+    # A model with many input shapes keeps the last few.
+    for size in range(3, 9): load(size)
+    assert not os.path.exists(first.folder)
+    assert len([name for name in os.listdir(os.path.dirname(first.folder)) if name.endswith('.done')]) == 5
+    load(1)
+    copies = os.path.expanduser('~/Library/Caches/%s/com.apple.e5rt.e5bundlecache/26B' % os.path.basename(sys.executable))
+    end = time.time() + 10
+    while os.path.exists(copies + '/dead') and time.time() < end: time.sleep(0.01)
+    assert sorted(os.listdir(copies)) == ['live', 'other', 'unknown'], os.listdir(copies)
+"#,
+        )
+        .unwrap();
+        let python = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os,sys;print(os.path.basename(sys.executable))",
+            ])
+            .output()
+            .unwrap();
+        let copies = root
+            .join("Library/Caches")
+            .join(String::from_utf8(python.stdout).unwrap().trim())
+            .join("com.apple.e5rt.e5bundlecache/26B");
+        let worker = root.join("Library/Application Support/app.frameleaf.desktop/worker/scratch");
+        fs::create_dir_all(worker.join("live.mlmodelc")).unwrap();
+        for round in ["first", "again"] {
+            for (name, source) in [
+                ("dead", Some(worker.join("dead.mlmodelc/model.mil"))),
+                ("live", Some(worker.join("live.mlmodelc/model.mil"))),
+                (
+                    "other",
+                    Some(root.join("another-app/dead.mlmodelc/model.mil")),
+                ),
+                ("unknown", None),
+            ] {
+                let folder = copies.join(name).join("1.bundle");
+                fs::create_dir_all(&folder).unwrap();
+                let mut bytes = b"header\0".to_vec();
+                if let Some(source) = source {
+                    bytes.extend(source.to_str().unwrap().as_bytes());
+                }
+                bytes.push(0);
+                fs::write(folder.join("H14C.e5"), bytes).unwrap();
+            }
+            let mut child = Command::new("python3")
+                .args(["-I", "-B", "-c", super::super::GATE])
+                .arg("frameleaf-desktop-metal-v1")
+                .arg(&root)
+                .arg("a".repeat(64))
+                .args(["native_runtime", round])
+                .env("HOME", &root)
+                .env("XDG_CACHE_HOME", root.join("ort-cache"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(super::super::START).unwrap();
+            let output = child.wait_with_output().unwrap();
+            drop(pipe);
+            assert!(
+                output.status.success(),
+                "{round}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
