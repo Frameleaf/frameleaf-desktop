@@ -445,6 +445,7 @@ mod tests {
             root.join("onnxruntime.py"),
             r#"import os
 class SessionOptions:
+    broken = False
     def add_free_dimension_override_by_name(self, name, size): pass
 class InferenceSession:
     def __init__(self, model, provider_options=(), sess_options=None, disabled_optimizers=()):
@@ -452,7 +453,7 @@ class InferenceSession:
         self.reused = os.path.exists(self.folder + '/1/0/model/compiled')
         os.makedirs(self.folder + '/1/0/model/Data', exist_ok=True)
         open(self.folder + '/1/0/model/compiled', 'w').close()
-        if model == 'broken': raise RuntimeError(model)
+        if sess_options.broken: raise RuntimeError(model)
 "#,
         )
         .unwrap();
@@ -460,8 +461,9 @@ class InferenceSession:
             package.join("entry.py"),
             r#"import os, sys, time, uuid
 import onnxruntime as ort
-def load(size=None, model='model'):
+def load(size=None, model='/sets/one/model.onnx', broken=False):
     options = ort.SessionOptions()
+    options.broken = broken
     if size: options.add_free_dimension_override_by_name('batch', size)
     folder = f'/scratch/{uuid.uuid4()}/frameleaf-ml-runtime/digest/coreml'
     session = ort.InferenceSession(model, provider_options=[{'ModelCacheDirectory': folder}, {}], sess_options=options)
@@ -471,8 +473,8 @@ def run(mode, expected):
     started_before = sys.argv[1] == 'again'
     unused = os.environ['XDG_CACHE_HOME'] + '/coreml/unused'
     end = time.time() + 10
-    while started_before and os.path.exists(unused) and time.time() < end: time.sleep(0.01)
-    assert not os.path.exists(unused)
+    while started_before and os.path.exists(unused + '/' + 'a' * 16 + '-any') and time.time() < end: time.sleep(0.01)
+    assert not os.path.exists(unused + '/' + 'a' * 16 + '-any')
     assert load().reused == started_before
     first = load(1)
     assert first.reused == started_before
@@ -480,23 +482,55 @@ def run(mode, expected):
     assert again.reused and again.folder == first.folder
     assert load(2).folder not in (first.folder, load().folder)
     # A folder whose load never finished is built again.
-    os.unlink(first.folder + '.done')
+    unfinished = first.folder + '.done'
+    del first, again
+    os.unlink(unfinished)
     assert not load(1).reused
-    try: load(1, 'broken')
+    folder = load(1).folder
+    try: load(1, broken=True)
     except RuntimeError: pass
+    assert not os.path.exists(folder)
     assert not load(1).reused
     # A model with many input shapes keeps the last few.
     for size in range(3, 9): load(size)
-    assert not os.path.exists(first.folder)
-    assert len([name for name in os.listdir(os.path.dirname(first.folder)) if name.endswith('.done')]) == 5
+    assert not os.path.exists(folder)
+    model = os.path.dirname(folder)
+    kept = lambda: sorted(name for name in os.listdir(model) if os.path.isdir(model + '/' + name))
+    assert len(kept()) == 5
+    # Another set of enabled models moves the model file: that is another model to onnxruntime. The
+    # old one goes, unless a session still uses it.
+    live = load()
+    moved = load(model='/sets/two/model.onnx')
+    assert not moved.reused and len(kept()) == 2 and os.path.exists(live.folder + '/1/0/model/compiled')
+    # Nor does a month without a new load remove a model in use.
+    os.utime(model + '.lock', (0, time.time() - 31 * 86400))
+    sys.modules['__main__'].sweep()
+    assert len(kept()) == 2
+    del live, moved
+    load()
+    assert len(kept()) == 1
     load(1)
+    # Nothing this app did not make is removed, nor anything behind a link.
+    linked = os.path.dirname(model) + '/linked'
+    os.makedirs(model + '/photos')
+    if not started_before: os.symlink(model, linked)
+    before = kept()
+    open(linked + '.lock', 'w').close()
+    os.utime(linked + '.lock', (0, time.time() - 31 * 86400))
+    os.rename(model + '.lock', model + '.held')
+    sys.modules['__main__'].sweep()
+    os.rename(model + '.held', model + '.lock')
+    assert kept() == before
+    load()
+    assert os.path.isdir(model + '/photos')
+    os.rmdir(model + '/photos')
     # The next start removes a model nothing loaded for a month.
-    os.makedirs(unused + '/any')
+    os.makedirs(unused + '/' + 'a' * 16 + '-any')
     open(unused + '.lock', 'w').close()
     os.utime(unused + '.lock', (0, time.time() - 31 * 86400))
     copies = os.path.expanduser('~/Library/Caches/%s/com.apple.e5rt.e5bundlecache/26B' % os.path.basename(sys.executable))
     end = time.time() + 10
-    while os.path.exists(copies + '/dead') and time.time() < end: time.sleep(0.01)
+    while len(os.listdir(copies)) > 3 and time.time() < end: time.sleep(0.01)
     assert sorted(os.listdir(copies)) == ['live', 'other', 'unknown'], os.listdir(copies)
 "#,
         )
@@ -518,6 +552,7 @@ def run(mode, expected):
         for round in ["first", "again"] {
             for (name, source) in [
                 ("dead", Some(worker.join("dead.mlmodelc/model.mil"))),
+                ("cut-short.frameleaf-dead", None),
                 ("live", Some(worker.join("live.mlmodelc/model.mil"))),
                 (
                     "other",
