@@ -443,7 +443,7 @@ mod tests {
         fs::write(package.join("__init__.py"), b"").unwrap();
         fs::write(
             root.join("onnxruntime.py"),
-            r#"import os
+            r#"import os, types
 class SessionOptions:
     broken = False
     def add_free_dimension_override_by_name(self, name, size): pass
@@ -454,6 +454,7 @@ class InferenceSession:
         os.makedirs(self.folder + '/1/0/model/Data', exist_ok=True)
         open(self.folder + '/1/0/model/compiled', 'w').close()
         if sess_options.broken: raise RuntimeError(model)
+    def get_inputs(self): return [types.SimpleNamespace(name='x', type='tensor(float)', shape=['batch', 3, 'height', 640])]
 "#,
         )
         .unwrap();
@@ -461,15 +462,19 @@ class InferenceSession:
             package.join("entry.py"),
             r#"import os, sys, time, uuid
 import onnxruntime as ort
-def load(size=None, model='/sets/one/model.onnx', broken=False):
+def load(size=None, model='/sets/one/model.onnx', broken=False, digest='digest'):
     options = ort.SessionOptions()
     options.broken = broken
     if size: options.add_free_dimension_override_by_name('batch', size)
-    folder = f'/scratch/{uuid.uuid4()}/frameleaf-ml-runtime/digest/coreml'
+    folder = f'/scratch/{uuid.uuid4()}/frameleaf-ml-runtime/{digest}/coreml'
     session = ort.InferenceSession(model, provider_options=[{'ModelCacheDirectory': folder}, {}], sess_options=options)
     assert not os.path.exists(session.folder + '/1/0/model/Data') or session.reused
     return session
 def run(mode, expected):
+    # Only the text models name no sizes, so the runtime never loads them again for a new one.
+    shape = lambda model: load(model=model, digest='shapes').get_inputs()[0].shape
+    assert shape('/sets/one/ocr/PP-OCRv5_mobile/detection/model.onnx') == [None, 3, None, 640]
+    assert shape('/sets/ocr/one/facial-recognition/buffalo_l/detection/model.onnx') == ['batch', 3, 'height', 640]
     started_before = sys.argv[1] == 'again'
     unused = os.environ['XDG_CACHE_HOME'] + '/coreml/unused'
     end = time.time() + 10

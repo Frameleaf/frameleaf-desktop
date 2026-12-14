@@ -522,6 +522,11 @@ const START: &[u8] = b"frameleaf-native-start\n";
 /// lives, and `remove` deletes only folders nobody holds. `sweep` removes the copies macOS made of
 /// models of this app that are gone, which nothing can load again; it knows them by the model path
 /// inside them and leaves everything else alone.
+///
+/// The runtime loads a model again for each new input shape, by setting the sizes its inputs name.
+/// Photos give the text models a new shape nearly every time, and CoreML runs those two as they are,
+/// at any size. So while serving, their inputs name no sizes and each is loaded once. The text read is
+/// the same; a score can move where two characters are nearly tied. Faces keep their fixed shapes.
 const GATE: &str = r#"import os,sys,runpy,threading,signal,time
 expected=b'frameleaf-native-start\n'
 assert sys.stdin.buffer.read(len(expected))==expected
@@ -547,7 +552,7 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
     parent,expected_hash,mode=sys.argv[1:4]
     sys.argv=[mode]+sys.argv[4:]
     sys.path.insert(0,parent)
-    import glob,hashlib,re,shutil
+    import glob,hashlib,re,shutil,types
     import onnxruntime as ort
     kept=os.path.join(os.environ.get('XDG_CACHE_HOME') or os.getcwd(),'coreml')
     def folders(model):
@@ -612,6 +617,12 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
             super().add_free_dimension_override_by_name(name,size)
             self.shape+=f'{name}={size};'
     class Session(ort.InferenceSession):
+        any_size=False
+        def get_inputs(self):
+            inputs=super().get_inputs()
+            if not self.any_size:
+                return inputs
+            return [types.SimpleNamespace(name=item.name,type=item.type,shape=[size if isinstance(size,int) else None for size in item.shape]) for item in inputs]
         def __init__(self,*arguments,**options):
             options.setdefault('disabled_optimizers',['MatMulAddFusion'])
             providers=[dict(value) for value in options.get('provider_options') or []]
@@ -622,6 +633,7 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
             import fcntl
             model=os.path.join(kept,coreml['ModelCacheDirectory'].split('/frameleaf-ml-runtime/')[1].split('/')[0])
             source=arguments[0] if arguments else options.get('path_or_bytes')
+            self.any_size=mode=='native_runtime' and isinstance(source,str) and source.split('/')[-4:-3]==['ocr']
             source=hashlib.sha256(os.fsencode(source) if isinstance(source,(str,os.PathLike)) else b'').hexdigest()[:16]
             shape=getattr(options.get('sess_options'),'shape','')
             first=os.path.join(model,source+'-any')
