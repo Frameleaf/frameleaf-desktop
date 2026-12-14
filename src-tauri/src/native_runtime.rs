@@ -511,6 +511,17 @@ const START: &[u8] = b"frameleaf-native-start\n";
 /// On CoreML, onnxruntime's MatMulAddFusion makes Gemm nodes whose weights CoreML stores as program
 /// text: 5.8 GB for the SigLIP2 text model, 462 s to load against a 120 s check. The released
 /// CoreML packs predate the runtime source's own fix, so the app turns the fusion off here.
+///
+/// FL-2079: macOS keeps its own compiled copy of every CoreML model (2.8 GB for that text model)
+/// under the path the model was loaded from, and never removes it. The runtime gives CoreML a new
+/// random folder at each start, and at each new input shape, so every load left another copy
+/// behind: 149 GB in three days. Here each model path and shape keeps one folder across restarts.
+/// The path counts because onnxruntime files a model under it too, and it changes with the set of
+/// enabled models. A folder counts only once its `.done` file exists: CoreML loads a half-written
+/// model without an error. A session shares a lock on its folder's `.used` file for as long as it
+/// lives, and `remove` deletes only folders nobody holds. `sweep` removes the copies macOS made of
+/// models of this app that are gone, which nothing can load again; it knows them by the model path
+/// inside them and leaves everything else alone.
 const GATE: &str = r#"import os,sys,runpy,threading,signal,time
 expected=b'frameleaf-native-start\n'
 assert sys.stdin.buffer.read(len(expected))==expected
@@ -536,12 +547,128 @@ if sys.argv[0]=='frameleaf-desktop-metal-v1':
     parent,expected_hash,mode=sys.argv[1:4]
     sys.argv=[mode]+sys.argv[4:]
     sys.path.insert(0,parent)
+    import glob,hashlib,re,shutil
     import onnxruntime as ort
+    kept=os.path.join(os.environ.get('XDG_CACHE_HOME') or os.getcwd(),'coreml')
+    def folders(model):
+        # Only names made here, and never through a link: everything returned may be deleted.
+        if os.path.islink(model):
+            return []
+        own=re.compile('[0-9a-f]{16}-(any|[0-9a-f]{16})')
+        return [path for path in glob.glob(os.path.join(glob.escape(model),'*')) if own.fullmatch(os.path.basename(path)) and os.path.isdir(path) and not os.path.islink(path)]
+    def remove(folder):
+        import fcntl
+        with open(folder+'.used','a') as used:
+            try:
+                fcntl.flock(used,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except OSError:
+                return
+            if os.path.exists(folder+'.done'):
+                os.unlink(folder+'.done')
+            shutil.rmtree(folder,ignore_errors=True)
+            os.unlink(used.name)
+    def sweep():
+        for path in glob.glob(os.path.join(glob.escape(kept),'*.lock')):
+            import fcntl
+            with open(path) as lock:
+                try:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                if time.time()-os.fstat(lock.fileno()).st_mtime>30*86400:
+                    for folder in folders(path[:-5]):
+                        remove(folder)
+        home=os.path.expanduser('~')
+        # The small copies made for the CPU hold the path as JSON, where a slash is written \/.
+        worker=re.escape(os.fsencode(home)+b'/Library/Application Support/app.frameleaf.desktop/worker/').replace(b'/',rb'\\?/')
+        source=re.compile(worker+rb'[^\0]*?\.mlmodelc')
+        compiled=os.path.join(home,'Library','Caches',os.path.basename(sys.executable),'com.apple.e5rt.e5bundlecache')
+        for bundle in glob.glob(os.path.join(glob.escape(compiled),'*','*')):
+            if any(os.path.islink(path) for path in (compiled,os.path.dirname(bundle),bundle)):
+                continue
+            if bundle.endswith('.frameleaf-dead'):
+                shutil.rmtree(bundle,ignore_errors=True)
+                continue
+            found=None
+            for folder,_,names in os.walk(bundle):
+                for name in names:
+                    path=os.path.join(folder,name)
+                    try:
+                        if found is None and os.path.getsize(path)<1<<20:
+                            with open(path,'rb') as file:
+                                found=source.search(file.read())
+                    except OSError:
+                        pass
+            if found and not os.path.exists(os.fsdecode(found[0].replace(b'\\/',b'/'))):
+                # Renamed first: a removal cut short may have lost the file that names the model.
+                try:
+                    os.rename(bundle,bundle+'.frameleaf-dead')
+                except OSError:
+                    continue
+                shutil.rmtree(bundle+'.frameleaf-dead',ignore_errors=True)
+    class Options(ort.SessionOptions):
+        shape=''
+        def add_free_dimension_override_by_name(self,name,size):
+            super().add_free_dimension_override_by_name(name,size)
+            self.shape+=f'{name}={size};'
     class Session(ort.InferenceSession):
         def __init__(self,*arguments,**options):
             options.setdefault('disabled_optimizers',['MatMulAddFusion'])
-            super().__init__(*arguments,**options)
+            providers=[dict(value) for value in options.get('provider_options') or []]
+            coreml=next((value for value in providers if '/frameleaf-ml-runtime/' in value.get('ModelCacheDirectory','')),None)
+            if coreml is None:
+                super().__init__(*arguments,**options)
+                return
+            import fcntl
+            model=os.path.join(kept,coreml['ModelCacheDirectory'].split('/frameleaf-ml-runtime/')[1].split('/')[0])
+            source=arguments[0] if arguments else options.get('path_or_bytes')
+            source=hashlib.sha256(os.fsencode(source) if isinstance(source,(str,os.PathLike)) else b'').hexdigest()[:16]
+            shape=getattr(options.get('sess_options'),'shape','')
+            first=os.path.join(model,source+'-any')
+            folder=os.path.join(model,source+'-'+hashlib.sha256(shape.encode()).hexdigest()[:16]) if shape else first
+            done=folder+'.done'
+            os.makedirs(kept,exist_ok=True)
+            with open(model+'.lock','a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                os.makedirs(model,exist_ok=True)
+                os.utime(lock.name)
+                finished=os.path.exists(done)
+                if not finished:
+                    remove(folder)
+                # Fails if an unfinished copy could not be removed: it must not be loaded.
+                os.makedirs(folder,exist_ok=finished)
+                self.used=open(folder+'.used','a')
+                fcntl.flock(self.used,fcntl.LOCK_SH)
+                coreml['ModelCacheDirectory']=folder
+                options['provider_options']=providers
+                try:
+                    super().__init__(*arguments,**options)
+                except BaseException:
+                    self.used.close()
+                    remove(folder)
+                    raise
+                if not finished:
+                    for copy in ('Data','tmp'):
+                        for path in glob.glob(os.path.join(glob.escape(folder),'*','*','model',copy)):
+                            shutil.rmtree(path,ignore_errors=True)
+                    for parent,_,names in os.walk(folder):
+                        for name in names:
+                            with open(os.path.join(parent,name),'rb') as file:
+                                os.fsync(file.fileno())
+                    if hasattr(fcntl,'F_FULLFSYNC'):
+                        fcntl.fcntl(lock,fcntl.F_FULLFSYNC)
+                with open(done,'w'):
+                    os.utime(done)
+                shapes=[path for path in folders(model) if path.startswith(os.path.join(model,source+'-')) and os.path.exists(path+'.done') and path not in (first,folder)]
+                recent=sorted(shapes,key=lambda path:os.path.getmtime(path+'.done'),reverse=True)[:3]
+                old=[path for path in folders(model) if path not in (folder,*recent) and not (path==first and os.path.exists(first+'.done'))]
+                for path in old:
+                    remove(path)
+            if old:
+                threading.Thread(target=sweep,daemon=True).start()
+    ort.SessionOptions=Options
     ort.InferenceSession=Session
+    threading.Thread(target=sweep,daemon=True).start()
     from frameleaf_desktop_ml.entry import run
     run(mode,expected_hash)
 else:
@@ -996,6 +1123,12 @@ impl VerifiedRuntime {
             )
             .env("MACHINE_LEARNING_MODEL_INTER_OP_THREADS", "1")
             .env("MACHINE_LEARNING_REQUEST_THREADS", request_threads)
+            // FL-2079: one face at a time. A batch takes the shape of the number of faces in the
+            // photo, and CoreML compiles the whole model again for each shape.
+            .envs(
+                (is_direct && self.provider() == "CoreMLExecutionProvider")
+                    .then_some(("MACHINE_LEARNING_MAX_BATCH_SIZE__FACIAL_RECOGNITION", "1")),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
