@@ -24,6 +24,7 @@ test('every page toolbar carries a native window drag region', () => {
     'src/pages/Wallet.svelte',
     'src/pages/Remote.svelte',
     'src/pages/KeepOffline.svelte',
+    'src/pages/Catalogs.svelte',
     'src/FoldersToBackUp.svelte',
     'src/PhotoSources.svelte',
     'src/ManagerPanel.svelte',

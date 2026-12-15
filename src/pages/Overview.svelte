@@ -80,6 +80,10 @@
     switch (state) {
       case 'ready': return { pct: 100, color: 'var(--accent)', label: '100%' };
       case 'downloading': return { pct: 48, color: 'var(--ai)', label: 'Sync' };
+      case 'pinned':
+      case 'legacy': return { pct: 100, color: 'var(--blue)', label: 'Server' };
+      case 'disabled':
+      case 'unsupported':
       case 'unavailable': return { pct: 14, color: 'var(--off-dot)', label: 'Off' };
       default: return { pct: 35, color: 'var(--warning-dot)', label: 'Wait' };
     }
@@ -383,8 +387,8 @@
 
       <!-- Live Telemetry Sparklines -->
       <div class="spark-grid">
-        <Sparkline label="AI throughput" readout={aiPaceReadout} sub={worker.headline} values={studio.telemetry.aiItemsPerMin} color="#8f8af7" onclick={() => onopen('ai')} />
-        <Sparkline label="Import & sync" readout={transferReadout} sub={consent ? consent.name : 'No active folder copy'} values={studio.telemetry.transferMbPerSec} color="#14a9a3" onclick={() => onopen('sources')} />
+        <Sparkline label="AI throughput" readout={aiPaceReadout} sub={worker.headline} values={studio.telemetry.aiItemsPerMin} color="var(--ai-ink)" onclick={() => onopen('ai')} />
+        <Sparkline label="Import & sync" readout={transferReadout} sub={consent ? consent.name : 'No active folder copy'} values={studio.telemetry.transferMbPerSec} color="var(--teal)" onclick={() => onopen('sources')} />
       </div>
 
       {#if attention.length}
@@ -461,7 +465,7 @@
             </div>
           </div>
           <div style="display:flex;flex-direction:column;gap:10px;">
-            <Sparkline label="Live AI throughput" readout={aiPaceReadout} sub={setup?.activeWorkload ? `Running ${workloadName(setup.activeWorkload)}` : worker.headline} values={studio.telemetry.aiItemsPerMin} color="#8f8af7" />
+            <Sparkline label="Live AI throughput" readout={aiPaceReadout} sub={setup?.activeWorkload ? `Running ${workloadName(setup.activeWorkload)}` : worker.headline} values={studio.telemetry.aiItemsPerMin} color="var(--ai-ink)" />
             <div class="ai-hw-strip tnum">
               <div class="ai-mini-meter">
                 <div class="ai-mini-meter-head"><span>Tasks finished</span><b>{aiFinishedReadout}</b></div>

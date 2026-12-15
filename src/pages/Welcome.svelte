@@ -101,20 +101,33 @@
     finally { looking = false; }
   }
   /** Asks the server at `address` how one signs in, then shows its sign-in screen. Nothing secret is sent. */
-  async function openServer(address: string) {
-    if (!native || lookingUp) return;
+  async function openServer(address: string, autostart = false): Promise<boolean> {
+    if (!native || lookingUp) return false;
+    resumeFrameleaf = autostart;
     // A server listed without an address that reaches it from here: its address is asked for.
-    if (!address) { if (step !== 'address') { step = 'address'; notice = ''; failure = 'Frameleaf has no address that reaches this server from here. Enter the server’s address to sign in.'; } return; }
+    if (!address) {
+      resumeFrameleaf = false;
+      if (step !== 'address') {
+        step = 'address';
+        notice = '';
+        failure = 'Frameleaf has no address that reaches this server from here. Enter the server’s address to sign in.';
+      }
+      return false;
+    }
     lookingUp = true; failure = ''; notice = '';
-    try { signIn = await invoke<SignInOptions>('server_sign_in_options', { server: address.trim() }); step = 'server'; }
-    catch (error) { failure = explain(error); }
+    try {
+      signIn = await invoke<SignInOptions>('server_sign_in_options', { server: address.trim() });
+      step = 'server';
+      return true;
+    }
+    catch (error) { resumeFrameleaf = false; failure = explain(error); return false; }
     finally { lookingUp = false; }
   }
   function createAccount() { failure = ''; notice = ''; step = 'account'; }
   /** Signed in to the Frameleaf account: show the account's servers. */
   function accountSignedIn(account: CloudAccount) { oncloudaccount(account); failure = ''; notice = ''; step = 'start'; void loadServers(false); }
   /** The server's own sign-in, for a server that has no Frameleaf account behind it: its address comes first. */
-  function ownSignIn() { step = 'address'; failure = ''; notice = ''; }
+  function ownSignIn() { step = 'address'; resumeFrameleaf = false; failure = ''; notice = ''; }
   function lookUp(event: SubmitEvent) { event.preventDefault(); void openServer(server); }
   async function loadServers(forceScan = true) {
     loadingServers = true; failure = '';
@@ -152,13 +165,14 @@
       const outcome = await invoke<SignInOutcome>('connect_cloud_server', { instanceId: entry.instanceId, deviceName, server: null, addLibrary });
       if (outcome.status === 'done') onconnected(outcome.connection);
       // The server wants its own Password or authenticator first: its sign-in screen asks for it.
-      else { resumeFrameleaf = true; await openServer(outcome.server ?? entry.nearby?.url ?? entry.cloud?.connections?.[0]?.uri ?? ''); }
+      else { resumeFrameleaf = true; await openServer(outcome.server ?? entry.nearby?.url ?? entry.cloud?.connections?.[0]?.uri ?? '', true); }
     }
     catch (error) {
       if (savedSignInNeedsRecovery(error)) onlocked();
       // Cloud has no approval on record for this server: its own sign-in screen is the way on.
       if (String(error) === 'cloud_exchange_interaction_required') await openServer(entry.nearby?.url ?? entry.cloud?.connections?.[0]?.uri ?? '');
-      failure = explain(error); if (String(error) === 'cloud_sign_in_required') { oncloudaccount(null); cloudServers = []; }
+      if (!failure) failure = explain(error);
+      if (String(error) === 'cloud_sign_in_required') { oncloudaccount(null); cloudServers = []; }
     }
     finally { busy = false; connectingKey = ''; }
   }

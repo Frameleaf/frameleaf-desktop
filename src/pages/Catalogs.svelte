@@ -6,6 +6,7 @@
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
+  import AppBanners from '../AppBanners.svelte';
   import ErrorText from '../ErrorText.svelte';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
@@ -20,7 +21,7 @@
 
   const native = isTauri();
   const platform = platformFromUserAgent(navigator.userAgent);
-  const files = platform === 'windows' ? 'Explorer' : 'Finder';
+  const files = platform === 'windows' ? 'Explorer' : platform === 'mac' ? 'Finder' : 'Files';
   const catalogs = CATALOGS.filter(catalog => !catalog.mac || platform === 'mac');
   let review = $state<CatalogSummary | null>(null);
   let records = $state<CatalogRecord[]>([]);
@@ -170,6 +171,7 @@
     {/if}
   </header>
   <div class="body">
+    <AppBanners />
     {#if message}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
     {#if review && copy}
       {#if review.snapshot}<div class="inline-msg" role="status"><p>{lockedMessage(review)}</p></div>{/if}
