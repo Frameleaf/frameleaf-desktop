@@ -27,7 +27,7 @@ jobs:
       - name: Verify the approved archive and qualify its relocated database
         shell: python
         env:
-          GH_TOKEN: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           import json
           import os

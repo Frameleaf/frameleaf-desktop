@@ -473,7 +473,7 @@ jobs:
               # The Windows MSI is Chocolatey's package and stays out of the update feed. The NSIS
               # installer gets an updater signature: Desktop checks it before installing, Authenticode or not.
               *.msi) ;;
-              *.app.tar.gz|*.AppImage|*.deb|*.msi|*.exe)
+              *.app.tar.gz|*.AppImage|*.deb|*.exe)
                 npm run tauri -- signer sign --app-version "$version" "$file"
                 ;;
             esac

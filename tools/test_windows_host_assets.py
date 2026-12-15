@@ -44,7 +44,7 @@ class WindowsHostAssetsTests(unittest.TestCase):
                 git_environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
                 subprocess.run(['git', '-c', 'core.autocrlf=false', 'add', '.'], cwd=source,
                                env=git_environment, check=True, capture_output=True)
-                subprocess.run(['git', '-c', 'user.name=AJ Taylor', '-c', 'user.email=aj@ajtaylor.net',
+                subprocess.run(['git', '-c', 'user.name=Test User', '-c', 'user.email=test@example.test',
                                 '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Pinned Studio build toolchain'],
                                cwd=source, env=git_environment, check=True, capture_output=True)
                 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source,
@@ -102,7 +102,7 @@ class WindowsHostAssetsTests(unittest.TestCase):
         subprocess.run(['git', 'init', '-q', str(source)], env=git_environment, check=True, capture_output=True)
         subprocess.run(['git', '-c', 'core.autocrlf=false', 'add', '.'], cwd=source,
                        env=git_environment, check=True, capture_output=True)
-        subprocess.run(['git', '-c', 'user.name=AJ Taylor', '-c', 'user.email=aj@ajtaylor.net',
+        subprocess.run(['git', '-c', 'user.name=Test User', '-c', 'user.email=test@example.test',
                         '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Synthetic source fixture'],
                        cwd=source, env=git_environment, check=True, capture_output=True)
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source,

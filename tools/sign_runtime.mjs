@@ -1,4 +1,4 @@
-/** Authoring only: verify immutable candidate bytes, then sign with the Infisical-owned release key. */
+/** Authoring only: verify immutable candidate bytes, then sign with the release signing key. */
 import {
   createHash,
   createPrivateKey,

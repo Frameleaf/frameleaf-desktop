@@ -20,6 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   qualify:
+    if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
     steps:
