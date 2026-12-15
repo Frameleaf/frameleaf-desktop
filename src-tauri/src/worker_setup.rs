@@ -810,8 +810,8 @@ pub(crate) fn after_pool(
 fn crashed_out(crash: Option<AfterCrash>, code: String) -> String {
     let own = code.ends_with("_cancelled")
         || code.starts_with("resource_")
-        || crate::provider_selection::crashed(&code)
-        || crate::provider_selection::passing(&code);
+        || code == "runtime_not_ready"
+        || crate::provider_selection::crashed(&code);
     match crash {
         Some(AfterCrash::Failing) if !own => "runtime_process_stopped".into(),
         _ => code,
