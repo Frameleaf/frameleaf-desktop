@@ -89,11 +89,17 @@
           title: queueNames[queue.name] ?? 'AI queue',
           subtitle: queueState(queue),
           tone: 'ai',
-          facts: [
-            { label: 'Running', value: queue.active.toLocaleString(), tone: queue.active > 0 ? 'ai' : 'muted' },
-            { label: 'Waiting', value: queue.waiting.toLocaleString() },
-            { label: 'Finished', value: `${queue.processed.toLocaleString()} / ${queue.total.toLocaleString()}` },
-          ],
+          facts: progress
+            ? [
+              { label: 'Running', value: queue.active.toLocaleString(), tone: queue.active > 0 ? 'ai' : 'muted' },
+              { label: 'Waiting', value: queue.waiting.toLocaleString() },
+              { label: 'Finished', value: `${queue.processed.toLocaleString()} / ${queue.total.toLocaleString()}` },
+            ]
+            : [
+              { label: 'Running', value: 'Unknown', tone: 'muted' },
+              { label: 'Waiting', value: 'Unknown', tone: 'muted' },
+              { label: 'Finished', value: 'Unknown', tone: 'muted' },
+            ],
         }, true)}>
           <span class="l">
             <b>{queueNames[queue.name] ?? 'AI queue'}</b>

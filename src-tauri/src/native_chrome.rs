@@ -35,6 +35,7 @@ const SPLASH_DISPLAY_DURATION: Duration = Duration::from_millis(1050);
 
 static CREATING_MAIN: AtomicBool = AtomicBool::new(false);
 static CREATING_POPOVER: AtomicBool = AtomicBool::new(false);
+static STARTUP_REVEAL_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_POPOVER_BLUR: Mutex<Option<Instant>> = Mutex::new(None);
 
 struct CreationGuard(&'static AtomicBool);
@@ -580,6 +581,7 @@ pub(crate) fn apply_window_material(window: &WebviewWindow, theme: &str, is_popo
 /// Windows WebView2 window creation can deadlock).
 fn build_main_window_off_handler(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(window) = app.get_webview_window("main") {
+        cancel_startup_reveal(app);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -608,7 +610,7 @@ fn build_main_window_off_handler(app: &AppHandle) -> Option<WebviewWindow> {
     apply_window_material(&window, &prefs.theme, false);
     let _ = window.show();
     let _ = window.set_focus();
-    destroy_splash(app);
+    cancel_startup_reveal(app);
     placement.remember(&window);
     app.state::<ActivityLog>()
         .push(app, "app", "info", "Opened Frameleaf Desktop Studio");
@@ -622,6 +624,7 @@ where
     F: FnOnce(WebviewWindow) + Send + 'static,
 {
     if let Some(window) = app.get_webview_window("main") {
+        cancel_startup_reveal(app);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -658,6 +661,12 @@ pub(crate) fn open_main_for_page(app: &AppHandle, page: Option<String>) {
     }
 }
 
+/// Cancels any pending startup splash reveal and destroys the splash window if still open.
+pub(crate) fn cancel_startup_reveal(app: &AppHandle) {
+    STARTUP_REVEAL_PENDING.store(false, Ordering::Release);
+    destroy_splash(app);
+}
+
 /// Destroys the startup splash window if it is still present.
 pub(crate) fn destroy_splash(app: &AppHandle) {
     if let Some(splash) = app.get_webview_window("splash") {
@@ -683,16 +692,20 @@ pub(crate) fn show_startup_splash_and_main(app: &AppHandle) {
     let builder = builder.transparent(true);
 
     let Ok(splash) = builder.build() else {
+        STARTUP_REVEAL_PENDING.store(false, Ordering::Release);
         reveal_main_and_remember(app);
         return;
     };
 
+    STARTUP_REVEAL_PENDING.store(true, Ordering::Release);
     let _ = splash.show();
 
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(SPLASH_DISPLAY_DURATION);
-        reveal_main_and_remember(&handle);
+        if STARTUP_REVEAL_PENDING.swap(false, Ordering::AcqRel) {
+            reveal_main_and_remember(&handle);
+        }
         destroy_splash(&handle);
     });
 }

@@ -556,7 +556,8 @@
           <div class="wl-grid">
             {#each setup.workloads as workload (workload.workload)}
               {@const pill = workloadPill(workload.state)}
-              {@const isActive = setup?.activeWorkload === workload.workload}
+              {@const normalizedWorkload = workload.workload === 'enrichment' ? 'description' : workload.workload}
+              {@const isActive = setup?.activeWorkload === normalizedWorkload}
               {@const ring = workloadRing(workload.state, isActive)}
               {@const dashOffset = 125.6 * (1 - ring.pct / 100)}
               <button type="button" class="wl-card" class:active-wl={isActive} onclick={() => inspectWorkload(workload)}>

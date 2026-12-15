@@ -727,7 +727,7 @@ main.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min
 
 .spark-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .spark-card { border-radius: 12px; border: 1px solid var(--border); background: var(--panel); padding: 13px 15px; text-align: left; display: flex; flex-direction: column; gap: 8px; transition: border-color 140ms ease, background-color 140ms ease; }
-.spark-card:hover { border-color: var(--border-strong); background: color-mix(in srgb, var(--panel) 88%, var(--raised)); }
+.spark-card:not(.static):hover { border-color: var(--border-strong); background: color-mix(in srgb, var(--panel) 88%, var(--raised)); }
 .spark-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .spark-label { font-size: 12px; font-weight: 500; color: var(--muted); }
 .spark-val { font-size: 12.5px; font-weight: 600; }
@@ -1211,5 +1211,5 @@ button.link:disabled { color: var(--muted); cursor: default; }
 }
 @media (prefers-reduced-motion: reduce) {
   .spin, .live-dot, .status-dot.live, .sheet, .cmd-panel, .toast, .ai-neural-orb::after, .topo-connector::after { animation: none; }
-  .toggle, .toggle::after, .progress span, .btn, .nav-item, .wl-card, .ko-rule-card, .cat-card, .folder-card { transition: none; }
+  .toggle, .toggle::after, .progress span, .ai-mini-bar span, .wl-ring .ring-fg, .ko-budget-seg, .btn, .nav-item, .wl-card, .ko-rule-card, .cat-card, .folder-card { transition: none; }
 }

@@ -110,11 +110,22 @@
   });
 </script>
 
-<button type="button" class="spark-card" onclick={onclick}>
-  <div class="spark-head">
-    <span class="spark-label">{label}</span>
-    <span class="spark-val tnum" style="color:{color}">{readout}</span>
+{#if onclick}
+  <button type="button" class="spark-card" onclick={onclick}>
+    <div class="spark-head">
+      <span class="spark-label">{label}</span>
+      <span class="spark-val tnum" style="color:{color}">{readout}</span>
+    </div>
+    <canvas bind:this={canvas} class="spark-canvas" height="42" aria-hidden="true"></canvas>
+    {#if sub}<div class="spark-sub">{sub}</div>{/if}
+  </button>
+{:else}
+  <div class="spark-card static">
+    <div class="spark-head">
+      <span class="spark-label">{label}</span>
+      <span class="spark-val tnum" style="color:{color}">{readout}</span>
+    </div>
+    <canvas bind:this={canvas} class="spark-canvas" height="42" aria-hidden="true"></canvas>
+    {#if sub}<div class="spark-sub">{sub}</div>{/if}
   </div>
-  <canvas bind:this={canvas} class="spark-canvas" height="42" aria-hidden="true"></canvas>
-  {#if sub}<div class="spark-sub">{sub}</div>{/if}
-</button>
+{/if}

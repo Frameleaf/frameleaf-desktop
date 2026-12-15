@@ -4,7 +4,7 @@
   import ErrorText from './ErrorText.svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import AppBanners from './AppBanners.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
@@ -95,10 +95,11 @@
 
   const pill = $derived(pagePill(folders));
   const allPaused = $derived(folders.length > 0 && folders.every(folder => folder.status === 'paused'));
-  function inspectFolder(folder: WatchedFolder) {
+  function inspectFolder(folder: WatchedFolder, open = true) {
     const row = folderRow(folder);
+    const slot = folder.slot;
     studio.inspect({
-      id: `watched-folder-${folder.slot}`,
+      id: `watched-folder-${slot}`,
       eyebrow: 'Watched folder',
       title: folder.name,
       subtitle: row.line,
@@ -110,12 +111,21 @@
       path: folder.path,
       note: 'Frameleaf reads this folder where it is. Deleting or moving files here never removes them from your library.',
       actions: folder.status === 'paused'
-        ? [{ label: 'Resume', primary: true, run: () => void control(folder, 'resume') }]
+        ? [{ label: 'Resume', primary: true, run: () => { const current = folders.find(item => item.slot === slot); if (current) void control(current, 'resume'); else studio.clearInspector(); } }]
         : folder.status !== 'needs-you'
-          ? [{ label: 'Pause', run: () => void control(folder, 'pause') }]
+          ? [{ label: 'Pause', run: () => { const current = folders.find(item => item.slot === slot); if (current) void control(current, 'pause'); else studio.clearInspector(); } }]
           : undefined,
-    }, true);
+    }, open);
   }
+  $effect(() => {
+    const list = folders;
+    const currentId = untrack(() => studio.inspector?.id ?? null);
+    if (!currentId || !currentId.startsWith('watched-folder-')) return;
+    const slot = currentId.slice('watched-folder-'.length);
+    const live = list.find(item => item.slot === slot);
+    if (live) inspectFolder(live, false);
+    else studio.clearInspector();
+  });
 </script>
 
 <section class="page" aria-labelledby="folders-heading" aria-busy={busy}>

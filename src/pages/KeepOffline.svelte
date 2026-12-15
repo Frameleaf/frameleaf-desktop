@@ -141,16 +141,18 @@
   const progress = $derived(filling(status));
   const leftoverBytes = $derived(status.leftovers.reduce((sum, item) => sum + item.bytes, 0));
   const budgetBar = $derived.by(() => {
-    const free = e.free ?? 0;
     const needed = status.bytes;
-    if (free <= 0 && needed <= 0) return { rulesPct: 0, freePct: 100, over: false };
+    const left = e.left ?? 0;
+    const projectedBudget = needed + left;
+    if (projectedBudget <= 0) return { rulesPct: 0, freePct: 100, over: false };
     if (!e.fits) return { rulesPct: 100, freePct: 0, over: true };
-    const rulesPct = free > 0 ? Math.min(95, Math.max(needed > 0 ? 4 : 0, Math.round((needed / free) * 100))) : 0;
+    const rulesPct = Math.min(95, Math.max(needed > 0 ? 4 : 0, Math.round((needed / projectedBudget) * 100)));
     return { rulesPct, freePct: Math.max(0, 100 - rulesPct), over: false };
   });
-  function inspectRule(rule: RuleView) {
+  function inspectRule(rule: RuleView, open = true) {
+    const ruleId = rule.id;
     studio.inspect({
-      id: `keep-offline-rule-${rule.id}`,
+      id: `keep-offline-rule-${ruleId}`,
       eyebrow: 'Keep offline rule',
       title: rule.label,
       subtitle: ruleLine(rule),
@@ -162,9 +164,27 @@
       ],
       path: status.target || undefined,
       note: 'Copies are real files stored in your chosen folder so they open in any app offline.',
-      actions: [{ label: 'Edit rule…', primary: true, run: () => openRule(rule) }],
-    }, true);
+      actions: [{
+        label: 'Edit rule…',
+        primary: true,
+        run: () => {
+          const current = status.rules.find(item => item.id === ruleId);
+          if (current) openRule(current);
+          else studio.clearInspector();
+        },
+      }],
+    }, open);
   }
+  $effect(() => {
+    const rules = status.rules;
+    void [status.version, status.includeVideos, status.target, pill];
+    const currentId = untrack(() => studio.inspector?.id ?? null);
+    if (!currentId || !currentId.startsWith('keep-offline-rule-')) return;
+    const ruleId = currentId.slice('keep-offline-rule-'.length);
+    const live = rules.find(item => item.id === ruleId);
+    if (live) inspectRule(live, false);
+    else studio.clearInspector();
+  });
 </script>
 
 <section class="page" aria-labelledby="ko-title" aria-busy={busy}>

@@ -133,6 +133,7 @@ pub(crate) fn has_other_foreground_window<'a>(labels: impl IntoIterator<Item = &
 /// Handles a close request for the main window. Returns whether the close was prevented.
 pub(crate) fn on_close_requested(window: &Window) -> bool {
     let app = window.app_handle();
+    crate::native_chrome::cancel_startup_reveal(app);
     let tray = tray_available(app);
     let current = activity(app);
     // Keep the Studio WebView alive while a preservation copy is running so progress and Cancel

@@ -58,6 +58,7 @@
   });
 
   async function choose(kind: string) {
+    if (busy || !native) return;
     const picked = await run(() => invoke<CatalogSummary | null>('choose_catalog', { kind }));
     if (picked) review = picked;
   }
