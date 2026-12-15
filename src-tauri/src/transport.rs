@@ -258,7 +258,19 @@ pub(crate) async fn enroll_with_identity(
             format!("server_http_{status}")
         });
     }
-    json(response).await
+    let enrollment: Enrollment = json(response).await?;
+    if !valid_device_id(&enrollment.id) {
+        return Err("desktop_enrollment_invalid".into());
+    }
+    Ok(enrollment)
+}
+
+pub(crate) fn valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 /// A refusal keeps its name (`ml_transport::worker_refusal`): the worker waits out "AI processing

@@ -35,9 +35,7 @@ pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
 }
 
 fn change(work: impl FnOnce(&mut Settings)) -> Result<(), String> {
-    let mut settings = backup::load_settings();
-    work(&mut settings);
-    backup::save_settings(&settings)
+    backup::update_settings(work).map(|_| ())
 }
 
 fn restoring() -> Result<Restoring, String> {

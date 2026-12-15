@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { studio } from './store.svelte';
+
   let {
     values = [],
-    color = '#22c55e',
+    color = 'var(--accent-ink)',
     label = '',
     readout = '',
     sub = '',
@@ -17,6 +19,23 @@
 
   let canvas = $state<HTMLCanvasElement>();
   let measuredWidth = $state(200);
+  let systemLight = $state(false);
+
+  $effect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia('(prefers-color-scheme: light)');
+    systemLight = query.matches;
+    const onChange = (event: MediaQueryListEvent) => { systemLight = event.matches; };
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  });
+
+  function resolveStroke(el: HTMLElement, raw: string): string {
+    const match = raw.match(/^var\(\s*(--[^,\s)]+)/);
+    if (!match) return raw;
+    const value = getComputedStyle(el).getPropertyValue(match[1]!).trim();
+    return value || '#22c55e';
+  }
 
   $effect(() => {
     const el = canvas;
@@ -35,7 +54,11 @@
     const el = canvas;
     const data = values.length >= 2 ? values : [0, 0];
     const width = measuredWidth || 200;
+    // Track theme changes so CSS custom properties re-resolve cleanly on theme switch.
+    void studio.prefs.theme;
+    void systemLight;
     if (!el) return;
+    const stroke = resolveStroke(el, color);
     const dpr = window.devicePixelRatio || 1;
     const height = 42;
     el.width = width * dpr;
@@ -82,21 +105,21 @@
     ctx.lineTo(tailPt[0]!, tailPt[1]!);
     ctx.lineTo(tailPt[0]!, height);
     ctx.closePath();
-    if (/^#[0-9a-fA-F]{6}$/.test(color)) {
+    if (/^#[0-9a-fA-F]{6}$/.test(stroke)) {
       const grad = ctx.createLinearGradient(0, 0, 0, height);
-      grad.addColorStop(0, `${color}47`);
-      grad.addColorStop(1, `${color}00`);
+      grad.addColorStop(0, `${stroke}47`);
+      grad.addColorStop(1, `${stroke}00`);
       ctx.fillStyle = grad;
     } else {
       ctx.globalAlpha = 0.18;
-      ctx.fillStyle = color;
+      ctx.fillStyle = stroke;
     }
     ctx.fill();
     ctx.restore();
 
     ctx.beginPath();
     traceCurve();
-    ctx.strokeStyle = color;
+    ctx.strokeStyle = stroke;
     ctx.lineWidth = 2.1;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
@@ -105,7 +128,7 @@
     const last = pts[pts.length - 1]!;
     ctx.beginPath();
     ctx.arc(last[0]!, last[1]!, 3.2, 0, Math.PI * 2);
-    ctx.fillStyle = color;
+    ctx.fillStyle = stroke;
     ctx.fill();
   });
 </script>

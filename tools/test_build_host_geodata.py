@@ -53,7 +53,7 @@ class HostGeodataTests(unittest.TestCase):
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_NO_REPLACE_OBJECTS='1')
         subprocess.run(['git', 'init', '-q', str(source)], check=True, capture_output=True, env=env)
         subprocess.run(['git', '-c', 'core.autocrlf=false', 'add', '.'], cwd=source, check=True, capture_output=True, env=env)
-        subprocess.run(['git', '-c', 'user.name=AJ Taylor', '-c', 'user.email=aj@ajtaylor.net',
+        subprocess.run(['git', '-c', 'user.name=Test User', '-c', 'user.email=test@example.test',
                         '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Synthetic geodata source'],
                        cwd=source, check=True, capture_output=True, env=env)
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True, env=env).strip()
@@ -135,7 +135,7 @@ class HostGeodataTests(unittest.TestCase):
             subprocess.run(['git', 'init', '-q', str(outer)], env=env, check=True, capture_output=True)
             (outer / 'existing').write_bytes(b'preserve caller repository')
             subprocess.run(['git', 'add', '.'], cwd=outer, env=env, check=True, capture_output=True)
-            subprocess.run(['git', '-c', 'user.name=AJ Taylor', '-c', 'user.email=aj@ajtaylor.net',
+            subprocess.run(['git', '-c', 'user.name=Test User', '-c', 'user.email=test@example.test',
                             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Caller fixture'],
                            cwd=outer, env=env, check=True, capture_output=True)
             before = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=outer, env=env)

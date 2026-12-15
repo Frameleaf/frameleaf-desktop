@@ -843,9 +843,17 @@ async fn revoke_photo_connection(saved: &SavedConnection) -> bool {
     };
     let mut revoked = true;
     if let Some(device) = &saved.device_id {
-        let Ok(url) = base.join(&format!("api/desktop/devices/{device}/session")) else {
+        if !transport::valid_device_id(device) {
+            return false;
+        }
+        let mut url = base.clone();
+        let Ok(mut segments) = url.path_segments_mut() else {
             return false;
         };
+        segments
+            .pop_if_empty()
+            .extend(["api", "desktop", "devices", device.as_str(), "session"]);
+        drop(segments);
         revoked &= client
             .delete(url)
             .bearer_auth(&saved.token)

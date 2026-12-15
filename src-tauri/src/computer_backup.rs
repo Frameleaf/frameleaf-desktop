@@ -12,7 +12,10 @@ use crate::computer_backup_cloud::{self as cloud, Cloud, Grant, Link, Refusal};
 use frameleaf_backup_core::{
     self as engine,
     s3::{S3Credentials, S3Options, S3Store},
-    snapshot_record::{sign_snapshot_descriptor, Manifest, SnapshotDescriptor},
+    snapshot_record::{
+        public_jwk, sign_snapshot_descriptor, snapshot_signature_holds, Manifest,
+        SnapshotDescriptor, SnapshotSignature,
+    },
     BackupOptions, Repository, RetentionPolicy, Source, Store,
 };
 use serde::{Deserialize, Serialize};
@@ -232,6 +235,7 @@ pub(crate) fn load_settings() -> Settings {
     settings
 }
 
+#[cfg(test)]
 pub(crate) fn save_settings(settings: &Settings) -> Result<(), String> {
     let _guard = SETTINGS_LOCK.lock();
     let _ = fs::create_dir_all(data_dir());
@@ -246,6 +250,15 @@ pub(crate) fn save_settings(settings: &Settings) -> Result<(), String> {
 }
 
 pub(crate) fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    try_update_settings(|settings| {
+        change(settings);
+        Ok(())
+    })
+}
+
+pub(crate) fn try_update_settings(
+    change: impl FnOnce(&mut Settings) -> Result<(), String>,
+) -> Result<Settings, String> {
     let _guard = SETTINGS_LOCK.lock();
     let _ = fs::create_dir_all(data_dir());
     let lock = fs::OpenOptions::new()
@@ -256,7 +269,7 @@ pub(crate) fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<Sett
         .ok();
     let _held = lock.as_ref().map(|file| file.lock());
     let mut settings = load_settings();
-    change(&mut settings);
+    change(&mut settings)?;
     write_json(&settings_path(), &settings)?;
     Ok(settings)
 }
@@ -1271,6 +1284,94 @@ fn backup_once(
     Ok(finished)
 }
 
+struct VerifiedHead {
+    sequence: u64,
+    digest: String,
+    object_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotRecordEnvelope {
+    descriptor: SnapshotDescriptor,
+    signature: String,
+    digest: String,
+    signer_jwk: engine::snapshot_record::Ed25519Jwk,
+}
+
+/// Fetches the latest signed snapshot receipt from Cloud and verifies its Ed25519 signature,
+/// digest, sequence, and vault binding before chaining a new backup or opening restore.
+fn verified_head(cloud: &Cloud, vault: &str) -> Result<Option<VerifiedHead>, String> {
+    let history = cloud
+        .get(&format!("/v2/backup/snapshots?vaultId={vault}&limit=1"))
+        .map_err(|r| r.code())?;
+    let Some(head) = history["head"].as_object() else {
+        return Ok(None);
+    };
+    let head_seq = head
+        .get("sequence")
+        .and_then(|v| v.as_u64())
+        .filter(|&seq| seq >= 1)
+        .ok_or("computer_backup_history_invalid")?;
+    let head_digest = head
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("computer_backup_history_invalid")?;
+
+    let from_initial = history["snapshots"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|item| serde_json::from_value::<SnapshotRecordEnvelope>(item.clone()).ok())
+        .filter(|record| record.descriptor.sequence == head_seq);
+
+    let record = match from_initial {
+        Some(record) => record,
+        None => {
+            let after = head_seq - 1;
+            let page = cloud
+                .get(&format!(
+                    "/v2/backup/snapshots?vaultId={vault}&afterSequence={after}&limit=1"
+                ))
+                .map_err(|r| r.code())?;
+            let item = page["snapshots"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .ok_or("computer_backup_history_invalid")?;
+            serde_json::from_value::<SnapshotRecordEnvelope>(item.clone())
+                .map_err(|_| "computer_backup_history_invalid".to_string())?
+        }
+    };
+
+    if record.descriptor.vault_id != vault
+        || record.descriptor.sequence != head_seq
+        || record.digest != head_digest
+    {
+        return Err("computer_backup_history_invalid".into());
+    }
+    let our_jwk = public_jwk(&cloud.signing_key().verifying_key());
+    let sig = SnapshotSignature {
+        signature: record.signature,
+        digest: record.digest.clone(),
+        signer_jwk: record.signer_jwk,
+    };
+    // Records claiming our current signing key id must verify under our pinned key; records from
+    // an older taken-over computer still verify self-consistently under their own JWK thumbprint.
+    let pinned = if record.descriptor.signer_kid == our_jwk.kid {
+        &our_jwk
+    } else {
+        &sig.signer_jwk
+    };
+    if !snapshot_signature_holds(&record.descriptor, &sig, Some(pinned)) {
+        return Err("computer_backup_history_invalid".into());
+    }
+    Ok(Some(VerifiedHead {
+        sequence: head_seq,
+        digest: record.digest,
+        object_key: record.descriptor.manifest.object_key,
+    }))
+}
+
 fn backup_with_lease(
     settings: &Settings,
     cloud: &Arc<Cloud>,
@@ -1297,14 +1398,8 @@ fn backup_with_lease(
 
     // The signed history Cloud keeps decides the number of this backup.
     let vault = cloud.link.instance_id.clone();
-    let history = cloud
-        .get(&format!("/v2/backup/snapshots?vaultId={vault}&limit=1"))
-        .map_err(|r| r.code())?;
-    let (sequence, previous) = match history["head"].as_object() {
-        Some(head) => (
-            head["sequence"].as_u64().unwrap_or(0) + 1,
-            head["digest"].as_str().map(str::to_string),
-        ),
+    let (sequence, previous) = match verified_head(cloud, &vault)? {
+        Some(head) => (head.sequence + 1, Some(head.digest)),
         None => (1, None),
     };
     let snapshot_id = uuid::Uuid::now_v7();
@@ -1655,7 +1750,9 @@ pub(crate) fn open_browser() -> Result<Browser, String> {
 
 pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, String> {
     let cloud = Arc::new(Cloud::try_new(link)?);
-    let (store, _) = store(cloud, "restore", None, None).map_err(|r| r.code())?;
+    let vault = cloud.link.instance_id.clone();
+    let head = verified_head(&cloud, &vault)?;
+    let (store, _) = store(cloud.clone(), "restore", None, None).map_err(|r| r.code())?;
     let mut repository = open_repository(store, key, false)?;
     repository.load_index().map_err(|e| engine_code(&e))?;
     let keys: Vec<String> = repository
@@ -1665,6 +1762,15 @@ pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, S
         .rev()
         .map(|(key, _)| key)
         .collect();
+    if let Some(head) = head {
+        let expected_key = head
+            .object_key
+            .strip_prefix(&prefix(&cloud.link))
+            .unwrap_or(&head.object_key);
+        if !keys.iter().any(|key| key == expected_key) {
+            return Err("computer_backup_history_invalid".into());
+        }
+    }
     let count = keys.len();
     let workers = count.min(6);
     let snapshots = if workers <= 1 {
@@ -1845,9 +1951,23 @@ impl Browser {
                     again,
                 )?,
                 None => {
+                    let root = origin(top)?;
+                    // User-configured original-place roots may be symlinks to real folders; resolve
+                    // only the root once so descendant components remain strictly symlink-free.
+                    let root = match fs::symlink_metadata(&root) {
+                        Ok(info) if info.file_type().is_symlink() => {
+                            let resolved = fs::canonicalize(&root)
+                                .map_err(|_| "computer_backup_restore_failed".to_string())?;
+                            if !fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                                return Err("computer_backup_restore_failed".into());
+                            }
+                            resolved
+                        }
+                        _ => root,
+                    };
                     let parent = item[1..item.len() - 1]
                         .iter()
-                        .fold(origin(top)?, |at, name| at.join(name));
+                        .fold(root, |at, name| at.join(name));
                     restore(&self.repository, snapshot, item, &parent, Some(&aside))
                         .map_err(|e| engine_code(&e))?
                 }

@@ -152,7 +152,7 @@ class ReusedHostSourceTests(unittest.TestCase):
             env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_NO_REPLACE_OBJECTS='1')
             subprocess.run(['git', 'init', '-q'], cwd=source, env=env, check=True, capture_output=True)
             subprocess.run(['git', '-c', 'core.autocrlf=false', 'add', '.'], cwd=source, env=env, check=True, capture_output=True)
-            subprocess.run(['git', '-c', 'user.name=AJ Taylor', '-c', 'user.email=aj@ajtaylor.net',
+            subprocess.run(['git', '-c', 'user.name=Test User', '-c', 'user.email=test@example.test',
                             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Synthetic native inputs'],
                            cwd=source, env=env, check=True, capture_output=True)
             revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, env=env, text=True).strip()

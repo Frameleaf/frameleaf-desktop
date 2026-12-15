@@ -171,6 +171,7 @@
     try {
       const url = await invoke<string>('offline_album_original', { album: id, item: item.id });
       if (expected === generation) mediaUrl = url;
+      else if (url) void invoke('offline_album_close_media', { grant: url.split('/').at(-1) }).catch(() => {});
     } catch (error) {
       closeMedia();
       message = explain(error);

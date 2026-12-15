@@ -8,7 +8,7 @@
     <title>Frameleaf Desktop</title>
     <authors>Frameleaf</authors>
     <projectUrl>https://frameleaf.app/download/</projectUrl>
-    <iconUrl>https://cdn.jsdelivr.net/gh/Frameleaf/frameleaf-desktop@main/src-tauri/icons/128x128@2x.png</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/Frameleaf/frameleaf-desktop@v1.3.7/src-tauri/icons/128x128@2x.png</iconUrl>
     <licenseUrl>https://github.com/Frameleaf/frameleaf-desktop/blob/main/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <projectSourceUrl>https://github.com/Frameleaf/frameleaf-desktop</projectSourceUrl>
@@ -20,7 +20,7 @@
 
 Frameleaf Desktop for Windows connects to your Frameleaf server and to Frameleaf Cloud, and brings in photos from folders on your computer.
 
-The server is open source (AGPLv3) and a fork of Immich. Frameleaf is in beta, and the Windows installer is not code-signed yet.
+Frameleaf Desktop and Frameleaf Server are open source under the AGPLv3 license.
 ]]></description>
     <releaseNotes>https://github.com/Frameleaf/frameleaf-desktop/releases/tag/v1.3.7</releaseNotes>
   </metadata>

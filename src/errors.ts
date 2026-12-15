@@ -62,6 +62,7 @@ const messages: Record<string, string> = {
   computer_backup_no_such_backup: 'That backup is no longer kept. Choose another date.',
   computer_backup_place_unknown: 'Frameleaf doesn’t know where that folder was. Restore it into another folder instead.',
   computer_backup_restore_failed: 'Frameleaf couldn’t put the files back. Check there is room on the disk, then try again.',
+  computer_backup_history_invalid: 'Frameleaf couldn’t verify the backup history from Frameleaf Cloud. Try again later.',
   computer_backup_cloud_unreachable: 'Frameleaf Cloud couldn’t be reached.',
   computer_backup_key_damaged: 'This computer’s Frameleaf Cloud key is damaged. Disconnect, then set up Computer backup again.',
   computer_backup_cloud_refused: 'Frameleaf Cloud didn’t accept the request. Try again later.',
@@ -372,7 +373,7 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['network', 'The connection to your server dropped. Check your network, then try again.', 'server_response_interrupted desktop_enrollment_interrupted worker_request_interrupted worker_session_setup_interrupted worker_input_interrupted'],
   ['update', 'Your server sent an answer this app could not read. Update Frameleaf and your server, then try again.', 'server_response_invalid server_response_too_large'],
   ['update', 'Your server does not accept AI processing from this computer. Update the server, then try again.', 'desktop_worker_session_unavailable'],
-  ['setup-mismatch', 'This computer’s AI setup does not match your current sign-in. Sign out and sign in again to set it up again.', 'desktop_enrollment_required installation_identity_missing worker_session_required worker_association_changed worker_preference_invalid'],
+  ['setup-mismatch', 'This computer’s AI setup does not match your current sign-in. Sign out and sign in again to set it up again.', 'desktop_enrollment_required desktop_enrollment_invalid installation_identity_missing worker_session_required worker_association_changed worker_preference_invalid'],
   // ---- AI processing: models ----
   ['download', 'The AI model download did not finish. Check your connection, then try again.', 'model_download_unavailable model_download_interrupted'],
   ['download', 'A downloaded AI model file did not match what your server expects, so it was discarded. Try again to download it again.', 'model_download_invalid model_download_hash_mismatch'],

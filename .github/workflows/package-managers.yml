@@ -20,6 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   stamp:
+    if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'release' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ inputs.tag || github.event.release.tag_name }}
@@ -29,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: main
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
@@ -36,7 +38,7 @@ jobs:
       - name: Stamp the package files from the release's checksums
         id: stamp
         env:
-          GH_TOKEN: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -68,7 +70,7 @@ jobs:
 
   aur:
     needs: stamp
-    if: needs.stamp.outputs.aur == 'yes'
+    if: needs.stamp.outputs.aur == 'yes' && github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     env:
       AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
@@ -100,13 +102,13 @@ jobs:
             exit 0
           fi
           version=$(sed -n 's/^pkgver=//p' PKGBUILD)
-          git -c user.name='AJ Taylor' -c user.email='aj@ajtaylor.net' commit -m "Frameleaf Desktop $version"
+          git -c user.name='Frameleaf' -c user.email='support@frameleaf.app' commit -m "Frameleaf Desktop $version"
           git push origin HEAD:master
           echo "AUR: pushed frameleaf-desktop-bin $version." >> "$GITHUB_STEP_SUMMARY"
 
   chocolatey:
     needs: stamp
-    if: needs.stamp.outputs.chocolatey == 'yes'
+    if: needs.stamp.outputs.chocolatey == 'yes' && github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     runs-on: windows-latest
     env:
       CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}

@@ -25,7 +25,7 @@ concurrency:
 jobs:
   feed:
     name: Update the beta feed
-    if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')) }}
+    if: ${{ github.repository == 'Frameleaf/frameleaf-desktop' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

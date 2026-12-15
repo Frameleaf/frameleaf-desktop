@@ -201,7 +201,7 @@ jobs:
             & ./tools/windows_sign.ps1 -Path $setup
           }
       - name: Clear the private signing session before installing candidates
-        if: inputs.media_move
+        if: inputs.media_move || inputs.release_package
         shell: pwsh
         run: |
           az account clear
@@ -247,43 +247,6 @@ jobs:
           & $helper --verify-installed-program $receipt.manifestSha256 $receipt.controllerSha256 invalid
           if ($LASTEXITCODE -ne 1) { throw 'Unknown program was not refused' }
           $global:LASTEXITCODE = 0
-      - name: Record the signed, installed package for the release
-        if: inputs.release_package
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $root = Join-Path $env:RUNNER_TEMP 'windows-compiled-host'
-          $receipt = Get-Content (Join-Path $root 'protected-install.json') -Raw | ConvertFrom-Json
-          $setup = (Get-Item "$root/installer/FrameleafNativeServer_0.1.0_x64-setup-unsigned.exe").FullName
-          $helper = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "Frameleaf/Controllers/$($receipt.manifestSha256)/$($receipt.controllerSha256)/frameleaf-native-host.exe"
-          # The publisher signature on the installer that was installed and on the controller it installed.
-          foreach ($file in $setup, $helper) { & ./tools/windows_sign.ps1 -Path $file -VerifyOnly }
-          if ((Get-FileHash $setup).Hash.ToLowerInvariant() -cne $receipt.installerSha256) { throw 'The installer changed after it was installed' }
-          $version = (Get-Content (Join-Path $root 'candidate/payload/server/package.json') -Raw | ConvertFrom-Json).version
-          if ($version -isnot [string] -or $version -cnotmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$') { throw 'The host has no Library version' }
-          $package = Join-Path $env:RUNNER_TEMP 'companion-package'
-          New-Item -ItemType Directory $package | Out-Null
-          # Only a signed installer is ever given the release name.
-          Copy-Item -LiteralPath $setup -Destination (Join-Path $package "FrameleafCompanion_${version}_x64-setup.exe")
-          # Writes SHA256SUMS beside the installer and fails if the release would refuse this package.
-          node tools/release_prerequisites.mjs companion-record .github/workflows/windows-compiled-host.yml $version $receipt.controllerSha256 `
-            (Join-Path $root 'candidate/manifest.json') (Join-Path $root 'candidate/manifest.sig') $package (Join-Path $env:RUNNER_TEMP 'companion-identity')
-          if ($LASTEXITCODE) { throw 'The release would refuse this companion package' }
-      - name: Retain the exact signed installer
-        if: inputs.release_package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: frameleaf-windows-x64-companion-installed
-          compression-level: 0
-          path: ${{ runner.temp }}/companion-package/
-          if-no-files-found: error
-      - name: Retain the signed manifest the release checks before it builds
-        if: inputs.release_package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: frameleaf-windows-x64-companion-installed-identity
-          path: ${{ runner.temp }}/companion-identity/
-          if-no-files-found: error
       - name: Retain private Windows installer candidate
         if: ${{ !inputs.media_move && !inputs.release_package }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -399,6 +362,43 @@ jobs:
               controllerSha256: process.env.MEDIA_MOVE_CONTROLLER_SHA256, outcomes: outcomes.map(({ decision }) => decision) }) + '\n');
           '@ | node --input-type=module
           if ($LASTEXITCODE) { throw 'Installed media move qualification failed' }
+      - name: Record the signed, installed package for the release
+        if: inputs.release_package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'windows-compiled-host'
+          $receipt = Get-Content (Join-Path $root 'protected-install.json') -Raw | ConvertFrom-Json
+          $setup = (Get-Item "$root/installer/FrameleafNativeServer_0.1.0_x64-setup-unsigned.exe").FullName
+          $helper = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "Frameleaf/Controllers/$($receipt.manifestSha256)/$($receipt.controllerSha256)/frameleaf-native-host.exe"
+          # The publisher signature on the installer that was installed and on the controller it installed.
+          foreach ($file in $setup, $helper) { & ./tools/windows_sign.ps1 -Path $file -VerifyOnly }
+          if ((Get-FileHash $setup).Hash.ToLowerInvariant() -cne $receipt.installerSha256) { throw 'The installer changed after it was installed' }
+          $version = (Get-Content (Join-Path $root 'candidate/payload/server/package.json') -Raw | ConvertFrom-Json).version
+          if ($version -isnot [string] -or $version -cnotmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$') { throw 'The host has no Library version' }
+          $package = Join-Path $env:RUNNER_TEMP 'companion-package'
+          New-Item -ItemType Directory $package | Out-Null
+          # Only a signed installer is ever given the release name.
+          Copy-Item -LiteralPath $setup -Destination (Join-Path $package "FrameleafCompanion_${version}_x64-setup.exe")
+          # Writes SHA256SUMS beside the installer and fails if the release would refuse this package.
+          node tools/release_prerequisites.mjs companion-record .github/workflows/windows-compiled-host.yml $version $receipt.controllerSha256 `
+            (Join-Path $root 'candidate/manifest.json') (Join-Path $root 'candidate/manifest.sig') $package (Join-Path $env:RUNNER_TEMP 'companion-identity')
+          if ($LASTEXITCODE) { throw 'The release would refuse this companion package' }
+      - name: Retain the exact signed installer
+        if: inputs.release_package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: frameleaf-windows-x64-companion-installed
+          compression-level: 0
+          path: ${{ runner.temp }}/companion-package/
+          if-no-files-found: error
+      - name: Retain the signed manifest the release checks before it builds
+        if: inputs.release_package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: frameleaf-windows-x64-companion-installed-identity
+          path: ${{ runner.temp }}/companion-identity/
+          if-no-files-found: error
       - name: Report bounded installed host operation categories
         if: failure() && steps.installed-desktop.outcome == 'failure'
         run: node tools/diagnose_windows_host.mjs

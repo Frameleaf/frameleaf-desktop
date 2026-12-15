@@ -280,10 +280,11 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
         .iter()
         .find(|name| name.contains("SEARCH") || name.contains("SMART") || name.contains("FILTER"))
         .and_then(|search| {
+            let quoted = super::quote_ident(search);
             connection
                 .query_row(
                     &format!(
-                        "SELECT count(*) FROM ZCOLLECTION WHERE \"{search}\" IS NOT NULL AND \"{search}\" != ''"
+                        "SELECT count(*) FROM ZCOLLECTION WHERE {quoted} IS NOT NULL AND {quoted} != ''"
                     ),
                     [],
                     |row| row.get::<_, i64>(0),
@@ -297,10 +298,11 @@ pub(super) fn read(connection: &Connection, package: &Path) -> Result<Catalog, S
         .iter()
         .find(|name| name.contains("TRASH"))
         .map_or_else(String::new, |name| {
-            format!("WHERE coalesce(i.\"{name}\", 0) = 0")
+            format!("WHERE coalesce(i.{}, 0) = 0", super::quote_ident(name))
         });
     let sql = format!(
-        "SELECT i.Z_PK, i.\"{name}\", i.ZIMAGELOCATION, {}, {} FROM ZIMAGE i {in_trash} ORDER BY i.Z_PK",
+        "SELECT i.Z_PK, i.{}, i.ZIMAGELOCATION, {}, {} FROM ZIMAGE i {in_trash} ORDER BY i.Z_PK",
+        super::quote_ident(name),
         column(&images, "i", "ZRATING"),
         column(&images, "i", "ZCOLORTAG")
     );

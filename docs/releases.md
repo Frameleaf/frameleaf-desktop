@@ -1,8 +1,6 @@
 # Desktop release pipeline
 
-Tracked in [FD-2](https://heroit.atlassian.net/browse/FD-2). The first pipeline
-packages the current `main` worker-enabled desktop, not the stacked native-host
-drafts. CodeRabbit remains independent of Actions.
+The release pipeline packages the current `main` worker-enabled desktop.
 
 ## Installed Windows watched-folder acceptance
 
@@ -349,7 +347,7 @@ point to that exact workflow commit and match the version in `package.json`,
 (`node tools/release_inputs.mjs v<version>` checks all five). An empty tag retains
 installer artifacts and skips draft staging.
 The default selection requests macOS ARM64/Intel DMG and Linux x86-64/ARM64 DEB/AppImage.
-The Intel macOS runtime ([FD-6](https://heroit.atlassian.net/browse/FD-6)) installs onnxruntime 1.23.2,
+The Intel macOS runtime installs onnxruntime 1.23.2,
 the last release with an Intel macOS wheel, in place of the version the runtime source locks: the
 one wheel is named by version and SHA-256 under `targetPins` in `runtime/profiles.json`, recorded
 in the pack's `provenance.json`, and built and run on the Intel image by the `intel-macos` job of
@@ -370,7 +368,7 @@ draft (see [Staging](#staging-one-draft-per-tag)); the full order is in
 [Publishing a release](#publishing-a-release-owner-checklist).
 
 The installer pipeline consumes factory-signed ML runtimes rather than exposing
-the Infisical Ed25519 release key to app-build jobs. Specify a successful
+the Ed25519 release signing key to app-build jobs. Specify a successful
 `factory-runtime.yml` dispatch from `main` in this repository containing these Actions artifacts:
 
 | Artifact | Required for |
@@ -400,7 +398,7 @@ hold the same epoch and profiles. Check it from this repository with the server
 checkout beside it:
 
 ```sh
-git -C ../immich show origin/main:server/resources/desktop/model-catalogue.json | python3 tools/check_catalogue_parity.py -
+git -C ../frameleaf-app show origin/main:server/resources/desktop/model-catalogue.json | python3 tools/check_catalogue_parity.py -
 ```
 
 Add `--runtime-profiles <server runtime-profiles.json>` to also check that every
@@ -410,13 +408,10 @@ runtime in `runtime/profiles.json` is one the server approves.
 admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
-The CPU profile builds `eab83324` (FL-1839), which follows `35ba35dd` (catalogue epoch 20, FD-31):
-`b3905b4a` plus the native Qwen binding, with the same face and text keys as `f2c451a6`, whose packs stay packageable on every
-target. Its pack also carries the pinned `llama-server` for photo descriptions, which the factory
-builds in the same job (`.github/workflows/factory-runtime.yml`).
-The accelerated profiles build their own runtime source (since catalogue epoch 16;
-the catalogue is at epoch 25 today, a copy of `frameleaf-v1.3.6`'s),
-which verifies the model bytes a session loads; the CPU profile is unchanged.
+The CPU and accelerated profiles build the pinned revisions in `runtime/profiles.json`
+(currently synced to catalogue epoch 31), with the CPU pack also carrying the pinned
+`llama-server` for photo descriptions built by `.github/workflows/factory-runtime.yml`.
+Every accelerated profile verifies the model bytes a session loads.
 
 `python tools/build_runtime.py --profile coreml-ort` builds an accelerated pack:
 one payload (the CPU dependency set plus the CoreML device collector from
@@ -426,7 +421,7 @@ The factory workflow builds it for `macos-aarch64` by default (`accelerated:
 default`; choose `none` for the processor pack alone), and signs both manifests
 (`manifest-accelerated.sig`) after Apple code signing; packaging ships the second
 manifest beside the first. Both manifests of that pack name the accelerated
-profile's source, so the server must already carry this catalogue's epoch (20
+profile's source, so the server must already carry this catalogue's epoch (31
 today): against an
 older server neither manifest is known and that Mac has no AI processing until
 the server is updated. Release the server first: a tagged release run stops in
@@ -559,7 +554,7 @@ Users on builds that predate the updater need one manual install. Publish a rele
 covering all supported formats when promoting it to Latest so each can receive
 the update.
 
-### Update channels ([FL-872](https://heroit.atlassian.net/browse/FL-872))
+### Update channels
 
 Both channel URLs are unversioned and on GitHub; the app sends nothing but the
 request for the file.
@@ -651,8 +646,7 @@ before anything is built when:
   commit refuses once installed (`companion_incompatible`): not signed by a key
   in `runtime/release-trust.json`, or not matching this commit's host pins
   (`runtime/host-database.json`, host protocol, Node version, minimum epoch).
-  This is the check the app makes before local setup
-  ([FD-19](https://heroit.atlassian.net/browse/FD-19)), made on the manifest
+  This is the check the app makes before local setup, made on the manifest
   alone, so a stale or wrong package never reaches a draft;
 - the manifest is for another platform (`companion_target_mismatch`), or
   `companion.json` does not name exactly that workflow's files
@@ -801,9 +795,9 @@ waiting one is cancelled.
 
 ## Signing credentials
 
-The `desktop-release` GitHub environment allows only the `main` branch. Store
-credentials in the Frameleaf Desktop Infisical project and provision only the
-required values into that environment, never into pull-request jobs:
+The `desktop-release` GitHub environment allows only the `main` branch. Provision
+only the required signing credentials into that environment, never into
+pull-request jobs:
 
 | Secret | Purpose |
 | --- | --- |
@@ -815,48 +809,32 @@ required values into that environment, never into pull-request jobs:
 | `APPLE_DEVELOPER_ID_PROVISION_PROFILE` | Base64 Developer ID provisioning profile for the desktop GUI’s private Keychain identity |
 | `APPLE_TEAM_ID` | Developer team ID |
 | `TAURI_SIGNING_PRIVATE_KEY` | Signs update packages with the version bound to the signature. The matching public key is embedded in Desktop. |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Optional. Only for an updater key with a password; the current key (`6FC9088C9E7444A4`) has none, so this is not set |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Optional passphrase when the updater signing key is encrypted |
 
 Apple App Store Distribution and Apple Development certificates do not replace
-Developer ID Application for direct downloads. Developer ID Application
-certificate `JZTDNMWT8T` was created for team `2SK9S5ZTVR` on November 1, 2026,
-expires December 1, 2027 (America/Edmonton), and its matching key/certificate/P12
-are backed up in the desktop Infisical production environment. The encrypted
-P12, password, identity, Apple ID and team ID are provisioned into the main-only
-GitHub `desktop-release` environment. The owner's app-specific notarization
-password (`APPLE_PASSWORD`) is also backed up and provisioned; authentication
-was verified using `notarytool history`. Ordinary Apple account passwords must
-never be used for CI. Windows signing uses Azure Artifact Signing rather than an exportable PFX.
-The workflow requires no Windows private key or client secret in GitHub or Infisical.
+Developer ID Application for direct downloads. Provision the encrypted P12,
+password, signing identity, Apple ID, app-specific notarization password
+(`APPLE_PASSWORD`, never an ordinary Apple account password), provisioning
+profile, and team ID into the `main`-only GitHub `desktop-release` environment.
+Windows signing uses Azure Artifact Signing via OIDC rather than an exportable
+PFX, so no Windows private key or client secret is stored in GitHub.
 
 ### Azure Artifact Signing setup
 
-Create an Artifact Signing account and complete Microsoft's identity validation,
-then create a **Public Trust** certificate profile. The provisioned account is
-`frameleaf`, resource group `frameleaf-signing`, East US, Basic tier
-(US$9.99/month, 5,000 signatures included; US$0.005 per additional signature).
-The subscription was upgraded to pay-as-you-go and the signing account deployed
-successfully on November 2, 2026. GitHub's `desktop-release` environment has the
-tenant, subscription, endpoint, signing account and client ID.
-
-Microsoft approved the public identity validation for Frameleaf Inc. on
-December 3, 2026. Create the Public Trust profile, set `AZURE_SIGNING_PROFILE` and
-`WINDOWS_SIGNING_SUBJECT`, and qualify a signed Windows installer candidate
-(`installer-candidates.yml` with `platforms=windows`).
-
-The dedicated single-tenant Entra application `frameleaf-desktop-windows-signing`
-has one federated credential, `github-desktop-release`. GitHub uses immutable
-organization and repository IDs in this repository's subject.
+Create an Azure Artifact Signing account, complete Microsoft's public identity
+validation, and create a **Public Trust** certificate profile. Configure a
+dedicated single-tenant Entra application with a federated credential bound to
+the `main`-only `desktop-release` environment of this repository:
 
 - Issuer: `https://token.actions.githubusercontent.com`
 - Audience: `api://AzureADTokenExchange`
-- Subject: `repo:Frameleaf@331460878/frameleaf-desktop@1421136454:environment:desktop-release`
+- Subject: bound to `Frameleaf/frameleaf-desktop` environment `desktop-release`
 
 Assign only **Artifact Signing Certificate Profile Signer** at the certificate
-profile scope once the profile exists. Keep the existing GitHub environment's deployment policy restricted
-to the `main` branch. Do not add pull-request or wildcard federated subjects.
-The manual Windows candidate and release jobs use that environment. The ordinary
-pull-request smoke build stays unsigned and receives no Azure identity.
+profile scope. Keep the GitHub environment's deployment policy restricted to the
+`main` branch and do not add pull-request or wildcard federated subjects. The
+manual Windows candidate and release jobs use that environment; ordinary
+pull-request smoke builds stay unsigned and receive no Azure identity.
 
 Set these non-secret **environment variables** in GitHub's `desktop-release`
 environment after provisioning and validation:
@@ -864,11 +842,11 @@ environment after provisioning and validation:
 | Variable | Value |
 | --- | --- |
 | `AZURE_CLIENT_ID` | Dedicated Entra application's client ID |
-| `AZURE_TENANT_ID` | Directory ID (`e15b1052-f1b2-4c39-a3bb-f892f80d25c7`) |
-| `AZURE_SIGNING_ENDPOINT` | Account's regional endpoint; East US: `https://eus.codesigning.azure.net/` |
+| `AZURE_TENANT_ID` | Directory tenant ID |
+| `AZURE_SIGNING_ENDPOINT` | Account's regional endpoint (for example `https://eus.codesigning.azure.net/`) |
 | `AZURE_SIGNING_ACCOUNT` | Provisioned signing account name |
 | `AZURE_SIGNING_PROFILE` | Validated Public Trust certificate profile name |
-| `WINDOWS_SIGNING_SUBJECT` | Exact complete certificate subject from that profile, not a guessed company name |
+| `WINDOWS_SIGNING_SUBJECT` | Exact complete certificate subject from that profile |
 
 Missing configuration, a rejected signing request, an untrusted signature, an
 unexpected publisher or a missing timestamp stops the Windows job before upload.
@@ -900,8 +878,8 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    selects Windows stops in `signing-preflight`, naming each missing variable,
    before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
-   epoch than the latest `frameleaf-v<version>` server release (today: Desktop
-   25, `frameleaf-v1.3.6` 25, so no server release has to come first). The
+   epoch than the latest `frameleaf-v<version>` server release (Desktop is
+   currently at epoch 31). The
    release only refuses a catalogue ahead of the server; one behind it still
    fails the parity check above, so copy the server's catalogue first.
 3. **Merge everything that ships, including the version change**, to `main`.
@@ -967,8 +945,8 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    factory run for a platform's installers and its parts: the installer carries
    the signed list of exactly those parts.
 
-   Intel Macs: the Intel runtime now builds with onnxruntime 1.23.2
-   ([FD-6](https://heroit.atlassian.net/browse/FD-6)), but no signed factory run
+   Intel Macs: the Intel runtime builds with onnxruntime 1.23.2, but no signed
+   factory run
    has produced an Intel pack yet. Until one succeeds, build and release it as
    its own `macos-x86_64` runs so a failure there does not stop Apple Silicon or
    Linux. Once one has, `platforms=macos-linux` (or `all` with step 1 done) in
@@ -989,7 +967,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
     From then the updater offers it to every target in `latest.json`, on both
     channels. **For a beta**, publish with "pre-release" left checked and not as
     Latest: only installs with Beta updates on are offered it
-    ([Update channels](#update-channels-fl-872)). Promote it later by clearing
+    ([Update channels](#update-channels)). Promote it later by clearing
     "pre-release" and setting it as Latest. Check that the `Beta update feed` run
     for the tag says the feed offers it.
 11. **Afterwards**: publish the AUR files, and Chocolatey only when the release

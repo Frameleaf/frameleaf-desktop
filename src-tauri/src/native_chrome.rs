@@ -188,7 +188,8 @@ impl PreferencesStore {
         if let Some(popover) = app.get_webview_window("popover") {
             apply_window_material(&popover, &next.theme, true);
         }
-        let _ = app.emit("desktop-preferences-changed", &next);
+        let _ = app.emit_to("main", "desktop-preferences-changed", &next);
+        let _ = app.emit_to("popover", "desktop-preferences-changed", &next);
         Ok(next)
     }
 }
@@ -378,7 +379,7 @@ impl ActivityLog {
             }
             entry
         };
-        let _ = app.emit("activity-log-entry", &entry);
+        let _ = app.emit_to("main", "activity-log-entry", &entry);
     }
 
     pub(crate) fn recent(&self) -> Vec<ActivityEntry> {
@@ -534,14 +535,17 @@ pub(crate) fn apply_window_material(window: &WebviewWindow, theme: &str, is_popo
             "light" => 2,
             _ => 0,
         };
-        if let Ok(ns_window) = window.ns_window() {
-            unsafe {
-                frameleaf_apply_macos_vibrancy(ns_window, theme_mode, is_popover);
-                if is_popover {
-                    frameleaf_configure_popover_panel(ns_window);
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(ns_window) = win.ns_window() {
+                unsafe {
+                    frameleaf_apply_macos_vibrancy(ns_window, theme_mode, is_popover);
+                    if is_popover {
+                        frameleaf_configure_popover_panel(ns_window);
+                    }
                 }
             }
-        }
+        });
     }
 
     #[cfg(target_os = "windows")]

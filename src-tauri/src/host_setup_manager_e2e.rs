@@ -281,7 +281,7 @@ impl Lab {
     async fn authorize(&self) {
         let view = self
             .setup
-            .authorize(self.password.clone(), false)
+            .authorize(self.password.clone(), false, None)
             .await
             .expect("this computer pairs with its own Manager");
         println!("paired with {} ({})", view.origin, view.installation_id);

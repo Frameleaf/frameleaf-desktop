@@ -1,6 +1,6 @@
 """Fail when Desktop's compiled model catalogue differs from a server catalogue.
 
-    git -C ../immich show origin/main:server/resources/desktop/model-catalogue.json \\
+    git -C ../frameleaf-app show origin/main:server/resources/desktop/model-catalogue.json \\
       | python3 tools/check_catalogue_parity.py -
 
 Profiles are matched by (workload, modelName, runtimeSourceRevision, spec.provider) and

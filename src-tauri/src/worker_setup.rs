@@ -810,6 +810,7 @@ pub(crate) fn after_pool(
 fn crashed_out(crash: Option<AfterCrash>, code: String) -> String {
     let own = code.ends_with("_cancelled")
         || code.starts_with("resource_")
+        || code == "runtime_not_ready"
         || crate::provider_selection::crashed(&code);
     match crash {
         Some(AfterCrash::Failing) if !own => "runtime_process_stopped".into(),
@@ -2641,8 +2642,9 @@ async fn serve(
                     drop(failed);
                     continue 'group;
                 };
-                // FD-31: a description model's memory floor holds only descriptions.
-                if profile.model_key().starts_with("description:") {
+                // FD-31: a description model's memory floor holds only descriptions when other
+                // workloads can run; a description-only worker falls through to wait_for_capacity.
+                if others && profile.model_key().starts_with("description:") {
                     let status =
                         tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
                             .await
@@ -3128,9 +3130,9 @@ async fn serve(
                     let cache = group_caches[group_caches.len() - 1].clone();
                     check_cancel(&progress.cancelled)?;
                     // FD-31: a description model's memory floor holds only descriptions. On a
-                    // computer that lacks it now, the other tasks start and descriptions are
-                    // offered again later, as a task the server held back is.
-                    if profile.model_key().starts_with("description:") {
+                    // computer that lacks it now, other tasks start and descriptions are offered
+                    // again later; a description-only worker pauses in wait_for_capacity instead.
+                    if others && profile.model_key().starts_with("description:") {
                         let status =
                             tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
                                 .await

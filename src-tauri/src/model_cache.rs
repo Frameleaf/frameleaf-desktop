@@ -92,6 +92,10 @@ fn open_partial(partial: &Path) -> Result<(fs::File, u64), String> {
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
             return Err("model_partial_invalid".into())
         }
+        #[cfg(windows)]
+        Ok(meta) if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 => {
+            return Err("model_link_forbidden".into())
+        }
         Ok(meta) => Some(meta),
         Err(_) => None,
     };
@@ -112,6 +116,12 @@ fn open_partial(partial: &Path) -> Result<(fs::File, u64), String> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = options
         .open(partial)
@@ -719,7 +729,9 @@ pub(crate) fn decisive(runtime: &str) -> bool {
 }
 /// A read-me file or a dotfile: never loaded, so it cannot change a model's output.
 fn non_deciding(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".md") || name.split('/').any(|part| part.starts_with('.'))
+    crate::native_runtime::relative(name).is_ok()
+        && (name.to_ascii_lowercase().ends_with(".md")
+            || name.split('/').any(|part| part.starts_with('.')))
 }
 /// A cache published before its runtime compared only output-deciding files still holds the
 /// model cards and dotfiles, and its receipt lists them. When the receipt is exactly this plan's
@@ -735,10 +747,17 @@ fn drop_non_deciding_files(
     let Ok(meta) = fs::symlink_metadata(&receipt_path) else {
         return Ok(());
     };
-    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 4 * 1024 * 1024 {
         return Ok(());
     }
-    let Some(old) = fs::read(&receipt_path).ok().and_then(|raw| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(());
+        }
+    }
+    let Some(old) = read_regular_file(&receipt_path, 4 * 1024 * 1024).and_then(|raw| {
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
     }) else {
         return Ok(());
@@ -755,12 +774,26 @@ fn drop_non_deciding_files(
     {
         return Ok(());
     }
+    let resolved_model = fs::canonicalize(model).map_err(|_| "model_path_invalid")?;
     for name in extra {
         check_cancel(cancel)?;
-        let path = model.join(name);
-        crate::native_runtime::absolute_directory(path.parent().ok_or("model_path_invalid")?)?;
+        let relative = crate::native_runtime::relative(name).map_err(|_| "model_path_invalid")?;
+        let path = model.join(relative);
+        let parent = path.parent().ok_or("model_path_invalid")?;
+        crate::native_runtime::absolute_directory(parent)?;
+        let resolved_parent = fs::canonicalize(parent).map_err(|_| "model_path_invalid")?;
+        if !resolved_parent.starts_with(&resolved_model) {
+            return Err("model_path_invalid".into());
+        }
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err("model_link_forbidden".into());
+                    }
+                }
                 fs::remove_file(&path).map_err(|_| "model_inventory_invalid")?
             }
             Ok(_) => return Err("model_inventory_invalid".into()),
@@ -770,6 +803,39 @@ fn drop_non_deciding_files(
     fs::remove_file(&receipt_path).map_err(|_| "model_inventory_invalid")?;
     let receipt = serde_json::to_vec(hashes).map_err(|_| "model_plan_invalid")?;
     write_pinned(&receipt_path, &receipt, cancel)
+}
+fn read_regular_file(path: &Path, max_len: u64) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_len {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(max_len + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_len {
+        return None;
+    }
+    Some(buf)
 }
 fn hugging_face_revision(name: &str, revision: &str) -> Option<&'static str> {
     HUGGING_FACE_REVISIONS

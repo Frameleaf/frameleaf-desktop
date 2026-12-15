@@ -343,9 +343,9 @@ pub async fn computer_backup_connect_poll(
                     Err(refusal) if refusal.code == "entitlement-missing" => Some(false),
                     Err(_) => None,
                 };
-                let mut settings = backup::load_settings();
-                settings.plan = plan;
-                backup::save_settings(&settings)?;
+                backup::update_settings(|settings| {
+                    settings.plan = plan;
+                })?;
                 Ok(Some(if plan == Some(false) {
                     "noplan"
                 } else {
@@ -384,13 +384,13 @@ pub async fn computer_backup_set_folders(
     folders: Vec<Choice>,
 ) -> Result<(), String> {
     crate::require_local(&window)?;
-    let mut settings = backup::load_settings();
-    for folder in &mut settings.folders {
-        if let Some(choice) = folders.iter().find(|choice| choice.id == folder.id) {
-            folder.on = choice.on;
+    let settings = backup::update_settings(|settings| {
+        for folder in &mut settings.folders {
+            if let Some(choice) = folders.iter().find(|choice| choice.id == folder.id) {
+                folder.on = choice.on;
+            }
         }
-    }
-    backup::save_settings(&settings)?;
+    })?;
     backup::update_state(|state| backup::forget_mounts(state, &settings));
     emit_status(&window);
     Ok(())
@@ -416,9 +416,7 @@ pub async fn computer_backup_add_folder(
         let path = folder
             .into_path()
             .map_err(|_| "computer_backup_folder_invalid")?;
-        let mut settings = backup::load_settings();
-        backup::add_folder(&mut settings, &path)?;
-        backup::save_settings(&settings).map(|_| true)
+        backup::try_update_settings(|settings| backup::add_folder(settings, &path)).map(|_| true)
     })
     .await?;
     if added {
@@ -440,13 +438,13 @@ pub async fn computer_backup_setup_key(window: WebviewWindow) -> Result<String, 
 #[tauri::command]
 pub async fn computer_backup_key_saved(window: WebviewWindow) -> Result<(), String> {
     crate::require_local(&window)?;
-    let mut settings = backup::load_settings();
-    settings.key_saved_at.get_or_insert_with(|| {
-        time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default()
-    });
-    backup::save_settings(&settings)?;
+    backup::update_settings(|settings| {
+        settings.key_saved_at.get_or_insert_with(|| {
+            time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default()
+        });
+    })?;
     emit_status(&window);
     Ok(())
 }
@@ -543,9 +541,9 @@ pub async fn computer_backup_set_schedule(
     {
         return Err("computer_backup_schedule_invalid".into());
     }
-    let mut settings = backup::load_settings();
-    settings.schedule = schedule;
-    backup::save_settings(&settings)?;
+    backup::update_settings(|settings| {
+        settings.schedule = schedule;
+    })?;
     emit_status(&window);
     Ok(())
 }
@@ -559,13 +557,14 @@ pub async fn computer_backup_finish(window: WebviewWindow) -> Result<(), String>
         if backup::link()?.is_none() || backup::recovery_key()?.is_none() {
             return Err("computer_backup_not_connected".into());
         }
-        let mut settings = backup::load_settings();
-        if settings.restoring.as_ref().is_some_and(|r| r.locked()) {
-            return Err("computer_backup_key_missing".into());
-        }
-        settings.restoring = None;
-        settings.enabled = true;
-        backup::save_settings(&settings)?;
+        backup::try_update_settings(|settings| {
+            if settings.restoring.as_ref().is_some_and(|r| r.locked()) {
+                return Err("computer_backup_key_missing".into());
+            }
+            settings.restoring = None;
+            settings.enabled = true;
+            Ok(())
+        })?;
         platform::install_agent()?;
         platform::start_agent_now()
     })
@@ -873,9 +872,9 @@ pub async fn computer_backup_locked_copy(
         Ok(())
     })
     .await?;
-    let mut settings = backup::load_settings();
-    settings.locked_copy = on;
-    backup::save_settings(&settings)?;
+    backup::update_settings(|settings| {
+        settings.locked_copy = on;
+    })?;
     emit_status(&window);
     Ok(())
 }
@@ -916,13 +915,13 @@ pub async fn computer_backup_disconnect(
         backup::ask_stop();
         platform::remove_agent();
         crate::credentials::delete(backup::LINK_CREDENTIAL)?;
-        let mut settings = backup::load_settings();
-        settings.enabled = false;
-        settings.plan = None;
-        settings.restoring = None;
-        settings.writes_from = None;
-        settings.took_over = false;
-        backup::save_settings(&settings)?;
+        backup::update_settings(|settings| {
+            settings.enabled = false;
+            settings.plan = None;
+            settings.restoring = None;
+            settings.writes_from = None;
+            settings.took_over = false;
+        })?;
         backup::update_state(|current| *current = backup::State::default());
         backup::forget_lost();
         Ok(outcome)
@@ -946,9 +945,9 @@ pub async fn computer_backup_delete(window: WebviewWindow) -> Result<(), String>
             .post("/v1/backup/purge", json!({}))
             .map_err(|r| r.code())?;
         backup::ask_stop();
-        let mut settings = backup::load_settings();
-        settings.enabled = false;
-        backup::save_settings(&settings)?;
+        backup::update_settings(|settings| {
+            settings.enabled = false;
+        })?;
         backup::refresh_cloud(&cloud);
         Ok(())
     })
@@ -966,9 +965,9 @@ pub async fn computer_backup_keep(window: WebviewWindow) -> Result<(), String> {
         cloud
             .call(reqwest::Method::DELETE, "/v1/backup/purge", None)
             .map_err(|r| r.code())?;
-        let mut settings = backup::load_settings();
-        settings.enabled = true;
-        backup::save_settings(&settings)?;
+        backup::update_settings(|settings| {
+            settings.enabled = true;
+        })?;
         backup::refresh_cloud(&cloud);
         Ok(())
     })

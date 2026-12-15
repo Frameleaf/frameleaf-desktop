@@ -1646,9 +1646,7 @@ impl VerifiedHostRuntime {
                 log
             });
         #[cfg(windows)]
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", system_root);
-        }
+        command.env("SystemRoot", crate::windows_protection::system_root()?);
         #[cfg(windows)]
         command.env("NODE_OPTIONS", crate::windows_protection::NODE_PATH_OPTIONS);
         crate::process_tree::configure(&mut command);

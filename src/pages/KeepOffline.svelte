@@ -142,10 +142,11 @@
   const leftoverBytes = $derived(status.leftovers.reduce((sum, item) => sum + item.bytes, 0));
   const budgetBar = $derived.by(() => {
     const needed = status.bytes;
-    const left = e.left ?? 0;
+    if (!e.fits) return { rulesPct: 100, freePct: 0, over: true };
+    if (e.left === null) return { rulesPct: 0, freePct: 0, over: false };
+    const left = Math.max(0, e.left);
     const projectedBudget = needed + left;
     if (projectedBudget <= 0) return { rulesPct: 0, freePct: 100, over: false };
-    if (!e.fits) return { rulesPct: 100, freePct: 0, over: true };
     const rulesPct = Math.min(95, Math.max(needed > 0 ? 4 : 0, Math.round((needed / projectedBudget) * 100)));
     return { rulesPct, freePct: Math.max(0, 100 - rulesPct), over: false };
   });
@@ -271,8 +272,12 @@
             <b>{formatBytes(status.bytes)}</b>
             <span class="muted" style="margin-left:6px;font-size:12px;">needed · {status.items.toLocaleString('en-US')} photos and videos</span>
           </div>
-          <span class="tnum" style="font-size:12px;font-weight:600;color:{e.fits ? 'var(--accent-ink)' : 'var(--danger)'};">
-            {e.fits ? `${formatBytes(e.left)} left on ${status.disk || 'disk'}` : `${formatBytes(e.short)} short on ${status.disk || 'disk'}`}
+          <span class="tnum" style="font-size:12px;font-weight:600;color:{!e.fits ? 'var(--danger)' : e.left === null ? 'var(--muted)' : 'var(--accent-ink)'};">
+            {!e.fits
+              ? `${formatBytes(e.short)} short on ${status.disk || 'disk'}`
+              : e.left === null
+                ? 'Available space unknown'
+                : `${formatBytes(e.left)} left on ${status.disk || 'disk'}`}
           </span>
         </div>
         <div class="ko-budget-bar" role="img" aria-label="Local disk budget for offline rules">
@@ -352,7 +357,7 @@
 
 {#if sheet === 'rule'}
   <Sheet title="Keep offline" wide {busy} error={message} onclose={() => { sheet = null; }} onsubmit={keep}>
-    <div class="seg" role="tablist" aria-label="Rule" style="margin-bottom:16px">
+    <div class="seg" role="group" aria-label="Rule" style="margin-bottom:16px">
       {#each [['album', 'Albums'], ['rating', 'Star rating'], ['dates', 'Dates']] as [id, label] (id)}
         <button type="button" aria-pressed={kind === id} class:on={kind === id} onclick={() => { kind = id as RuleKind; }}>{label}</button>
       {/each}

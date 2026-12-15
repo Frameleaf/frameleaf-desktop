@@ -352,12 +352,15 @@ impl OpenFiles {
             let mut volumes: Vec<String> = folders
                 .iter()
                 .filter_map(|folder| {
-                    folder
-                        .to_string_lossy()
-                        .get(..3)
-                        .map(|root| root.to_uppercase())
+                    let text = folder.to_string_lossy();
+                    let bytes = text.as_bytes();
+                    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\"
+                    {
+                        Some(format!("{}:\\", bytes[0].to_ascii_uppercase() as char))
+                    } else {
+                        None
+                    }
                 })
-                .filter(|root| root.ends_with(":\\"))
                 .collect();
             volumes.sort();
             volumes.dedup();
@@ -388,12 +391,13 @@ impl OpenFiles {
     pub(crate) fn read_path(&self, folder: &Path) -> PathBuf {
         let text = folder.to_string_lossy();
         for (volume, _, device) in &self.shadows {
-            if text.to_uppercase().starts_with(volume.as_str()) {
-                return PathBuf::from(format!(
-                    "{}\\{}",
-                    device.trim_end_matches('\\'),
-                    &text[volume.len()..]
-                ));
+            if volume.len() == 3
+                && volume.is_ascii()
+                && text
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(volume))
+            {
+                return PathBuf::from(format!("{}\\{}", device.trim_end_matches('\\'), &text[3..]));
             }
         }
         folder.to_path_buf()

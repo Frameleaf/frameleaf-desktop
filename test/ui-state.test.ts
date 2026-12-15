@@ -73,7 +73,7 @@ test('relative and absolute times read naturally and never throw on bad input', 
 test('initials and hosts are derived defensively', () => {
   assert.equal(initials('AJ'), 'AJ');
   assert.equal(initials('Ada Lovelace'), 'AL');
-  assert.equal(initials('aj@heroit.ca'), 'AH');
+  assert.equal(initials('ada@example.test'), 'AE');
   assert.equal(initials(''), '?');
   assert.equal(initials(null), '?');
   assert.equal(hostOf('https://photos.home.example/'), 'photos.home.example');

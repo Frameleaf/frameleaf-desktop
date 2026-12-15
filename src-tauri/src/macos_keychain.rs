@@ -31,8 +31,11 @@ extern "C" {
 const INTERACTION_NOT_ALLOWED: i32 = -25308; // errSecInteractionNotAllowed: the screen is locked
 
 // The process reads user-presence items silently once its context is authorised. macOS can still refuse
-// that context while the screen is locked, so keep the last bytes this process read or wrote.
-// ponytail: process memory only, cleared on delete; same reach the authorised context already has.
+// that context while the screen is locked or asleep, so keep the bytes this process has already
+// authorised for the rest of the open session. Unconfirmed writes never enter the cache until Read
+// or Confirm succeeds with user presence; already-authorised items stay updated on write (e.g.
+// background token refreshes) so one Touch ID per open keeps desktop authenticated across sleep.
+// Note: process memory only, cleared on delete; same reach the authorised context already has.
 type Kept = BTreeMap<String, Zeroizing<Vec<u8>>>;
 static UNLOCKED: Mutex<Kept> = Mutex::new(BTreeMap::new());
 fn keep(kept: &mut Kept, account: &str, bytes: Option<&[u8]>) {
@@ -47,6 +50,44 @@ fn keep(kept: &mut Kept, account: &str, bytes: Option<&[u8]>) {
 }
 fn kept(kept: &Kept, account: &str) -> Option<CFData> {
     kept.get(account).map(|bytes| CFData::from_buffer(bytes))
+}
+
+fn update_cache(
+    cache: &mut Kept,
+    op: Operation,
+    account: &str,
+    status: i32,
+    written: &[u8],
+    read_data: Option<&[u8]>,
+) -> bool {
+    match (op, status) {
+        (Operation::Write, 0) => {
+            // Only update an account that this open session has already authorised via Touch ID /
+            // password (e.g. token refresh while asleep); never cache an unconfirmed new sign-in.
+            if cache.contains_key(account) {
+                keep(cache, account, Some(written));
+            }
+            false
+        }
+        (Operation::Delete, _) => {
+            keep(cache, account, None);
+            false
+        }
+        (Operation::Confirm, -128 | -25293) => {
+            // If confirming an overwrite was cancelled or refused, drop only that unconfirmed
+            // account so other already-authorised sessions keep running across sleep.
+            keep(cache, account, None);
+            false
+        }
+        (Operation::Read | Operation::Confirm, 0) => {
+            if let Some(bytes) = read_data {
+                keep(cache, account, Some(bytes));
+            }
+            false
+        }
+        (Operation::Read, INTERACTION_NOT_ALLOWED) => cache.contains_key(account),
+        _ => false,
+    }
 }
 
 fn user_presence(account: &str) -> bool {
@@ -81,20 +122,17 @@ fn operation(
     };
     let data = (status == 0 && !output.is_null())
         .then(|| unsafe { CFData::wrap_under_create_rule(output) });
-    match (op, status) {
-        (Operation::Write, 0) => keep(&mut cache, account, Some(bytes)),
-        (Operation::Delete, _) => keep(&mut cache, account, None),
-        (_, 0) => {
-            if let Some(data) = &data {
-                keep(&mut cache, account, Some(data.bytes()));
-            }
+    if update_cache(
+        &mut cache,
+        op,
+        account,
+        status,
+        bytes,
+        data.as_ref().map(|d| d.bytes()),
+    ) {
+        if let Some(cached) = kept(&cache, account) {
+            return Ok(Some(cached));
         }
-        (Operation::Read, INTERACTION_NOT_ALLOWED) => {
-            if let Some(data) = kept(&cache, account) {
-                return Ok(Some(data));
-            }
-        }
-        _ => {}
     }
     match status {
         0 => Ok(data),
@@ -176,6 +214,85 @@ mod tests {
         assert!(
             kept(&cache, "worker-session").is_none(),
             "unattended items are read from the keychain itself"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_write_never_bypasses_touch_id_and_confirmed_session_survives_sleep() {
+        let mut cache = Kept::new();
+        // A new sign-in write does not enter UNLOCKED before user presence confirms it.
+        assert!(!update_cache(
+            &mut cache,
+            Operation::Write,
+            "connection",
+            0,
+            b"unconfirmed",
+            None
+        ));
+        assert!(
+            !update_cache(
+                &mut cache,
+                Operation::Read,
+                "connection",
+                INTERACTION_NOT_ALLOWED,
+                &[],
+                None
+            ),
+            "silent read must not unlock an unconfirmed sign-in"
+        );
+
+        // Once Touch ID confirms it, the session stays authenticated across Mac sleep/lock.
+        assert!(!update_cache(
+            &mut cache,
+            Operation::Confirm,
+            "connection",
+            0,
+            &[],
+            Some(b"confirmed-v1")
+        ));
+        assert!(update_cache(
+            &mut cache,
+            Operation::Read,
+            "connection",
+            INTERACTION_NOT_ALLOWED,
+            &[],
+            None
+        ));
+        assert_eq!(kept(&cache, "connection").unwrap().bytes(), b"confirmed-v1");
+
+        // Token/metadata refresh on an already-authenticated session updates the cached copy.
+        assert!(!update_cache(
+            &mut cache,
+            Operation::Write,
+            "connection",
+            0,
+            b"confirmed-v2",
+            None
+        ));
+        assert_eq!(kept(&cache, "connection").unwrap().bytes(), b"confirmed-v2");
+
+        // Cancelling Touch ID for an unrelated account does NOT drop the authenticated connection.
+        assert!(!update_cache(
+            &mut cache,
+            Operation::Write,
+            "cloud-account",
+            0,
+            b"cloud-unconfirmed",
+            None
+        ));
+        assert!(!update_cache(
+            &mut cache,
+            Operation::Confirm,
+            "cloud-account",
+            -128,
+            &[],
+            None
+        ));
+        assert!(kept(&cache, "cloud-account").is_none());
+        assert_eq!(
+            kept(&cache, "connection").unwrap().bytes(),
+            b"confirmed-v2",
+            "cancelling another account must not drop an already-authenticated session"
         );
     }
 
