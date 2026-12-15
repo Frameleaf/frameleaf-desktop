@@ -113,6 +113,12 @@ export function stampPackaging(root, version, checksums = new Map()) {
   });
   edit(files.nuspec, (text) => {
     text = replaceOnce(text, /<version>.*<\/version>/, `<version>${version}</version>`, files.nuspec);
+    text = replaceOnce(
+      text,
+      /<iconUrl>https:\/\/cdn\.jsdelivr\.net\/gh\/Frameleaf\/frameleaf-desktop@[^/]+\/src-tauri\/icons\/128x128@2x\.png<\/iconUrl>/,
+      `<iconUrl>https://cdn.jsdelivr.net/gh/Frameleaf/frameleaf-desktop@v${version}/src-tauri/icons/128x128@2x.png</iconUrl>`,
+      files.nuspec,
+    );
     return replaceOnce(text, /<releaseNotes>.*<\/releaseNotes>/, `<releaseNotes>${repository}/releases/tag/v${version}</releaseNotes>`, files.nuspec);
   });
   const signedWindows = checksums.has(names.msi);
