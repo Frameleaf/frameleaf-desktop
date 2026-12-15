@@ -172,8 +172,12 @@ fn write_allowed(
     write_allowed_in(&journal, files, stamp)
 }
 fn write_allowed_in(journal: &Path, files: &[&str], stamp: Option<&str>) -> Result<(), String> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let write = |name: &str, text: &str| {
-        let temporary = journal.join(format!(".{name}.tmp"));
+        let temporary = journal.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&temporary, text)
             .and_then(|_| std::fs::rename(&temporary, journal.join(name)))
             .map_err(|_| {

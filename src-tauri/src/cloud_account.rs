@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Manager, State, WebviewWindow};
@@ -488,8 +489,16 @@ async fn token_request(
     })
 }
 
-fn store(credential: &CloudCredential) -> Result<(), String> {
-    credentials::save(CREDENTIAL, credential)
+static WRITE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn store(credential: &CloudCredential) -> Result<u64, String> {
+    credentials::save(CREDENTIAL, credential)?;
+    Ok(WRITE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1)
+}
+
+fn clear_stored_credential() -> Result<(), String> {
+    WRITE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    credentials::delete(CREDENTIAL)
 }
 
 /// A usable app access token, refreshed (and the rotated refresh token saved) when it is about to
@@ -512,7 +521,7 @@ async fn access_token(client: &Client, credential: &mut CloudCredential) -> Resu
     let token = match refreshed {
         Ok(token) => token,
         Err(code) if code == "cloud_token_invalid_grant" => {
-            let _ = credentials::delete(CREDENTIAL);
+            let _ = clear_stored_credential();
             return Err("cloud_sign_in_required".into());
         }
         Err(code) => return Err(code),
@@ -656,7 +665,7 @@ async fn keep_sign_in(
         access_token: token.access_token.clone(),
         expires_at: now() + token.expires_in.unwrap_or(600),
     };
-    {
+    let generation = {
         // Two sign-ins finishing at once (browser and email code) must not overwrite each other:
         // the check and the save happen under the same lock sign-out and refresh use.
         let kept = {
@@ -668,16 +677,24 @@ async fn keep_sign_in(
             }
         };
         // A new sign-in that can't be kept is revoked once, after the lock is released.
-        if let Err(error) = kept {
-            let _ = revoke(client, &credential).await;
-            return Err(error);
+        match kept {
+            Ok(generation) => generation,
+            Err(error) => {
+                let _ = revoke(client, &credential).await;
+                return Err(error);
+            }
         }
-    }
+    };
     if let Err(error) = credentials::confirm_new_sign_in(CREDENTIAL, &credential, window) {
         if error != "credential_confirmation_changed" {
             let _held = LIFECYCLE.lock().await;
-            if load().ok().flatten().as_ref() == Some(&credential) {
-                let _ = credentials::delete(CREDENTIAL);
+            let still_ours = match load() {
+                Ok(Some(saved)) => saved == credential,
+                Ok(None) => false,
+                Err(_) => WRITE_GENERATION.load(Ordering::Acquire) == generation,
+            };
+            if still_ours {
+                let _ = clear_stored_credential();
             }
         }
         let _ = revoke(client, &credential).await;
@@ -688,8 +705,13 @@ async fn keep_sign_in(
         Err(error) => {
             let _ = revoke(client, &credential).await;
             let _held = LIFECYCLE.lock().await;
-            if load().ok().flatten().as_ref() == Some(&credential) {
-                let _ = credentials::delete(CREDENTIAL);
+            let still_ours = match load() {
+                Ok(Some(saved)) => saved == credential,
+                Ok(None) => false,
+                Err(_) => WRITE_GENERATION.load(Ordering::Acquire) == generation,
+            };
+            if still_ours {
+                let _ = clear_stored_credential();
             }
             Err(error)
         }
@@ -719,7 +741,7 @@ pub(crate) async fn cloud_account(
                 .flatten()
                 .is_some_and(|stored| stored.refresh_token == credential.refresh_token)
             {
-                credentials::delete(CREDENTIAL)?;
+                clear_stored_credential()?;
             }
             Ok(None)
         }
@@ -753,13 +775,11 @@ pub(crate) async fn cloud_sign_out(window: WebviewWindow) -> Result<(), String> 
         let credential = match credentials::load_interactive(CREDENTIAL, &window, true) {
             Ok(Some(credential)) => credential,
             Ok(None) => return Ok(()),
-            Err(code) if code == "credential_record_invalid" => {
-                return credentials::delete(CREDENTIAL)
-            }
+            Err(code) if code == "credential_record_invalid" => return clear_stored_credential(),
             Err(code) => return Err(code),
         };
         // Local authority ends first; the cloud is told best-effort.
-        credentials::delete(CREDENTIAL)?;
+        clear_stored_credential()?;
         credential
     };
     if let Ok(client) = transport::client() {

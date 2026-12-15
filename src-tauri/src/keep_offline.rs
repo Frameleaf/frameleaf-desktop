@@ -1040,6 +1040,9 @@ impl Shared {
 struct Handle {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
+    /// True while leftover files are being moved to the Bin; pauses the mirror and blocks changes.
+    removing: Arc<AtomicBool>,
+    remove_lock: Arc<tokio::sync::Mutex<()>>,
     /// Goes up whenever the rules, the options or the folder change, so a copy in progress
     /// stops and the rules are asked again.
     generation: Arc<AtomicU64>,
@@ -1050,6 +1053,8 @@ impl Handle {
         Self {
             shared: Arc::new(Mutex::new(shared)),
             stop: Arc::default(),
+            removing: Arc::default(),
+            remove_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation: Arc::default(),
             wake: Arc::default(),
         }
@@ -1061,9 +1066,11 @@ impl Handle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The mirror should stop what it is doing: sign-out, or a change made since `generation`.
+    /// The mirror should stop what it is doing: sign-out, leftover removal, or a change made since `generation`.
     fn interrupted(&self, generation: u64) -> bool {
-        self.stop.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != generation
+        self.stop.load(Ordering::Acquire)
+            || self.removing.load(Ordering::Acquire)
+            || self.generation.load(Ordering::Acquire) != generation
     }
 
     /// Applies a change the person made to a copy of the settings, saves it, and only then puts
@@ -1075,6 +1082,9 @@ impl Handle {
         then: impl FnOnce(&mut Live),
     ) -> Result<(), String> {
         let mut shared = self.lock();
+        if self.removing.load(Ordering::Acquire) {
+            return Err(REMOVE.into());
+        }
         let mut config = shared.config.clone();
         let manifest = apply(&shared, &mut config)?;
         write(&shared.root.join(CONFIG), &config)?;
@@ -1965,6 +1975,10 @@ async fn run(app: AppHandle, handle: Handle, saved: SavedConnection) {
         publish(&app, &handle);
     };
     while !handle.stop.load(Ordering::Acquire) {
+        if handle.removing.load(Ordering::Acquire) {
+            handle.wake.notified().await;
+            continue;
+        }
         let wait = pass(&handle, &saved, &changed).await;
         changed(true);
         tokio::select! {
@@ -2223,8 +2237,9 @@ pub(crate) async fn keep_offline_preview(
     Ok(preview)
 }
 
-/// "Remove These Files…", once the person has confirmed the list named by `key`. The files are
-/// moved with the record unlocked, so the mirror and the page carry on meanwhile.
+/// "Remove These Files…", once the person has confirmed the list named by `key`. Pauses the
+/// mirror and blocks concurrent rule/folder edits while leftovers are moved to the Bin so a
+/// re-matched copy cannot be trashed or another folder's manifest mutated.
 #[tauri::command]
 pub(crate) async fn keep_offline_remove_leftovers(
     window: WebviewWindow,
@@ -2232,7 +2247,19 @@ pub(crate) async fn keep_offline_remove_leftovers(
     state: State<'_, DesktopState>,
     key: String,
 ) -> Result<Status, String> {
+    struct RemovingGuard<'a>(&'a Handle);
+    impl Drop for RemovingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.removing.store(false, Ordering::Release);
+            self.0.wake.notify_one();
+        }
+    }
+
     let (handle, _) = session(&window, &app, &state).await?;
+    let _remove_lock = handle.remove_lock.lock().await;
+    handle.removing.store(true, Ordering::Release);
+    let _guard = RemovingGuard(&handle);
+    let generation = handle.generation.fetch_add(1, Ordering::AcqRel) + 1;
     let (dir, target, list) = {
         let shared = handle.lock();
         let target = shared.target();
@@ -2242,25 +2269,29 @@ pub(crate) async fn keep_offline_remove_leftovers(
         let dir = Dir::open_ambient_dir(&target, ambient_authority()).map_err(|_| FOLDER)?;
         (dir, target, leftover_list(&shared.manifest))
     };
+    let target_for_work = target.clone();
     let (gone, failed) = tauri::async_runtime::spawn_blocking(move || {
-        remove_leftovers(&dir, &target, &list, &move_to_bin)
+        remove_leftovers(&dir, &target_for_work, &list, &move_to_bin)
     })
     .await
     .map_err(|_| REMOVE)?;
     {
         let mut shared = handle.lock();
-        for (id, path) in gone {
-            let same = shared
-                .manifest
-                .items
-                .get(&id)
-                .is_some_and(|entry| entry.path == path && entry.leftover.is_some());
-            if same {
-                shared.manifest.items.remove(&id);
+        if shared.target() == target && handle.generation.load(Ordering::Acquire) == generation {
+            for (id, path) in gone {
+                let same = shared
+                    .manifest
+                    .items
+                    .get(&id)
+                    .is_some_and(|entry| entry.path == path && entry.leftover.is_some());
+                if same {
+                    shared.manifest.items.remove(&id);
+                }
             }
+            shared.save_manifest()?;
         }
-        shared.save_manifest()?;
     }
+    drop(_guard);
     publish(&app, &handle);
     if failed > 0 {
         return Err(REMOVE.into());

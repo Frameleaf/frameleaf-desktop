@@ -516,20 +516,23 @@ impl Cache {
     ) -> Result<(), String> {
         let destination = self.directory(plan.id);
         if destination.exists() {
-            let mut manifest = self.manifest(plan.id)?;
-            if manifest.plan == plan {
-                let count = plan.items.len();
-                manifest.checked_at = now()?;
-                let aead = self.aead.clone();
-                tokio::task::spawn_blocking(move || {
-                    Self::write_manifest_with(&aead, &destination, &manifest)
-                })
-                .await
-                .map_err(|_| ERROR.to_string())??;
-                progress(count, count);
-                return Ok(());
+            match self.manifest(plan.id) {
+                Ok(mut manifest) if manifest.plan == plan => {
+                    let count = plan.items.len();
+                    manifest.checked_at = now()?;
+                    let aead = self.aead.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Self::write_manifest_with(&aead, &destination, &manifest)
+                    })
+                    .await
+                    .map_err(|_| ERROR.to_string())??;
+                    progress(count, count);
+                    return Ok(());
+                }
+                Ok(_) | Err(_) => {
+                    self.remove(plan.id)?;
+                }
             }
-            self.remove(plan.id)?;
         }
         if plan.items.is_empty() {
             return Err("offline_album_no_originals".into());
@@ -689,7 +692,14 @@ impl Cache {
         let library = self.connect(saved).await?;
         let mut albums = Vec::new();
         for id in ids {
-            if let Some(manifest) = self.validated(library.as_ref(), self.manifest(id)?).await? {
+            let manifest = match self.manifest(id) {
+                Ok(manifest) => manifest,
+                Err(_) => {
+                    let _ = self.remove(id);
+                    continue;
+                }
+            };
+            if let Some(manifest) = self.validated(library.as_ref(), manifest).await? {
                 albums.push(manifest.view());
             }
         }

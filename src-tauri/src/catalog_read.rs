@@ -511,9 +511,17 @@ fn check(connection: &Connection) -> Result<(), String> {
         .map_err(|_| "catalog_unreadable".into())
 }
 
+/// Quotes a SQLite identifier safely (`"` doubled) so table/column names read from `sqlite_master`
+/// or `PRAGMA table_info` can never break out of identifier syntax.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// The columns a table has; none when the table is missing.
 fn columns(connection: &Connection, table: &str) -> HashSet<String> {
-    let Ok(mut statement) = connection.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
+    let Ok(mut statement) =
+        connection.prepare(&format!("PRAGMA table_info({})", quote_ident(table)))
+    else {
         return HashSet::new();
     };
     statement
@@ -524,7 +532,7 @@ fn columns(connection: &Connection, table: &str) -> HashSet<String> {
 /// `alias.column` when the table has it, otherwise NULL, so a missing column reads as absent.
 fn column(columns: &HashSet<String>, alias: &str, name: &str) -> String {
     if columns.contains(name) {
-        format!("{alias}.\"{name}\"")
+        format!("{alias}.{}", quote_ident(name))
     } else {
         "NULL".into()
     }
@@ -606,7 +614,11 @@ fn pairs(connection: &Connection, table: &str, left: &str, right: &str) -> Vec<(
         return Vec::new();
     }
     let Ok(mut statement) = connection.prepare(&format!(
-        "SELECT \"{left}\", \"{right}\" FROM \"{table}\" WHERE \"{right}\" IS NOT NULL"
+        "SELECT {}, {} FROM {} WHERE {} IS NOT NULL",
+        quote_ident(left),
+        quote_ident(right),
+        quote_ident(table),
+        quote_ident(right)
     )) else {
         return Vec::new();
     };
