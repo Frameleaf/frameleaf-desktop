@@ -45,42 +45,66 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    const max = Math.max(...data, 1);
-    const min = Math.min(...data, 0);
+    const isFlatZero = data.every(v => v <= 0.01);
+    const max = isFlatZero ? 1 : Math.max(...data) * 1.12;
+    const min = isFlatZero ? 0 : Math.max(0, Math.min(...data) * 0.72);
     const span = max - min || 1;
     const pts = data.map((v, i) => [
-      (i / (data.length - 1)) * (width - 6) + 3,
+      (i / (data.length - 1)) * (width - 8) + 4,
       height - 5 - ((v - min) / span) * (height - 12),
     ]);
+
+    const traceCurve = () => {
+      ctx.moveTo(pts[0]![0]!, pts[0]![1]!);
+      for (let i = 1; i < pts.length; i++) {
+        const prev = pts[i - 1]!;
+        const curr = pts[i]!;
+        const mx = (prev[0]! + curr[0]!) / 2;
+        const my = (prev[1]! + curr[1]!) / 2;
+        ctx.quadraticCurveTo(prev[0]!, prev[1]!, mx, my);
+      }
+      const tail = pts[pts.length - 1]!;
+      ctx.lineTo(tail[0]!, tail[1]!);
+    };
 
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(pts[0]![0]!, height);
-    for (const [x, y] of pts) ctx.lineTo(x!, y!);
-    ctx.lineTo(pts[pts.length - 1]![0]!, height);
+    ctx.lineTo(pts[0]![0]!, pts[0]![1]!);
+    for (let i = 1; i < pts.length; i++) {
+      const prev = pts[i - 1]!;
+      const curr = pts[i]!;
+      const mx = (prev[0]! + curr[0]!) / 2;
+      const my = (prev[1]! + curr[1]!) / 2;
+      ctx.quadraticCurveTo(prev[0]!, prev[1]!, mx, my);
+    }
+    const tailPt = pts[pts.length - 1]!;
+    ctx.lineTo(tailPt[0]!, tailPt[1]!);
+    ctx.lineTo(tailPt[0]!, height);
     ctx.closePath();
     if (/^#[0-9a-fA-F]{6}$/.test(color)) {
       const grad = ctx.createLinearGradient(0, 0, 0, height);
-      grad.addColorStop(0, `${color}3d`);
+      grad.addColorStop(0, `${color}47`);
       grad.addColorStop(1, `${color}00`);
       ctx.fillStyle = grad;
     } else {
-      ctx.globalAlpha = 0.16;
+      ctx.globalAlpha = 0.18;
       ctx.fillStyle = color;
     }
     ctx.fill();
     ctx.restore();
 
     ctx.beginPath();
-    pts.forEach(([x, y], idx) => (idx ? ctx.lineTo(x!, y!) : ctx.moveTo(x!, y!)));
+    traceCurve();
     ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.1;
     ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
     ctx.stroke();
 
     const last = pts[pts.length - 1]!;
     ctx.beginPath();
-    ctx.arc(last[0]!, last[1]!, 3, 0, Math.PI * 2);
+    ctx.arc(last[0]!, last[1]!, 3.2, 0, Math.PI * 2);
     ctx.fillStyle = color;
     ctx.fill();
   });

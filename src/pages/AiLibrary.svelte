@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { processingPlaces, queueNames, queueProgress, queueState, type LibraryAiProcessing } from '../ai-processing';
   import { workloadName } from '../ui-state';
+  import { studio } from '../studio/store.svelte';
   import StepUp from '../StepUp.svelte';
   import { noStepUp, stepUpAfterFailure, stepUpDismissed, type StepUpState } from '../sign-in-steps';
   let { native, server, accountId, admin, connected }: {
@@ -50,6 +51,16 @@
       document.removeEventListener('visibilitychange', refresh);
     };
   });
+  const placeNames: Record<string, { title: string; sub: string }> = {
+    desktops: { title: 'Your computers', sub: 'Local GPU priority' },
+    local: { title: 'Library server', sub: 'Server fallback' },
+    cloud: { title: 'Frameleaf Cloud', sub: 'Optional cloud burst' },
+  };
+  const orderNodes = $derived((library?.processingOrder?.order ?? []).map((id, idx) => ({
+    id,
+    rank: idx + 1,
+    ...(placeNames[id] ?? { title: id, sub: 'Configured route' }),
+  })));
 </script>
 
 <section aria-labelledby="ai-library-title">
@@ -72,7 +83,18 @@
     {:else}
       {#each library.queues as queue (queue.name)}
         {@const progress = queueProgress(queue)}
-        <div class="row" class:top={progress?.percent != null}>
+        <button type="button" class="row row-selectable row-btn" class:top={progress?.percent != null} onclick={() => studio.inspect({
+          id: `queue-${queue.name}`,
+          eyebrow: 'Library AI queue',
+          title: queueNames[queue.name] ?? 'AI queue',
+          subtitle: queueState(queue),
+          tone: 'ai',
+          facts: [
+            { label: 'Running', value: queue.active.toLocaleString(), tone: queue.active > 0 ? 'ai' : 'muted' },
+            { label: 'Waiting', value: queue.waiting.toLocaleString() },
+            { label: 'Finished', value: `${queue.processed.toLocaleString()} / ${queue.total.toLocaleString()}` },
+          ],
+        }, true)}>
           <span class="l">
             <b>{queueNames[queue.name] ?? 'AI queue'}</b>
             <small>{queueState(queue)}{progress ? ` · ${progress.counts}` : ''}</small>
@@ -80,15 +102,28 @@
               <span class="progress" role="progressbar" aria-valuenow={progress.percent} aria-valuemin="0" aria-valuemax="100" aria-label={queueNames[queue.name]} aria-valuetext={progress.finished}><span style="width:{progress.percent}%"></span></span>
             {/if}
           </span>
-          <span class="muted">{progress?.finished ?? 'Progress unknown'}</span>
-        </div>
+          <span class="muted tnum">{progress?.finished ?? 'Progress unknown'}</span>
+        </button>
       {/each}
       <div class="row"><span class="l"><b>Where this work runs</b><small>Your library doesn’t report where each of these tasks runs.</small></span></div>
     {/if}
   </div>
   {#if connected && admin}
     <div class="group-head order"><h2 class="group-title">Library processing order</h2></div>
-    <div class="group">
+    {#if orderNodes.length}
+      <div class="topo-card">
+        <div class="topo-flow" role="list" aria-label="Configured order">
+          {#each orderNodes as node, idx (node.id)}
+            {#if idx > 0}<span class="topo-connector" class:flowing={idx === 1} aria-hidden="true"></span>{/if}
+            <div class="topo-node" class:primary-node={idx === 0} role="listitem">
+              <span class="topo-rank tnum">{node.rank}</span>
+              <div><b>{node.title}</b><small>{node.sub}</small></div>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+    <div class="group" style={orderNodes.length ? 'margin-top:10px' : ''}>
       <div class="row"><span class="l"><b>Configured order</b><small>{library?.processingOrder ? processingPlaces(library.processingOrder.order) : 'Unknown'}</small></span></div>
       {#each library?.processingOrder?.workloads ?? [] as workload (workload.workload)}
         <div class="row"><span class="l"><b>{workloadName(workload.workload)}</b><small>{processingPlaces(workload.sources)}</small></span></div>

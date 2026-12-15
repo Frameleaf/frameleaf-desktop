@@ -123,11 +123,11 @@ pub(crate) fn should_stay_in_background(app: &AppHandle) -> bool {
 }
 
 /// Whether another interactive window (Photos, Offline albums, sign-in) is open besides
-/// the main Studio window and the utility tray popover.
+/// the main Studio window, startup splash, and the utility tray popover.
 pub(crate) fn has_other_foreground_window<'a>(labels: impl IntoIterator<Item = &'a str>) -> bool {
     labels
         .into_iter()
-        .any(|label| !matches!(label, "main" | "popover"))
+        .any(|label| !matches!(label, "main" | "popover" | "splash"))
 }
 
 /// Handles a close request for the main window. Returns whether the close was prevented.
@@ -157,6 +157,7 @@ pub(crate) fn on_close_requested(window: &Window) -> bool {
             true
         }
         CloseAction::Close => {
+            crate::native_chrome::destroy_splash(app);
             crate::native_chrome::destroy_tray_popover(app);
             false
         }
@@ -387,6 +388,7 @@ mod tests {
     fn utility_popover_does_not_count_as_another_foreground_window() {
         assert!(!has_other_foreground_window(["main"]));
         assert!(!has_other_foreground_window(["main", "popover"]));
+        assert!(!has_other_foreground_window(["main", "splash"]));
         assert!(has_other_foreground_window(["main", "photos"]));
         assert!(has_other_foreground_window(["main", "popover", "photos"]));
     }

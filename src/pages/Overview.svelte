@@ -5,6 +5,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Icon from '../Icon.svelte';
+  import heroAlpine from '../assets/hero-alpine.jpg';
   import AiLibrary from './AiLibrary.svelte';
   import StepUp from '../StepUp.svelte';
   import StorageMap from '../studio/StorageMap.svelte';
@@ -60,6 +61,29 @@
   const aiFinishedReadout = $derived(
     typeof setup?.completedTasks === 'number' ? setup.completedTasks.toLocaleString() : '0',
   );
+  const modelFillPercent = $derived.by(() => {
+    const models = setup?.models;
+    if (!models || !models.totalBytes) return 0;
+    return Math.min(100, Math.round((models.verifiedBytes / models.totalBytes) * 100));
+  });
+  const activeAccelerator = $derived.by(() => {
+    const providers = setup?.providers ?? [];
+    for (const p of providers) {
+      if (p.provider === 'CoreMLExecutionProvider') return 'Apple graphics · CoreML';
+      if (p.provider === 'CUDAExecutionProvider') return 'NVIDIA graphics · CUDA';
+      if (p.provider === 'OpenVINOExecutionProvider') return 'Intel graphics · OpenVINO';
+    }
+    return providers.length ? 'Processor' : `This ${computer}`;
+  });
+  function workloadRing(state: string, active: boolean): { pct: number; color: string; label: string } {
+    if (active) return { pct: 76, color: 'var(--ai)', label: 'Live' };
+    switch (state) {
+      case 'ready': return { pct: 100, color: 'var(--accent)', label: '100%' };
+      case 'downloading': return { pct: 48, color: 'var(--ai)', label: 'Sync' };
+      case 'unavailable': return { pct: 14, color: 'var(--off-dot)', label: 'Off' };
+      default: return { pct: 35, color: 'var(--warning-dot)', label: 'Wait' };
+    }
+  }
   const heroState = $derived.by(() => {
     const connectionIssue = connection.state === 'offline' || connection.state === 'identity-changed' || connection.state === 'awaiting-approval';
     const backupRisk = attention.some(item => item.reason === 'not-backed-up' || item.reason === 'backup-failed' || item.reason === 'backup-behind')
@@ -323,8 +347,10 @@
     {#if failure}<div class="inline-msg error" role="alert"><p><ErrorText text={failure} reference={failureReference} /></p><button class="btn small quiet" onclick={() => { failure = ''; }}>Dismiss</button></div>{/if}
     {#if stepUp}{#key stepUp}<StepUp offer={stepUp.offer} retry={stepUp.retry} onclose={onstepupclose} />{/key}{/if}
     {#if section === 'all'}
-      <!-- Expressive Ambient Health Hero -->
-      <div class="studio-hero" class:warn={heroState.warn}>
+      <!-- Photographic Library Hero Banner -->
+      <div class="studio-hero photo-hero" class:warn={heroState.warn}>
+        <img class="photo-hero-bg" src={heroAlpine} alt="" aria-hidden="true" />
+        <div class="photo-hero-scrim" aria-hidden="true"></div>
         <div class="studio-hero-top">
           <div class="studio-hero-copy">
             <div class="studio-eyebrow">
@@ -334,8 +360,9 @@
             <h2>{heroState.heading}</h2>
             <p>{hostOf(connection.server)} · Signed in as {connection.name}{summary?.me?.isAdmin ? ' · Administrator' : ''}</p>
           </div>
-          <div class="studio-hero-actions">
-            <button class="btn" disabled={busy} onclick={onsignout}>Sign out…</button>
+          <div class="studio-hero-actions actions">
+            <button class="btn btn-glass" type="button" onclick={() => onopen('offline')}>Keep offline</button>
+            <button class="btn btn-glass" type="button" disabled={busy} onclick={onsignout}>Sign out…</button>
           </div>
         </div>
         <div class="studio-hero-stats">
@@ -418,21 +445,33 @@
         </div>
       </div>
     {:else}
-      <!-- Expressive --fl-ai Indigo Studio Banner -->
+      <!-- Graphical AI Engine Stage -->
       <div class="studio-hero ai-hero">
-        <div class="studio-hero-top">
-          <div class="studio-hero-copy">
-            <div class="studio-eyebrow ai-eyebrow">
-              <Icon name="sparkle" size={13} />
-              Local hardware-accelerated AI
+        <div class="ai-stage-grid">
+          <div class="ai-orb-header">
+            <div class="ai-neural-orb" class:active={setup?.state === 'working'} aria-hidden="true">
+              <Icon name="sparkle" size={22} />
             </div>
-            <h2>{worker.headline}</h2>
-            <p>{worker.detail}</p>
+            <div class="studio-hero-copy">
+              <div class="studio-eyebrow ai-eyebrow">
+                {activeAccelerator}
+              </div>
+              <h2>{worker.headline}</h2>
+              <p>{worker.detail}</p>
+            </div>
           </div>
-          <div class="ai-hero-metrics">
-            <div><span>Pace</span><b class="tnum">{aiPaceReadout}</b></div>
-            <div><span>Finished</span><b class="tnum">{aiFinishedReadout}</b></div>
-            <div><span>Models</span><b class="tnum">{setup?.models ? formatBytes(setup.models.verifiedBytes) : '—'}</b></div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <Sparkline label="Live AI throughput" readout={aiPaceReadout} sub={setup?.activeWorkload ? `Running ${workloadName(setup.activeWorkload)}` : worker.headline} values={studio.telemetry.aiItemsPerMin} color="#8f8af7" />
+            <div class="ai-hw-strip tnum">
+              <div class="ai-mini-meter">
+                <div class="ai-mini-meter-head"><span>Tasks finished</span><b>{aiFinishedReadout}</b></div>
+                <div class="ai-mini-bar"><span style="width:{setup?.state === 'working' ? 74 : setup?.completedTasks ? 100 : 12}%"></span></div>
+              </div>
+              <div class="ai-mini-meter">
+                <div class="ai-mini-meter-head"><span>Verified models</span><b>{setup?.models ? formatBytes(setup.models.verifiedBytes) : '—'}</b></div>
+                <div class="ai-mini-bar ok"><span style="width:{modelFillPercent}%"></span></div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -508,16 +547,40 @@
             {/each}
           </div>
         {/if}
-        {#each setup?.workloads ?? [] as workload (workload.workload)}
-          {@const pill = workloadPill(workload.state)}
-          <button type="button" class="row row-selectable row-btn" onclick={() => inspectWorkload(workload)}>
-            <span class="l"><b>{workloadName(workload.workload)}</b><small>{workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail}{workload.modelNames?.length && workload.state !== 'ready' ? ` · ${pill.detail}` : ''}{workload.state === 'unavailable' && workloadReason(workload.code) ? ` · ${workloadReason(workload.code)}` : ''}{workload.state !== 'unavailable' && workloadProvider(setup?.providers, workload.workload) ? ` · ${workloadProvider(setup?.providers, workload.workload)}` : ''}</small></span>
-            <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
-          </button>
-        {/each}
         <!-- Read out when AI processing stops and needs the person; routine changes (working, idle) stay quiet. -->
         <span class="visually-hidden" role="status">{worker.attention === 'needs-you' ? `${worker.headline}. ${worker.detail}` : ''}</span>
       </div>
+      {#if setup?.workloads?.length}
+        <div style="margin-top:14px;">
+          <div class="group-head"><h2 class="group-title">Workloads on this {computer}</h2></div>
+          <div class="wl-grid">
+            {#each setup.workloads as workload (workload.workload)}
+              {@const pill = workloadPill(workload.state)}
+              {@const isActive = setup?.activeWorkload === workload.workload}
+              {@const ring = workloadRing(workload.state, isActive)}
+              {@const dashOffset = 125.6 * (1 - ring.pct / 100)}
+              <button type="button" class="wl-card" class:active-wl={isActive} onclick={() => inspectWorkload(workload)}>
+                <div class="wl-ring" aria-hidden="true">
+                  <svg viewBox="0 0 48 48">
+                    <circle class="ring-bg" cx="24" cy="24" r="20" />
+                    <circle class="ring-fg" cx="24" cy="24" r="20" stroke={ring.color} stroke-dasharray="125.6" stroke-dashoffset={dashOffset} />
+                  </svg>
+                  <span class="wl-ring-label">{ring.label}</span>
+                </div>
+                <div class="wl-body">
+                  <div class="wl-top">
+                    <b>{workloadName(workload.workload)}</b>
+                    <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
+                  </div>
+                  <div class="wl-sub">
+                    {workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail}{workload.modelNames?.length && workload.state !== 'ready' ? ` · ${pill.detail}` : ''}{workload.state === 'unavailable' && workloadReason(workload.code) ? ` · ${workloadReason(workload.code)}` : ''}{workload.state !== 'unavailable' && workloadProvider(setup?.providers, workload.workload) ? ` · ${workloadProvider(setup?.providers, workload.workload)}` : ''}
+                  </div>
+                </div>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
       <p class="foot">Pausing finishes the current task first. If your server’s owner shares this {computer} with the household, it may also process other members’ photos, never Locked ones.</p>
     </div>
 

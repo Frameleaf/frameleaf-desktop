@@ -29,6 +29,9 @@ const PREFS_FILE: &str = "desktop-preferences-v1.json";
 const POPOVER_LOGICAL_WIDTH: f64 = 352.0;
 const POPOVER_LOGICAL_HEIGHT: f64 = 488.0;
 const POPOVER_BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
+const SPLASH_LOGICAL_WIDTH: f64 = 680.0;
+const SPLASH_LOGICAL_HEIGHT: f64 = 420.0;
+const SPLASH_DISPLAY_DURATION: Duration = Duration::from_millis(1050);
 
 static CREATING_MAIN: AtomicBool = AtomicBool::new(false);
 static CREATING_POPOVER: AtomicBool = AtomicBool::new(false);
@@ -605,6 +608,7 @@ fn build_main_window_off_handler(app: &AppHandle) -> Option<WebviewWindow> {
     apply_window_material(&window, &prefs.theme, false);
     let _ = window.show();
     let _ = window.set_focus();
+    destroy_splash(app);
     placement.remember(&window);
     app.state::<ActivityLog>()
         .push(app, "app", "info", "Opened Frameleaf Desktop Studio");
@@ -651,6 +655,54 @@ pub(crate) fn open_main_for_page(app: &AppHandle, page: Option<String>) {
         });
     } else {
         spawn_open_or_focus_main(app, |_| {});
+    }
+}
+
+/// Destroys the startup splash window if it is still present.
+pub(crate) fn destroy_splash(app: &AppHandle) {
+    if let Some(splash) = app.get_webview_window("splash") {
+        let _ = splash.destroy();
+    }
+}
+
+/// Shows the borderless photography startup splash briefly while `main` finishes initializing,
+/// then reveals and focuses `main` and destroys the splash window. Falls back immediately to
+/// showing `main` if the splash window cannot be created.
+pub(crate) fn show_startup_splash_and_main(app: &AppHandle) {
+    let builder = WebviewWindowBuilder::new(app, "splash", WebviewUrl::App("splash.html".into()))
+        .title("Frameleaf")
+        .visible(false)
+        .decorations(false)
+        .resizable(false)
+        .center()
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .inner_size(SPLASH_LOGICAL_WIDTH, SPLASH_LOGICAL_HEIGHT);
+
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.transparent(true);
+
+    let Ok(splash) = builder.build() else {
+        reveal_main_and_remember(app);
+        return;
+    };
+
+    let _ = splash.show();
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(SPLASH_DISPLAY_DURATION);
+        reveal_main_and_remember(&handle);
+        destroy_splash(&handle);
+    });
+}
+
+fn reveal_main_and_remember(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        app.state::<crate::window_placement::WindowPlacement>()
+            .remember(&window);
     }
 }
 

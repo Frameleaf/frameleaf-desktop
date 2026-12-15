@@ -8,6 +8,7 @@
   import AppBanners from './AppBanners.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
+  import { studio } from './studio/store.svelte';
   import PhotoImportDestination from './PhotoImportDestination.svelte';
   import type { AlbumDestination } from './import-destination';
   import { formatBytes, platformFromUserAgent } from './ui-state';
@@ -94,6 +95,27 @@
 
   const pill = $derived(pagePill(folders));
   const allPaused = $derived(folders.length > 0 && folders.every(folder => folder.status === 'paused'));
+  function inspectFolder(folder: WatchedFolder) {
+    const row = folderRow(folder);
+    studio.inspect({
+      id: `watched-folder-${folder.slot}`,
+      eyebrow: 'Watched folder',
+      title: folder.name,
+      subtitle: row.line,
+      tone: row.tone === 'bad' ? 'warn' : 'accent',
+      facts: [
+        { label: 'Status', value: row.pill, tone: row.tone === 'ok' ? 'ok' : row.tone === 'bad' ? 'warn' : 'muted' },
+        { label: 'Destination', value: whereTo(folder) },
+      ],
+      path: folder.path,
+      note: 'Frameleaf reads this folder where it is. Deleting or moving files here never removes them from your library.',
+      actions: folder.status === 'paused'
+        ? [{ label: 'Resume', primary: true, run: () => void control(folder, 'resume') }]
+        : folder.status !== 'needs-you'
+          ? [{ label: 'Pause', run: () => void control(folder, 'pause') }]
+          : undefined,
+    }, true);
+  }
 </script>
 
 <section class="page" aria-labelledby="folders-heading" aria-busy={busy}>
@@ -131,31 +153,33 @@
     {:else}
       <div>
         <div class="group-head"><h2 class="group-title">Folders</h2></div>
-        <div class="group">
+        <div class="folder-grid">
           {#each folders as folder (folder.slot)}
             {@const row = folderRow(folder)}
-            <div class="row top" aria-label={folder.name}>
-              <span class="ic" class:bad={row.tone === 'bad'} aria-hidden="true"><Icon name={folderIcon(folder.path)} /></span>
-              <span class="l">
-                <b>{folder.name}</b>
-                <small>{folder.path} · {whereTo(folder)}</small>
-                <small class:danger-text={row.tone === 'bad'}>{row.line}</small>
-                {#if row.progress}
-                  <span class="row-progress">
-                    <span class="progress" role="progressbar" aria-valuenow={row.progress.percent} aria-valuemin="0" aria-valuemax="100" aria-label="Uploaded"><span style="width:{row.progress.percent}%"></span></span>
-                    <small>{row.progress.left}</small>
-                  </span>
-                {/if}
-              </span>
-              <span class="row-side">
+            <div class="folder-card" aria-label={folder.name}>
+              <button type="button" class="row-open folder-card-top" onclick={() => inspectFolder(folder)}>
+                <span class="ic" class:bad={row.tone === 'bad'} aria-hidden="true"><Icon name={folderIcon(folder.path)} /></span>
+                <span class="folder-card-body">
+                  <b>{folder.name}</b>
+                  <small>{folder.path} · {whereTo(folder)}</small>
+                  <small class:danger-text={row.tone === 'bad'}>{row.line}</small>
+                </span>
+              </button>
+              {#if row.progress}
+                <span class="row-progress" style="margin-top:0;max-width:none;">
+                  <span class="progress" role="progressbar" aria-valuenow={row.progress.percent} aria-valuemin="0" aria-valuemax="100" aria-label="Uploaded"><span style="width:{row.progress.percent}%"></span></span>
+                  <small class="muted">{row.progress.left}</small>
+                </span>
+              {/if}
+              <div class="folder-card-foot">
                 <span class="pill {row.tone}"><i aria-hidden="true"></i>{row.pill}</span>
                 <span class="actions">
-                  {#if row.fix}<button class="btn" disabled={busy} onclick={() => fix(folder, row.fix!)}>{row.fix.label}</button>{/if}
-                  {#if folder.status === 'paused'}<button class="btn primary" disabled={busy} onclick={() => control(folder, 'resume')}>Resume</button>
-                  {:else if folder.status !== 'needs-you'}<button class="btn" disabled={busy} onclick={() => control(folder, 'pause')}>Pause</button>{/if}
-                  <button class="btn quiet" disabled={busy} onclick={() => { removing = folder; }}>Remove…</button>
+                  {#if row.fix}<button class="btn small" disabled={busy} onclick={() => fix(folder, row.fix!)}>{row.fix.label}</button>{/if}
+                  {#if folder.status === 'paused'}<button class="btn small primary" disabled={busy} onclick={() => control(folder, 'resume')}>Resume</button>
+                  {:else if folder.status !== 'needs-you'}<button class="btn small" disabled={busy} onclick={() => control(folder, 'pause')}>Pause</button>{/if}
+                  <button class="btn small quiet" disabled={busy} onclick={() => { removing = folder; }}>Remove…</button>
                 </span>
-              </span>
+              </div>
             </div>
           {/each}
         </div>

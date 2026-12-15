@@ -9,6 +9,7 @@
   import ErrorText from '../ErrorText.svelte';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
+  import { studio } from '../studio/store.svelte';
   import { explainError } from '../errors';
   import type { WatchedFolder } from '../folder-watch';
   import { platformFromUserAgent } from '../ui-state';
@@ -93,6 +94,22 @@
   const shown = $derived<CatalogSummary | null>(review ?? (phase === 'reading' ? reading : null));
   const copy = $derived(shown ? appCopy(shown.app) : null);
   const paused = $derived(reading ? mine(reading).length > 0 && mine(reading).every(folder => folder.status === 'paused') : false);
+  const emblemLabels: Record<string, string> = { lightroom: 'LrC', captureone: 'C1', photos: '✿' };
+  function inspectCatalog(catalog: (typeof CATALOGS)[number]) {
+    studio.inspect({
+      id: `catalog-choice-${catalog.id}`,
+      eyebrow: 'Catalog reader',
+      title: catalog.name,
+      subtitle: catalog.detail,
+      tone: 'accent',
+      facts: [
+        { label: 'Read-only', value: 'Yes', tone: 'ok' },
+        { label: 'Original files', value: 'Untouched' },
+      ],
+      note: 'Frameleaf reads your catalog where it is. Nothing is moved or changed, and your catalog keeps working in its own app.',
+      actions: catalog.ready && native ? [{ label: 'Choose Catalog…', primary: true, run: () => void choose(catalog.id) }] : undefined,
+    }, true);
+  }
 </script>
 
 {#snippet missingRow(catalog: CatalogSummary)}
@@ -124,12 +141,15 @@
 {#snippet chooser(title: string, foot: string)}
   <div>
     {#if title}<div class="group-head"><h2 class="group-title">{title}</h2></div>{/if}
-    <div class="group">
+    <div class="cat-grid">
       {#each catalogs as catalog (catalog.id)}
-        <div class="row">
-          <span class="ic" aria-hidden="true"><Icon name="catalog" /></span>
-          <span class="l"><b>{catalog.name}</b><small>{catalog.detail}</small></span>
-          <button class="btn" disabled={busy || !native || !catalog.ready} onclick={() => choose(catalog.id)}>Choose Catalog…</button>
+        <div class="cat-card">
+          <button type="button" class="row-open" style="flex-direction:column;align-items:flex-start;gap:10px;width:100%;" onclick={() => inspectCatalog(catalog)}>
+            <span class="cat-emblem {catalog.id}" aria-hidden="true">{emblemLabels[catalog.id] ?? 'Cat'}</span>
+            <b>{catalog.name}</b>
+          </button>
+          <p>{catalog.detail}</p>
+          <button class="btn" class:primary={catalog.id === 'lightroom'} disabled={busy || !native || !catalog.ready} onclick={() => choose(catalog.id)}>Choose Catalog…</button>
         </div>
       {/each}
     </div>

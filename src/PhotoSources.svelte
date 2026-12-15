@@ -181,7 +181,11 @@
           <div class="row"><span class="ic" aria-hidden="true"><Icon name="folder" /></span><span class="l"><b>{consent.name}</b><small>{consent.path} · Backed up on Folders to back up, where you can pause or remove it.</small></span></div>
         {:else if consent}
           <div class="row" class:top={!!job && !['complete', 'cancelled'].includes(job.state)} aria-label="Approved photo folder">
-            <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
+            {#if consent.camera}
+              <span class="sd-graphic" aria-hidden="true"><span>CARD</span><i></i></span>
+            {:else}
+              <span class="ic" aria-hidden="true"><Icon name="folder" /></span>
+            {/if}
             <span class="l">
               <b>{consent.name}</b>
               {#if consent.destination}<small>Album: {consent.destination.name}{consent.destination.shared ? ' (shared)' : ''}</small>{/if}
