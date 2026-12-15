@@ -10,5 +10,6 @@ export default defineConfig({ plugins: [svelte()], clearScreen: false, css: { po
     main: fileURLToPath(new URL('./index.html', import.meta.url)),
     offlinePhotos: fileURLToPath(new URL('./offline-photos.html', import.meta.url)),
     popover: fileURLToPath(new URL('./popover.html', import.meta.url)),
+    splash: fileURLToPath(new URL('./splash.html', import.meta.url)),
   } },
 } });

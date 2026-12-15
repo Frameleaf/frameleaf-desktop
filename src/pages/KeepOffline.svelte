@@ -9,6 +9,7 @@
   import ErrorText from '../ErrorText.svelte';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
+  import { studio } from '../studio/store.svelte';
   import { explainError } from '../errors';
   import { formatBytes, platformFromUserAgent } from '../ui-state';
   import { addsLine, albumKept, estimate, filling, leftoverRow, pagePill, ruleLine, withAlbums, type AlbumChoice, type OfflineStatus, type Rule, type RuleKind, type RuleView } from '../keep-offline';
@@ -139,6 +140,51 @@
   const e = $derived(estimate(status));
   const progress = $derived(filling(status));
   const leftoverBytes = $derived(status.leftovers.reduce((sum, item) => sum + item.bytes, 0));
+  const budgetBar = $derived.by(() => {
+    const needed = status.bytes;
+    const left = e.left ?? 0;
+    const projectedBudget = needed + left;
+    if (projectedBudget <= 0) return { rulesPct: 0, freePct: 100, over: false };
+    if (!e.fits) return { rulesPct: 100, freePct: 0, over: true };
+    const rulesPct = Math.min(95, Math.max(needed > 0 ? 4 : 0, Math.round((needed / projectedBudget) * 100)));
+    return { rulesPct, freePct: Math.max(0, 100 - rulesPct), over: false };
+  });
+  function inspectRule(rule: RuleView, open = true) {
+    const ruleId = rule.id;
+    studio.inspect({
+      id: `keep-offline-rule-${ruleId}`,
+      eyebrow: 'Keep offline rule',
+      title: rule.label,
+      subtitle: ruleLine(rule),
+      tone: 'accent',
+      facts: [
+        { label: 'Version', value: status.version === 'edited' ? 'Edited versions' : 'Originals' },
+        { label: 'Include videos', value: status.includeVideos ? 'Yes' : 'No' },
+        { label: 'Status', value: pill[1], tone: pill[0] === 'ok' ? 'ok' : 'muted' },
+      ],
+      path: status.target || undefined,
+      note: 'Copies are real files stored in your chosen folder so they open in any app offline.',
+      actions: [{
+        label: 'Edit rule…',
+        primary: true,
+        run: () => {
+          const current = status.rules.find(item => item.id === ruleId);
+          if (current) openRule(current);
+          else studio.clearInspector();
+        },
+      }],
+    }, open);
+  }
+  $effect(() => {
+    const rules = status.rules;
+    void [status.version, status.includeVideos, status.target, pill];
+    const currentId = untrack(() => studio.inspector?.id ?? null);
+    if (!currentId || !currentId.startsWith('keep-offline-rule-')) return;
+    const ruleId = currentId.slice('keep-offline-rule-'.length);
+    const live = rules.find(item => item.id === ruleId);
+    if (live) inspectRule(live, false);
+    else studio.clearInspector();
+  });
 </script>
 
 <section class="page" aria-labelledby="ko-title" aria-busy={busy}>
@@ -197,13 +243,20 @@
     {:else}
       <div>
         <div class="group-head"><h2 class="group-title">Keep these on this computer</h2></div>
-        <div class="group">
+        <div class="ko-rules-grid">
           {#each status.rules as rule (rule.id)}
-            <div class="row">
-              <span class="ic" aria-hidden="true"><Icon name={icons[rule.kind]} /></span>
-              <span class="l"><b>{rule.label}</b><small>{ruleLine(rule)}</small></span>
-              <button class="btn quiet" disabled={busy} onclick={() => openRule(rule)}>Edit…</button>
-              <button class="btn quiet" disabled={busy} onclick={() => setRules(status.rules.filter(item => item.id !== rule.id))}>Remove</button>
+            <div class="ko-rule-card">
+              <button type="button" class="row-open ko-rule-top" onclick={() => inspectRule(rule)}>
+                <span class="ko-rule-badge" aria-hidden="true"><Icon name={icons[rule.kind]} /></span>
+                <span class="ko-rule-meta">
+                  <b>{rule.label}</b>
+                  <small>{ruleLine(rule)}</small>
+                </span>
+              </button>
+              <div class="ko-rule-acts">
+                <button class="btn small quiet" disabled={busy} onclick={() => openRule(rule)}>Edit…</button>
+                <button class="btn small quiet" disabled={busy} onclick={() => setRules(status.rules.filter(item => item.id !== rule.id))}>Remove</button>
+              </div>
             </div>
           {/each}
         </div>
@@ -212,6 +265,25 @@
     {/if}
     <div>
       <div class="group-head"><h2 class="group-title">Where and how much</h2></div>
+      <div class="ko-budget" style="margin-bottom:12px;">
+        <div class="ko-budget-head">
+          <div class="tnum">
+            <b>{formatBytes(status.bytes)}</b>
+            <span class="muted" style="margin-left:6px;font-size:12px;">needed · {status.items.toLocaleString('en-US')} photos and videos</span>
+          </div>
+          <span class="tnum" style="font-size:12px;font-weight:600;color:{e.fits ? 'var(--accent-ink)' : 'var(--danger)'};">
+            {e.fits ? `${formatBytes(e.left)} left on ${status.disk || 'disk'}` : `${formatBytes(e.short)} short on ${status.disk || 'disk'}`}
+          </span>
+        </div>
+        <div class="ko-budget-bar" role="img" aria-label="Local disk budget for offline rules">
+          {#if budgetBar.rulesPct > 0}
+            <div class="ko-budget-seg" class:rules={!budgetBar.over} class:over={budgetBar.over} style="width:{budgetBar.rulesPct}%"></div>
+          {/if}
+          {#if budgetBar.freePct > 0}
+            <div class="ko-budget-seg free" style="width:{budgetBar.freePct}%"></div>
+          {/if}
+        </div>
+      </div>
       <div class="group">
         <div class="tile">
           <div>

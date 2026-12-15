@@ -4,6 +4,8 @@
   import { onMount, type Component } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import mark from '../mark.svg';
+  import heroAlpine from '../assets/hero-alpine.jpg';
+  import logoDark from '../assets/frameleaf-logo-dark.svg';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
   import LocalHost from '../LocalHost.svelte';
@@ -181,10 +183,23 @@
 {#if managerOnly}
   {#if LazyManagerPanel}{@const ManagerPanelComponent = LazyManagerPanel}{#key managerRevision}<ManagerPanelComponent onback={() => { managerOnly = false; }} onstate={onmanagerstate} />{/key}{/if}
 {:else}
-<div class="welcome">
-  <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf Setup</h1></header>
-  <div class="wrap">
-    <div class="logo"><img src={mark} alt="" /><span>Frameleaf</span></div>
+<div class="welcome welcome-split">
+  <aside class="welcome-art" aria-hidden="true" data-tauri-drag-region>
+    <img class="welcome-art-bg" src={heroAlpine} alt="" />
+    <div class="welcome-art-scrim"></div>
+    <div class="welcome-art-content">
+      <div class="welcome-art-brand">
+        <img class="welcome-art-logo" src={logoDark} alt="" />
+        <span class="welcome-art-pill">Desktop</span>
+      </div>
+      <p class="welcome-art-headline">Private photo intelligence, powered by your {computer}.</p>
+      <p class="welcome-art-copy">Import directly from cameras, keep favorite albums offline, and run local GPU search and descriptions.</p>
+    </div>
+  </aside>
+  <div class="welcome-stage">
+    <header class="tbar" data-tauri-drag-region><h1 data-tauri-drag-region>Frameleaf Setup</h1></header>
+    <div class="wrap">
+      <div class="logo"><img src={mark} alt="" /><span>Frameleaf</span></div>
     {#if showServers}
       <h2>Choose a server</h2>
       <p class="sub"><span class="av" aria-hidden="true">{initials(cloudAccount?.name || cloudAccount?.email)}</span>Signed in to Frameleaf Cloud as {cloudAccount?.email} <button class="btn quiet small" type="button" disabled={cloudBusy} onclick={cloudSignOut}>Switch account</button></p>
@@ -314,6 +329,7 @@
     {#if onlibraries}<button class="btn quiet" type="button" disabled={librariesBusy} onclick={onlibraries}>Your libraries…</button>{/if}
     Version {version}
   </footer>
+  </div>
 </div>
 {/if}
 {#if picker}

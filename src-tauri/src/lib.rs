@@ -1074,8 +1074,7 @@ pub fn run() {
                 let placement = app.state::<window_placement::WindowPlacement>();
                 placement.restore(&window);
                 native_chrome::apply_window_material(&window, &prefs.theme, false);
-                let _ = window.show();
-                placement.remember(&window);
+                native_chrome::show_startup_splash_and_main(app.handle());
             }
             app.state::<native_chrome::ActivityLog>().push(
                 app.handle(),
