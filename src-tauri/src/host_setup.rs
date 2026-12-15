@@ -752,6 +752,7 @@ impl HostSetup {
         &self,
         password: zeroize::Zeroizing<String>,
         allow_recovery: bool,
+        window: Option<&tauri::WebviewWindow>,
     ) -> Result<crate::manager::View, String> {
         require_password(&password)?;
         let mut owner = self.owner.try_lock().map_err(|_| "native_host_busy")?;
@@ -772,7 +773,17 @@ impl HostSetup {
             password,
             allow_recovery,
             existing,
-            |saved| crate::credentials::save(crate::manager::CREDENTIAL, saved),
+            |saved| {
+                crate::credentials::save(crate::manager::CREDENTIAL, saved)?;
+                if let Some(window) = window {
+                    crate::credentials::confirm_new_sign_in(
+                        crate::manager::CREDENTIAL,
+                        saved,
+                        window,
+                    )?;
+                }
+                Ok(())
+            },
         )
         .await
     }

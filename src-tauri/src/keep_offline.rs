@@ -1883,7 +1883,11 @@ async fn pass(
                             shared.live.phase = Phase::Idle;
                             RETRY
                         }
-                        Halt::Stopped | Halt::Full => Duration::ZERO,
+                        Halt::Stopped => {
+                            shared.live.phase = Phase::Idle;
+                            Duration::ZERO
+                        }
+                        Halt::Full => Duration::ZERO,
                     };
                     shared.live.since = None;
                     let _ = shared.save_manifest();
@@ -1894,6 +1898,9 @@ async fn pass(
         let mut shared = handle.lock();
         // A change made meanwhile may have swapped the record for another folder's.
         if handle.interrupted(generation) {
+            shared.live.phase = Phase::Idle;
+            shared.live.part = 0;
+            shared.live.since = None;
             return Duration::ZERO;
         }
         shared.live.part = 0;
@@ -2261,12 +2268,15 @@ pub(crate) async fn keep_offline_remove_leftovers(
     let _guard = RemovingGuard(&handle);
     let generation = handle.generation.fetch_add(1, Ordering::AcqRel) + 1;
     let (dir, target, list) = {
-        let shared = handle.lock();
+        let mut shared = handle.lock();
         let target = shared.target();
         if leftover_key(&shared.manifest, &target) != key {
             return Err(LISTED.into());
         }
         let dir = Dir::open_ambient_dir(&target, ambient_authority()).map_err(|_| FOLDER)?;
+        shared.live.phase = Phase::Idle;
+        shared.live.part = 0;
+        shared.live.since = None;
         (dir, target, leftover_list(&shared.manifest))
     };
     let target_for_work = target.clone();

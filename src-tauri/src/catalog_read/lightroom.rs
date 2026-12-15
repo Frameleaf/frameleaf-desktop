@@ -155,6 +155,9 @@ pub(super) fn read(connection: &Connection) -> Result<Catalog, String> {
         if !crate::photo_sources::is_media_filename(&name) {
             continue;
         }
+        let Some(relative) = safe_relative(folder.as_deref().unwrap_or_default(), &name) else {
+            continue;
+        };
         let mut keywords = photo_keywords.remove(&id).unwrap_or_default();
         keywords.sort();
         keywords.dedup();
@@ -165,9 +168,6 @@ pub(super) fn read(connection: &Connection) -> Result<Catalog, String> {
         collections.dedup();
         collections.truncate(MAX_COLLECTIONS);
         let (title, caption) = captions.get(&id).cloned().unwrap_or_default();
-        let Some(relative) = safe_relative(folder.as_deref().unwrap_or_default(), &name) else {
-            continue;
-        };
         catalog.photos.push(Photo {
             key: id.to_string(),
             root,
@@ -407,14 +407,25 @@ fn unescape(text: &str) -> String {
 }
 
 /// Validates every segment of a Lightroom `pathFromRoot` + `idx_filename` so crafted catalogs
-/// cannot escape the declared root folder via `..`, drive/colon prefixes, backslashes, or controls.
+/// cannot escape the declared root folder via `..`, path prefixes, backslashes, or controls,
+/// while preserving valid native characters such as colons in Unix folder/file names.
 fn safe_relative(folder: &str, name: &str) -> Option<String> {
     let valid_part = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && !part.contains(['\\', ':', '\0'])
-            && !part.chars().any(char::is_control)
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains(['\\', '\0'])
+            || part.chars().any(char::is_control)
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if part.contains(':') {
+            return false;
+        }
+        let mut components = std::path::Path::new(part).components();
+        matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none()
     };
     if !valid_part(name) || name.contains('/') {
         return None;

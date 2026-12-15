@@ -250,7 +250,9 @@ pub(crate) async fn authorize_local_manager(
     }
     let lock = app.state::<crate::ManagerLock>();
     let _guard = lock.0.lock().await;
-    setup.authorize(password, allow_recovery).await
+    setup
+        .authorize(password, allow_recovery, Some(&window))
+        .await
 }
 
 #[tauri::command]

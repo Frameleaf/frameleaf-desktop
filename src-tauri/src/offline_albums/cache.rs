@@ -30,6 +30,19 @@ const MAX_ALBUMS: usize = 16;
 pub(super) const MAX_RANGE: u64 = 4 * CHUNK as u64;
 const ERROR: &str = "offline_album_storage_unavailable";
 
+enum ManifestError {
+    Corrupt,
+    Operational(String),
+}
+impl ManifestError {
+    fn into_code(self) -> String {
+        match self {
+            Self::Corrupt => ERROR.into(),
+            Self::Operational(code) => code,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 struct Credential {
     scope: [u8; 32],
@@ -374,10 +387,16 @@ impl Cache {
     }
 
     fn manifest(&self, id: Uuid) -> Result<Manifest, String> {
+        self.read_manifest(id).map_err(|error| error.into_code())
+    }
+
+    fn read_manifest(&self, id: Uuid) -> Result<Manifest, ManifestError> {
         let dir = self.directory(id);
-        crate::native_runtime::absolute_directory(&dir)?;
-        let contents = self.read(&dir.join("album"), &format!("manifest:{id}"), MAX_MANIFEST)?;
-        let manifest: Manifest = serde_json::from_slice(&contents).map_err(|_| ERROR)?;
+        crate::native_runtime::absolute_directory(&dir).map_err(ManifestError::Operational)?;
+        let contents =
+            self.read_classified(&dir.join("album"), &format!("manifest:{id}"), MAX_MANIFEST)?;
+        let manifest: Manifest =
+            serde_json::from_slice(&contents).map_err(|_| ManifestError::Corrupt)?;
         if manifest.plan.id != id
             || manifest.bytes > CAP
             || manifest.plan.items.is_empty()
@@ -391,7 +410,7 @@ impl Cache {
             })
             || manifest.sizes.values().sum::<u64>() != manifest.bytes
         {
-            return Err(ERROR.into());
+            return Err(ManifestError::Corrupt);
         }
         Ok(manifest)
     }
@@ -444,25 +463,48 @@ impl Cache {
         seal_with(&self.aead, file, binding, plaintext)
     }
 
-    fn read(&self, path: &Path, binding: &str, limit: u64) -> Result<Vec<u8>, String> {
-        let metadata = fs::symlink_metadata(path).map_err(|_| ERROR)?;
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || metadata.len() > limit + OVERHEAD
-        {
-            return Err(ERROR.into());
+    fn read_classified(
+        &self,
+        path: &Path,
+        binding: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, ManifestError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ManifestError::Corrupt);
+            }
+            Err(_) => return Err(ManifestError::Operational(ERROR.into())),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(ManifestError::Operational(ERROR.into()));
         }
-        let mut file = File::open(path).map_err(|_| ERROR)?;
+        if !metadata.is_file() || metadata.len() > limit + OVERHEAD {
+            return Err(ManifestError::Corrupt);
+        }
+        let mut file = File::open(path).map_err(|_| ManifestError::Operational(ERROR.into()))?;
         let mut nonce = [0u8; 12];
-        file.read_exact(&mut nonce).map_err(|_| ERROR)?;
+        match file.read_exact(&mut nonce) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ManifestError::Corrupt);
+            }
+            Err(_) => return Err(ManifestError::Operational(ERROR.into())),
+        }
         let mut bytes = Vec::with_capacity(metadata.len().saturating_sub(12) as usize);
         file.take(limit + OVERHEAD + 1 - nonce.len() as u64)
             .read_to_end(&mut bytes)
-            .map_err(|_| ERROR)?;
+            .map_err(|_| ManifestError::Operational(ERROR.into()))?;
         if bytes.len() as u64 > limit + 16 {
-            return Err(ERROR.into());
+            return Err(ManifestError::Corrupt);
         }
-        open_chunk_with(&self.aead, binding, nonce, bytes)
+        open_chunk_with(&self.aead, binding, nonce, bytes).map_err(|_| ManifestError::Corrupt)
+    }
+
+    #[cfg(test)]
+    fn read(&self, path: &Path, binding: &str, limit: u64) -> Result<Vec<u8>, String> {
+        self.read_classified(path, binding, limit)
+            .map_err(|error| error.into_code())
     }
 
     fn reap_expired(&self) -> Result<(), String> {
@@ -516,7 +558,7 @@ impl Cache {
     ) -> Result<(), String> {
         let destination = self.directory(plan.id);
         if destination.exists() {
-            match self.manifest(plan.id) {
+            match self.read_manifest(plan.id) {
                 Ok(mut manifest) if manifest.plan == plan => {
                     let count = plan.items.len();
                     manifest.checked_at = now()?;
@@ -529,8 +571,11 @@ impl Cache {
                     progress(count, count);
                     return Ok(());
                 }
-                Ok(_) | Err(_) => {
+                Ok(_) | Err(ManifestError::Corrupt) => {
                     self.remove(plan.id)?;
+                }
+                Err(ManifestError::Operational(error)) => {
+                    return Err(error);
                 }
             }
         }
@@ -692,12 +737,13 @@ impl Cache {
         let library = self.connect(saved).await?;
         let mut albums = Vec::new();
         for id in ids {
-            let manifest = match self.manifest(id) {
+            let manifest = match self.read_manifest(id) {
                 Ok(manifest) => manifest,
-                Err(_) => {
+                Err(ManifestError::Corrupt) => {
                     let _ = self.remove(id);
                     continue;
                 }
+                Err(ManifestError::Operational(error)) => return Err(error),
             };
             if let Some(manifest) = self.validated(library.as_ref(), manifest).await? {
                 albums.push(manifest.view());

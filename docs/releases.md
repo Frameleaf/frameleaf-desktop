@@ -967,7 +967,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
     From then the updater offers it to every target in `latest.json`, on both
     channels. **For a beta**, publish with "pre-release" left checked and not as
     Latest: only installs with Beta updates on are offered it
-    ([Update channels](#update-channels-fl-872)). Promote it later by clearing
+    ([Update channels](#update-channels)). Promote it later by clearing
     "pre-release" and setting it as Latest. Check that the `Beta update feed` run
     for the tag says the feed offers it.
 11. **Afterwards**: publish the AUR files, and Chocolatey only when the release

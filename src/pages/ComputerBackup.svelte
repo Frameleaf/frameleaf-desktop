@@ -169,7 +169,7 @@
     step = view?.connected ? 2 : 1;
     key = '';
     saved = false;
-    shown = '';
+    clearShown();
     on = Object.fromEntries((view?.folders ?? []).map(folder => [folder.id, folder.on]));
     draft = view ? { ...view.schedule } : null;
   }
@@ -190,7 +190,7 @@
     if (step === 2) { await act(saveFolders); if (!failure) { step = 3; key = await invoke<string>('computer_backup_setup_key').catch(error => { fail(error); return ''; }); } return; }
     if (step === 3) { await act(() => invoke('computer_backup_key_saved')); if (!failure) step = 4; return; }
     await act(async () => { await invoke('computer_backup_set_schedule', { schedule: draft }); await invoke('computer_backup_finish'); });
-    if (!failure) { step = 0; takeover = false; tab = 'overview'; key = ''; saved = false; shown = ''; }
+    if (!failure) { step = 0; takeover = false; tab = 'overview'; key = ''; saved = false; clearShown(); }
   }
   function back() {
     if (step === 4 && view?.restoring) { step = 0; takeover = true; return; }
@@ -226,7 +226,7 @@
   });
   function show(id: Tab) {
     savedTab = null;
-    if (id !== 'key') shown = '';
+    if (id !== 'key') clearShown();
     if (studio.inspector?.id.startsWith('restore-')) studio.clearInspector();
     if (id === 'restore') { void openRestore(); return; }
     tab = id;
@@ -310,10 +310,18 @@
 
   // ---- recovery key and settings
   let shown = $state('');
+  let revealGen = 0;
+  function clearShown() { revealGen += 1; shown = ''; }
   let passphrase = $state('');
   let passphraseAgain = $state('');
   let passphraseShown = $state(false);
-  async function showKey() { await act(async () => { shown = await invoke<string>('computer_backup_show_key'); }); }
+  async function showKey() {
+    const gen = revealGen;
+    await act(async () => {
+      const value = await invoke<string>('computer_backup_show_key');
+      if (gen === revealGen) shown = value;
+    });
+  }
   async function lockedCopy() {
     if (!view?.lockedCopy) { passphrase = ''; passphraseAgain = ''; passphraseShown = false; sheet = 'passphrase'; return; }
     await act(() => invoke('computer_backup_locked_copy', { passphrase: null }));
@@ -332,10 +340,10 @@
         clearPassphrase();
       }
     });
-    if (sheet === 'delete') return act(async () => { await invoke('computer_backup_delete'); sheet = null; shown = ''; key = ''; saved = false; });
+    if (sheet === 'delete') return act(async () => { await invoke('computer_backup_delete'); sheet = null; clearShown(); key = ''; saved = false; });
     if (sheet === 'disconnect') return act(async () => {
       const outcome = await invoke<string | undefined>('computer_backup_disconnect');
-      sheet = null; takeover = false; tab = 'overview'; shown = ''; key = ''; saved = false; clearPassphrase();
+      sheet = null; takeover = false; tab = 'overview'; clearShown(); key = ''; saved = false; clearPassphrase();
       if (outcome === 'local_only') {
         notice = 'This computer’s local backup link was cleared, but its saved key was damaged so Frameleaf Cloud could not be contacted to remove it from your account.';
       }
@@ -682,7 +690,7 @@
           <div class="row">{@render row('copy', 'Recovery kit', 'A printable page with the key and how to restore.')}<button class="btn" disabled={busy} onclick={() => act(() => invoke('computer_backup_download_kit'))}>Download…</button></div>
           <div class="row">
             {@render row('lock', 'Show the recovery key', `${ownerCheck(view.os)} to see it.`)}
-            {#if shown}<div class="actions"><button class="btn quiet" onclick={() => copy(shown)}><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy'}</button><button class="btn quiet" onclick={() => { shown = ''; }}>Hide</button></div>{:else}<button class="btn" disabled={busy} onclick={showKey}>Show…</button>{/if}
+            {#if shown}<div class="actions"><button class="btn quiet" onclick={() => copy(shown)}><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy'}</button><button class="btn quiet" onclick={clearShown}>Hide</button></div>{:else}<button class="btn" disabled={busy} onclick={showKey}>Show…</button>{/if}
           </div>
           <div class="row">
             {@render row('cloud', 'Keep a locked copy in Frameleaf Cloud', view.lockedCopy ? 'On. Locked with your passphrase before it leaves this computer. Frameleaf can’t open it.' : 'Off. If you turn it on, the key is locked with a passphrase only you know before it leaves this computer.')}

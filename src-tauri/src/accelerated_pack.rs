@@ -751,36 +751,43 @@ fn remove_stale_staging(data: &Path) {
 
 /// Prunes stale part files and `.download-*` partials in `parts/` that do not belong to `delivery`,
 /// and returns how many bytes of the current delivery are already present on disk for resume.
-fn reconcile_parts(delivery: &Delivery, data: &Path) -> u64 {
+fn reconcile_parts(delivery: &Delivery, data: &Path) -> Result<u64, String> {
     let parts_dir = root(data).join("parts");
+    match fs::symlink_metadata(&parts_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err("accelerated_pack_storage_failed".into()),
+        Ok(_) => {}
+    }
+    private_directory(&parts_dir)?;
     let mut keep_exact = std::collections::HashSet::with_capacity(delivery.0.parts.len() * 2);
-    let mut part_caps = std::collections::HashMap::with_capacity(delivery.0.parts.len() * 2);
     for part in &delivery.0.parts {
         keep_exact.insert(part.name.clone());
-        part_caps.insert(part.name.clone(), part.bytes);
-        let partial = format!(".download-{}", part.sha256);
-        keep_exact.insert(partial.clone());
-        part_caps.insert(partial, part.bytes);
+        keep_exact.insert(format!(".download-{}", part.sha256));
     }
-    let mut received = 0u64;
     for entry in fs::read_dir(&parts_dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+        if !name.to_str().is_some_and(|s| keep_exact.contains(s)) {
             remove_tree(&entry.path());
-            continue;
-        };
-        if !keep_exact.contains(name_str) {
-            remove_tree(&entry.path());
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-            if meta.is_file() && !meta.file_type().is_symlink() {
-                let cap = part_caps.get(name_str).copied().unwrap_or(0);
-                received = received.saturating_add(meta.len().min(cap));
-            }
         }
     }
-    received.min(delivery.bytes())
+    let mut received = 0u64;
+    for part in &delivery.0.parts {
+        let final_path = parts_dir.join(&part.name);
+        let partial_path = parts_dir.join(format!(".download-{}", part.sha256));
+        let credited = fs::symlink_metadata(&final_path)
+            .ok()
+            .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            .map(|meta| meta.len().min(part.bytes))
+            .or_else(|| {
+                fs::symlink_metadata(&partial_path)
+                    .ok()
+                    .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                    .map(|meta| meta.len().min(part.bytes))
+            })
+            .unwrap_or(0);
+        received = received.saturating_add(credited);
+    }
+    Ok(received.min(delivery.bytes()))
 }
 
 /// The app's one download of an accelerated pack.
@@ -883,7 +890,7 @@ impl AcceleratedPack {
         let _ = fs::remove_file(root(data).join("failure.json"));
         let _ = fs::remove_file(root(data).join("declined"));
         remove_stale_staging(data);
-        let already_received = reconcile_parts(delivery, data);
+        let already_received = reconcile_parts(delivery, data)?;
         // The parts and the unpacked files exist side by side for a moment. Subtract bytes of the
         // current delivery already on disk so resuming an interrupted download does not double-count.
         // An unreadable volume decides nothing here: writing reports a full disk itself.
@@ -913,10 +920,11 @@ impl AcceleratedPack {
             biased;
             _ = async {
                 loop {
+                    let notified = self.cancel_notify.notified();
                     if self.cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    self.cancel_notify.notified().await;
+                    notified.await;
                 }
             } => {
                 return Err("worker_setup_cancelled".into());

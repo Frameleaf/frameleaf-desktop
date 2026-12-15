@@ -70,8 +70,7 @@ jobs:
 
   aur:
     needs: stamp
-    if: needs.stamp.outputs.aur == 'yes'
-    environment: desktop-release
+    if: needs.stamp.outputs.aur == 'yes' && github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     env:
       AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
@@ -109,8 +108,7 @@ jobs:
 
   chocolatey:
     needs: stamp
-    if: needs.stamp.outputs.chocolatey == 'yes'
-    environment: desktop-release
+    if: needs.stamp.outputs.chocolatey == 'yes' && github.repository == 'Frameleaf/frameleaf-desktop' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     runs-on: windows-latest
     env:
       CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
