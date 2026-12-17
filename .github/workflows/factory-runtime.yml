@@ -14,10 +14,10 @@ on:
         type: string
         required: true
       accelerated:
-        description: 'GPU packs: default = CoreML in the macos-aarch64 pack, plus the CUDA and OpenVINO packs for Windows and Linux x86_64 as downloadable release parts; none = processor only; cuda-ort / openvino-ort = the processor pack plus only that downloadable pack'
+        description: 'GPU packs: default = CoreML in the macos-aarch64 pack, plus CUDA and OpenVINO packs for Windows and Linux x86_64; none = processor only; cuda-ort / openvino-ort / rocm-ort / pro-gpu-cuda / pro-gpu-mps = specific downloadable pack; all = standard + optional Pro GPU & ROCm packs'
         type: choice
         default: default
-        options: [default, none, cuda-ort, openvino-ort]
+        options: [default, none, cuda-ort, openvino-ort, rocm-ort, pro-gpu-cuda, pro-gpu-mps, all]
 permissions:
   contents: read
 concurrency:
@@ -121,7 +121,7 @@ jobs:
       # (no host-specific CPU flags); it must report the 9-character commit and build number Library and
       # Desktop require (docs/qwen-description-qualification.md).
       - name: Build the pinned llama-server for photo descriptions
-        if: matrix.profile == 'cpu-ort'
+        if: contains(fromJSON('["cpu-ort", "coreml-ort", "cuda-ort", "openvino-ort", "rocm-ort", "pro-gpu-cuda", "pro-gpu-mps"]'), matrix.profile)
         shell: bash
         run: |
           set -euo pipefail
@@ -131,13 +131,27 @@ jobs:
           git -C "$llama" checkout -q FETCH_HEAD
           git -C "$llama" config core.abbrev 9
           cmake=(uvx --from cmake==3.31.6 cmake)
+          metal_flag='-DGGML_METAL=OFF'
+          gpu_flags=()
+          case "${{ matrix.profile }}" in
+            coreml-ort|pro-gpu-mps)
+              metal_flag='-DGGML_METAL=ON'
+              ;;
+            cuda-ort|pro-gpu-cuda)
+              gpu_flags=('-DGGML_CUDA=ON')
+              ;;
+            openvino-ort|rocm-ort)
+              gpu_flags=('-DGGML_VULKAN=ON')
+              ;;
+          esac
           options=(
-            '-DCMAKE_BUILD_TYPE=Release' '-DBUILD_SHARED_LIBS=OFF' '-DGGML_NATIVE=OFF' '-DGGML_METAL=OFF'
+            '-DCMAKE_BUILD_TYPE=Release' '-DBUILD_SHARED_LIBS=OFF' '-DGGML_NATIVE=OFF' "$metal_flag"
             '-DLLAMA_OPENSSL=OFF' '-DLLAMA_CURL=OFF' '-DLLAMA_USE_PREBUILT_UI=OFF' '-DLLAMA_BUILD_NUMBER=11146'
             '-DLLAMA_BUILD_TESTS=OFF' '-DLLAMA_BUILD_EXAMPLES=OFF'
             # Only the executable is staged: no OpenMP runtime beside it, and on Windows the static
             # C runtime (the launcher's PATH is System32 alone).
             '-DGGML_OPENMP=OFF' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
+            "${gpu_flags[@]}"
           )
           "${cmake[@]}" -S "$llama" -B "$llama/build" "${options[@]}"
           "${cmake[@]}" --build "$llama/build" --config Release --target llama-server --parallel 4
@@ -214,6 +228,38 @@ jobs:
           import tarfile
           with tarfile.open('unsigned-download/runtime-unsigned.tar') as archive:
               archive.extractall('candidate', filter='data')
+      - name: Verify Apple runtime and sign its embedded code before sealing the inventory
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RUNTIME_TARGET: ${{ matrix.target }}
+          RUNTIME_EPOCH: ${{ inputs.epoch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { checkFactoryInputs } from './tools/factory_runtime.mjs';
+          import { verifyUnsignedCandidate } from './tools/sign_runtime.mjs';
+          await checkFactoryInputs('candidate', process.env.RUNTIME_TARGET, Number(process.env.RUNTIME_EPOCH));
+          await verifyUnsignedCandidate('candidate');
+          JS
+          bash tools/import_apple_certificate.sh
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+          python tools/sign_macos_runtime.py candidate
+      - name: Remove Apple signing material
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/desktop.provisionprofile"
+          if [ -f "$RUNNER_TEMP/desktop-release.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/desktop-release.keychain-db"; fi
+          if [ -f "$RUNNER_TEMP/keychain-search-list" ]; then
+            kept=()
+            while IFS= read -r item; do [ -n "$item" ] && [ -e "$item" ] && kept+=("$item"); done < "$RUNNER_TEMP/keychain-search-list"
+            security list-keychains -d user -s ${kept[@]+"${kept[@]}"}
+            rm -f "$RUNNER_TEMP/keychain-search-list"
+          fi
       - name: Sign the accelerated manifest, cut the pack into release parts and sign its delivery manifest
         env:
           FACTORY_PRIVATE_KEY: ${{ secrets.DESKTOP_RELEASE_ED25519_PRIVATE_KEY }}

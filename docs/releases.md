@@ -438,8 +438,8 @@ replaces a newer active runtime. Epochs still go up with each release and are
 never reused for different bytes, so packs stay easy to tell apart.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
-pack was built with for a release or a draft. It is 20 (the packs of the published
-1.3.8 release), so the next epoch to use is **21**. The factory workflow
+pack was built with for a release or a draft. It is 21 (the GPU expansion
+factory packs), so the next epoch to use is **22**. The factory workflow
 has no default epoch: `epoch` must be given and must be above the record, and a
 tagged release refuses a pack whose epoch is not above it. Every platform of one
 release uses the same new epoch, in one factory run or several. After the

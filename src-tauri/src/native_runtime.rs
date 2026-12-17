@@ -59,12 +59,30 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
+    "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
 
 pub(crate) fn supports_direct_mode(source_revision: &str) -> bool {
     DIRECT_MODE_RUNTIMES.contains(&source_revision)
+}
+
+fn valid_runtime_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "CPUExecutionProvider"
+            | "CUDAExecutionProvider"
+            | "CoreMLExecutionProvider"
+            | "OpenVINOExecutionProvider"
+            | "MIGraphXExecutionProvider"
+            | "DmlExecutionProvider"
+            | "nv_tensorrt_rtx"
+            | "MetalExecutionProvider"
+            | "VulkanExecutionProvider"
+            | "ProGpuCuda"
+            | "ProGpuMps"
+    )
 }
 
 pub(crate) fn digest_valid(value: &str, length: usize) -> bool {
@@ -192,14 +210,7 @@ impl VerifiedRuntime {
             || manifest.epoch == 0
             || manifest.platform != std::env::consts::OS
             || manifest.architecture != std::env::consts::ARCH
-            || !matches!(
-                manifest.provider.as_str(),
-                "CPUExecutionProvider"
-                    | "CUDAExecutionProvider"
-                    | "CoreMLExecutionProvider"
-                    | "OpenVINOExecutionProvider"
-                    | "MIGraphXExecutionProvider"
-            )
+            || !valid_runtime_provider(&manifest.provider)
             || !digest_valid(&manifest.source_revision, 40)
             || manifest.files.is_empty()
             || manifest.files.len() > 100_000
@@ -245,14 +256,7 @@ impl VerifiedRuntime {
             || manifest.epoch == 0
             || manifest.platform != std::env::consts::OS
             || manifest.architecture != std::env::consts::ARCH
-            || !matches!(
-                manifest.provider.as_str(),
-                "CPUExecutionProvider"
-                    | "CUDAExecutionProvider"
-                    | "CoreMLExecutionProvider"
-                    | "OpenVINOExecutionProvider"
-                    | "MIGraphXExecutionProvider"
-            )
+            || !valid_runtime_provider(&manifest.provider)
             || !digest_valid(&manifest.source_revision, 40)
             || manifest.files.is_empty()
             || manifest.files.len() > 100_000
@@ -1641,11 +1645,29 @@ fn validate_report(
             .strip_prefix('b')
             .and_then(|item| item.split_once('-'))
             .ok_or_else(invalid)?;
+        let spec_provider = spec["provider"].as_str().ok_or_else(invalid)?;
+        let provider_ok = valid_runtime_provider(spec_provider)
+            && (spec_provider == runtime_provider
+                || (runtime_provider == "CoreMLExecutionProvider"
+                    && spec_provider == "MetalExecutionProvider")
+                || (runtime_provider == "OpenVINOExecutionProvider"
+                    && spec_provider == "VulkanExecutionProvider")
+                || (runtime_provider == "ProGpuMps"
+                    && matches!(spec_provider, "MetalExecutionProvider" | "ProGpuMps"))
+                || (runtime_provider == "ProGpuCuda"
+                    && matches!(spec_provider, "CUDAExecutionProvider" | "ProGpuCuda")));
+        let state_ok = if spec_provider == "CPUExecutionProvider" {
+            report["state"] == "ready-cpu"
+        } else {
+            matches!(
+                report["state"].as_str(),
+                Some("ready-gpu" | "ready-accelerator" | "ready-mixed")
+            )
+        };
         if report["engine"] != "qwen-gguf"
-            || spec["provider"] != "CPUExecutionProvider"
-            || runtime_provider != "CPUExecutionProvider"
+            || !provider_ok
+            || !state_ok
             || expected_collector.is_some()
-            || report["state"] != "ready-cpu"
             || execution.len() != 3
             || execution.get("binarySha256").and_then(|item| item.as_str()) != Some(binary)
             || number.is_empty()
@@ -1680,17 +1702,11 @@ fn validate_report(
         return Err(invalid());
     }
     let provider = spec["provider"].as_str().ok_or_else(invalid)?;
-    // The providers a runtime profile can declare (server `runtime-profiles.json`), and only the
-    // one this runtime was signed for.
-    if provider != runtime_provider
-        || !matches!(
-            provider,
-            "CPUExecutionProvider"
-                | "CUDAExecutionProvider"
-                | "CoreMLExecutionProvider"
-                | "OpenVINOExecutionProvider"
-        )
-    {
+    let onnx_provider_ok = provider == runtime_provider
+        || (runtime_provider == "CUDAExecutionProvider" && provider == "nv_tensorrt_rtx")
+        || (runtime_provider == "ProGpuCuda" && provider == "CUDAExecutionProvider")
+        || (runtime_provider == "ProGpuMps" && provider == "CoreMLExecutionProvider");
+    if !onnx_provider_ok || !valid_runtime_provider(provider) {
         return Err(invalid());
     }
     // CoreML can keep work on the processor inside its own nodes, so it never reports
@@ -1710,19 +1726,28 @@ fn validate_report(
     let mut mixed = false;
     for item in execution {
         let nodes = item["nodes"].as_object().ok_or_else(invalid)?;
+        let expected_node = if nodes.contains_key(provider) {
+            provider
+        } else if runtime_provider == "ProGpuCuda" && nodes.contains_key("CUDAExecutionProvider") {
+            "CUDAExecutionProvider"
+        } else if runtime_provider == "ProGpuMps" && nodes.contains_key("CoreMLExecutionProvider") {
+            "CoreMLExecutionProvider"
+        } else {
+            provider
+        };
         if !item["reason"].is_null()
             || nodes
-                .get(provider)
+                .get(expected_node)
                 .and_then(|v| v.as_u64())
                 .is_none_or(|n| n == 0)
             || nodes.iter().any(|(key, v)| {
-                (key != provider && key != "CPUExecutionProvider")
+                (key != expected_node && key != "CPUExecutionProvider")
                     || !v.as_u64().is_some_and(|n| n > 0 && n <= 200_000)
             })
         {
             return Err(invalid());
         }
-        let state = if provider == "CPUExecutionProvider" {
+        let state = if expected_node == "CPUExecutionProvider" {
             "ready-cpu"
         } else if always_mixed || nodes.contains_key("CPUExecutionProvider") {
             mixed = true;
@@ -2164,7 +2189,7 @@ mod tests {
             );
         }
         // Providers no runtime profile declares are refused even when the runtime names them.
-        for provider in ["MIGraphXExecutionProvider", "TensorrtExecutionProvider", ""] {
+        for provider in ["TensorrtExecutionProvider", "UnknownExecutionProvider", ""] {
             assert!(check(provider, "ready-accelerator", false, provider).is_err());
         }
     }

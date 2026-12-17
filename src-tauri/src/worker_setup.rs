@@ -522,6 +522,38 @@ fn provider_independent(code: &str) -> bool {
 }
 /// FD-31: the inventory names the enrichment work a desktop does `enrichment`; its model keys,
 /// profiles and tasks call it `description`, the only enrichment a desktop runs.
+/// Valid canonical v3 workload keys accepted in `/api/desktop/worker/models` (`SPEC.md` §2.2.B).
+pub(crate) fn valid_v3_inventory_workload(workload: &str) -> bool {
+    matches!(
+        workload,
+        "clip"
+            | "ocr"
+            | "face"
+            | "enrichment"
+            | "description"
+            | "face-eye-score"
+            | "animal-detect"
+            | "animal-embed"
+            | "nsfw-detection"
+            | "inpaint"
+            | "scan-split"
+            | "video-moment-captions"
+            | "subject-matte"
+            | "voice-cleanup"
+            | "music-gen"
+            | "speech-transcribe"
+            | "speech-translate"
+            | "assistant-plan"
+            | "restoration-faithful"
+            | "restoration-creative"
+            | "photo-repair"
+            | "colourise"
+            | "interpolation"
+            | "generative-edit"
+            | "semantic-mask"
+    )
+}
+
 fn key_workload(inventory: &str) -> &str {
     if inventory == "enrichment" {
         "description"
@@ -539,9 +571,14 @@ fn refused_since<'a>(
 /// How many tasks of each kind the server lets one computer run at once (`concurrency` in the
 /// `/models` reply, from the administrator's Jobs setting). One where the reply does not say.
 fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
-    inventory["workloads"]
-        .as_array()
-        .into_iter()
+    let list = if inventory["protocolVersion"] == 3 {
+        inventory["v3Workloads"]
+            .as_array()
+            .or_else(|| inventory["workloads"].as_array())
+    } else {
+        inventory["workloads"].as_array()
+    };
+    list.into_iter()
         .flatten()
         .filter_map(|entry| {
             let limit = entry["concurrency"].as_u64().unwrap_or(1).clamp(1, 64) as u32;
@@ -1929,8 +1966,14 @@ async fn returning_lease<T>(
 /// signature need the same models on this computer.
 fn inventory_signature(inventory: &serde_json::Value) -> Vec<(String, String, Vec<String>)> {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
-    let mut signature: Vec<_> = inventory["workloads"]
-        .as_array()
+    let list = if inventory["protocolVersion"] == 3 {
+        inventory["v3Workloads"]
+            .as_array()
+            .or_else(|| inventory["workloads"].as_array())
+    } else {
+        inventory["workloads"].as_array()
+    };
+    let mut signature: Vec<_> = list
         .into_iter()
         .flatten()
         .map(|entry| {
@@ -2086,8 +2129,12 @@ pub(crate) fn inventory_profiles(
     struct Inventory {
         protocol_version: u32,
         provider: String,
+        #[serde(default)]
+        v3_provider: Option<String>,
         runtime_source_revision: String,
         workloads: Vec<Entry>,
+        #[serde(default)]
+        v3_workloads: Option<Vec<Entry>>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -2102,18 +2149,40 @@ pub(crate) fn inventory_profiles(
     }
     let invalid = || "worker_model_inventory_invalid".to_string();
     let inventory: Inventory = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-    if inventory.protocol_version != 2
-        || inventory.provider != provider
+    let is_v3 = inventory.protocol_version == 3;
+    let entries = if is_v3 {
+        inventory.v3_workloads.unwrap_or(inventory.workloads)
+    } else {
+        inventory.workloads
+    };
+    let provider_matches = if is_v3 {
+        inventory
+            .v3_provider
+            .as_deref()
+            .unwrap_or(&inventory.provider)
+            == provider
+    } else {
+        inventory.provider == provider
+    };
+    if !matches!(inventory.protocol_version, 2 | 3)
+        || !provider_matches
         || inventory.runtime_source_revision != source
-        || inventory.workloads.len() != 4
+        || (!is_v3 && entries.len() != 4)
+        || (is_v3 && (entries.is_empty() || entries.len() > 32))
     {
         return Err(invalid());
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut groups = Vec::new();
     let mut statuses = Vec::new();
-    for entry in inventory.workloads {
-        if !["clip", "ocr", "face", "enrichment"].contains(&entry.workload.as_str())
+    for entry in entries {
+        let valid_workload = if is_v3 {
+            valid_v3_inventory_workload(&entry.workload)
+        } else {
+            ["clip", "ocr", "face", "enrichment"].contains(&entry.workload.as_str())
+        };
+        let max_models = if is_v3 { 32 } else { 8 };
+        if !valid_workload
             || !seen.insert(entry.workload.clone())
             || ![
                 "eligible",
@@ -2122,9 +2191,11 @@ pub(crate) fn inventory_profiles(
                 "legacy",
                 "unavailable",
                 "unsupported",
+                "pro-gpu-required",
             ]
             .contains(&entry.state.as_str())
-            || entry.model_names.len() > 8
+            || entry.model_names.len() > max_models
+            || entry.profiles.len() > max_models
             || entry
                 .model_names
                 .iter()
@@ -2134,19 +2205,27 @@ pub(crate) fn inventory_profiles(
         }
         let state = entry.state;
         if state == "eligible" {
-            let expected = match entry.workload.as_str() {
-                "clip" => 3,
-                "ocr" | "face" | "enrichment" => 1,
-                _ => return Err(invalid()),
-            };
             let prefix = key_workload(&entry.workload);
-            if entry.model_keys.len() != expected
-                || entry
-                    .model_keys
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != expected
+            if is_v3 {
+                if entry.model_keys.is_empty() || entry.model_keys.len() > 32 {
+                    return Err(invalid());
+                }
+            } else {
+                let expected = match entry.workload.as_str() {
+                    "clip" => 3,
+                    "ocr" | "face" | "enrichment" => 1,
+                    _ => return Err(invalid()),
+                };
+                if entry.model_keys.len() != expected {
+                    return Err(invalid());
+                }
+            }
+            if entry
+                .model_keys
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != entry.model_keys.len()
                 || entry.model_keys.iter().any(|key| {
                     !key.starts_with(&(prefix.to_owned() + ":"))
                         || key.len() != prefix.len() + 65
@@ -2356,7 +2435,8 @@ async fn prepare_on(
         WorkerTransport::load(&saved)?
             .with_clock_skew(caps.clock_skew_ms)
             .with_withdrawal_notice(caps.features.worker_withdrawal_notice)
-            .with_concurrent_leases(several_leases),
+            .with_concurrent_leases(several_leases)
+            .with_protocol_v3(caps.worker_protocol_v3),
     );
     // FL-1760: video conversions run beside the AI work on the same signed connection, and are
     // handed back before this returns, because the next setup loads a new one.
@@ -2366,8 +2446,29 @@ async fn prepare_on(
         paused: &progress.user_paused,
         ended: &ended,
     };
+    let render_signals = crate::render_worker::RenderSignals {
+        cancelled: &progress.cancelled,
+        paused: &progress.user_paused,
+        ended: &ended,
+    };
+    let pro_gpu_status = crate::accelerated_pack::pro_gpu_status(
+        &paths.bundle,
+        &paths.data,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &crate::provider_selection::Host,
+    );
+    let render_hw_profile =
+        crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext {
+            installed_engines: vec![installed.provider().to_owned()],
+            pro_gpu_pack: Some(pro_gpu_status),
+            runtime_epoch: u32::try_from(installed.epoch()).ok(),
+            catalogue_epoch: None,
+        });
+    let render_admission_enabled = caps.render_admission;
     let pack_ffmpeg = installed.ffmpeg();
-    let (outcome, ()) = tokio::join!(
+    let render_pack_ffmpeg = pack_ffmpeg.as_ref().and_then(|f| f.check().ok());
+    let (outcome, (), ()) = tokio::join!(
         async {
             let outcome = serve(
                 worker.clone(),
@@ -2384,6 +2485,18 @@ async fn prepare_on(
             outcome
         },
         crate::transcode_runner::run(&worker, &paths.data, pack_ffmpeg, signals),
+        async {
+            if render_admission_enabled {
+                crate::render_worker::run(
+                    &worker,
+                    &paths.data,
+                    render_hw_profile,
+                    render_pack_ffmpeg,
+                    render_signals,
+                )
+                .await;
+            }
+        },
     );
     outcome
 }
@@ -2411,8 +2524,22 @@ async fn serve(
         installed.source_revision().to_owned(),
         installed.provider().to_owned(),
     );
+    let pro_gpu_status = crate::accelerated_pack::pro_gpu_status(
+        &paths.bundle,
+        &paths.data,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &crate::provider_selection::Host,
+    );
+    let hw_context = crate::hardware_profile::HardwareContext {
+        installed_engines: vec![provider.clone()],
+        pro_gpu_pack: Some(pro_gpu_status),
+        runtime_epoch: u32::try_from(installed.epoch()).ok(),
+        catalogue_epoch: None,
+    };
+    let hardware_profile = crate::hardware_profile::probe_live(hw_context);
     let inventory = cancellable(
-        worker.model_inventory(&source, &provider),
+        worker.model_inventory_v3(&source, &provider, Some(&hardware_profile)),
         &progress.cancelled,
     )
     .await?;
@@ -2422,7 +2549,12 @@ async fn serve(
     // How many tasks of each kind the server lets this computer run at once.
     let mut limits = inventory_concurrency(&inventory);
     // A question that fails changes nothing; the claims report a server in trouble.
-    let latest_inventory = || async { worker.model_inventory(&source, &provider).await.ok() };
+    let latest_inventory = || async {
+        worker
+            .model_inventory_v3(&source, &provider, Some(&hardware_profile))
+            .await
+            .ok()
+    };
     let models_changed = || async {
         latest_inventory()
             .await
@@ -2708,13 +2840,29 @@ async fn serve(
             .iter()
             .map(|profile| profile.model_key().to_owned())
             .collect();
-        match cancellable(worker.register_ready(&model_keys), &progress.cancelled).await {
+        let providers: Vec<String> = direct_profiles
+            .iter()
+            .map(|profile| profile.provider().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        match cancellable(
+            worker.register_ready_v3(&model_keys, Some(&providers), Some(&hardware_profile), None),
+            &progress.cancelled,
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return Err("worker_models_unavailable".into()),
             Err(code) if matches!(code.as_str(), "server_http_404" | "server_http_405") => {
                 break 'direct;
             }
             Err(code) => return Err(code),
+        }
+        if worker.is_protocol_v3().await {
+            let _ = worker
+                .resume(Some(&model_keys), Some(&hardware_profile))
+                .await;
         }
         for group in &direct_groups {
             if let Some(workload) = group[0].model_key().split(':').next() {

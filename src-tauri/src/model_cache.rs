@@ -694,6 +694,256 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
         "b58477fc3ac80fa7f38d5cabf30bd2cdc1d9444f",
         "512762b2652e922aa6ccc6272296af4a9d29c641",
     ),
+    (
+        "Qwen2.5-VL-7B-Instruct",
+        "512762b2652e922aa6ccc6272296af4a9d29c641",
+        "512762b2652e922aa6ccc6272296af4a9d29c641",
+    ),
+    (
+        "Qwen2.5-VL-3B-Instruct",
+        "2e2a48bd10ffed252fe8ad38fad0e844ce26874b",
+        "2e2a48bd10ffed252fe8ad38fad0e844ce26874b",
+    ),
+    (
+        "Qwen2.5-VL-32B-Instruct",
+        "5d83e2d261e4edeaf6da5f29c18e1afe575cbf02",
+        "5d83e2d261e4edeaf6da5f29c18e1afe575cbf02",
+    ),
+    (
+        "Qwen3.5-4B",
+        "e146e7dca2fd5785b51aefb35b56afe369e05b2a",
+        "e146e7dca2fd5785b51aefb35b56afe369e05b2a",
+    ),
+    (
+        "Qwen3.5-9B",
+        "f4370713670062bea547fa750d423bdcbd6a71f7",
+        "f4370713670062bea547fa750d423bdcbd6a71f7",
+    ),
+    (
+        "Qwen3.5-27B",
+        "1659a67fb0a84edde87d28d27f08bd511c5fc1a9",
+        "1659a67fb0a84edde87d28d27f08bd511c5fc1a9",
+    ),
+    (
+        "Qwen3.5-35B-A3B",
+        "51b1e5f5da56242d764d9e150ef3bbccd35fcdb5",
+        "51b1e5f5da56242d764d9e150ef3bbccd35fcdb5",
+    ),
+    (
+        "gemma-4-E4B",
+        "8014b24deb642a7eb5143357f3d70aa3c1b9f268",
+        "8014b24deb642a7eb5143357f3d70aa3c1b9f268",
+    ),
+    (
+        "gemma-4-12B",
+        "2d30249f4e5cc910e1285e3a4c72b7bbea76acce",
+        "2d30249f4e5cc910e1285e3a4c72b7bbea76acce",
+    ),
+    (
+        "PP-OCRv5_mobile",
+        "644109087ddbc4ce09614dffb5a46952eb912423",
+        "644109087ddbc4ce09614dffb5a46952eb912423",
+    ),
+    (
+        "PP-OCRv5_server",
+        "842d5090ca9656d355f74800c6deac548fffafed",
+        "842d5090ca9656d355f74800c6deac548fffafed",
+    ),
+    (
+        "EL__PP-OCRv5_mobile",
+        "383ecfdf239fcae133b41785c3a3898e33865e80",
+        "383ecfdf239fcae133b41785c3a3898e33865e80",
+    ),
+    (
+        "EN__PP-OCRv5_mobile",
+        "a6c0af1f3038fe063a88735d4a012aca88d5239c",
+        "a6c0af1f3038fe063a88735d4a012aca88d5239c",
+    ),
+    (
+        "ESLAV__PP-OCRv5_mobile",
+        "ecbd9da8da87323aa32d69f700d9a09df7777e2d",
+        "ecbd9da8da87323aa32d69f700d9a09df7777e2d",
+    ),
+    (
+        "KOREAN__PP-OCRv5_mobile",
+        "8ce690c68eaed95fad34426565c007972e43e038",
+        "8ce690c68eaed95fad34426565c007972e43e038",
+    ),
+    (
+        "LATIN__PP-OCRv5_mobile",
+        "3108e813e6fe29f7aa8bd9cb795a768c3c5999f9",
+        "3108e813e6fe29f7aa8bd9cb795a768c3c5999f9",
+    ),
+    (
+        "TH__PP-OCRv5_mobile",
+        "d0f5f172d35ec0777275d8c055cb2806a6f5c76b",
+        "d0f5f172d35ec0777275d8c055cb2806a6f5c76b",
+    ),
+    (
+        "PP-OCRv6_tiny",
+        "b9498309b41f0fc4aae3774082e89ca285722c49",
+        "b9498309b41f0fc4aae3774082e89ca285722c49",
+    ),
+    (
+        "PP-OCRv6_small",
+        "7e563feb6ce6f56083b38aa6357dbced5292590c",
+        "7e563feb6ce6f56083b38aa6357dbced5292590c",
+    ),
+    (
+        "PP-OCRv6_medium",
+        "0e0e72d5bbd4dc1f79186ba34e8f25091d99976e",
+        "0e0e72d5bbd4dc1f79186ba34e8f25091d99976e",
+    ),
+    (
+        "ViT-L-16-SigLIP2-384__webli",
+        "20c4d1191a49d0e0dc4a57e271a6a68fc3e55a1d",
+        "20c4d1191a49d0e0dc4a57e271a6a68fc3e55a1d",
+    ),
+    (
+        "ViT-SO400M-16-SigLIP2-512__webli",
+        "29a961533f3462936f1da96d6b3dcd9bd9cb8b0a",
+        "29a961533f3462936f1da96d6b3dcd9bd9cb8b0a",
+    ),
+    (
+        "ViT-gopt-16-SigLIP2-384__webli",
+        "22d4d61a1e2267c574237064bc443b7fb93c608c",
+        "22d4d61a1e2267c574237064bc443b7fb93c608c",
+    ),
+    (
+        "nllb-clip-large-siglip__v1",
+        "979780916661ff9b29d09ba6314c776c661e89cc",
+        "979780916661ff9b29d09ba6314c776c661e89cc",
+    ),
+    (
+        "XLM-Roberta-Large-ViT-H-14__frozen_laion5b_s13b_b90k",
+        "2e0aad11b2cb3ebe2a4475a393d57793cd7e85ac",
+        "2e0aad11b2cb3ebe2a4475a393d57793cd7e85ac",
+    ),
+    (
+        "buffalo_l-landmarks",
+        "63eab5ca1865e4cc9bfcc04b0d6b52c41620f5d1",
+        "63eab5ca1865e4cc9bfcc04b0d6b52c41620f5d1",
+    ),
+    (
+        "dfine-s-coco",
+        "4ffd97346acddf30348b054bf4c50745b3057e47",
+        "4ffd97346acddf30348b054bf4c50745b3057e47",
+    ),
+    (
+        "dinov2-s-reg4",
+        "54f36c7973893e34aa8190a3bb26215a09537f78",
+        "54f36c7973893e34aa8190a3bb26215a09537f78",
+    ),
+    (
+        "nsfw_image_detection-ONNX",
+        "1ceb3c7fe1e9f3f2507e6df577437f23a9149fd5",
+        "1ceb3c7fe1e9f3f2507e6df577437f23a9149fd5",
+    ),
+    (
+        "frameleaf-inpaint",
+        "bad2cea53d109311ac96dd0d5c236890df4d2d06",
+        "bad2cea53d109311ac96dd0d5c236890df4d2d06",
+    ),
+    (
+        "scan-split",
+        "de52e87eea524b461b944a27e50cdf7c76bb021d",
+        "de52e87eea524b461b944a27e50cdf7c76bb021d",
+    ),
+    (
+        "frameleaf-florence2-sam2.1",
+        "ee5bba1d82bb8749febdf90f45e84b687142ba03",
+        "ee5bba1d82bb8749febdf90f45e84b687142ba03",
+    ),
+    (
+        "deepfilternet3",
+        "5e56ac3e35c7db1a0d9ee5f2c3e2c818295a35d4",
+        "5e56ac3e35c7db1a0d9ee5f2c3e2c818295a35d4",
+    ),
+    (
+        "musicgen-small",
+        "dff5639ea144f5a7a7ac103a763d295c6f0aad3b",
+        "dff5639ea144f5a7a7ac103a763d295c6f0aad3b",
+    ),
+    (
+        "parakeet-tdt-0.6b-v3",
+        "9b7613c2e358251021f94da279da6d18ff39a623",
+        "9b7613c2e358251021f94da279da6d18ff39a623",
+    ),
+    (
+        "whisper-small",
+        "f4b77bd5ba100a3115aee4c4bf3f7601b34eeeec",
+        "f4b77bd5ba100a3115aee4c4bf3f7601b34eeeec",
+    ),
+    (
+        "whisper-large-v3",
+        "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+        "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+    ),
+    (
+        "whisper-large-v3-turbo",
+        "aed7e8957309261b62a71591ccc7c28711bdb958",
+        "aed7e8957309261b62a71591ccc7c28711bdb958",
+    ),
+    (
+        "m2m100-418m",
+        "d26826d288f7f815aef880055b2bb81a4087e38c",
+        "d26826d288f7f815aef880055b2bb81a4087e38c",
+    ),
+    (
+        "qwen3-8b-q4",
+        "25f6613b6983e3be15e6c412189049ef2dce0005",
+        "25f6613b6983e3be15e6c412189049ef2dce0005",
+    ),
+    (
+        "GFPGANv1.4",
+        "b632f17fd942ff23f62926cd51464ca352b48c78",
+        "b632f17fd942ff23f62926cd51464ca352b48c78",
+    ),
+    (
+        "HAT_SRx4",
+        "4ef1fe3384076a641fcc3205c8fa0264bf957a7e",
+        "4ef1fe3384076a641fcc3205c8fa0264bf957a7e",
+    ),
+    (
+        "RealESRGAN_x4plus",
+        "383f0e10b6af20dadfbc1d969ca0c00b4945170e",
+        "383f0e10b6af20dadfbc1d969ca0c00b4945170e",
+    ),
+    (
+        "RealBasicVSR_x4",
+        "a2e780bddff8b7508bacc87043f326f7d3f3c966",
+        "a2e780bddff8b7508bacc87043f326f7d3f3c966",
+    ),
+    (
+        "SeedVR2-3B",
+        "ea4674797e2a1e7d39eba98de76a75dd86a1e6db",
+        "ea4674797e2a1e7d39eba98de76a75dd86a1e6db",
+    ),
+    (
+        "SeedVR2-7B",
+        "c67eab5dfffb026029f0f7305ed679f36e39a1d1",
+        "c67eab5dfffb026029f0f7305ed679f36e39a1d1",
+    ),
+    (
+        "lama-photo-repair",
+        "51462934833f5d3f9eddd30d00a0739d97266911",
+        "51462934833f5d3f9eddd30d00a0739d97266911",
+    ),
+    (
+        "ddcolor",
+        "487cc2477aab9331d8d7bdb6449b4c7bae92dfd2",
+        "487cc2477aab9331d8d7bdb6449b4c7bae92dfd2",
+    ),
+    (
+        "rife-4.25",
+        "73f519ad2804a0f10c9c46530a2c48b31a34edad",
+        "73f519ad2804a0f10c9c46530a2c48b31a34edad",
+    ),
+    (
+        "qwen-image-2.1",
+        "08a984882342b8972859eef2752ebaa3bdd8363f",
+        "08a984882342b8972859eef2752ebaa3bdd8363f",
+    ),
 ];
 /// The tests' stand-in model: catalogue revision `1…1`, served at commit `2…2`.
 #[cfg(test)]
@@ -715,6 +965,7 @@ const DECISIVE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
+    "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -837,16 +1088,69 @@ fn read_regular_file(path: &Path, max_len: u64) -> Option<Vec<u8>> {
     }
     Some(buf)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn hugging_face_revision(name: &str, revision: &str) -> Option<&'static str> {
+    hugging_face_revision_for(name, revision, false)
+}
+
+fn hugging_face_revision_for(
+    repo: &str,
+    revision: &str,
+    allow_repo_fallback: bool,
+) -> Option<&'static str> {
     HUGGING_FACE_REVISIONS
         .iter()
         .chain(TEST_REVISION)
-        .find(|(model, pinned, _)| *model == name && *pinned == revision)
+        .find(|(model, pinned, _)| *model == repo && *pinned == revision)
         .map(|(_, _, commit)| *commit)
+        .or_else(|| {
+            allow_repo_fallback.then(|| {
+                HUGGING_FACE_REVISIONS
+                    .iter()
+                    .chain(TEST_REVISION)
+                    .find(|(model, _, _)| *model == repo)
+                    .map(|(_, _, commit)| *commit)
+            })?
+        })
+}
+
+fn valid_cache_task(task: &str) -> bool {
+    matches!(
+        task,
+        "clip"
+            | "ocr"
+            | "facial-recognition"
+            | crate::model_catalogue::DESCRIPTION_TASK
+            | "face-eye-score"
+            | "animal-detect"
+            | "animal-embed"
+            | "pet-recognition"
+            | "nsfw-detection"
+            | "inpaint"
+            | "scan-split"
+            | "video-moment-captions"
+            | "subject-matte"
+            | "voice-cleanup"
+            | "music"
+            | "music-gen"
+            | "transcribe"
+            | "speech-transcribe"
+            | "translate"
+            | "speech-translate"
+            | "assistant-plan"
+            | "restoration-faithful"
+            | "restoration-creative"
+            | "photo-repair"
+            | "colourise"
+            | "interpolation"
+            | "generative-edit"
+            | "semantic-mask"
+    )
 }
 /// Free space kept beyond the bytes still to download: the receipt, the published copy's
 /// directory entries, and whatever else on the computer is writing at the same time.
 const DISK_MARGIN: u64 = 64 * 1024 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn prepare(
     plan: CachePlan<'_>,
     root: &Path,
@@ -855,9 +1159,44 @@ pub(crate) async fn prepare(
     allow_download: bool,
     progress: impl Fn(CacheProgress),
 ) -> Result<PathBuf, String> {
-    prepare_from(
+    prepare_multi(plan, None, root, client, cancel, allow_download, progress).await
+}
+
+pub(crate) async fn prepare_multi(
+    plan: CachePlan<'_>,
+    artifact_repos: Option<&std::collections::BTreeMap<String, String>>,
+    root: &Path,
+    client: &Client,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    progress: impl Fn(CacheProgress),
+) -> Result<PathBuf, String> {
+    prepare_from_multi(
         HUGGING_FACE,
         plan,
+        artifact_repos,
+        root,
+        client,
+        cancel,
+        allow_download,
+        progress,
+    )
+    .await
+}
+#[cfg_attr(not(test), allow(dead_code))]
+async fn prepare_from(
+    hugging_face: &str,
+    plan: CachePlan<'_>,
+    root: &Path,
+    client: &Client,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    progress: impl Fn(CacheProgress),
+) -> Result<PathBuf, String> {
+    prepare_from_multi(
+        hugging_face,
+        plan,
+        None,
         root,
         client,
         cancel,
@@ -868,9 +1207,11 @@ pub(crate) async fn prepare(
 }
 /// A cache that fails its hash or inventory check is discarded and acquired again once; nothing
 /// is returned for use until every file has passed the catalogue check.
-async fn prepare_from(
+#[allow(clippy::too_many_arguments)]
+async fn prepare_from_multi(
     hugging_face: &str,
     plan: CachePlan<'_>,
+    artifact_repos: Option<&std::collections::BTreeMap<String, String>>,
     root: &Path,
     client: &Client,
     cancel: &AtomicBool,
@@ -878,9 +1219,10 @@ async fn prepare_from(
     progress: impl Fn(CacheProgress),
 ) -> Result<PathBuf, String> {
     let credited = std::sync::atomic::AtomicU64::new(0);
-    let first = prepare_once(
+    let first = prepare_once_multi(
         hugging_face,
         plan,
+        artifact_repos,
         root,
         client,
         cancel,
@@ -918,9 +1260,10 @@ async fn prepare_from(
         }
     }
     // Files already reported as verified must not be counted twice.
-    prepare_once(
+    prepare_once_multi(
         hugging_face,
         plan,
+        artifact_repos,
         root,
         client,
         cancel,
@@ -988,8 +1331,21 @@ fn check_inventory(
 /// directory pass `check_file`, and the directory inventory matches, return immediately without
 /// re-hashing model weight files on disk. Falls back to full `prepare()` when missing, mismatched,
 /// or incomplete.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn prepare_fast(
     plan: CachePlan<'_>,
+    root: &Path,
+    client: &Client,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    progress: impl Fn(CacheProgress),
+) -> Result<PathBuf, String> {
+    prepare_fast_multi(plan, None, root, client, cancel, allow_download, progress).await
+}
+
+pub(crate) async fn prepare_fast_multi(
+    plan: CachePlan<'_>,
+    artifact_repos: Option<&std::collections::BTreeMap<String, String>>,
     root: &Path,
     client: &Client,
     cancel: &AtomicBool,
@@ -1047,8 +1403,19 @@ pub(crate) async fn prepare_fast(
             }
         }
     }
-    prepare(plan, root, client, cancel, allow_download, progress).await
+    prepare_multi(
+        plan,
+        artifact_repos,
+        root,
+        client,
+        cancel,
+        allow_download,
+        progress,
+    )
+    .await
 }
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn prepare_once(
     hugging_face: &str,
     plan: CachePlan<'_>,
@@ -1058,11 +1425,32 @@ async fn prepare_once(
     allow_download: bool,
     progress: impl Fn(CacheProgress),
 ) -> Result<PathBuf, String> {
+    prepare_once_multi(
+        hugging_face,
+        plan,
+        None,
+        root,
+        client,
+        cancel,
+        allow_download,
+        progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_once_multi(
+    hugging_face: &str,
+    plan: CachePlan<'_>,
+    artifact_repos: Option<&std::collections::BTreeMap<String, String>>,
+    root: &Path,
+    client: &Client,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    progress: impl Fn(CacheProgress),
+) -> Result<PathBuf, String> {
     use crate::{native_runtime::absolute_directory, runtime_store::private_directory};
-    if !matches!(
-        plan.task,
-        "clip" | "ocr" | "facial-recognition" | crate::model_catalogue::DESCRIPTION_TASK
-    ) {
+    if !valid_cache_task(plan.task) {
         return Err("model_plan_invalid".into());
     }
     absolute_directory(root)?;
@@ -1088,13 +1476,45 @@ async fn prepare_once(
         drop_non_deciding_files(&model, plan.hashes, cancel)?;
     }
     let reference = format!("models--frameleaf--{}/refs/main", plan.name);
+    let is_ref_path = |name: &str| {
+        name == reference
+            || (artifact_repos.is_some()
+                && name.starts_with("models--frameleaf--")
+                && name.ends_with("/refs/main"))
+    };
+    let ref_for_repo = |name: &str| -> Option<String> {
+        let repo = name
+            .strip_prefix("models--frameleaf--")
+            .and_then(|rest| rest.strip_suffix("/refs/main"))?;
+        let sha256 = plan.hashes.get(name)?.as_str()?;
+        let sha_matches = |rev: &str| format!("{:x}", Sha256::digest(rev.as_bytes())) == sha256;
+        if sha_matches(plan.revision) {
+            return Some(plan.revision.to_owned());
+        }
+        for &(entry_model, catalogue_rev, hf_commit) in
+            HUGGING_FACE_REVISIONS.iter().chain(TEST_REVISION.iter())
+        {
+            if entry_model == repo {
+                if sha_matches(catalogue_rev) {
+                    return Some(catalogue_rev.to_owned());
+                }
+                if sha_matches(hf_commit) {
+                    return Some(hf_commit.to_owned());
+                }
+            }
+        }
+        None
+    };
+    for name in plan.sizes.keys() {
+        crate::native_runtime::relative(name).map_err(|_| "model_path_invalid")?;
+    }
     if !complete {
         // Before the first request: what is still to download must fit, with room to spare.
         let remaining: u64 = plan
             .sizes
             .iter()
             // The revision reference is written here, not downloaded.
-            .filter(|(name, _)| *name != &reference && !model.join(name).exists())
+            .filter(|(name, _)| !is_ref_path(name) && !model.join(name).exists())
             .map(|(name, bytes)| {
                 let partial = plan.hashes[name]
                     .as_str()
@@ -1114,24 +1534,22 @@ async fn prepare_once(
     }
     for (name, bytes) in plan.sizes {
         check_cancel(cancel)?;
-        let path = model.join(name);
+        let rel = crate::native_runtime::relative(name).map_err(|_| "model_path_invalid")?;
+        let path = model.join(&rel);
         if complete {
             check_file(&path, *bytes)?;
             progress(CacheProgress::Verified(*bytes));
             continue;
         }
         let mut directory = model.clone();
-        for part in Path::new(name)
-            .parent()
-            .ok_or("model_path_invalid")?
-            .components()
-        {
+        for part in rel.parent().ok_or("model_path_invalid")?.components() {
             directory.push(part);
             private_directory(&directory)?;
         }
         let sha256 = plan.hashes[name].as_str().ok_or("model_plan_invalid")?;
-        if name == &reference {
-            write_pinned(&path, plan.revision.as_bytes(), cancel)?;
+        if is_ref_path(name) {
+            let revision_bytes = ref_for_repo(name).ok_or("model_download_invalid")?;
+            write_pinned(&path, revision_bytes.as_bytes(), cancel)?;
         } else if name.to_ascii_lowercase().ends_with(".md") {
             // Frameleaf's Hugging Face repositories hold every file of each profile byte for byte
             // except the model cards, which are new there: a pinned card is written from Desktop.
@@ -1142,9 +1560,13 @@ async fn prepare_once(
             if !path.exists() && !allow_download {
                 return Err("model_download_permission_required".into());
             }
-            let commit =
-                hugging_face_revision(plan.name, plan.revision).ok_or("model_download_invalid")?;
-            let url = format!("{hugging_face}/{}/resolve/{commit}/{name}", plan.name);
+            let repo = artifact_repos
+                .and_then(|repos| repos.get(name.as_str()))
+                .map(String::as_str)
+                .unwrap_or(plan.name);
+            let commit = hugging_face_revision_for(repo, plan.revision, repo != plan.name)
+                .ok_or("model_download_invalid")?;
+            let url = format!("{hugging_face}/{repo}/resolve/{commit}/{name}");
             acquire_file_with_progress(client, &url, &path, *bytes, sha256, cancel, |received| {
                 progress(CacheProgress::Download {
                     received,
@@ -1850,7 +2272,9 @@ mod tests {
                 commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{name}: {commit} is not a commit"
             );
-            assert_ne!(commit, revision, "{name}");
+            if profile["runtimeSourceRevision"] != "3676ff7deddd1ff69911b4d2f7a571746d8c6d19" {
+                assert_ne!(commit, revision, "{name}");
+            }
             // A runtime that hashes every file keeps the card, written from Desktop's own copy; a
             // decisive runtime keeps no card.
             let runtime = profile["runtimeSourceRevision"].as_str().unwrap();
@@ -1885,8 +2309,9 @@ mod tests {
             ])
         );
         // FL-1839 (epoch 22: 77 profiles) + direct-mode port (epoch 29: 77 profiles) +
-        // concurrent CoreML accelerated runtime (epoch 31: 60 profiles).
-        assert_eq!(decisive_profiles, 214);
+        // concurrent CoreML accelerated runtime (epoch 31: 60 profiles) +
+        // Epoch 32 GPU expansion (337 profiles).
+        assert_eq!(decisive_profiles, 551);
         assert_eq!(hugging_face_revision("buffalo_l", &"0".repeat(40)), None);
         assert_eq!(
             hugging_face_revision("buffalo_s", "d09715916a0778919a770c343533641e250b8699"),

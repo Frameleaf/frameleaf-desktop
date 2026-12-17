@@ -530,7 +530,7 @@ pub(crate) fn photo_session_scope(saved: &SavedConnection) -> String {
     format!("{:x}", scope.finalize())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Features {
     pub enrollment: bool,
@@ -555,14 +555,56 @@ pub struct Features {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawCapabilitiesFeatures {
+    #[serde(flatten)]
+    base: Features,
+    #[serde(default)]
+    worker_protocol_v3: bool,
+    #[serde(default)]
+    render_admission: bool,
+    #[serde(default)]
+    hardware_transcode: bool,
+    #[serde(default)]
+    supported_workloads: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCapabilities {
+    protocol_version: u8,
+    server_id: String,
+    features: RawCapabilitiesFeatures,
+    #[serde(default)]
+    worker_protocol_v3: bool,
+}
+#[derive(Deserialize)]
+#[serde(from = "RawCapabilities")]
 pub struct Capabilities {
     pub protocol_version: u8,
     pub server_id: String,
     pub features: Features,
     /// Not from the server's reply: how far its clock is ahead of this computer's, read from the
     /// `Date` header of the response (`transport::clock_skew`).
-    #[serde(skip)]
     pub clock_skew_ms: i64,
+    pub(crate) worker_protocol_v3: bool,
+    pub(crate) render_admission: bool,
+    #[allow(dead_code)]
+    pub(crate) hardware_transcode: bool,
+    #[allow(dead_code)]
+    pub(crate) supported_workloads: Vec<String>,
+}
+impl From<RawCapabilities> for Capabilities {
+    fn from(raw: RawCapabilities) -> Self {
+        Self {
+            protocol_version: raw.protocol_version,
+            server_id: raw.server_id,
+            features: raw.features.base,
+            clock_skew_ms: 0,
+            worker_protocol_v3: raw.features.worker_protocol_v3 || raw.worker_protocol_v3,
+            render_admission: raw.features.render_admission,
+            hardware_transcode: raw.features.hardware_transcode,
+            supported_workloads: raw.features.supported_workloads,
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

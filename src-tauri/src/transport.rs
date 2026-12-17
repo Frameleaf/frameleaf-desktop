@@ -228,19 +228,33 @@ pub async fn enroll(
     enroll_with_identity(client, saved, &credentials::identity()?, clock_skew_ms).await
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnrollmentWireRequest<'a> {
+    #[serde(flatten)]
+    base: &'a crate::connection::EnrollmentRequest,
+    hardware_profile: crate::hardware_profile::DesktopHardwareProfile,
+    capabilities: Vec<&'static str>,
+}
+
 pub(crate) async fn enroll_with_identity(
     client: &Client,
     saved: &SavedConnection,
     identity: &crate::connection::DeviceIdentity,
     clock_skew_ms: i64,
 ) -> Result<Enrollment, String> {
-    let dto = identity.enrollment_at(
+    let base_dto = identity.enrollment_at(
         &saved.server_id,
         &saved.account_id,
         &saved.device_name,
         &saved.mode,
         clock_skew_ms,
     )?;
+    let dto = EnrollmentWireRequest {
+        base: &base_dto,
+        hardware_profile: crate::hardware_profile::probe_live(Default::default()),
+        capabilities: vec!["render"],
+    };
     let base = normalize_server(&saved.server)?;
     let response = client
         .post(base.join("api/desktop/devices/enroll").unwrap())
@@ -293,13 +307,15 @@ pub(crate) async fn issue_worker_session_as(
         .device_id
         .as_ref()
         .ok_or("desktop_enrollment_required")?;
-    let dto = crate::worker::session_request_at(
+    let mut dto = crate::worker::session_request_at(
         identity,
         &saved.server_id,
         &saved.account_id,
         device,
         clock_skew_ms,
     )?;
+    dto.hardware_profile = Some(crate::hardware_profile::probe_live(Default::default()));
+    dto.protocol_version = Some(3);
     let base = normalize_server(&saved.server)?;
     let response = client
         .post(base.join("api/desktop/devices/session").unwrap())

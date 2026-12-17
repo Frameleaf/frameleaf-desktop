@@ -53,17 +53,40 @@ fn tone_map(value: &str) -> bool {
             )
     })
 }
-/// Only `scale`, `format` and `tonemapx`, each once. None of them can name a file.
+fn valid_vaapi_device(value: &str) -> bool {
+    value.strip_prefix("/dev/dri/renderD").is_some_and(|rest| {
+        rest.len() == 3
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && rest.parse::<u16>().is_ok_and(|n| (120..=199).contains(&n))
+    })
+}
+
+fn safe_vaapi_scale(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'=' | b'-'))
+}
+
+/// Only `scale`, `format`, `hwupload`, `scale_vaapi`, and `tonemapx`, each once. None can name a file.
 fn filters(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
     let mut seen = BTreeSet::new();
     value.split(',').all(|filter| {
+        if filter == "hwupload" {
+            return seen.insert("hwupload");
+        }
         let Some((name, options)) = filter.split_once('=') else {
             return false;
         };
         seen.insert(name)
             && match name {
                 "scale" => scale(options),
-                "format" => options == "yuv420p",
+                "format" => matches!(options, "yuv420p" | "nv12" | "p010"),
+                "scale_vaapi" => safe_vaapi_scale(options),
                 "tonemapx" => tone_map(options),
                 _ => false,
             }
@@ -76,9 +99,58 @@ fn params(value: &str, allowed: impl Fn(&str, &str) -> bool) -> bool {
             .is_some_and(|(key, item)| seen.insert(key) && allowed(key, item))
     })
 }
+pub(crate) fn is_hardware_encoder_args(output_options: &[String]) -> bool {
+    output_options.windows(2).any(|pair| {
+        pair[0] == "-c:v"
+            && (pair[1].ends_with("_videotoolbox")
+                || pair[1].ends_with("_nvenc")
+                || pair[1].ends_with("_qsv")
+                || pair[1].ends_with("_vaapi")
+                || pair[1].ends_with("_amf"))
+    })
+}
+
+fn input_value_allowed(flag: &str, value: &str) -> Option<bool> {
+    Some(match flag {
+        "-hwaccel" => matches!(
+            value,
+            "cuda" | "qsv" | "videotoolbox" | "vaapi" | "d3d11va" | "dxva2" | "auto"
+        ),
+        "-hwaccel_output_format" => {
+            matches!(
+                value,
+                "cuda" | "qsv" | "vaapi" | "videotoolbox_vld" | "nv12" | "p010"
+            )
+        }
+        "-vaapi_device" => valid_vaapi_device(value),
+        _ => return None,
+    })
+}
+
 fn value_allowed(flag: &str, value: &str) -> Option<bool> {
     Some(match flag {
-        "-c:v" => ["libx264", "libx265", "vp9", "libsvtav1", "copy"].contains(&value),
+        "-c:v" => [
+            "libx264",
+            "libx265",
+            "vp9",
+            "libsvtav1",
+            "copy",
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_qsv",
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_vaapi",
+            "hevc_vaapi",
+            "av1_vaapi",
+            "h264_amf",
+            "hevc_amf",
+            "av1_amf",
+        ]
+        .contains(&value),
         "-c:a" => ["aac", "libopus", "mp3", "pcm_s16le", "copy"].contains(&value),
         "-map" => stream(value),
         "-map_metadata" => value == "-1",
@@ -98,12 +170,31 @@ fn value_allowed(flag: &str, value: &str) -> Option<bool> {
                 "veryfast",
                 "superfast",
                 "ultrafast",
+                "p1",
+                "p2",
+                "p3",
+                "p4",
+                "p5",
+                "p6",
+                "p7",
             ]
             .contains(&value)
                 || number(value, 4, 12)
         }
+        "-tune" => ["hq", "ll", "ull"].contains(&value),
+        "-rc" => ["vbr", "cbr", "constqp", "cqp", "vbr_peak"].contains(&value),
+        "-rc_mode" => ["CQP", "CBR", "VBR"].contains(&value),
+        "-quality" => ["speed", "balanced", "quality"].contains(&value),
+        "-profile:v" => ["main", "high", "main10"].contains(&value),
+        "-pix_fmt" => ["yuv420p", "nv12", "p010le"].contains(&value),
+        "-allow_sw" | "-realtime" | "-look_ahead" | "-spatial-aq" | "-temporal-aq" => {
+            matches!(value, "0" | "1")
+        }
+        "-cq" => number(value, 0, 51),
+        "-qp" | "-qp_i" | "-qp_p" => number(value, 0, 52),
+        "-global_quality" => number(value, 1, 51),
         "-cpu-used" => number(value, 0, 5),
-        "-crf" | "-q:v" => number(value, 0, 63),
+        "-crf" | "-q:v" => number(value, 0, 100),
         "-b:v" | "-minrate" | "-maxrate" | "-bufsize" => bitrate(value),
         "-threads" => number(value, 1, 1024),
         "-row-mt" => value == "1",
@@ -133,11 +224,25 @@ fn value_allowed(flag: &str, value: &str) -> Option<bool> {
     })
 }
 
-/// The server's options, checked. A software command has no input options at all.
-pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String>, String> {
+/// Validate input options (strictly whitelisted hwaccel flags) and output options (`SPEC.md` §2.4.B).
+pub(crate) fn validate_split(
+    input: &[String],
+    output: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
     let refused = || "transcode_options_refused".to_string();
-    if !input.is_empty() || output.len() > MAX_OPTIONS || !output.len().is_multiple_of(2) {
+    if input.len() > 12
+        || !input.len().is_multiple_of(2)
+        || output.len() > MAX_OPTIONS
+        || !output.len().is_multiple_of(2)
+    {
         return Err(refused());
+    }
+    let mut seen_input = BTreeSet::new();
+    for pair in input.as_chunks::<2>().0 {
+        let (flag, value) = (pair[0].as_str(), pair[1].as_str());
+        if input_value_allowed(flag, value) != Some(true) || !seen_input.insert(flag) {
+            return Err(refused());
+        }
     }
     let mut seen = BTreeSet::new();
     let mut maps = 0;
@@ -155,14 +260,32 @@ pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String
     if !(1..=2).contains(&maps) || !seen.contains("-c:v") || !seen.contains("-c:a") {
         return Err(refused());
     }
-    Ok(output.to_vec())
+    Ok((input.to_vec(), output.to_vec()))
+}
+
+/// The server's options, checked.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String>, String> {
+    validate_split(input, output).map(|(_, out)| out)
 }
 
 /// The whole command line. No shell is involved, and only this function names a path.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ffmpeg_args(
     input: &Path,
     output: &Path,
     pass_log: &Path,
+    options: &[String],
+    pass: Pass,
+) -> Vec<OsString> {
+    ffmpeg_args_with_input(input, output, pass_log, &[], options, pass)
+}
+
+pub(crate) fn ffmpeg_args_with_input(
+    input: &Path,
+    output: &Path,
+    pass_log: &Path,
+    input_options: &[String],
     options: &[String],
     pass: Pass,
 ) -> Vec<OsString> {
@@ -176,10 +299,11 @@ pub(crate) fn ffmpeg_args(
         "file,pipe",
         "-format_whitelist",
         INPUT_FORMATS,
-        "-i",
     ]
     .map(OsString::from)
     .into();
+    args.extend(input_options.iter().map(OsString::from));
+    args.push(OsString::from("-i"));
     args.push(input.into());
     args.extend(options.iter().map(OsString::from));
     let number = match pass {
@@ -442,7 +566,7 @@ mod tests {
         assert!(!accepted(&["-crf", "20"]), "repeated flag");
         assert!(!accepted(&["-map", "0:2"]), "third map");
         assert!(validate(&[], &swap("-map", "1:0")).is_err());
-        assert!(validate(&[], &swap("-c:v", "h264_nvenc")).is_err());
+        assert!(validate(&[], &swap("-c:v", "rawvideo")).is_err());
         assert!(validate(&[], &swap("-crf", "-1")).is_err());
         assert!(validate(&[], &swap("-crf", "+1")).is_err());
         assert!(validate(&[], &swap("-preset", "placebo")).is_err());
@@ -490,5 +614,75 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["-passlogfile", "/job/pass"]));
         assert_eq!(second.last().unwrap(), "/job/output.mp4");
+    }
+
+    #[test]
+    fn accepts_validated_hardware_encoders_and_input_options_while_rejecting_unsafe_vaapi_and_filters(
+    ) {
+        for codec in [
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_qsv",
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_vaapi",
+            "hevc_vaapi",
+            "av1_vaapi",
+            "h264_amf",
+            "hevc_amf",
+            "av1_amf",
+        ] {
+            let mut opts = base();
+            let pos = opts.iter().position(|f| *f == "-c:v").unwrap();
+            opts[pos + 1] = codec;
+            assert!(validate(&[], &list(&opts)).is_ok(), "{codec}");
+        }
+        assert!(validate_split(
+            &list(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+            &list(&[
+                "-c:v",
+                "h264_nvenc",
+                "-c:a",
+                "aac",
+                "-map",
+                "0:0",
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-cq",
+                "22",
+                "-spatial-aq",
+                "1",
+                "-temporal-aq",
+                "1",
+            ]),
+        )
+        .is_ok());
+        assert!(validate_split(
+            &list(&["-vaapi_device", "/dev/dri/renderD128", "-hwaccel", "vaapi"]),
+            &list(&[
+                "-c:v",
+                "h264_vaapi",
+                "-c:a",
+                "aac",
+                "-map",
+                "0:0",
+                "-qp",
+                "24",
+                "-rc_mode",
+                "CQP",
+                "-vf",
+                "format=nv12,hwupload,scale_vaapi=w=1280:h=-2",
+            ]),
+        )
+        .is_ok());
+        assert!(validate_split(&list(&["-vaapi_device", "/etc/passwd"]), &list(&base()),).is_err());
+        assert!(validate_split(&list(&["-hwaccel", "http://evil"]), &list(&base()),).is_err());
     }
 }

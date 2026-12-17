@@ -99,7 +99,8 @@ impl ApprovedProfile {
         progress: impl Fn(crate::model_cache::CacheProgress),
     ) -> Result<std::path::PathBuf, String> {
         let (hashes, sizes) = self.0.stored_artifacts()?;
-        crate::model_cache::prepare_fast(
+        let repos = self.0.artifact_repos();
+        crate::model_cache::prepare_fast_multi(
             crate::model_cache::CachePlan {
                 task: self.0.spec["models"][0]["task"]
                     .as_str()
@@ -109,6 +110,7 @@ impl ApprovedProfile {
                 hashes: &hashes,
                 sizes: &sizes,
             },
+            (!repos.is_empty()).then_some(&repos),
             root,
             client,
             cancel,
@@ -127,7 +129,8 @@ impl ApprovedProfile {
         progress: impl Fn(crate::model_cache::CacheProgress),
     ) -> Result<std::path::PathBuf, String> {
         let (hashes, sizes) = self.0.stored_artifacts()?;
-        crate::model_cache::prepare(
+        let repos = self.0.artifact_repos();
+        crate::model_cache::prepare_multi(
             crate::model_cache::CachePlan {
                 task: self.0.spec["models"][0]["task"]
                     .as_str()
@@ -137,6 +140,7 @@ impl ApprovedProfile {
                 hashes: &hashes,
                 sizes: &sizes,
             },
+            (!repos.is_empty()).then_some(&repos),
             root,
             client,
             cancel,
@@ -184,22 +188,44 @@ impl ProfileData {
     /// The profile's files this computer keeps for its runtime (`model_cache::stored`), with their
     /// SHA-256 and size. The model key and challenge still name every file of the profile.
     fn stored_artifacts(&self) -> Result<StoredArtifacts, String> {
-        let hashes = self.spec["models"][0]["artifacts"]
-            .as_object()
-            .ok_or_else(invalid)?;
+        let models = self.spec["models"].as_array().ok_or_else(invalid)?;
         let keep = |name: &String| crate::model_cache::stored(name, &self.runtime_source_revision);
+        let mut hashes = serde_json::Map::new();
+        for model in models {
+            let map = model["artifacts"].as_object().ok_or_else(invalid)?;
+            for (name, hash) in map {
+                if keep(name) {
+                    hashes.insert(name.clone(), hash.clone());
+                }
+            }
+        }
         Ok((
-            hashes
-                .iter()
-                .filter(|(name, _)| keep(name))
-                .map(|(name, hash)| (name.clone(), hash.clone()))
-                .collect(),
+            hashes,
             self.artifact_bytes
                 .iter()
                 .filter(|(name, _)| keep(name))
                 .map(|(name, bytes)| (name.clone(), *bytes))
                 .collect(),
         ))
+    }
+    fn artifact_repos(&self) -> BTreeMap<String, String> {
+        let mut repos = BTreeMap::new();
+        if let Some(models) = self.spec["models"].as_array() {
+            for model in models {
+                let Some(repo_name) = model["name"].as_str() else {
+                    continue;
+                };
+                let Some(artifacts) = model["artifacts"].as_object() else {
+                    continue;
+                };
+                for path in artifacts.keys() {
+                    repos
+                        .entry(path.clone())
+                        .or_insert_with(|| repo_name.to_owned());
+                }
+            }
+        }
+        repos
     }
     pub fn model_key(&self) -> &str {
         &self.model_key
@@ -230,10 +256,11 @@ impl ProfileData {
             return Err("model_challenge_invalid".into());
         }
         let mut spec = self.spec.clone();
-        let extension = if spec["fixtureKind"] == "text" {
-            "txt"
-        } else {
-            "png"
+        let extension = match spec["fixtureKind"].as_str() {
+            Some("text") => "txt",
+            Some("audio") => "wav",
+            Some("video") => "mp4",
+            _ => "png",
         };
         spec["fixtureFile"] = json!(format!("{id}.{extension}"));
         Ok((
@@ -243,7 +270,12 @@ impl ProfileData {
     }
     fn validate(&self) -> Result<(), String> {
         let object = self.spec.as_object().ok_or_else(invalid)?;
-        let fields: BTreeSet<_> = [
+        let protocol_version = self.spec["protocolVersion"].as_u64().ok_or_else(invalid)?;
+        if !matches!(protocol_version, 1 | 3) {
+            return Err(invalid());
+        }
+        let is_v3 = protocol_version == 3;
+        let mut fields: BTreeSet<_> = [
             "protocolVersion",
             "modelKey",
             "provider",
@@ -259,38 +291,63 @@ impl ProfileData {
         ]
         .into_iter()
         .collect();
-        // FD-31: a description runs in the runtime's own llama.cpp process; every other profile is ONNX.
         let description = self.workload == "description";
-        let mut fields = fields;
-        if description {
+        if (description && !is_v3) || (is_v3 && object.contains_key("engine")) {
             fields.insert("engine");
         }
-        if object.keys().map(String::as_str).collect::<BTreeSet<_>>() != fields
-            || !matches!(
+        let valid_workload = if is_v3 {
+            matches!(
+                self.workload.as_str(),
+                "clip"
+                    | "ocr"
+                    | "face"
+                    | "description"
+                    | "face-eye-score"
+                    | "animal-detect"
+                    | "animal-embed"
+                    | "nsfw-detection"
+                    | "inpaint"
+                    | "scan-split"
+                    | "video-moment-captions"
+                    | "subject-matte"
+                    | "voice-cleanup"
+                    | "music-gen"
+                    | "speech-transcribe"
+                    | "speech-translate"
+                    | "assistant-plan"
+                    | "restoration-faithful"
+                    | "restoration-creative"
+                    | "photo-repair"
+                    | "colourise"
+                    | "interpolation"
+                    | "generative-edit"
+                    | "semantic-mask"
+            )
+        } else {
+            matches!(
                 self.workload.as_str(),
                 "clip" | "ocr" | "face" | "description"
             )
-            || (description
-                && (self.spec["engine"] != "qwen-gguf"
-                    || self.spec["provider"] != "CPUExecutionProvider"
-                    || self.embedding_dimensions.is_some()))
-            || !is_digest(&self.runtime_source_revision, 40)
-            || self.spec["protocolVersion"] != 1
-            || self.spec["modelKey"] != self.model_key
-            || (self.workload == "clip"
-                && !self
-                    .embedding_dimensions
-                    .is_some_and(|n| (1..=65536).contains(&n)))
-            || (self.workload == "ocr" && self.embedding_dimensions.is_some())
-            || (self.workload == "face" && self.embedding_dimensions != Some(512))
-            || self.model_name.is_empty()
-            || self.model_name.len() > 128
-            || !self
-                .model_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            || !self.spec["entries"].is_object()
-            || !matches!(
+        };
+        let valid_provider = if is_v3 {
+            matches!(
+                self.spec["provider"].as_str(),
+                Some(
+                    "CPUExecutionProvider"
+                        | "CUDAExecutionProvider"
+                        | "CoreMLExecutionProvider"
+                        | "OpenVINOExecutionProvider"
+                        | "MIGraphXExecutionProvider"
+                        | "DmlExecutionProvider"
+                        | "nv_tensorrt_rtx"
+                        | "MetalExecutionProvider"
+                        | "VulkanExecutionProvider"
+                        | "ProGpuCuda"
+                        | "ProGpuMps"
+                )
+            )
+        } else {
+            matches!(
                 self.spec["provider"].as_str(),
                 Some(
                     "CPUExecutionProvider"
@@ -300,7 +357,45 @@ impl ProfileData {
                         | "MIGraphXExecutionProvider"
                 )
             )
+        };
+        let valid_engine = if is_v3 {
+            self.spec.get("engine").is_none_or(|engine| {
+                matches!(
+                    engine.as_str(),
+                    Some("qwen-gguf" | "onnx" | "whisper" | "ctranslate2" | "torch" | "pro-gpu")
+                )
+            })
+        } else {
+            !description
+                || (self.spec["engine"] == "qwen-gguf"
+                    && self.spec["provider"] == "CPUExecutionProvider"
+                    && self.embedding_dimensions.is_none())
+        };
+        if object.keys().map(String::as_str).collect::<BTreeSet<_>>() != fields
+            || !valid_workload
+            || !valid_engine
+            || !valid_provider
+            || !is_digest(&self.runtime_source_revision, 40)
+            || !is_digest(&self.model_snapshot_revision, 40)
+            || self.spec["modelKey"] != self.model_key
+            || (self.workload == "clip"
+                && !self
+                    .embedding_dimensions
+                    .is_some_and(|n| (1..=65536).contains(&n)))
+            || (!is_v3 && self.workload == "ocr" && self.embedding_dimensions.is_some())
+            || (!is_v3 && self.workload == "face" && self.embedding_dimensions != Some(512))
+            || self.model_name.is_empty()
+            || self.model_name.len() > 128
+            || !self
+                .model_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || !self.spec["entries"].is_object()
+            || !self.spec["expectedOutput"].is_object()
             || !self.spec["preprocessingSha256"]
+                .as_str()
+                .is_some_and(|v| is_digest(v, 64))
+            || !self.spec["fixtureSha256"]
                 .as_str()
                 .is_some_and(|v| is_digest(v, 64))
             || !self.spec["minMemoryBytes"]
@@ -322,159 +417,228 @@ impl ProfileData {
         let models = self.spec["models"]
             .as_array()
             .filter(|v| {
-                v.len()
-                    == if self.workload == "clip" || description {
-                        1
-                    } else {
-                        2
-                    }
+                if is_v3 {
+                    !v.is_empty() && v.len() <= 4
+                } else {
+                    v.len()
+                        == if self.workload == "clip" || description {
+                            1
+                        } else {
+                            2
+                        }
+                }
             })
             .ok_or_else(invalid)?;
-        let model = &models[0];
         let kind = self.spec["fixtureKind"].as_str().ok_or_else(invalid)?;
-        let family = match self.workload.as_str() {
-            "face" => "facial-recognition",
-            "description" => DESCRIPTION_TASK,
-            other => other,
-        };
-        if self.workload == "clip" {
-            let model_type = match kind {
-                "text" => "textual",
-                "image" => "visual",
-                _ => return Err(invalid()),
-            };
-            if model["name"] != self.model_name
-                || model["task"] != "clip"
-                || model["type"] != model_type
+        if !is_v3 && !matches!(kind, "text" | "image") {
+            return Err(invalid());
+        }
+        if is_v3 && !matches!(kind, "text" | "image" | "audio" | "video") {
+            return Err(invalid());
+        }
+
+        let mut merged_artifacts: BTreeMap<String, String> = BTreeMap::new();
+        for model in models {
+            let obj = model.as_object().ok_or_else(invalid)?;
+            if obj.len() != 4 {
+                return Err(invalid());
+            }
+            let m_name = model["name"].as_str().ok_or_else(invalid)?;
+            if m_name.is_empty()
+                || m_name.len() > 128
+                || !m_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             {
                 return Err(invalid());
             }
-            let entries = self.spec["entries"].as_object().ok_or_else(invalid)?;
-            let clip = self.spec["entries"]["clip"]
+            let artifacts = model["artifacts"]
                 .as_object()
+                .filter(|v| !v.is_empty() && v.len() <= 4096)
                 .ok_or_else(invalid)?;
-            if entries.len() != 1
-                || clip.len() != 1
-                || self.spec["entries"]["clip"][model_type]["modelName"] != self.model_name
+            for (path, hash) in artifacts {
+                let hash_str = hash
+                    .as_str()
+                    .filter(|v| is_digest(v, 64))
+                    .ok_or_else(invalid)?;
+                if !safe_path(path) {
+                    return Err(invalid());
+                }
+                if let Some(prev) = merged_artifacts.get(path) {
+                    if prev != hash_str {
+                        return Err(invalid());
+                    }
+                } else {
+                    merged_artifacts.insert(path.clone(), hash_str.to_owned());
+                }
+            }
+        }
+
+        if !is_v3 {
+            let model = &models[0];
+            let family = match self.workload.as_str() {
+                "face" => "facial-recognition",
+                "description" => DESCRIPTION_TASK,
+                other => other,
+            };
+            if self.workload == "clip" {
+                let model_type = match kind {
+                    "text" => "textual",
+                    "image" => "visual",
+                    _ => return Err(invalid()),
+                };
+                if model["name"] != self.model_name
+                    || model["task"] != "clip"
+                    || model["type"] != model_type
+                {
+                    return Err(invalid());
+                }
+                let entries = self.spec["entries"].as_object().ok_or_else(invalid)?;
+                let clip = self.spec["entries"]["clip"]
+                    .as_object()
+                    .ok_or_else(invalid)?;
+                if entries.len() != 1
+                    || clip.len() != 1
+                    || self.spec["entries"]["clip"][model_type]["modelName"] != self.model_name
+                {
+                    return Err(invalid());
+                }
+            } else if self.workload == "face" {
+                validate_face_entries(&self.spec["entries"], &self.model_name, kind)?;
+            } else if description {
+                let artifacts = model["artifacts"].as_object().ok_or_else(invalid)?;
+                if kind != "image"
+                    || model["type"] != "visual"
+                    || self.spec["entries"]
+                        != json!({ DESCRIPTION_TASK: { "visual": { "modelName": self.model_name, "options": {} } } })
+                    || !["visual/model.gguf", "visual/mmproj.gguf"]
+                        .iter()
+                        .all(|name| artifacts.contains_key(*name))
+                {
+                    return Err(invalid());
+                }
+            } else {
+                validate_ocr_entries(models, &self.spec["entries"], &self.model_name, kind)?;
+            }
+            if self.workload == "face"
+                && models
+                    .iter()
+                    .map(|model| model["type"].as_str().unwrap_or(""))
+                    .collect::<BTreeSet<_>>()
+                    != BTreeSet::from(["detection", "recognition"])
             {
                 return Err(invalid());
             }
-        } else if self.workload == "face" {
-            validate_face_entries(&self.spec["entries"], &self.model_name, kind)?;
-        } else if description {
-            let artifacts = model["artifacts"].as_object().ok_or_else(invalid)?;
-            if kind != "image"
-                || model["type"] != "visual"
-                || self.spec["entries"]
-                    != json!({ DESCRIPTION_TASK: { "visual": { "modelName": self.model_name, "options": {} } } })
-                || !["visual/model.gguf", "visual/mmproj.gguf"]
-                    .iter()
-                    .all(|name| artifacts.contains_key(*name))
+            if models.iter().any(|m| {
+                m["name"] != self.model_name
+                    || m["task"] != family
+                    || m["artifacts"] != model["artifacts"]
+            }) {
+                return Err(invalid());
+            }
+            let ref_path = format!("models--frameleaf--{}/refs/main", self.model_name);
+            if merged_artifacts.get(&ref_path).map(String::as_str)
+                != Some(digest(self.model_snapshot_revision.as_bytes()).as_str())
+                || self.artifact_bytes.get(&ref_path)
+                    != Some(&(self.model_snapshot_revision.len() as u64))
             {
                 return Err(invalid());
             }
         } else {
-            validate_ocr_entries(models, &self.spec["entries"], &self.model_name, kind)?;
+            let has_primary = models.iter().any(|m| m["name"] == self.model_name);
+            if !has_primary {
+                return Err(invalid());
+            }
+            let ref_path = format!("models--frameleaf--{}/refs/main", self.model_name);
+            if let Some(expected_hash) = merged_artifacts.get(&ref_path) {
+                if expected_hash != &digest(self.model_snapshot_revision.as_bytes())
+                    || self.artifact_bytes.get(&ref_path)
+                        != Some(&(self.model_snapshot_revision.len() as u64))
+                {
+                    return Err(invalid());
+                }
+            }
         }
-        if self.workload == "face"
-            && models
-                .iter()
-                .map(|model| model["type"].as_str().unwrap_or(""))
-                .collect::<BTreeSet<_>>()
-                != BTreeSet::from(["detection", "recognition"])
-        {
-            return Err(invalid());
-        }
-        if models.iter().any(|m| {
-            m.as_object().is_none_or(|o| o.len() != 4)
-                || m["name"] != self.model_name
-                || m["task"] != family
-                || m["artifacts"] != model["artifacts"]
-        }) {
-            return Err(invalid());
-        }
-        let artifacts = model["artifacts"]
-            .as_object()
-            .filter(|v| !v.is_empty() && v.len() <= 4096)
-            .ok_or_else(invalid)?;
-        if artifacts.keys().collect::<BTreeSet<_>>()
+
+        if merged_artifacts.keys().collect::<BTreeSet<_>>()
             != self.artifact_bytes.keys().collect::<BTreeSet<_>>()
         {
             return Err(invalid());
         }
-        let ref_path = format!("models--frameleaf--{}/refs/main", self.model_name);
-        if !is_digest(&self.model_snapshot_revision, 40)
-            || artifacts.get(&ref_path)
-                != Some(&json!(digest(self.model_snapshot_revision.as_bytes())))
-            || self.artifact_bytes.get(&ref_path)
-                != Some(&(self.model_snapshot_revision.len() as u64))
-        {
-            return Err(invalid());
-        }
+        let (max_file, max_total): (u64, u64) = if is_v3 {
+            (32 * 1024 * 1024 * 1024, 64 * 1024 * 1024 * 1024)
+        } else {
+            (16 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024)
+        };
         let mut folded = BTreeSet::new();
         let mut total = 0u64;
         for (name, bytes) in &self.artifact_bytes {
             total = total.checked_add(*bytes).ok_or_else(invalid)?;
             if !safe_path(name)
                 || !folded.insert(name.to_lowercase())
-                || *bytes > 16 * 1024 * 1024 * 1024
-                || total > 10 * 1024 * 1024 * 1024
-                || !artifacts[name].as_str().is_some_and(|v| is_digest(v, 64))
+                || *bytes > max_file
+                || total > max_total
             {
                 return Err(invalid());
             }
         }
-        let identity = json!({"protocolVersion":1,"entries":self.spec["entries"],"models":self.spec["models"],"preprocessingSha256":self.spec["preprocessingSha256"]});
-        if self.model_key
-            != format!(
-                "{}:{}",
-                self.workload,
-                digest(&serde_json::to_vec(&identity).map_err(|_| invalid())?)
-            )
-        {
+        let identity = json!({
+            "protocolVersion": protocol_version,
+            "entries": self.spec["entries"],
+            "models": self.spec["models"],
+            "preprocessingSha256": self.spec["preprocessingSha256"]
+        });
+        let canonical = serde_json_canonicalizer::to_vec(&identity).map_err(|_| invalid())?;
+        if self.model_key != format!("{}:{}", self.workload, digest(&canonical)) {
             return Err(invalid());
         }
-        if self.workload == "clip" {
-            let vector: Vec<f64> = serde_json::from_str(
-                self.spec["expectedOutput"]["clip"]
-                    .as_str()
-                    .ok_or_else(invalid)?,
-            )
-            .map_err(|_| invalid())?;
-            if Some(vector.len()) != self.embedding_dimensions
-                || vector.iter().any(|v| !v.is_finite())
-            {
-                return Err(invalid());
-            }
-        } else if self.workload == "face" {
-            validate_face_output(&self.spec["expectedOutput"])?;
-        } else if description {
-            validate_description_output(&self.spec["expectedOutput"])?;
-        } else {
-            validate_ocr_output(&self.spec["expectedOutput"])?;
-        }
+
         let fixture = self.fixture()?;
-        let output = self.spec["expectedOutput"]
-            .as_object()
-            .ok_or_else(invalid)?;
-        if description {
-            // One sentence, no image size: the binding reports none.
-            if fixture.len() < 24 || fixture[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
-                return Err(invalid());
-            }
-        } else if kind == "text" {
-            if output.len() != 1 || std::str::from_utf8(&fixture).is_err() {
-                return Err(invalid());
-            }
-        } else if output.len() != 3
-            || fixture.len() < 24
-            || fixture[..8] != [137, 80, 78, 71, 13, 10, 26, 10]
-            || self.spec["expectedOutput"]["imageWidth"]
-                != u32::from_be_bytes(fixture[16..20].try_into().map_err(|_| invalid())?)
-            || self.spec["expectedOutput"]["imageHeight"]
-                != u32::from_be_bytes(fixture[20..24].try_into().map_err(|_| invalid())?)
-        {
+        if kind == "text" && std::str::from_utf8(&fixture).is_err() {
             return Err(invalid());
+        }
+        if !is_v3 {
+            if self.workload == "clip" {
+                let vector: Vec<f64> = serde_json::from_str(
+                    self.spec["expectedOutput"]["clip"]
+                        .as_str()
+                        .ok_or_else(invalid)?,
+                )
+                .map_err(|_| invalid())?;
+                if Some(vector.len()) != self.embedding_dimensions
+                    || vector.iter().any(|v| !v.is_finite())
+                {
+                    return Err(invalid());
+                }
+            } else if self.workload == "face" {
+                validate_face_output(&self.spec["expectedOutput"])?;
+            } else if description {
+                validate_description_output(&self.spec["expectedOutput"])?;
+            } else {
+                validate_ocr_output(&self.spec["expectedOutput"])?;
+            }
+            let output = self.spec["expectedOutput"]
+                .as_object()
+                .ok_or_else(invalid)?;
+            if description {
+                // One sentence, no image size: the binding reports none.
+                if fixture.len() < 24 || fixture[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
+                    return Err(invalid());
+                }
+            } else if kind == "text" {
+                if output.len() != 1 || std::str::from_utf8(&fixture).is_err() {
+                    return Err(invalid());
+                }
+            } else if output.len() != 3
+                || fixture.len() < 24
+                || fixture[..8] != [137, 80, 78, 71, 13, 10, 26, 10]
+                || self.spec["expectedOutput"]["imageWidth"]
+                    != u32::from_be_bytes(fixture[16..20].try_into().map_err(|_| invalid())?)
+                || self.spec["expectedOutput"]["imageHeight"]
+                    != u32::from_be_bytes(fixture[20..24].try_into().map_err(|_| invalid())?)
+            {
+                return Err(invalid());
+            }
         }
         Ok(())
     }
@@ -740,7 +904,7 @@ fn parse_catalogue(raw: &str) -> Result<Vec<ProfileData>, String> {
     if catalogue.schema_version != 1
         || catalogue.epoch == 0
         || catalogue.profiles.is_empty()
-        || catalogue.profiles.len() > 512
+        || catalogue.profiles.len() > 4096
     {
         return Err(invalid());
     }
@@ -758,20 +922,30 @@ fn parse_catalogue(raw: &str) -> Result<Vec<ProfileData>, String> {
     Ok(catalogue.profiles)
 }
 #[cfg(test)]
+fn built_in_catalogue() -> Result<&'static [ProfileData], String> {
+    static CATALOGUE: std::sync::OnceLock<Result<Vec<ProfileData>, String>> =
+        std::sync::OnceLock::new();
+    match CATALOGUE.get_or_init(|| parse_catalogue(DATA)) {
+        Ok(profiles) => Ok(profiles.as_slice()),
+        Err(err) => Err(err.clone()),
+    }
+}
+#[cfg(test)]
 pub fn approved_profile(
     model_name: &str,
     entries: &Value,
     runtime_source_revision: &str,
     provider: &str,
 ) -> Result<Option<ApprovedProfile>, String> {
-    Ok(parse_catalogue(DATA)?
-        .into_iter()
+    Ok(built_in_catalogue()?
+        .iter()
         .find(|profile| {
             profile.model_name == model_name
                 && profile.spec["entries"] == *entries
                 && profile.runtime_source_revision == runtime_source_revision
                 && profile.spec["provider"] == provider
         })
+        .cloned()
         .map(ApprovedProfile))
 }
 
@@ -781,13 +955,14 @@ pub(crate) fn setup_profiles(
     source: &str,
     provider: &str,
 ) -> Result<Vec<ApprovedProfile>, String> {
-    Ok(parse_catalogue(DATA)?
-        .into_iter()
+    Ok(built_in_catalogue()?
+        .iter()
         .filter(|profile| {
             profile.model_name == name
                 && profile.runtime_source_revision == source
                 && profile.spec["provider"] == provider
         })
+        .cloned()
         .map(ApprovedProfile)
         .collect())
 }
@@ -1403,7 +1578,7 @@ mod tests {
                 .unwrap()
                 .is_none());
             assert!(
-                approved_profile(name, entries, source, "MIGraphXExecutionProvider")
+                approved_profile(name, entries, source, "UnknownExecutionProvider")
                     .unwrap()
                     .is_none()
             );
@@ -1617,7 +1792,8 @@ mod tests {
         let (epoch22, rest) = rest.split_at(77);
         let (server_builds, rest) = rest.split_at(54);
         let (epoch29, rest) = rest.split_at(77);
-        let (epoch30, epoch31) = rest.split_at(9);
+        let (epoch30, rest) = rest.split_at(9);
+        let (epoch31, epoch32) = rest.split_at(60);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1706,7 +1882,8 @@ mod tests {
             - server_builds.len()
             - epoch29.len()
             - epoch30.len()
-            - epoch31.len()]
+            - epoch31.len()
+            - epoch32.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -1821,6 +1998,18 @@ mod tests {
             assert_eq!(twin.artifact_bytes, original.artifact_bytes);
             assert_eq!(challenge(twin), challenge(original));
         }
+        // Epoch 32 (Desktop GPU Expansion): 337 multi-workload profiles across CPU/CUDA/CoreML/
+        // OpenVINO/DML/TensorRT-RTX/Metal/Vulkan/MIGraphX/ProGpuCuda/ProGpuMps.
+        assert_eq!(epoch32.len(), 337);
+        for profile in epoch32 {
+            assert_eq!(
+                profile.runtime_source_revision,
+                "3676ff7deddd1ff69911b4d2f7a571746d8c6d19"
+            );
+            assert!(profile
+                .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
+                .is_ok());
+        }
     }
     #[test]
     fn current_profiles_preserve_all_released_bindings_and_select_only_the_qualified_source() {
@@ -1906,7 +2095,10 @@ mod tests {
         let cpu = &profiles["cpu-ort"];
         let mut checked = 0;
         for (name, profile) in profiles {
-            if name == "cpu-ort" || profile["extra"] == cpu["extra"] {
+            if name == "cpu-ort"
+                || profile["extra"] == cpu["extra"]
+                || profile["optional"].as_bool() == Some(true)
+            {
                 continue;
             }
             let accelerated =

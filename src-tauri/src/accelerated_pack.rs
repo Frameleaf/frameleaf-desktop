@@ -36,11 +36,13 @@ use std::{
 
 /// Where the installer keeps the delivery manifests, beside the processor runtime.
 const DELIVERIES: &str = "accelerated";
+/// Separate directory for optional signed Pro GPU packs so they coexist with standard ORT GPU packs.
+pub(crate) const PRO_GPU_DIRECTORY: &str = "pro-gpu";
 /// The app's own folder for a downloaded pack, inside the worker's private data.
 const DIRECTORY: &str = "accelerated-pack";
 /// GitHub refuses a release file of 2 GiB or more.
 const PART_LIMIT: u64 = 2 * 1024 * 1024 * 1024 - 1;
-const PACK_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+const PACK_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 /// A delivery manifest lists the executable files of a pack, so it can be far larger than its
 /// few parts alone would make it.
 const DELIVERY_LIMIT: usize = 2 * 1024 * 1024;
@@ -50,8 +52,14 @@ const RELEASE: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "/"
 );
-/// Which pack is offered when a computer has the device for more than one.
-const PROVIDERS: [&str; 2] = ["CUDAExecutionProvider", "OpenVINOExecutionProvider"];
+/// Which standard ORT pack is offered when a computer has the device for more than one.
+const PROVIDERS: [&str; 3] = [
+    "CUDAExecutionProvider",
+    "OpenVINOExecutionProvider",
+    "MIGraphXExecutionProvider",
+];
+/// Optional Pro GPU packs stored in `PRO_GPU_DIRECTORY` (`SPEC.md` §2.5.A).
+const PRO_GPU_PROVIDERS: [&str; 2] = ["ProGpuCuda", "ProGpuMps"];
 /// Serializes changes to the unpacked pack between a download and the worker installing it.
 static READY: Mutex<()> = Mutex::new(());
 
@@ -141,7 +149,8 @@ impl Delivery {
             || !name_valid(&manifest.profile)
             || manifest.platform != os
             || manifest.architecture != arch
-            || !PROVIDERS.contains(&manifest.provider.as_str())
+            || (!PROVIDERS.contains(&manifest.provider.as_str())
+                && !PRO_GPU_PROVIDERS.contains(&manifest.provider.as_str()))
             || manifest.epoch < floor
             || manifest.epoch == 0
             || !digest_valid(&manifest.manifest_sha256, 64)
@@ -290,16 +299,221 @@ pub(crate) fn offer(bundle: &Path, probe: &dyn Probe) -> Option<Delivery> {
     offer_or_reason(bundle, probe).ok()
 }
 
+fn pro_gpu_candidate_with(
+    bundle: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+    probe: &dyn Probe,
+) -> Option<Delivery> {
+    let found = deliveries(bundle, keys, floor, os, arch);
+    PRO_GPU_PROVIDERS.iter().find_map(|provider| {
+        found
+            .iter()
+            .find(|delivery| {
+                delivery.provider() == *provider && device_eligible(provider, os, arch, probe)
+            })
+            .cloned()
+    })
+}
+fn pro_gpu_offer_or_reason_with(
+    bundle: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+    probe: &dyn Probe,
+) -> Result<Delivery, String> {
+    let delivery = pro_gpu_candidate_with(bundle, keys, floor, os, arch, probe)
+        .ok_or("accelerated_pack_unavailable")?;
+    if driver_outdated(delivery.provider(), os, probe) {
+        return Err("provider_driver_outdated".into());
+    }
+    Ok(delivery)
+}
+fn pro_gpu_offer_with(
+    bundle: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+    probe: &dyn Probe,
+) -> Option<Delivery> {
+    pro_gpu_offer_or_reason_with(bundle, keys, floor, os, arch, probe).ok()
+}
+fn pro_gpu_offer_or_reason(bundle: &Path, probe: &dyn Probe) -> Result<Delivery, String> {
+    let (floor, keys) =
+        crate::release_policy::trust().map_err(|_| "accelerated_pack_unavailable")?;
+    pro_gpu_offer_or_reason_with(
+        bundle,
+        &keys,
+        floor,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        probe,
+    )
+}
+pub(crate) fn pro_gpu_offer(bundle: &Path, probe: &dyn Probe) -> Option<Delivery> {
+    pro_gpu_offer_or_reason(bundle, probe).ok()
+}
+
 fn root(data: &Path) -> PathBuf {
     data.join(DIRECTORY)
 }
 fn ready(data: &Path) -> PathBuf {
     root(data).join("ready")
 }
+pub(crate) fn pro_gpu_root(data: &Path) -> PathBuf {
+    data.join(PRO_GPU_DIRECTORY)
+}
+pub(crate) fn pro_gpu_ready(data: &Path) -> PathBuf {
+    pro_gpu_root(data).join("ready")
+}
+/// Installable Pro GPU pack directory (`pro-gpu/ready`) when present and verified against release trust.
+#[allow(dead_code)]
+pub(crate) fn pro_gpu_installable(
+    bundle: &Path,
+    data: &Path,
+    probe: &dyn Probe,
+) -> Option<PathBuf> {
+    let (floor, keys) = crate::release_policy::trust().ok()?;
+    let delivery = pro_gpu_offer_with(
+        bundle,
+        &keys,
+        floor,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        probe,
+    )?;
+    let _guard = READY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = pro_gpu_ready(data);
+    (ready_matches_in(&dir, &delivery)
+        && verify_pro_gpu_ready(
+            &dir,
+            &keys,
+            floor,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+        .is_ok())
+    .then_some(dir)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedProGpuPack {
+    pub ready_dir: PathBuf,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub provider: String,
+    pub epoch: u64,
+}
+
+fn verify_pro_gpu_ready(
+    ready_dir: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+) -> Result<VerifiedProGpuPack, String> {
+    let raw = read_bounded(&ready_dir.join(ACCELERATED_MANIFEST), 8 * 1024 * 1024)
+        .map_err(|_| "accelerated_pack_missing".to_owned())?;
+    let sig_bytes = read_bounded(&ready_dir.join(ACCELERATED_SIGNATURE), 64)
+        .map_err(|_| "runtime_signature_invalid".to_owned())?;
+    let signature: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "runtime_signature_invalid".to_owned())?;
+    if !signed(&raw, &signature, keys) {
+        return Err("runtime_signature_invalid".into());
+    }
+    let manifest: PackManifest =
+        serde_json::from_slice(&raw).map_err(|_| "accelerated_pack_manifest_invalid")?;
+    if manifest.platform != os
+        || manifest.architecture != arch
+        || !PRO_GPU_PROVIDERS.contains(&manifest.provider.as_str())
+        || manifest.files.is_empty()
+        || manifest.files.len() > 100_000
+    {
+        return Err("accelerated_pack_manifest_invalid".into());
+    }
+    if manifest.epoch == 0 || manifest.epoch < floor {
+        return Err("accelerated_pack_epoch_mismatch".into());
+    }
+    Ok(VerifiedProGpuPack {
+        ready_dir: ready_dir.to_path_buf(),
+        provider: manifest.provider,
+        epoch: manifest.epoch,
+    })
+}
+
+pub(crate) fn verified_pro_gpu_ready(
+    data: &Path,
+    os: &str,
+    arch: &str,
+) -> Result<VerifiedProGpuPack, String> {
+    let (floor, keys) = crate::release_policy::trust()?;
+    verify_pro_gpu_ready(&pro_gpu_ready(data), &keys, floor, os, arch)
+}
+
+/// Inspect Pro GPU pack coexistence status in `PRO_GPU_DIRECTORY` without modifying standard `accelerated-pack/`.
+pub(crate) fn pro_gpu_status(
+    bundle: &Path,
+    data: &Path,
+    os: &str,
+    arch: &str,
+    probe: &dyn Probe,
+) -> crate::hardware_profile::DesktopProGpuPackStatus {
+    use crate::hardware_profile::{DesktopProGpuPackStatus, ProGpuPackBackend};
+
+    let backend = if os == "macos" && arch == "aarch64" {
+        Some(ProGpuPackBackend::Mps)
+    } else if matches!(os, "windows" | "linux")
+        && arch == "x86_64"
+        && device_eligible("ProGpuCuda", os, arch, probe)
+    {
+        Some(ProGpuPackBackend::Cuda)
+    } else {
+        None
+    };
+
+    let trust = crate::release_policy::trust();
+    let ready_dir = pro_gpu_ready(data);
+    let ready_present = fs::symlink_metadata(ready_dir.join(ACCELERATED_MANIFEST)).is_ok();
+    let (installed_manifest, error) = match (&trust, ready_present) {
+        (Ok((floor, keys)), true) => match verify_pro_gpu_ready(&ready_dir, keys, *floor, os, arch)
+        {
+            Ok(verified) => (Some(verified), None),
+            Err(code) => (None, Some(code)),
+        },
+        (Err(code), true) => (None, Some(code.clone())),
+        (_, false) => (None, None),
+    };
+
+    let available = backend.is_some()
+        || trust.ok().is_some_and(|(floor, keys)| {
+            deliveries(bundle, &keys, floor, os, arch).iter().any(|d| {
+                PRO_GPU_PROVIDERS.contains(&d.provider())
+                    && device_eligible(d.provider(), os, arch, probe)
+            })
+        });
+
+    DesktopProGpuPackStatus {
+        available,
+        installed: installed_manifest.is_some(),
+        backend,
+        version: installed_manifest.as_ref().map(|m| m.epoch.to_string()),
+        error,
+    }
+}
+
+fn ready_matches_in(ready_dir: &Path, delivery: &Delivery) -> bool {
+    read_bounded(&ready_dir.join(ACCELERATED_MANIFEST), 8 * 1024 * 1024)
+        .is_ok_and(|raw| format!("{:x}", Sha256::digest(raw)) == delivery.0.manifest_sha256)
+}
 /// The unpacked pack is the one this delivery describes.
 fn ready_matches(data: &Path, delivery: &Delivery) -> bool {
-    read_bounded(&ready(data).join(ACCELERATED_MANIFEST), 8 * 1024 * 1024)
-        .is_ok_and(|raw| format!("{:x}", Sha256::digest(raw)) == delivery.0.manifest_sha256)
+    ready_matches_in(&ready(data), delivery)
 }
 /// Remove a directory of ours without following a link that stands in its place.
 fn remove_tree(path: &Path) {
@@ -522,21 +736,19 @@ fn release_client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::limited(5))
 }
 
-/// Download every part into `parts/`, resuming what an earlier attempt left and checking each
-/// against the signed delivery manifest. `progress` hears the bytes of the whole pack received.
-async fn fetch_parts(
+async fn fetch_parts_in(
     delivery: &Delivery,
-    data: &Path,
+    store_root: &Path,
     client: &reqwest::Client,
     urls: &[String],
     cancel: &AtomicBool,
     progress: &(impl Fn(u64) + Sync),
 ) -> Result<(), String> {
-    let parts = root(data).join("parts");
+    let parts = store_root.join("parts");
     if urls.len() != delivery.0.parts.len() {
         return Err("accelerated_pack_download_invalid".into());
     }
-    private_directory(&root(data))?;
+    private_directory(store_root)?;
     private_directory(&parts)?;
     let mut done = 0u64;
     for (part, url) in delivery.0.parts.iter().zip(urls) {
@@ -555,6 +767,20 @@ async fn fetch_parts(
         progress(done);
     }
     Ok(())
+}
+
+/// Download every part into `parts/`, resuming what an earlier attempt left and checking each
+/// against the signed delivery manifest. `progress` hears the bytes of the whole pack received.
+#[cfg(test)]
+async fn fetch_parts(
+    delivery: &Delivery,
+    data: &Path,
+    client: &reqwest::Client,
+    urls: &[String],
+    cancel: &AtomicBool,
+    progress: &(impl Fn(u64) + Sync),
+) -> Result<(), String> {
+    fetch_parts_in(delivery, &root(data), client, urls, cancel, progress).await
 }
 
 /// The parts read as one stream, each checked again for its exact size and digest as it ends.
@@ -707,23 +933,22 @@ fn unpack_into(
     }
     Ok(())
 }
-/// Rebuild the pack from its downloaded parts and put it where the worker installs it from. The
-/// parts are removed once that succeeded, or when they can never make a pack.
-fn unpack(
+fn unpack_in(
     delivery: &Delivery,
-    data: &Path,
+    store_root: &Path,
     keys: &[VerifyingKey],
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let parts = root(data).join("parts");
-    let staging = root(data).join(format!("staging-{}", uuid::Uuid::new_v4()));
+    let parts = store_root.join("parts");
+    let staging = store_root.join(format!("staging-{}", uuid::Uuid::new_v4()));
+    let target_ready = store_root.join("ready");
     private_directory(&staging)?;
     let unpacked = unpack_into(delivery, &parts, &staging, keys, cancel).and_then(|()| {
         let _guard = READY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        remove_tree(&ready(data));
-        fs::rename(&staging, ready(data)).map_err(|_| "accelerated_pack_storage_failed".into())
+        remove_tree(&target_ready);
+        fs::rename(&staging, &target_ready).map_err(|_| "accelerated_pack_storage_failed".into())
     });
     match &unpacked {
         Ok(()) => remove_tree(&parts),
@@ -736,9 +961,20 @@ fn unpack(
     }
     unpacked
 }
+/// Rebuild the pack from its downloaded parts and put it where the worker installs it from. The
+/// parts are removed once that succeeded, or when they can never make a pack.
+#[cfg(test)]
+fn unpack(
+    delivery: &Delivery,
+    data: &Path,
+    keys: &[VerifyingKey],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    unpack_in(delivery, &root(data), keys, cancel)
+}
 /// Earlier attempts that were interrupted while unpacking.
-fn remove_stale_staging(data: &Path) {
-    for entry in fs::read_dir(root(data)).into_iter().flatten().flatten() {
+fn remove_stale_staging_in(store_root: &Path) {
+    for entry in fs::read_dir(store_root).into_iter().flatten().flatten() {
         if entry
             .file_name()
             .to_str()
@@ -751,8 +987,8 @@ fn remove_stale_staging(data: &Path) {
 
 /// Prunes stale part files and `.download-*` partials in `parts/` that do not belong to `delivery`,
 /// and returns how many bytes of the current delivery are already present on disk for resume.
-fn reconcile_parts(delivery: &Delivery, data: &Path) -> Result<u64, String> {
-    let parts_dir = root(data).join("parts");
+fn reconcile_parts_in(delivery: &Delivery, store_root: &Path) -> Result<u64, String> {
+    let parts_dir = store_root.join("parts");
     match fs::symlink_metadata(&parts_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err("accelerated_pack_storage_failed".into()),
@@ -886,17 +1122,23 @@ impl AcceleratedPack {
         data: &Path,
         notify: &(impl Fn(PackStatus) + Send + Sync),
     ) -> Result<(), String> {
-        private_directory(&root(data))?;
-        let _ = fs::remove_file(root(data).join("failure.json"));
-        let _ = fs::remove_file(root(data).join("declined"));
-        remove_stale_staging(data);
-        let already_received = reconcile_parts(delivery, data)?;
-        // The parts and the unpacked files exist side by side for a moment. Subtract bytes of the
-        // current delivery already on disk so resuming an interrupted download does not double-count.
-        // An unreadable volume decides nothing here: writing reports a full disk itself.
+        self.run_in(delivery, &root(data), notify).await
+    }
+
+    async fn run_in(
+        &self,
+        delivery: &Delivery,
+        store_root: &Path,
+        notify: &(impl Fn(PackStatus) + Send + Sync),
+    ) -> Result<(), String> {
+        private_directory(store_root)?;
+        let _ = fs::remove_file(store_root.join("failure.json"));
+        let _ = fs::remove_file(store_root.join("declined"));
+        remove_stale_staging_in(store_root);
+        let already_received = reconcile_parts_in(delivery, store_root)?;
         let remaining_download = delivery.bytes().saturating_sub(already_received);
         let needed = remaining_download.saturating_add(delivery.bytes());
-        if crate::host_storage::available_bytes(&root(data)).is_ok_and(|free| free < needed) {
+        if crate::host_storage::available_bytes(store_root).is_ok_and(|free| free < needed) {
             return Err("accelerated_pack_disk_space".into());
         }
         let urls = delivery
@@ -929,7 +1171,7 @@ impl AcceleratedPack {
             } => {
                 return Err("worker_setup_cancelled".into());
             }
-            fetched = fetch_parts(delivery, data, &client, &urls, &self.cancel, &progress) => {
+            fetched = fetch_parts_in(delivery, store_root, &client, &urls, &self.cancel, &progress) => {
                 fetched?;
             }
         }
@@ -943,13 +1185,338 @@ impl AcceleratedPack {
         if let Some(snapshot) = unpacking {
             notify(snapshot);
         }
-        let (delivery, data, cancel) = (delivery.clone(), data.to_path_buf(), self.cancel.clone());
+        let (delivery, store_root, cancel) = (
+            delivery.clone(),
+            store_root.to_path_buf(),
+            self.cancel.clone(),
+        );
         tauri::async_runtime::spawn_blocking(move || {
             let (_, keys) = crate::release_policy::trust()?;
-            unpack(&delivery, &data, &keys, &cancel)
+            unpack_in(&delivery, &store_root, &keys, &cancel)
         })
         .await
         .map_err(|_| "accelerated_pack_storage_failed")?
+    }
+}
+
+fn status_of_in(store_root: &Path, delivery: Option<&Delivery>) -> PackStatus {
+    let Some(delivery) = delivery else {
+        return PackStatus {
+            state: "none".into(),
+            ..PackStatus::default()
+        };
+    };
+    let failure = read_bounded(&store_root.join("failure.json"), 1024)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Failure>(&raw).ok())
+        .filter(|f| f.manifest_sha256 == delivery.0.manifest_sha256 && code_shaped(&f.code))
+        .map(|f| f.code);
+    let ready_ok = ready_matches_in(&store_root.join("ready"), delivery);
+    let state = if ready_ok {
+        "ready"
+    } else if failure.is_some() {
+        "failed"
+    } else {
+        "available"
+    };
+    let is_declined = read_bounded(&store_root.join("declined"), 64)
+        .is_ok_and(|raw| raw == delivery.0.manifest_sha256.as_bytes());
+    PackStatus {
+        state: state.into(),
+        provider: Some(delivery.provider().into()),
+        bytes: delivery.bytes(),
+        received_bytes: 0,
+        code: failure.filter(|_| state == "failed"),
+        declined: state == "available" && is_declined,
+        metered: false,
+    }
+}
+
+/// Optional on-demand Pro GPU pack (`pro-gpu-cuda` / `pro-gpu-mps`) stored in `PRO_GPU_DIRECTORY`
+/// (`pro-gpu/`) so it coexists cleanly with `accelerated-pack/` (`cuda-ort` / `coreml-ort`).
+#[derive(Default)]
+pub(crate) struct ProGpuPack(AcceleratedPack);
+
+impl ProGpuPack {
+    pub(crate) fn status(&self, bundle: &Path, data: &Path, probe: &dyn Probe) -> PackStatus {
+        if let Some(active) = self.0.active.lock().unwrap().clone() {
+            return active;
+        }
+        let store_root = pro_gpu_root(data);
+        match crate::release_policy::trust() {
+            Ok((floor, keys)) => match pro_gpu_offer_or_reason_with(
+                bundle,
+                &keys,
+                floor,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                probe,
+            ) {
+                Ok(delivery) => status_of_in(&store_root, Some(&delivery)),
+                Err(code) if code == "provider_driver_outdated" => {
+                    let delivery = pro_gpu_candidate_with(
+                        bundle,
+                        &keys,
+                        floor,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        probe,
+                    );
+                    PackStatus {
+                        state: "outdated".into(),
+                        provider: delivery.as_ref().map(|d| d.provider().into()),
+                        bytes: delivery.as_ref().map_or(0, Delivery::bytes),
+                        code: Some(code),
+                        ..PackStatus::default()
+                    }
+                }
+                Err(_) => status_of_in(&store_root, None),
+            },
+            Err(_) => status_of_in(&store_root, None),
+        }
+    }
+
+    pub(crate) fn decline(&self, bundle: &Path, data: &Path, probe: &dyn Probe) -> PackStatus {
+        if let Some(delivery) = pro_gpu_offer(bundle, probe) {
+            let store_root = pro_gpu_root(data);
+            if private_directory(&store_root).is_ok() {
+                let _ = fs::write(store_root.join("declined"), &delivery.0.manifest_sha256);
+            }
+        }
+        self.status(bundle, data, probe)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    pub(crate) async fn download(
+        &self,
+        bundle: PathBuf,
+        data: PathBuf,
+        notify: impl Fn(PackStatus) + Send + Sync + 'static,
+    ) -> Result<PackStatus, String> {
+        let probe = crate::provider_selection::Host;
+        let delivery = pro_gpu_offer_or_reason(&bundle, &probe)?;
+        let store_root = pro_gpu_root(&data);
+        if ready_matches_in(&pro_gpu_ready(&data), &delivery) {
+            return Ok(status_of_in(&store_root, Some(&delivery)));
+        }
+        let starting = PackStatus {
+            state: "downloading".into(),
+            provider: Some(delivery.provider().into()),
+            bytes: delivery.bytes(),
+            ..PackStatus::default()
+        };
+        struct ActiveGuard<'a>(&'a Mutex<Option<PackStatus>>);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.0.lock() {
+                    *active = None;
+                }
+            }
+        }
+        {
+            let mut active = self.0.active.lock().unwrap();
+            if active.is_some() {
+                return Err("accelerated_pack_busy".into());
+            }
+            *active = Some(starting.clone());
+        }
+        let _active_guard = ActiveGuard(&self.0.active);
+        self.0.cancel.store(false, Ordering::Release);
+        notify(starting);
+        let result = self.0.run_in(&delivery, &store_root, &notify).await;
+        if let Err(code) = &result {
+            if code != "worker_setup_cancelled"
+                && code_shaped(code)
+                && private_directory(&store_root).is_ok()
+            {
+                if let Ok(raw) = serde_json::to_vec(&Failure {
+                    manifest_sha256: delivery.0.manifest_sha256.clone(),
+                    code: code.clone(),
+                }) {
+                    let _ = fs::write(store_root.join("failure.json"), raw);
+                }
+            }
+        }
+        drop(_active_guard);
+        let status = status_of_in(&store_root, Some(&delivery));
+        notify(status.clone());
+        Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod pro_gpu_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct DummyProbe;
+    impl Probe for DummyProbe {
+        fn exists(&self, _path: &str) -> bool {
+            false
+        }
+        fn read(&self, _path: &str) -> Option<String> {
+            None
+        }
+        fn list(&self, _directory: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn variable(&self, _name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn pro_gpu_verification_rejects_unsigned_tampered_and_low_epoch_packs() {
+        let root_dir =
+            std::env::temp_dir().join(format!("frameleaf-pro-gpu-{}", uuid::Uuid::new_v4()));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(root_dir.clone());
+        let bundle = root_dir.join("bundle");
+        let data = root_dir.join("data");
+        let ready = pro_gpu_ready(&data);
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&ready).unwrap();
+
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let keys = vec![signing.verifying_key()];
+        let make_manifest = |provider: &str, epoch: u64| {
+            json!({
+                "schemaVersion": 1,
+                "protocolVersion": 1,
+                "epoch": epoch,
+                "platform": "macos",
+                "architecture": "aarch64",
+                "provider": provider,
+                "python": "python/bin/python3.12",
+                "sourceRevision": "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
+                "files": {
+                    "python/bin/python3.12": {
+                        "bytes": 4,
+                        "sha256": format!("{:x}", Sha256::digest(b"test"))
+                    }
+                }
+            })
+        };
+
+        // 1. Missing signature file is rejected.
+        let valid_raw = serde_json::to_vec(&make_manifest("ProGpuMps", 21)).unwrap();
+        fs::write(ready.join(ACCELERATED_MANIFEST), &valid_raw).unwrap();
+        assert_eq!(
+            verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap_err(),
+            "runtime_signature_invalid"
+        );
+
+        // 2. Valid signature and epoch >= floor passes.
+        let valid_sig = signing.sign(&valid_raw);
+        fs::write(ready.join(ACCELERATED_SIGNATURE), valid_sig.to_bytes()).unwrap();
+        let verified = verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap();
+        assert_eq!(verified.provider, "ProGpuMps");
+        assert_eq!(verified.epoch, 21);
+
+        // 3. Epoch below floor is rejected even when validly signed.
+        assert_eq!(
+            verify_pro_gpu_ready(&ready, &keys, 22, "macos", "aarch64").unwrap_err(),
+            "accelerated_pack_epoch_mismatch"
+        );
+
+        // 4. Non-ProGpu provider in pro-gpu/ directory is rejected even when validly signed.
+        let wrong_provider =
+            serde_json::to_vec(&make_manifest("CoreMLExecutionProvider", 21)).unwrap();
+        let wrong_sig = signing.sign(&wrong_provider);
+        fs::write(ready.join(ACCELERATED_MANIFEST), &wrong_provider).unwrap();
+        fs::write(ready.join(ACCELERATED_SIGNATURE), wrong_sig.to_bytes()).unwrap();
+        assert_eq!(
+            verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap_err(),
+            "accelerated_pack_manifest_invalid"
+        );
+    }
+
+    #[test]
+    fn pro_gpu_unpacks_into_separate_directory_from_accelerated_pack() {
+        let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root_dir = tmp.join(format!("frameleaf-pro-unpack-{}", uuid::Uuid::new_v4()));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(root_dir.clone());
+        let data = root_dir.join("data");
+        let pro_root = pro_gpu_root(&data);
+        let parts_dir = pro_root.join("parts");
+        fs::create_dir_all(&parts_dir).unwrap();
+        // Existing standard pack must remain untouched when unpacking pro-gpu.
+        let std_marker = ready(&data).join("standard-marker");
+        fs::create_dir_all(std_marker.parent().unwrap()).unwrap();
+        fs::write(&std_marker, b"keep-me").unwrap();
+
+        let signing = SigningKey::from_bytes(&[9u8; 32]);
+        let keys = vec![signing.verifying_key()];
+        let file_bytes = b"pro-payload";
+        let pack_manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "protocolVersion": 1,
+            "epoch": 21,
+            "platform": "macos",
+            "architecture": "aarch64",
+            "provider": "ProGpuMps",
+            "python": "python/bin/python3.12",
+            "sourceRevision": "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
+            "files": BTreeMap::from([(
+                "python/bin/python3.12",
+                json!({
+                    "bytes": file_bytes.len(),
+                    "sha256": format!("{:x}", Sha256::digest(file_bytes)),
+                })
+            )])
+        }))
+        .unwrap();
+        let sig = signing.sign(&pack_manifest).to_bytes();
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&pack_manifest);
+        combined.extend_from_slice(&sig);
+        combined.extend_from_slice(file_bytes);
+        fs::write(parts_dir.join("part-000"), &combined).unwrap();
+
+        let delivery = Delivery(Manifest {
+            schema_version: 1,
+            profile: "pro-gpu-mps".into(),
+            platform: "macos".into(),
+            architecture: "aarch64".into(),
+            provider: "ProGpuMps".into(),
+            epoch: 21,
+            manifest_sha256: format!("{:x}", Sha256::digest(&pack_manifest)),
+            manifest_bytes: pack_manifest.len() as u64,
+            bytes: combined.len() as u64,
+            executable: vec!["python/bin/python3.12".into()],
+            parts: vec![Part {
+                name: "part-000".into(),
+                bytes: combined.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&combined)),
+            }],
+        });
+
+        unpack_in(&delivery, &pro_root, &keys, &AtomicBool::new(false)).unwrap();
+        assert!(pro_gpu_ready(&data)
+            .join("payload/python/bin/python3.12")
+            .is_file());
+        assert!(pro_gpu_ready(&data).join(ACCELERATED_SIGNATURE).is_file());
+        assert_eq!(fs::read(&std_marker).unwrap(), b"keep-me");
+        let verified =
+            verify_pro_gpu_ready(&pro_gpu_ready(&data), &keys, 21, "macos", "aarch64").unwrap();
+        assert_eq!(verified.provider, "ProGpuMps");
+        assert!(pro_gpu_status(&root_dir, &data, "macos", "aarch64", &DummyProbe).available);
     }
 }
 

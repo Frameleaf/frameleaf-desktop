@@ -37,6 +37,9 @@ ACCELERATED_TARGETS = {
     "CoreMLExecutionProvider": {("macos", "aarch64")},
     "CUDAExecutionProvider": {("windows", "x86_64"), ("linux", "x86_64")},
     "OpenVINOExecutionProvider": {("windows", "x86_64"), ("linux", "x86_64")},
+    "MIGraphXExecutionProvider": {("linux", "x86_64")},
+    "ProGpuCuda": {("windows", "x86_64"), ("linux", "x86_64")},
+    "ProGpuMps": {("macos", "aarch64")},
 }
 # The server's lock takes onnxruntime-gpu from this explicit index (`onnxruntime-cuda12` in its
 # pyproject.toml): the CUDA 12 build, which PyPI no longer carries. Only that one package is
@@ -47,7 +50,10 @@ CUDA_FEED = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onn
 # `desktop-cuda` and `desktop-openvino` extras lock: the versions each provider library was built
 # against. A container has them in its image; a desktop has no installation of them.
 # Packages taken from an index of their own, as the server's lock does.
-FEED_PACKAGES = {"CUDAExecutionProvider": ("onnxruntime-gpu", CUDA_FEED)}
+FEED_PACKAGES = {
+    "CUDAExecutionProvider": ("onnxruntime-gpu", CUDA_FEED),
+    "ProGpuCuda": ("onnxruntime-gpu", CUDA_FEED),
+}
 
 
 
@@ -55,10 +61,9 @@ class BuildError(RuntimeError):
     pass
 
 
-# Server-only features (image description via torch/transformers, Studio captions via Whisper)
-# and the GUI OpenCV that rapidocr drags in beside headless; the desktop runs CLIP/OCR/face on
-# onnxruntime only. Every import of these in the ML package is optional. ~450 MB per platform.
-DESKTOP_UNUSED = ("torch", "torchvision", "transformers", "faster-whisper", "opencv-python")
+# Server-only features (image description via torch/transformers) and the GUI OpenCV that
+# rapidocr drags in beside headless; keep faster-whisper so speech workloads run cleanly.
+DESKTOP_UNUSED = ("torch", "torchvision", "transformers", "opencv-python")
 
 
 def sha256(path: Path) -> str:
@@ -581,7 +586,16 @@ def build(
     }.get(platform.machine(), "unsupported")
     if f"{system}-{architecture}" not in profile["targets"]:
         raise BuildError("runtime_target_unqualified")
-    if qwen is not None and (profile_name != "cpu-ort"):
+    qwen_capable = {
+        "cpu-ort",
+        "coreml-ort",
+        "cuda-ort",
+        "openvino-ort",
+        "rocm-ort",
+        "pro-gpu-cuda",
+        "pro-gpu-mps",
+    }
+    if qwen is not None and profile_name not in qwen_capable:
         raise BuildError("runtime_qwen_target_unqualified")
     # The processor manifest of an accelerated pack is the processor provider of the same
     # payload: the cpu-ort dependency set itself for CoreML, and for CUDA and OpenVINO the
@@ -679,7 +693,7 @@ def build(
             "export",
             "--frozen",
             "--extra",
-            profile["extra"],
+            profile.get("uvExtra", profile["extra"]),
             "--no-dev",
             "--no-emit-project",
             "--no-header",
@@ -687,10 +701,15 @@ def build(
         # The full lock still pins the setuptools that builds ANTLR, even once torch is pruned.
         locked = work / "locked-requirements.txt"
         run([*export, "--output-file", locked], cwd=ml, env=env)
+        pruned = (
+            ()
+            if profile_name in {"pro-gpu-cuda", "pro-gpu-mps"}
+            else DESKTOP_UNUSED
+        )
         run(
             [
                 *export,
-                *(arg for name in DESKTOP_UNUSED for arg in ("--prune", name)),
+                *(arg for name in pruned for arg in ("--prune", name)),
                 "--output-file",
                 requirements,
             ],

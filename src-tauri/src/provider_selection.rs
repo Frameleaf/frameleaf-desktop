@@ -35,7 +35,32 @@ const REMEMBERED: &str = "provider-failures.json";
 /// How Windows names an Intel or NVIDIA display adapter (the PCI vendor of its hardware id).
 const INTEL_ADAPTER: &str = "pci\\ven_8086&";
 const NVIDIA_ADAPTER: &str = "pci\\ven_10de&";
-const WORKLOADS: [&str; 4] = ["clip", "ocr", "face", "description"];
+const WORKLOADS: [&str; 24] = [
+    "clip",
+    "ocr",
+    "face",
+    "description",
+    "face-eye-score",
+    "animal-detect",
+    "animal-embed",
+    "nsfw-detection",
+    "inpaint",
+    "scan-split",
+    "video-moment-captions",
+    "subject-matte",
+    "voice-cleanup",
+    "music-gen",
+    "speech-transcribe",
+    "speech-translate",
+    "assistant-plan",
+    "restoration-faithful",
+    "restoration-creative",
+    "photo-repair",
+    "colourise",
+    "interpolation",
+    "generative-edit",
+    "semantic-mask",
+];
 
 /// What this computer has. Injected so each operating system's rule is tested on all of them.
 pub(crate) trait Probe {
@@ -47,6 +72,10 @@ pub(crate) trait Probe {
     /// case (`pci\ven_8086&dev_a7a0...`) and that driver's version. Empty anywhere else.
     fn adapters(&self) -> Vec<(String, String)> {
         Vec::new()
+    }
+    /// Maximum NVIDIA CUDA compute capability (major, minor) when CUDA is present.
+    fn nvidia_compute_capability(&self) -> Option<(u32, u32)> {
+        None
     }
 }
 /// The display adapter class of the Windows registry: one numbered key per adapter that has a
@@ -118,6 +147,33 @@ impl Probe for Host {
     fn adapters(&self) -> Vec<(String, String)> {
         display_adapters()
     }
+    fn nvidia_compute_capability(&self) -> Option<(u32, u32)> {
+        let profile = crate::hardware_profile::probe_live(Default::default());
+        crate::hardware_profile::max_nvidia_compute_capability(&profile)
+    }
+}
+
+/// Linux: the PCI device id of every AMD (PCI vendor 0x1002) display adapter.
+fn amd_cards(probe: &dyn Probe) -> Vec<String> {
+    let mut cards = probe.list("/sys/class/drm");
+    cards.sort();
+    cards
+        .iter()
+        .filter(|card| {
+            card.strip_prefix("card")
+                .is_some_and(|index| index.bytes().all(|b| b.is_ascii_digit()))
+                && probe
+                    .read(&format!("/sys/class/drm/{card}/device/vendor"))
+                    .is_some_and(|vendor| vendor.trim().eq_ignore_ascii_case("0x1002"))
+        })
+        .map(|card| {
+            probe
+                .read(&format!("/sys/class/drm/{card}/device/device"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        })
+        .collect()
 }
 
 /// Linux: the PCI device id of every Intel (PCI vendor 0x8086) display adapter.
@@ -148,13 +204,30 @@ fn intel_cards(probe: &dyn Probe) -> Vec<String> {
 pub(crate) fn device_eligible(provider: &str, os: &str, arch: &str, probe: &dyn Probe) -> bool {
     match (provider, os, arch) {
         // Every Apple Silicon Mac has a Metal GPU; the collector proves it did the work.
-        ("CoreMLExecutionProvider", "macos", "aarch64") => true,
+        (
+            "CoreMLExecutionProvider" | "MetalExecutionProvider" | "ProGpuMps",
+            "macos",
+            "aarch64",
+        ) => true,
         // The NVIDIA kernel driver publishes this while it is loaded.
-        ("CUDAExecutionProvider", "linux", "x86_64") => probe.exists("/proc/driver/nvidia/version"),
+        ("CUDAExecutionProvider" | "ProGpuCuda", "linux", "x86_64") => {
+            probe.exists("/proc/driver/nvidia/version")
+        }
         // The NVIDIA display driver installs its CUDA driver library into System32.
-        ("CUDAExecutionProvider", "windows", "x86_64") => probe
+        ("CUDAExecutionProvider" | "ProGpuCuda", "windows", "x86_64") => probe
             .variable("SystemRoot")
             .is_some_and(|root| probe.exists(&format!("{root}\\System32\\nvcuda.dll"))),
+        // TensorRT-RTX requires CUDA device + Ampere or newer (compute capability >= 8.0).
+        ("nv_tensorrt_rtx", "linux" | "windows", "x86_64") => {
+            device_eligible("CUDAExecutionProvider", os, arch, probe)
+                && probe
+                    .nvidia_compute_capability()
+                    .is_some_and(|cc| cc >= (8, 0))
+        }
+        // AMD ROCm / MIGraphX requires `/dev/kfd` plus an AMD display adapter on Linux x86_64.
+        ("MIGraphXExecutionProvider", "linux", "x86_64") => {
+            probe.exists("/dev/kfd") && !amd_cards(probe).is_empty()
+        }
         // An Intel (PCI vendor 0x8086) display adapter.
         ("OpenVINOExecutionProvider", "linux", "x86_64") => !intel_cards(probe).is_empty(),
         // FD-64: an Intel display adapter with its graphics driver installed. The pinned OpenVINO
@@ -165,6 +238,13 @@ pub(crate) fn device_eligible(provider: &str, os: &str, arch: &str, probe: &dyn 
             .adapters()
             .iter()
             .any(|(adapter, _)| adapter.starts_with(INTEL_ADAPTER)),
+        ("VulkanExecutionProvider", "macos", "aarch64") => true,
+        ("VulkanExecutionProvider", "linux", "x86_64") => {
+            probe.exists("/proc/driver/nvidia/version")
+                || !intel_cards(probe).is_empty()
+                || !amd_cards(probe).is_empty()
+        }
+        ("VulkanExecutionProvider", "windows", "x86_64") => !probe.adapters().is_empty(),
         _ => false,
     }
 }
@@ -229,11 +309,17 @@ pub(crate) fn device_identity(provider: &str, os: &str, probe: &dyn Probe) -> St
     };
     let facts = match (provider, os) {
         // CoreML and the Metal driver come with macOS: its version and build.
-        ("CoreMLExecutionProvider", "macos") => probe
+        (
+            "CoreMLExecutionProvider"
+            | "MetalExecutionProvider"
+            | "VulkanExecutionProvider"
+            | "ProGpuMps",
+            "macos",
+        ) => probe
             .read("/System/Library/CoreServices/SystemVersion.plist")
             .unwrap_or_default(),
         // The loaded NVIDIA driver's version and the model of each card it drives.
-        ("CUDAExecutionProvider", "linux") => {
+        ("CUDAExecutionProvider" | "ProGpuCuda" | "nv_tensorrt_rtx", "linux") => {
             let mut facts = probe
                 .read("/proc/driver/nvidia/version")
                 .unwrap_or_default();
@@ -253,11 +339,51 @@ pub(crate) fn device_identity(provider: &str, os: &str, probe: &dyn Probe) -> St
             }
             facts
         }
-        ("CUDAExecutionProvider", "windows") => adapters(NVIDIA_ADAPTER),
+        ("CUDAExecutionProvider" | "ProGpuCuda" | "nv_tensorrt_rtx", "windows") => {
+            adapters(NVIDIA_ADAPTER)
+        }
         ("OpenVINOExecutionProvider", "windows") => adapters(INTEL_ADAPTER),
+        ("VulkanExecutionProvider" | "DmlExecutionProvider", "windows") => {
+            let mut found: Vec<String> = probe
+                .adapters()
+                .into_iter()
+                .map(|(adapter, driver)| format!("{adapter} {driver}"))
+                .collect();
+            found.sort();
+            found.join("\n")
+        }
         // The Intel cards and the kernel that carries their driver.
         ("OpenVINOExecutionProvider", "linux") => {
             let cards = intel_cards(probe);
+            if cards.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}\n{}",
+                    cards.join("\n"),
+                    probe.read("/proc/sys/kernel/osrelease").unwrap_or_default()
+                )
+            }
+        }
+        ("MIGraphXExecutionProvider", "linux") => {
+            let cards = amd_cards(probe);
+            if cards.is_empty() || !probe.exists("/dev/kfd") {
+                String::new()
+            } else {
+                format!(
+                    "{}\n{}",
+                    cards.join("\n"),
+                    probe.read("/proc/sys/kernel/osrelease").unwrap_or_default()
+                )
+            }
+        }
+        ("VulkanExecutionProvider", "linux") => {
+            let mut cards = Vec::new();
+            cards.extend(intel_cards(probe));
+            cards.extend(amd_cards(probe));
+            let mut nv = probe.list("/proc/driver/nvidia/gpus");
+            nv.sort();
+            cards.extend(nv);
             if cards.is_empty() {
                 String::new()
             } else {
@@ -1191,8 +1317,22 @@ pub(crate) async fn open(
                 lane.installed.source_revision().to_owned(),
                 lane.installed.provider().to_owned(),
             );
+            let pro_gpu_status = crate::accelerated_pack::pro_gpu_status(
+                &paths.bundle,
+                &paths.data,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &Host,
+            );
+            let hardware_profile =
+                crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext {
+                    installed_engines: vec![provider.clone()],
+                    pro_gpu_pack: Some(pro_gpu_status),
+                    runtime_epoch: u32::try_from(lane.installed.epoch()).ok(),
+                    catalogue_epoch: None,
+                });
             match worker
-                .model_inventory(&source, &provider)
+                .model_inventory_v3(&source, &provider, Some(&hardware_profile))
                 .await
                 .and_then(|inventory| {
                     crate::worker_setup::inventory_profiles(&inventory, &source, &provider)

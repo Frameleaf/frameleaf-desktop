@@ -113,7 +113,9 @@ struct Grant {
 struct Job {
     id: String,
     claim_token: String,
+    input_options: Vec<String>,
     options: Vec<String>,
+    is_hardware: bool,
     two_pass: bool,
     frame_count: u64,
     source_bytes: u64,
@@ -178,7 +180,7 @@ fn read_progress(reader: impl BufRead, pass: Pass, frame_count: u64, progress: &
     }
 }
 /// How a job ended, and so what the server is told.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
     Uploaded,
     /// The server no longer gives this desktop the job: nothing to hand back.
@@ -199,14 +201,18 @@ fn admit(task: Task) -> Result<Job, (String, String, &'static str)> {
     if task.source_bytes == 0 || task.max_output_bytes == 0 || task.max_output_bytes > allowance {
         return refuse(&task, "input-invalid");
     }
-    let options = match transcode_args::validate(&task.input_options, &task.output_options) {
-        Ok(options) => options,
-        Err(_) => return refuse(&task, "encode-failed"),
-    };
+    let (input_options, options) =
+        match transcode_args::validate_split(&task.input_options, &task.output_options) {
+            Ok(pair) => pair,
+            Err(_) => return refuse(&task, "encode-failed"),
+        };
+    let is_hardware = transcode_args::is_hardware_encoder_args(&options);
     Ok(Job {
         id: task.id,
         claim_token: task.claim_token,
+        input_options,
         options,
+        is_hardware,
         two_pass: task.two_pass,
         frame_count: task.frame_count,
         source_bytes: task.source_bytes,
@@ -340,6 +346,9 @@ fn located_host() -> Option<Arc<Encoder>> {
     }
     known.0.clone()
 }
+pub(crate) fn locate_host_ffmpeg() -> Option<PathBuf> {
+    located_host().and_then(|enc| enc.ready().ok().map(|(_, f)| f.path))
+}
 fn forget_host() {
     *HOST.lock().unwrap_or_else(|poison| poison.into_inner()) = (None, Some(Instant::now()));
 }
@@ -354,6 +363,8 @@ async fn wait(period: Duration, signals: Signals<'_>) {
     }
 }
 
+const HW_ENCODE_COOLDOWN: Duration = Duration::from_secs(300);
+
 pub(crate) async fn run(
     worker: &WorkerTransport,
     data: &Path,
@@ -361,11 +372,12 @@ pub(crate) async fn run(
     signals: Signals<'_>,
 ) {
     let mut pack = pack.map(|ffmpeg| Arc::new(Encoder::Pack(Arc::new(ffmpeg))));
+    let mut hw_cooldown_until: Option<Instant> = None;
     let cleanup = data.to_path_buf();
     let _ = blocking(move || clean_after_crash(&cleanup)).await;
     let root = data.join(FOLDER);
     while !signals.over() {
-        let pause = turn(worker, &root, &mut pack, signals).await;
+        let pause = turn(worker, &root, &mut pack, &mut hw_cooldown_until, signals).await;
         wait(pause, signals).await;
     }
 }
@@ -374,6 +386,7 @@ async fn turn(
     worker: &WorkerTransport,
     root: &Path,
     pack: &mut Option<Arc<Encoder>>,
+    hw_cooldown_until: &mut Option<Instant>,
     signals: Signals<'_>,
 ) -> Duration {
     if signals.stop_work() {
@@ -430,6 +443,10 @@ async fn turn(
             return AFTER_ERROR;
         }
     };
+    if job.is_hardware && hw_cooldown_until.is_some_and(|until| Instant::now() < until) {
+        hand_back(worker, &job.id, &job.claim_token, "hardware_encode_failed").await;
+        return AFTER_ERROR;
+    }
     let package = ready.clone();
     let Some(Ok((lease, ffmpeg))) = blocking(move || package.ready()).await else {
         // Whichever it was is not offered again: asking for work it cannot do helps nobody.
@@ -440,7 +457,12 @@ async fn turn(
         hand_back(worker, &job.id, &job.claim_token, "cancelled").await;
         return AFTER_ERROR;
     };
-    convert(worker, root, &job, &ffmpeg, asked + LEASE, signals).await;
+    let end = convert(worker, root, &job, &ffmpeg, asked + LEASE, signals).await;
+    if end == End::HandBack("hardware_encode_failed") {
+        *hw_cooldown_until = Some(Instant::now() + HW_ENCODE_COOLDOWN);
+    } else if job.is_hardware && end == End::Uploaded {
+        *hw_cooldown_until = None;
+    }
     drop(lease);
     Duration::ZERO
 }
@@ -452,11 +474,11 @@ async fn convert(
     ffmpeg: &Ffmpeg,
     lease_ends: Instant,
     signals: Signals<'_>,
-) {
+) -> End {
     let (folder, id) = (root.to_path_buf(), job.id.clone());
     let Some(Ok(workspace)) = blocking(move || Workspace::create(&folder, &id)).await else {
         hand_back(worker, &job.id, &job.claim_token, "cancelled").await;
-        return;
+        return End::HandBack("cancelled");
     };
     // The side that loses is dropped here: that ends a transfer and kills the encoder.
     let progress = Arc::new(EncodeProgress::new());
@@ -471,6 +493,7 @@ async fn convert(
         hand_back(worker, &job.id, &job.claim_token, code).await;
     }
     let _ = blocking(move || drop(workspace)).await;
+    end
 }
 
 async fn hand_back(worker: &WorkerTransport, id: &str, claim_token: &str, code: &str) {
@@ -799,6 +822,7 @@ impl<T> LaunchGate<T> {
 }
 
 fn start_encoder(
+    input_options: &[String],
     options: &[String],
     folder: &Path,
     ffmpeg: &Path,
@@ -806,10 +830,11 @@ fn start_encoder(
     frame_count: u64,
     progress: Arc<EncodeProgress>,
 ) -> Result<RunningEncoder, ()> {
-    let args = transcode_args::ffmpeg_args(
+    let args = transcode_args::ffmpeg_args_with_input(
         &folder.join(INPUT),
         &folder.join(OUTPUT),
         &folder.join(PASS_LOG),
+        input_options,
         options,
         pass,
     );
@@ -867,23 +892,42 @@ async fn encode(
     progress: &Arc<EncodeProgress>,
     launches: &Arc<LaunchGate<RunningEncoder>>,
 ) -> Result<(), End> {
-    const FAILED: End = End::HandBack("encode-failed");
-    let (options, target, program) = (job.options.clone(), folder.to_path_buf(), ffmpeg.clone());
+    let failed = if job.is_hardware {
+        End::HandBack("hardware_encode_failed")
+    } else {
+        End::HandBack("encode-failed")
+    };
+    let (input_options, options, target, program) = (
+        job.input_options.clone(),
+        job.options.clone(),
+        folder.to_path_buf(),
+        ffmpeg.clone(),
+    );
     // Starting a process and writing its record touch the disk.
     let (frame_count, shared, gate) = (job.frame_count, progress.clone(), launches.clone());
     let launched = blocking(move || {
         gate.launch(|| {
-            program.launch(|path| start_encoder(&options, &target, path, pass, frame_count, shared))
+            program.launch(|path| {
+                start_encoder(
+                    &input_options,
+                    &options,
+                    &target,
+                    path,
+                    pass,
+                    frame_count,
+                    shared,
+                )
+            })
         })
     })
     .await
     .unwrap_or(false);
     if !launched {
-        return Err(FAILED);
+        return Err(failed);
     }
-    let mut running = launches.take().ok_or(FAILED)?;
+    let mut running = launches.take().ok_or(failed)?;
     let limit = job.max_output_bytes;
-    let room = working_room(limit, job.two_pass).ok_or(FAILED)?;
+    let room = working_room(limit, job.two_pass).ok_or(failed)?;
     let mut ticks = 0u32;
     let status = loop {
         match running.child.try_wait() {
@@ -892,7 +936,7 @@ async fn encode(
                 break status;
             }
             Ok(None) => {}
-            Err(_) => return Err(FAILED),
+            Err(_) => return Err(failed),
         }
         ticks = ticks.wrapping_add(1);
         if ticks.is_multiple_of(4) {
@@ -901,7 +945,7 @@ async fn encode(
                 .await
                 .unwrap_or(true)
             {
-                return Err(FAILED);
+                return Err(failed);
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -916,7 +960,7 @@ async fn encode(
             .await
             .unwrap_or(true)
     {
-        return Err(FAILED);
+        return Err(failed);
     }
     Ok(())
 }
@@ -1196,8 +1240,10 @@ mod tests {
             let job = Job {
                 id: Uuid::new_v4().to_string(),
                 claim_token: Uuid::new_v4().to_string(),
+                input_options: Vec::new(),
                 options: transcode_args::validate(&[], &strings(&command["outputOptions"]))
                     .unwrap(),
+                is_hardware: false,
                 two_pass,
                 frame_count: 48,
                 source_bytes: fs::metadata(source).unwrap().len(),

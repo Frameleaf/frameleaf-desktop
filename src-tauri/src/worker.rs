@@ -11,6 +11,12 @@ pub struct SessionRequest {
     pub request_id: String,
     pub timestamp: u64,
     pub signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_profile: Option<crate::hardware_profile::DesktopHardwareProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleeping: Option<bool>,
 }
 
 /// The time the server reads: this computer's clock corrected by `clock_skew_ms`
@@ -43,6 +49,9 @@ pub fn session_request_at(
         request_id: Uuid::new_v4().to_string(),
         timestamp: server_time(clock_skew_ms)?,
         signature: String::new(),
+        hardware_profile: None,
+        protocol_version: None,
+        sleeping: None,
     };
     request.signature = identity.sign(
         &[

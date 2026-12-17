@@ -2,12 +2,14 @@
 //! have left inference running, and on every failure that is not confined to one task.
 use crate::{
     ml_transport::{
-        AcceptedQualification, ClaimedTask, DirectTask, InputKind, WorkerFailure, WorkerTransport,
+        AcceptedQualification, ClaimedTask, DirectResultEnvelope, DirectTask, InputKind,
+        WorkerFailure, WorkerTransport, MAX_V3_BINARY_RESULT, MAX_V3_RESULT_PAYLOAD,
     },
     native_runtime::{NativeSidecar, QualifiedRuntime},
     runtime_store::InstalledRuntime,
     transport,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{
     multipart::{Form, Part},
     Client,
@@ -246,6 +248,7 @@ fn task_scoped(code: &str) -> bool {
             | "worker_input_invalid"
             | "worker_input_too_large"
             | "worker_text_invalid"
+            | "worker_runtime_options_invalid"
             | "runtime_prediction_refused"
             | "runtime_prediction_overloaded" // A status with no name the worker knows (a 4xx this app has never heard of, a 5xx from a
                                               // busy server) while fetching, heartbeating or reporting one task says nothing about the
@@ -262,6 +265,7 @@ fn failure_report(code: &str) -> WorkerFailure {
     match code {
         // The lease is handed back unfinished: stop, pause, sign-out, quit, or a wait for power.
         "worker_cancelled" => WorkerFailure::Cancelled,
+        "worker_runtime_options_invalid" => WorkerFailure::InvalidRuntimeOptions,
         "worker_input_invalid"
         | "worker_input_too_large"
         | "worker_text_invalid"
@@ -272,6 +276,427 @@ fn failure_report(code: &str) -> WorkerFailure {
         | "runtime_not_ready" => WorkerFailure::ModelUnavailable,
         _ => WorkerFailure::InferenceFailed,
     }
+}
+
+/// Validate per-workload `runtimeOptions` against strict Protocol v3 bounds (`SPEC.md` §2.2.C).
+/// Invalid options return `worker_runtime_options_invalid` -> `invalid-runtime-options` without
+/// withdrawing model qualification.
+pub(crate) fn validate_runtime_options(task: &DirectTask) -> Result<(), String> {
+    let Some(options) = task.runtime_options.as_ref() else {
+        return Ok(());
+    };
+    let invalid = || "worker_runtime_options_invalid".to_owned();
+    let obj = options.as_object().ok_or_else(invalid)?;
+    let workload = task.model_key.split_once(':').map(|(w, _)| w).unwrap_or("");
+
+    let check_keys =
+        |map: &serde_json::Map<String, Value>, allowed: &[&str]| -> Result<(), String> {
+            if map.keys().any(|k| !allowed.contains(&k.as_str())) {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+    let check_score = |v: &Value| -> Result<(), String> {
+        let score = v.as_f64().ok_or_else(invalid)?;
+        if !score.is_finite() || !(0.1..=1.0).contains(&score) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    let check_unit = |v: &Value| -> Result<(), String> {
+        let val = v.as_f64().ok_or_else(invalid)?;
+        if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    let check_string_list = |v: &Value, max_items: usize, max_len: usize| -> Result<(), String> {
+        let arr = v.as_array().ok_or_else(invalid)?;
+        if arr.len() > max_items {
+            return Err(invalid());
+        }
+        for item in arr {
+            let s = item.as_str().ok_or_else(invalid)?;
+            if s.is_empty()
+                || s.len() > max_len
+                || s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    };
+    let check_lang = |v: &Value, max_len: usize| -> Result<(), String> {
+        let s = v.as_str().ok_or_else(invalid)?;
+        if s.len() < 2
+            || s.len() > max_len
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+
+    match workload {
+        "ocr" => {
+            check_keys(
+                obj,
+                &[
+                    "detection",
+                    "recognition",
+                    "languageVariant",
+                    "detectionMinScore",
+                    "recognitionMinScore",
+                    "minScore",
+                    "maxResolution",
+                    "scoreMode",
+                ],
+            )?;
+            if let Some(det) = obj.get("detection") {
+                let det = det.as_object().ok_or_else(invalid)?;
+                check_keys(det, &["minScore", "maxResolution", "scoreMode"])?;
+                if let Some(score) = det.get("minScore") {
+                    check_score(score)?;
+                }
+                if let Some(res) = det.get("maxResolution") {
+                    let px = res.as_u64().ok_or_else(invalid)?;
+                    if !(512..=8192).contains(&px) {
+                        return Err(invalid());
+                    }
+                }
+                if let Some(mode) = det.get("scoreMode") {
+                    let s = mode.as_str().ok_or_else(invalid)?;
+                    if !matches!(s, "fast" | "slow") {
+                        return Err(invalid());
+                    }
+                }
+            }
+            if let Some(rec) = obj.get("recognition") {
+                let rec = rec.as_object().ok_or_else(invalid)?;
+                check_keys(rec, &["minScore"])?;
+                if let Some(score) = rec.get("minScore") {
+                    check_score(score)?;
+                }
+            }
+            if let Some(variant) = obj.get("languageVariant") {
+                let s = variant.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "LATIN" | "EN" | "KOREAN" | "ESLAV" | "EL" | "TH") {
+                    return Err(invalid());
+                }
+            }
+            for key in ["detectionMinScore", "recognitionMinScore", "minScore"] {
+                if let Some(score) = obj.get(key) {
+                    check_score(score)?;
+                }
+            }
+            if let Some(res) = obj.get("maxResolution") {
+                let px = res.as_u64().ok_or_else(invalid)?;
+                if !(512..=8192).contains(&px) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(mode) = obj.get("scoreMode") {
+                let s = mode.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "fast" | "slow") {
+                    return Err(invalid());
+                }
+            }
+        }
+        "face" | "face-eye-score" => {
+            check_keys(
+                obj,
+                &[
+                    "detection",
+                    "recognition",
+                    "computeEyeScore",
+                    "eyeScores",
+                    "minScore",
+                    "maxFaces",
+                ],
+            )?;
+            if let Some(det) = obj.get("detection") {
+                let det = det.as_object().ok_or_else(invalid)?;
+                check_keys(det, &["minScore"])?;
+                if let Some(score) = det.get("minScore") {
+                    check_score(score)?;
+                }
+            }
+            if let Some(rec) = obj.get("recognition") {
+                let rec = rec.as_object().ok_or_else(invalid)?;
+                check_keys(rec, &["eyeScores"])?;
+                if let Some(eye) = rec.get("eyeScores") {
+                    eye.as_bool().ok_or_else(invalid)?;
+                }
+            }
+            if let Some(eye) = obj.get("computeEyeScore") {
+                eye.as_bool().ok_or_else(invalid)?;
+            }
+            if let Some(eye) = obj.get("eyeScores") {
+                eye.as_bool().ok_or_else(invalid)?;
+            }
+            if let Some(score) = obj.get("minScore") {
+                check_score(score)?;
+            }
+            if let Some(mf) = obj.get("maxFaces") {
+                let n = mf.as_u64().ok_or_else(invalid)?;
+                if !(1..=256).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "description" | "video-moment-captions" | "assistant-plan" => {
+            check_keys(
+                obj,
+                &[
+                    "length",
+                    "maxTokens",
+                    "names",
+                    "look",
+                    "never",
+                    "tags",
+                    "maxTags",
+                    "extra",
+                    "template",
+                    "nsfwContext",
+                    "promptKind",
+                ],
+            )?;
+            if let Some(length) = obj.get("length") {
+                let s = length.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "short" | "medium" | "detailed") {
+                    return Err(invalid());
+                }
+            }
+            if let Some(max_tokens) = obj.get("maxTokens") {
+                let n = max_tokens.as_u64().ok_or_else(invalid)?;
+                if !(64..=1024).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(names) = obj.get("names") {
+                check_string_list(names, 64, 128)?;
+            }
+            if let Some(look) = obj.get("look") {
+                check_string_list(look, 32, 128)?;
+            }
+            if let Some(never) = obj.get("never") {
+                check_string_list(never, 32, 128)?;
+            }
+            if let Some(tags) = obj.get("tags") {
+                tags.as_bool().ok_or_else(invalid)?;
+            }
+            if let Some(max_tags) = obj.get("maxTags") {
+                let n = max_tags.as_u64().ok_or_else(invalid)?;
+                if !matches!(n, 3 | 6 | 12) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(extra) = obj.get("extra") {
+                let s = extra.as_str().ok_or_else(invalid)?;
+                if s.len() > 512 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(template) = obj.get("template") {
+                let s = template.as_str().ok_or_else(invalid)?;
+                if s.len() > 2048 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(nsfw) = obj.get("nsfwContext") {
+                let nsfw = nsfw.as_object().ok_or_else(invalid)?;
+                check_keys(nsfw, &["isNsfw"])?;
+                if let Some(flag) = nsfw.get("isNsfw") {
+                    flag.as_bool().ok_or_else(invalid)?;
+                }
+            }
+            if let Some(kind) = obj.get("promptKind") {
+                let s = kind.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "photo" | "video-moment") {
+                    return Err(invalid());
+                }
+            }
+        }
+        "clip" => {
+            check_keys(obj, &["language"])?;
+            if let Some(lang) = obj.get("language") {
+                let s = lang.as_str().ok_or_else(invalid)?;
+                if s.len() > 64 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "speech-transcribe" | "speech-translate" => {
+            check_keys(
+                obj,
+                &[
+                    "language",
+                    "sourceLanguage",
+                    "targetLanguage",
+                    "timestamps",
+                    "wordTimestamps",
+                    "diarize",
+                ],
+            )?;
+            for field in ["language", "sourceLanguage", "targetLanguage"] {
+                if let Some(lang) = obj.get(field) {
+                    check_lang(lang, 16)?;
+                }
+            }
+            for flag in ["timestamps", "wordTimestamps", "diarize"] {
+                if let Some(val) = obj.get(flag) {
+                    val.as_bool().ok_or_else(invalid)?;
+                }
+            }
+        }
+        "animal-detect" | "animal-embed" | "nsfw-detection" | "subject-matte" => {
+            check_keys(
+                obj,
+                &["detection", "minScore", "threshold", "maxDetections"],
+            )?;
+            if let Some(det) = obj.get("detection") {
+                let det = det.as_object().ok_or_else(invalid)?;
+                check_keys(det, &["minScore"])?;
+                if let Some(score) = det.get("minScore") {
+                    check_score(score)?;
+                }
+            }
+            for key in ["minScore", "threshold"] {
+                if let Some(score) = obj.get(key) {
+                    check_score(score)?;
+                }
+            }
+            if let Some(max_det) = obj.get("maxDetections") {
+                let n = max_det.as_u64().ok_or_else(invalid)?;
+                if !(1..=64).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "scan-split" => {
+            check_keys(obj, &["minAreaRatio", "maxPages"])?;
+            if let Some(ratio) = obj.get("minAreaRatio") {
+                let r = ratio.as_f64().ok_or_else(invalid)?;
+                if !r.is_finite() || !(0.01..=1.0).contains(&r) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(pages) = obj.get("maxPages") {
+                let n = pages.as_u64().ok_or_else(invalid)?;
+                if !(1..=32).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "voice-cleanup" => {
+            check_keys(obj, &["strength"])?;
+            if let Some(strength) = obj.get("strength") {
+                check_unit(strength)?;
+            }
+        }
+        "music-gen" => {
+            check_keys(
+                obj,
+                &[
+                    "prompt",
+                    "durationSeconds",
+                    "duration",
+                    "bpm",
+                    "mood",
+                    "seed",
+                ],
+            )?;
+            if let Some(prompt) = obj.get("prompt") {
+                let s = prompt.as_str().ok_or_else(invalid)?;
+                if s.len() > 1000 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            for key in ["durationSeconds", "duration"] {
+                if let Some(d) = obj.get(key) {
+                    let secs = d.as_f64().ok_or_else(invalid)?;
+                    if !secs.is_finite() || !(1.0..=300.0).contains(&secs) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            if let Some(bpm) = obj.get("bpm") {
+                let n = bpm.as_u64().ok_or_else(invalid)?;
+                if !(20..=300).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(mood) = obj.get("mood") {
+                let s = mood.as_str().ok_or_else(invalid)?;
+                if s.is_empty() || s.len() > 64 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(seed) = obj.get("seed") {
+                let n = seed.as_u64().ok_or_else(invalid)?;
+                if n > 2_147_483_647 {
+                    return Err(invalid());
+                }
+            }
+        }
+        "restoration-faithful"
+        | "restoration-creative"
+        | "photo-repair"
+        | "colourise"
+        | "interpolation"
+        | "generative-edit"
+        | "semantic-mask"
+        | "inpaint" => {
+            check_keys(
+                obj,
+                &[
+                    "prompt",
+                    "negativePrompt",
+                    "strength",
+                    "scale",
+                    "targetFps",
+                    "seed",
+                ],
+            )?;
+            if let Some(prompt) = obj.get("prompt") {
+                let s = prompt.as_str().ok_or_else(invalid)?;
+                if s.len() > 1000 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(neg) = obj.get("negativePrompt") {
+                let s = neg.as_str().ok_or_else(invalid)?;
+                if s.len() > 500 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(strength) = obj.get("strength") {
+                check_unit(strength)?;
+            }
+            if let Some(scale) = obj.get("scale") {
+                let s = scale.as_f64().ok_or_else(invalid)?;
+                if !s.is_finite() || !(1.0..=8.0).contains(&s) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(fps) = obj.get("targetFps") {
+                let f = fps.as_f64().ok_or_else(invalid)?;
+                if !f.is_finite() || !(12.0..=240.0).contains(&f) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(seed) = obj.get("seed") {
+                let n = seed.as_u64().ok_or_else(invalid)?;
+                if n > 2_147_483_647 {
+                    return Err(invalid());
+                }
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
 }
 /// The server no longer honours this lease, or the credential behind it: it hears nothing more
 /// about the task, neither a result nor a failure.
@@ -1360,12 +1785,97 @@ async fn complete_with_grace(
 ) -> Result<bool, String> {
     let shared_deadline =
         || *cleanup_deadline.get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
-    let complete = transport.complete_direct(task, value);
-    tokio::pin!(complete);
+
+    let submit_fut = async {
+        let kind = value.get("resultKind").and_then(Value::as_str);
+        match kind {
+            Some("binary-base64") => {
+                let encoded = value
+                    .get("resultBase64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "worker_result_invalid".to_owned())?;
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "worker_result_invalid".to_owned())?;
+                if bytes.len() > MAX_V3_BINARY_RESULT {
+                    let ack = transport
+                        .upload_task_artifact(&task.id, 0, None, &bytes)
+                        .await?;
+                    return transport
+                        .complete_direct_envelope(
+                            task,
+                            &DirectResultEnvelope::ArtifactUpload {
+                                artifact_id: &ack.artifact_id,
+                                sha256: &ack.sha256,
+                                bytes: ack.bytes,
+                                mime_type: value.get("mimeType").and_then(Value::as_str),
+                                metadata: value.get("metadata"),
+                            },
+                        )
+                        .await;
+                }
+                transport
+                    .complete_direct_envelope(
+                        task,
+                        &DirectResultEnvelope::BinaryBase64 {
+                            bytes: &bytes,
+                            mime_type: value.get("mimeType").and_then(Value::as_str),
+                            metadata: value.get("metadata"),
+                        },
+                    )
+                    .await
+            }
+            Some("artifact-upload") => {
+                if let Some(path_str) = value.get("artifactFile").and_then(Value::as_str) {
+                    let ack = transport
+                        .upload_task_artifact_file(&task.id, std::path::Path::new(path_str))
+                        .await;
+                    let _ = tokio::fs::remove_file(path_str).await;
+                    let ack = ack?;
+                    return transport
+                        .complete_direct_envelope(
+                            task,
+                            &DirectResultEnvelope::ArtifactUpload {
+                                artifact_id: &ack.artifact_id,
+                                sha256: &ack.sha256,
+                                bytes: ack.bytes,
+                                mime_type: value.get("mimeType").and_then(Value::as_str),
+                                metadata: value.get("metadata"),
+                            },
+                        )
+                        .await;
+                }
+                let encoded = value
+                    .get("resultBase64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "worker_result_invalid".to_owned())?;
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "worker_result_invalid".to_owned())?;
+                let ack = transport
+                    .upload_task_artifact(&task.id, 0, None, &bytes)
+                    .await?;
+                transport
+                    .complete_direct_envelope(
+                        task,
+                        &DirectResultEnvelope::ArtifactUpload {
+                            artifact_id: &ack.artifact_id,
+                            sha256: &ack.sha256,
+                            bytes: ack.bytes,
+                            mime_type: value.get("mimeType").and_then(Value::as_str),
+                            metadata: value.get("metadata"),
+                        },
+                    )
+                    .await
+            }
+            _ => transport.complete_direct(task, value).await,
+        }
+    };
+    tokio::pin!(submit_fut);
     if already_stopping || *cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
         let limit = shared_deadline();
         return if tokio::time::Instant::now() < limit {
-            tokio::time::timeout_at(limit, &mut complete)
+            tokio::time::timeout_at(limit, &mut submit_fut)
                 .await
                 .unwrap_or_else(|_| Err("worker_cancelled".to_owned()))
         } else {
@@ -1374,11 +1884,11 @@ async fn complete_with_grace(
     }
     tokio::select! {
         biased;
-        res = &mut complete => res,
+        res = &mut submit_fut => res,
         _ = wait_stop(cancel, stop_flag, stop_notify) => {
             let limit = shared_deadline();
             if tokio::time::Instant::now() < limit {
-                tokio::time::timeout_at(limit, &mut complete)
+                tokio::time::timeout_at(limit, &mut submit_fut)
                     .await
                     .unwrap_or_else(|_| Err("worker_cancelled".to_owned()))
             } else {
@@ -1508,10 +2018,20 @@ impl Drop for DirectLease {
     }
 }
 
+struct TempGrantGuard(Option<std::path::PathBuf>);
+impl Drop for TempGrantGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct LaneItem {
     task: DirectTask,
     lease: DirectLease,
     input: Vec<u8>,
+    temp_file: Option<std::path::PathBuf>,
     began: Instant,
 }
 
@@ -1570,7 +2090,12 @@ impl DirectLaneClient {
         input: Vec<u8>,
         duration: Duration,
     ) -> Result<Value, String> {
-        let form = Form::new().text("entries", task.config_json.clone());
+        let mut form = Form::new().text("entries", task.pure_config_json());
+        if let Some(opts) = &task.runtime_options {
+            let serialized = serde_json::to_string(opts)
+                .map_err(|_| "worker_runtime_options_invalid".to_owned())?;
+            form = form.text("runtimeOptions", serialized);
+        }
         let form = match task.input_kind {
             InputKind::Text => form.text(
                 "text",
@@ -1597,7 +2122,12 @@ impl DirectLaneClient {
                 true => "worker_execution_deadline",
                 false => "runtime_prediction_interrupted",
             })?;
-        let value: Value = match transport::json_limit(response, 4 * 1024 * 1024).await {
+        let limit = if task.protocol_version == Some(3) {
+            MAX_V3_RESULT_PAYLOAD
+        } else {
+            4 * 1024 * 1024
+        };
+        let value: Value = match transport::json_limit(response, limit).await {
             Ok(value) => value,
             Err(code)
                 if matches!(
@@ -1831,11 +2361,16 @@ impl DirectPredictor {
 
         let lane_count = self.clients.len();
         let mut lane_txs = Vec::with_capacity(lane_count);
+        let mut priority_txs = Vec::with_capacity(lane_count);
         let mut lane_rxs = Vec::with_capacity(lane_count);
+        let mut priority_rxs = Vec::with_capacity(lane_count);
         for _ in 0..lane_count {
             let (tx, rx) = mpsc::channel::<LaneItem>(16);
+            let (ptx, prx) = mpsc::channel::<LaneItem>(8);
             lane_txs.push(tx);
+            priority_txs.push(ptx);
             lane_rxs.push(rx);
+            priority_rxs.push(prx);
         }
         let (result_tx, mut result_rx) = mpsc::channel::<LaneOutcome>(32);
 
@@ -1854,11 +2389,12 @@ impl DirectPredictor {
 
         // 1) Spawn one independent inference pool per sidecar lane (GPU + CPU run in parallel!).
         let mut lane_handles = Vec::with_capacity(lane_count);
-        for (lane_index, ((lane, client), mut rx)) in self
+        for (lane_index, (((lane, client), mut rx), mut prx)) in self
             .children
             .iter()
             .zip(self.clients.iter().cloned())
             .zip(lane_rxs)
+            .zip(priority_rxs)
             .enumerate()
         {
             let lane_at_once = lane.at_once.max(1);
@@ -1870,101 +2406,122 @@ impl DirectPredictor {
             let stop_notify = stop_notify.clone();
             lane_handles.push(tokio::spawn(async move {
                 let mut active = FuturesUnordered::new();
+                let mut prx_open = true;
+                let mut rx_open = true;
                 loop {
                     let stopping =
                         *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire);
-                    tokio::select! {
+                    let next_item = tokio::select! {
                         biased;
                         Some(done) = active.next(), if !active.is_empty() => {
                             if result_tx.send(done).await.is_err() {
                                 break;
                             }
+                            continue;
                         }
-                        maybe = rx.recv(), if active.len() < lane_at_once || stopping => {
-                            let Some(LaneItem {
-                                mut task,
-                                mut lease,
-                                input,
-                                began,
-                            }) = maybe else {
-                                break;
-                            };
-                            task.input_base64 = None;
-                            // Do not start queued predictions once cancellation/stop is signalled.
-                            if *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
-                                let code = lease
-                                    .loss()
-                                    .unwrap_or_else(|| "worker_cancelled".to_owned());
-                                drop(lease);
-                                let done = LaneOutcome {
-                                    lane_index,
-                                    task,
-                                    lease: None,
-                                    began,
-                                    outcome: Err(code),
-                                };
-                                if result_tx.send(done).await.is_err() {
-                                    break;
+                        maybe = prx.recv(), if prx_open && (active.len() < lane_at_once + 1 || stopping) => {
+                            match maybe {
+                                Some(item) => item,
+                                None => {
+                                    prx_open = false;
+                                    continue;
                                 }
-                                continue;
                             }
-                            if let Some(code) = lease.loss() {
-                                drop(lease);
-                                let done = LaneOutcome {
-                                    lane_index,
-                                    task,
-                                    lease: None,
-                                    began,
-                                    outcome: Err(code),
-                                };
-                                if result_tx.send(done).await.is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if let Some((workload, _)) = task.model_key.split_once(':') {
-                                on_activity(Some(workload));
-                            }
-                            let client = client.clone();
-                            let transport = transport.clone();
-                            let mut task_cancel = lane_cancel.clone();
-                            let task_stop_flag = stop_flag.clone();
-                            let task_stop_notify = stop_notify.clone();
-                            active.push(async move {
-                                let outcome = match transport
-                                    .now()
-                                    .and_then(|now_ms| direct_execution_duration(&task, now_ms))
-                                {
-                                    Err(code) => Err(code),
-                                    Ok(duration) => {
-                                        let pred = client.predict(&task, input, duration);
-                                        tokio::pin!(pred);
-                                        tokio::select! {
-                                            biased;
-                                            _ = wait_stop(
-                                                &mut task_cancel,
-                                                &task_stop_flag,
-                                                &task_stop_notify,
-                                            ) => Err("worker_cancelled".to_owned()),
-                                            code = lease.wait_lost() => Err(code),
-                                            _ = tokio::time::sleep(duration) => {
-                                                Err("worker_execution_deadline".to_owned())
-                                            }
-                                            res = &mut pred => res,
-                                        }
-                                    }
-                                };
-                                let kept_lease = if outcome.is_ok() { Some(lease) } else { None };
-                                LaneOutcome {
-                                    lane_index,
-                                    task,
-                                    lease: kept_lease,
-                                    began,
-                                    outcome,
-                                }
-                            });
                         }
+                        maybe = rx.recv(), if rx_open && ((active.len() < lane_at_once && (!prx_open || prx.is_empty())) || stopping) => {
+                            match maybe {
+                                Some(item) => item,
+                                None => {
+                                    rx_open = false;
+                                    continue;
+                                }
+                            }
+                        }
+                        else => break,
+                    };
+                    let LaneItem {
+                        mut task,
+                        mut lease,
+                        input,
+                        temp_file,
+                        began,
+                    } = next_item;
+                    let _temp_guard = TempGrantGuard(temp_file);
+                    task.input_base64 = None;
+                    // Do not start queued predictions once cancellation/stop is signalled.
+                    if *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+                        let code = lease
+                            .loss()
+                            .unwrap_or_else(|| "worker_cancelled".to_owned());
+                        drop(lease);
+                        let done = LaneOutcome {
+                            lane_index,
+                            task,
+                            lease: None,
+                            began,
+                            outcome: Err(code),
+                        };
+                        if result_tx.send(done).await.is_err() {
+                            break;
+                        }
+                        continue;
                     }
+                    if let Some(code) = lease.loss() {
+                        drop(lease);
+                        let done = LaneOutcome {
+                            lane_index,
+                            task,
+                            lease: None,
+                            began,
+                            outcome: Err(code),
+                        };
+                        if result_tx.send(done).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some((workload, _)) = task.model_key.split_once(':') {
+                        on_activity(Some(workload));
+                    }
+                    let client = client.clone();
+                    let transport = transport.clone();
+                    let mut task_cancel = lane_cancel.clone();
+                    let task_stop_flag = stop_flag.clone();
+                    let task_stop_notify = stop_notify.clone();
+                    active.push(async move {
+                        let _guard = _temp_guard;
+                        let outcome = match transport
+                            .now()
+                            .and_then(|now_ms| direct_execution_duration(&task, now_ms))
+                        {
+                            Err(code) => Err(code),
+                            Ok(duration) => {
+                                let pred = client.predict(&task, input, duration);
+                                tokio::pin!(pred);
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_stop(
+                                        &mut task_cancel,
+                                        &task_stop_flag,
+                                        &task_stop_notify,
+                                    ) => Err("worker_cancelled".to_owned()),
+                                    code = lease.wait_lost() => Err(code),
+                                    _ = tokio::time::sleep(duration) => {
+                                        Err("worker_execution_deadline".to_owned())
+                                    }
+                                    res = &mut pred => res,
+                                }
+                            }
+                        };
+                        let kept_lease = if outcome.is_ok() { Some(lease) } else { None };
+                        LaneOutcome {
+                            lane_index,
+                            task,
+                            lease: kept_lease,
+                            began,
+                            outcome,
+                        }
+                    });
                 }
                 while let Some(done) = active.next().await {
                     if result_tx.send(done).await.is_err() {
@@ -2351,16 +2908,20 @@ impl DirectPredictor {
                     (hooks.on_running)(total);
 
                     // Start lease heartbeating immediately upon claim for every task in the batch.
+                    // Interactive tasks (priority >= 10) preempt background work.
                     let mut inline_ready = Vec::new();
                     let mut pending = VecDeque::new();
                     for task in tasks {
                         let lease = DirectLease::start(transport.clone(), task.clone());
-                        if task.input_base64.is_some() {
+                        if task.input_base64.is_some() && task.resolve_media_grant().is_none() {
                             inline_ready.push((task, lease));
+                        } else if task.is_interactive() {
+                            pending.push_front((task, lease));
                         } else {
                             pending.push_back((task, lease));
                         }
                     }
+                    inline_ready.sort_by_key(|(t, _)| std::cmp::Reverse(t.priority.unwrap_or(0)));
 
                     // Helper closure isn't needed for async dispatch: process inline tasks first
                     // (0 RTTs) and then stream non-inline downloads incrementally into lanes.
@@ -2375,9 +2936,11 @@ impl DirectPredictor {
                             } else if let Some(code) = lease.loss() {
                                 Err(code)
                             } else {
-                                task.decode_inline_input().and_then(|opt| {
-                                    opt.ok_or_else(|| "worker_input_invalid".to_owned())
-                                })
+                                task.decode_inline_input()
+                                    .and_then(|opt| {
+                                        opt.ok_or_else(|| "worker_input_invalid".to_owned())
+                                    })
+                                    .map(|bytes| (bytes, None))
                             };
                             Some((task, lease, res))
                         } else {
@@ -2419,7 +2982,29 @@ impl DirectPredictor {
                                                 &dl_stop_notify,
                                             ) => Err("worker_cancelled".to_owned()),
                                             code = lease.wait_lost() => Err(code),
-                                            res = t.input_direct(&task) => res,
+                                            res = async {
+                                                if let Some(grant) = task.resolve_media_grant() {
+                                                    if grant.bytes > 16 * 1024 * 1024 {
+                                                        let path = std::env::temp_dir().join(format!(
+                                                            "frameleaf-grant-{}-{}.bin",
+                                                            task.id,
+                                                            uuid::Uuid::new_v4()
+                                                        ));
+                                                        let verified = t.download_media_grant_to_file(&task, &path).await?;
+                                                        let descriptor = serde_json::json!({
+                                                            "kind": "media-grant",
+                                                            "mediaGrantPath": path.to_string_lossy(),
+                                                            "fileSha256": verified.file_sha256,
+                                                            "bytes": verified.bytes,
+                                                            "mimeType": verified.mime_type,
+                                                        })
+                                                        .to_string()
+                                                        .into_bytes();
+                                                        return Ok((descriptor, Some(path)));
+                                                    }
+                                                }
+                                                t.input_direct(&task).await.map(|b| (b, None))
+                                            } => res,
                                         };
                                         (task, lease, res)
                                     });
@@ -2432,6 +3017,9 @@ impl DirectPredictor {
                             break;
                         };
                         if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
+                            if let Ok((_, Some(path))) = input_res {
+                                let _ = std::fs::remove_file(path);
+                            }
                             let deadline = *cleanup_deadline
                                 .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
                             if !lease.loss().as_deref().is_some_and(lease_gone) {
@@ -2450,12 +3038,41 @@ impl DirectPredictor {
                             continue;
                         }
                         let input_res = match lease.loss() {
-                            Some(code) => Err(code),
+                            Some(code) => {
+                                if let Ok((_, Some(path))) = input_res {
+                                    let _ = std::fs::remove_file(path);
+                                }
+                                Err(code)
+                            }
                             None => input_res,
                         };
                         match input_res {
-                            Ok(bytes) => {
+                            Ok((bytes, temp_file)) => {
+                                if let Err(code) = validate_runtime_options(&task) {
+                                    if let Some(path) = temp_file {
+                                        let _ = std::fs::remove_file(path);
+                                    }
+                                    drop(lease);
+                                    (hooks.on_dropped)(&task.model_key, &code);
+                                    let _ = bounded_fail_direct(
+                                        &transport,
+                                        &task,
+                                        failure_report(&code),
+                                        None,
+                                    )
+                                    .await;
+                                    let left =
+                                        in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                    (hooks.on_running)(left);
+                                    settled_notify.notify_waiters();
+                                    continue;
+                                }
                                 if let Some(&lane) = self.model_to_lane.get(&task.model_key) {
+                                    let sender = if task.is_interactive() {
+                                        &priority_txs[lane]
+                                    } else {
+                                        &lane_txs[lane]
+                                    };
                                     let reserved = tokio::select! {
                                         biased;
                                         _ = wait_stop(
@@ -2464,7 +3081,7 @@ impl DirectPredictor {
                                             &stop_notify,
                                         ) => Err("worker_cancelled".to_owned()),
                                         code = lease.wait_lost() => Err(code),
-                                        permit = lane_txs[lane].reserve() => {
+                                        permit = sender.reserve() => {
                                             match permit {
                                                 Ok(permit) => Ok(permit),
                                                 Err(_) => {
@@ -2481,10 +3098,14 @@ impl DirectPredictor {
                                                 task,
                                                 lease,
                                                 input: bytes,
+                                                temp_file,
                                                 began,
                                             });
                                         }
                                         Err(code) => {
+                                            if let Some(path) = temp_file {
+                                                let _ = std::fs::remove_file(path);
+                                            }
                                             if code == "worker_cancelled" {
                                                 let deadline =
                                                     *cleanup_deadline.get_or_init(|| {
@@ -2527,6 +3148,9 @@ impl DirectPredictor {
                                         }
                                     }
                                 } else {
+                                    if let Some(path) = temp_file {
+                                        let _ = std::fs::remove_file(path);
+                                    }
                                     drop(lease);
                                     let _ = bounded_fail_direct(
                                         &transport,
@@ -2623,6 +3247,7 @@ impl DirectPredictor {
             stop_notify.notify_waiters();
         }
         drop(lane_txs);
+        drop(priority_txs);
         for handle in lane_handles {
             let _ = handle.await;
         }
