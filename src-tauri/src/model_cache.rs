@@ -891,8 +891,13 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "nsfw_image_detection-ONNX",
+        "c114e7b050d5564464415296e26767d833ea920c",
+        "c114e7b050d5564464415296e26767d833ea920c",
+    ),
+    (
+        "nsfw_image_detection-ONNX",
         "1ceb3c7fe1e9f3f2507e6df577437f23a9149fd5",
-        "1ceb3c7fe1e9f3f2507e6df577437f23a9149fd5",
+        "c114e7b050d5564464415296e26767d833ea920c",
     ),
     (
         "frameleaf-inpaint",
@@ -906,8 +911,8 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "frameleaf-florence2-sam2.1",
-        "ee5bba1d82bb8749febdf90f45e84b687142ba03",
-        "ee5bba1d82bb8749febdf90f45e84b687142ba03",
+        "831f018ba1a7687b8bcc89b685819e542606c074",
+        "831f018ba1a7687b8bcc89b685819e542606c074",
     ),
     (
         "deepfilternet3",
@@ -931,8 +936,13 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "whisper-large-v3",
+        "4ece0dd3662b54178d0abc4f0736bee4f9b3d8e4",
+        "4ece0dd3662b54178d0abc4f0736bee4f9b3d8e4",
+    ),
+    (
+        "whisper-large-v3",
         "edaa852ec7e145841d8ffdb056a99866b5f0a478",
-        "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+        "4ece0dd3662b54178d0abc4f0736bee4f9b3d8e4",
     ),
     (
         "whisper-large-v3-turbo",
