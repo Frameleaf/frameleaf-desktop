@@ -145,7 +145,8 @@ jobs:
                 sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
                 sudo apt-get update -qq
                 sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9 libcublas-dev-12-9
-                gpu_flags+=('-DCUDAToolkit_ROOT=/usr/local/cuda-12.9' "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,\$ORIGIN")
+                export PATH="/usr/local/cuda-12.9/bin:$PATH"
+                gpu_flags+=('-DCUDAToolkit_ROOT=/usr/local/cuda-12.9' '-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc' "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,\$ORIGIN")
               elif [ "$RUNNER_OS" = Windows ]; then
                 cuda_installer="$RUNNER_TEMP/cuda_12.9.0_windows_network.exe"
                 curl -fsSL -o "$cuda_installer" \
@@ -153,7 +154,7 @@ jobs:
                 "$cuda_installer" -s nvcc_12.9 cudart_12.9 cublas_dev_12.9
                 cuda_root="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9"
                 export PATH="$cuda_root/bin:$PATH"
-                gpu_flags+=("-DCUDAToolkit_ROOT=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9")
+                gpu_flags+=("-DCUDAToolkit_ROOT=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9" "-DCMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin/nvcc.exe")
               fi
               ;;
             openvino-ort|rocm-ort)
@@ -162,7 +163,7 @@ jobs:
                 curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
                 echo "deb https://packages.lunarg.com/vulkan/1.3.296 jammy main" | sudo tee /etc/apt/sources.list.d/lunarg-vulkan-jammy.list >/dev/null
                 sudo apt-get update -qq
-                sudo apt-get install -y --no-install-recommends libvulkan-dev shaderc vulkan-headers
+                sudo apt-get install -y --no-install-recommends libvulkan-dev shaderc vulkan-headers spirv-headers
                 gpu_flags+=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,\$ORIGIN")
               elif [ "$RUNNER_OS" = Windows ]; then
                 vk_installer="$RUNNER_TEMP/VulkanSDK-1.3.296.0-Installer.exe"
@@ -181,8 +182,10 @@ jobs:
             # Only the executable is staged: no OpenMP runtime beside it, and on Windows the static
             # C runtime (the launcher's PATH is System32 alone).
             '-DGGML_OPENMP=OFF' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
-            "${gpu_flags[@]}"
           )
+          if (( ${#gpu_flags[@]} > 0 )); then
+            options+=("${gpu_flags[@]}")
+          fi
           "${cmake[@]}" -S "$llama" -B "$llama/build" "${options[@]}"
           "${cmake[@]}" --build "$llama/build" --config Release --target llama-server --parallel 4
           out="$RUNNER_TEMP/llama-server"
