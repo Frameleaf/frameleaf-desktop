@@ -879,7 +879,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
    epoch than the latest `frameleaf-v<version>` server release (Desktop is
-   currently at epoch 31). The
+   currently at epoch 32). The
    release only refuses a catalogue ahead of the server; one behind it still
    fails the parity check above, so copy the server's catalogue first.
 3. **Merge everything that ships, including the version change**, to `main`.

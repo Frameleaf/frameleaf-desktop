@@ -1793,6 +1793,25 @@ fn resolve_contained_artifact(
     Ok(canon_file)
 }
 
+fn own_contained_artifact(
+    value: &Value,
+    allowed_root: Option<&Path>,
+) -> Result<TempGrantGuard, String> {
+    let kind = value.get("resultKind").and_then(Value::as_str);
+    if kind == Some("artifact-upload") {
+        if let Some(artifact_val) = value.get("artifactFile") {
+            let path_str = artifact_val
+                .as_str()
+                .ok_or_else(|| "worker_result_invalid".to_owned())?;
+            return Ok(TempGrantGuard(Some(resolve_contained_artifact(
+                path_str,
+                allowed_root,
+            )?)));
+        }
+    }
+    Ok(TempGrantGuard(None))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn complete_with_grace(
     transport: &WorkerTransport,
@@ -1809,19 +1828,7 @@ async fn complete_with_grace(
         || *cleanup_deadline.get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
 
     let kind = value.get("resultKind").and_then(Value::as_str);
-    let verified_artifact = if kind == Some("artifact-upload") {
-        if let Some(artifact_val) = value.get("artifactFile") {
-            let path_str = artifact_val
-                .as_str()
-                .ok_or_else(|| "worker_result_invalid".to_owned())?;
-            Some(resolve_contained_artifact(path_str, allowed_artifact_root)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let _artifact_guard = TempGrantGuard(verified_artifact.clone());
+    let _artifact_guard = own_contained_artifact(value, allowed_artifact_root)?;
 
     let submit_fut = async {
         match kind {
@@ -1862,7 +1869,7 @@ async fn complete_with_grace(
                     .await
             }
             Some("artifact-upload") => {
-                if let Some(ref artifact_path) = verified_artifact {
+                if let Some(ref artifact_path) = _artifact_guard.0 {
                     let ack = transport
                         .upload_task_artifact_file(&task.id, artifact_path)
                         .await?;
@@ -2637,7 +2644,13 @@ impl DirectPredictor {
                                     let model_key = task.model_key.clone();
                                     let settled = match outcome {
                                         Ok(value) => {
-                                            if let Some(code) =
+                                            let _lease_loss_artifact_guard =
+                                                own_contained_artifact(
+                                                    &value,
+                                                    lane_scratch.as_deref(),
+                                                )
+                                                .ok();
+                                            let outcome_res = if let Some(code) =
                                                 lease.as_ref().and_then(DirectLease::loss)
                                             {
                                                 Err(code)
@@ -2676,7 +2689,9 @@ impl DirectPredictor {
                                                     }
                                                 }
                                                 Ok(sent)
-                                            }
+                                            };
+                                            drop(_lease_loss_artifact_guard);
+                                            outcome_res
                                         }
                                         Err(code) => {
                                             if !lease_gone(&code) {
@@ -2967,17 +2982,17 @@ impl DirectPredictor {
                     let total = in_hand.fetch_add(batch_len, Ordering::AcqRel) + batch_len;
                     (hooks.on_running)(total);
 
-                    // Start lease heartbeating immediately upon claim for every valid task in the batch.
-                    // Validate runtimeOptions BEFORE decoding inline payloads or scheduling grant downloads.
-                    // Interactive tasks (priority >= 10) preempt background work.
+                    // Validate runtimeOptions BEFORE decoding inline payloads or scheduling grant downloads,
+                    // and start leases for EVERY valid task in the batch BEFORE awaiting invalid-task reports.
                     let mut inline_ready = Vec::new();
                     let mut pending = VecDeque::new();
+                    let mut invalid_tasks: Vec<(DirectTask, String)> = Vec::new();
                     let mut grant_io_failures: u32 = 0;
-                    let mut tasks_iter = tasks.into_iter();
-                    while let Some(task) = tasks_iter.next() {
-                        if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
-                            let deadline = *cleanup_deadline
-                                .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+
+                    if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
+                        let deadline = *cleanup_deadline
+                            .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                        for task in tasks {
                             let report = if validate_runtime_options(&task).is_err() {
                                 failure_report("worker_runtime_options_invalid")
                             } else {
@@ -2988,26 +3003,57 @@ impl DirectPredictor {
                             let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                             (hooks.on_running)(left);
                             settled_notify.notify_waiters();
-                            for rem in tasks_iter {
-                                let rem_report = if validate_runtime_options(&rem).is_err() {
-                                    failure_report("worker_runtime_options_invalid")
+                        }
+                    } else {
+                        for task in tasks {
+                            if let Err(code) = validate_runtime_options(&task) {
+                                invalid_tasks.push((task, code));
+                            } else {
+                                let lease = DirectLease::start(transport.clone(), task.clone());
+                                if task.input_base64.is_some()
+                                    && task.resolve_media_grant().is_none()
+                                {
+                                    inline_ready.push((task, lease));
+                                } else if task.is_interactive() {
+                                    pending.push_front((task, lease));
                                 } else {
-                                    WorkerFailure::Cancelled
-                                };
+                                    pending.push_back((task, lease));
+                                }
+                            }
+                        }
+                        let mut invalid_iter = invalid_tasks.into_iter();
+                        while let Some((task, code)) = invalid_iter.next() {
+                            if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update()
+                            {
+                                let deadline = *cleanup_deadline
+                                    .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                                (hooks.on_dropped)(&task.model_key, &code);
                                 let _ = bounded_fail_direct(
                                     &transport,
-                                    &rem,
-                                    rem_report,
+                                    &task,
+                                    failure_report(&code),
                                     Some(deadline),
                                 )
                                 .await;
                                 let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                                 (hooks.on_running)(left);
                                 settled_notify.notify_waiters();
+                                for (rem, rem_code) in invalid_iter {
+                                    (hooks.on_dropped)(&rem.model_key, &rem_code);
+                                    let _ = bounded_fail_direct(
+                                        &transport,
+                                        &rem,
+                                        failure_report(&rem_code),
+                                        Some(deadline),
+                                    )
+                                    .await;
+                                    let left =
+                                        in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                    (hooks.on_running)(left);
+                                    settled_notify.notify_waiters();
+                                }
+                                break;
                             }
-                            break;
-                        }
-                        if let Err(code) = validate_runtime_options(&task) {
                             (hooks.on_dropped)(&task.model_key, &code);
                             let mut cancel_watch = loop_cancel.clone();
                             let cancelled_mid_report = tokio::select! {
@@ -3029,15 +3075,6 @@ impl DirectPredictor {
                             let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                             (hooks.on_running)(left);
                             settled_notify.notify_waiters();
-                            continue;
-                        }
-                        let lease = DirectLease::start(transport.clone(), task.clone());
-                        if task.input_base64.is_some() && task.resolve_media_grant().is_none() {
-                            inline_ready.push((task, lease));
-                        } else if task.is_interactive() {
-                            pending.push_front((task, lease));
-                        } else {
-                            pending.push_back((task, lease));
                         }
                     }
                     inline_ready.sort_by_key(|(t, _)| std::cmp::Reverse(t.priority.unwrap_or(0)));
@@ -4843,6 +4880,184 @@ mod direct_tests {
         assert!(
             elapsed < Duration::from_secs(4),
             "early invalid runtimeOptions cleanup exceeded shared deadline: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_task_lease_starts_before_invalid_sibling_fail_reports_and_lost_lease_cleans_contained_artifact(
+    ) {
+        // 1. Contained artifact ownership cleans up even when skipped due to lease loss,
+        // while outside paths remain strictly untouched.
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = tmp.join(format!("frameleaf-lease-loss-art-{}", uuid::Uuid::new_v4()));
+        let scratch = root.join("scratch");
+        let outside = root.join("outside.bin");
+        let inside = scratch.join("orphaned.bin");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&outside, b"keep-outside").unwrap();
+        std::fs::write(&inside, b"clean-inside").unwrap();
+        let _dir_guard = TempGrantDirGuard(root.clone());
+
+        let inside_guard = own_contained_artifact(
+            &json!({ "resultKind": "artifact-upload", "artifactFile": inside.to_string_lossy() }),
+            Some(&scratch),
+        );
+        assert!(inside_guard.is_ok());
+        drop(inside_guard);
+        assert!(
+            !inside.exists(),
+            "contained artifact must be removed when lease loss skips completion"
+        );
+
+        let outside_res = own_contained_artifact(
+            &json!({ "resultKind": "artifact-upload", "artifactFile": outside.to_string_lossy() }),
+            Some(&scratch),
+        );
+        assert_eq!(outside_res.err().as_deref(), Some("worker_result_invalid"));
+        assert!(outside.exists(), "uncontained path must never be removed");
+
+        // 2. Valid task in batch starts lease renewal BEFORE invalid sibling /fail reports finish.
+        let sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_port = sidecar.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path == "/ping" {
+                    write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"ok":true}"#);
+                }
+            }
+        });
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let hb_before_fail_done = Arc::new(AtomicBool::new(false));
+        let fail_finished = Arc::new(AtomicBool::new(false));
+        let hb_flag = hb_before_fail_done.clone();
+        let fail_flag = fail_finished.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        std::thread::spawn(move || {
+            let mut claimed = false;
+            for socket in server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path.ends_with("/worker/claim") {
+                    if !claimed {
+                        claimed = true;
+                        let future_short = (OffsetDateTime::now_utc()
+                            + time::Duration::milliseconds(2200))
+                        .format(&Rfc3339)
+                        .unwrap();
+                        let mut bad = sample_direct_task("bad-opts");
+                        bad.expires_at = future_short.clone();
+                        let mut good = sample_direct_task("good-opts");
+                        good.expires_at = future_short;
+                        let tasks = vec![
+                            json!({
+                                "id": bad.id,
+                                "taskId": bad.task_id,
+                                "modelKey": bad.model_key,
+                                "configJson": bad.config_json,
+                                "inputKind": "image",
+                                "maxInputBytes": bad.max_input_bytes,
+                                "inputBase64": bad.input_base64,
+                                "protocolVersion": 3,
+                                "runtimeOptions": { "unexpectedKey": true },
+                                "expiresAt": bad.expires_at,
+                                "executionDeadline": bad.execution_deadline,
+                            }),
+                            json!({
+                                "id": good.id,
+                                "taskId": good.task_id,
+                                "modelKey": good.model_key,
+                                "configJson": good.config_json,
+                                "inputKind": "image",
+                                "maxInputBytes": good.max_input_bytes,
+                                "inputBase64": good.input_base64,
+                                "protocolVersion": 3,
+                                "expiresAt": good.expires_at,
+                                "executionDeadline": good.execution_deadline,
+                            }),
+                        ];
+                        write_json(&mut stream, 200, &json!({ "tasks": tasks }).to_string());
+                    } else {
+                        write_json(&mut stream, 200, r#"{"tasks":[]}"#);
+                    }
+                } else if path.ends_with("/fail") {
+                    let f = fail_flag.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let body = br#"{"accepted":true}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_secs(3));
+                        f.store(true, Ordering::Release);
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    });
+                } else if path.ends_with("/heartbeat") {
+                    if !fail_flag.load(Ordering::Acquire) {
+                        hb_flag.store(true, Ordering::Release);
+                        if let Some(tx) = done_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    let future_60s = (OffsetDateTime::now_utc() + time::Duration::seconds(60))
+                        .format(&Rfc3339)
+                        .unwrap();
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "accepted": true, "expiresAt": future_60s }).to_string(),
+                    );
+                } else {
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                }
+            }
+        });
+
+        let runtime = testing::DyingRuntime::build();
+        let mut predictor = runtime.start_direct_on("clip:test", sidecar_port, 1);
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{server_addr}/"),
+            true,
+        ));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let mut ready_cancel = cancel_rx.clone();
+        predictor.wait_ready(&mut ready_cancel).await.unwrap();
+
+        let stopper = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+            let _ = cancel_tx.send(true);
+        });
+        predictor
+            .run_pipelined(
+                transport,
+                vec!["clip:test".to_owned()],
+                Arc::new(AtomicUsize::new(2)),
+                cancel_rx,
+                pause_rx,
+                noop_hooks(),
+            )
+            .await
+            .unwrap();
+        stopper.await.unwrap();
+        let _ = predictor.stop();
+        assert!(
+            hb_before_fail_done.load(Ordering::Acquire),
+            "valid task lease must begin renewing before invalid-sibling /fail reports complete"
         );
     }
 

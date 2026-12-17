@@ -22,6 +22,7 @@ const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const HEADER_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const ACK_WAIT_LIMIT: Duration = Duration::from_secs(60);
+const CONTROL_WAIT_LIMIT: Duration = Duration::from_secs(30);
 const STOP_POLL: Duration = Duration::from_millis(100);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
 const STALL_LIMIT: Duration = Duration::from_secs(60);
@@ -64,6 +65,7 @@ impl<'a> OpSignals<'a> {
 
 struct LeaseKeeper {
     expired: Arc<AtomicBool>,
+    cancel_requested: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -77,7 +79,9 @@ impl LeaseKeeper {
         lease_ms: u64,
     ) -> Self {
         let expired = Arc::new(AtomicBool::new(false));
+        let cancel_requested = Arc::new(AtomicBool::new(false));
         let flag = expired.clone();
+        let cancel_flag = cancel_requested.clone();
         let hb_interval = Duration::from_millis(heartbeat_interval_ms.clamp(250, 20_000))
             .min(Duration::from_millis((lease_ms.max(1_000) / 2).max(250)));
         let handle = tokio::spawn(async move {
@@ -103,7 +107,8 @@ impl LeaseKeeper {
                 {
                     Ok(Ok(hb)) => {
                         if hb.cancel_requested {
-                            let _ = client.cancel_ack(&operation_id, &claim_token).await;
+                            // Revoke local permission BEFORE post-cleanup acknowledgment runs.
+                            cancel_flag.store(true, Ordering::Release);
                             flag.store(true, Ordering::Release);
                             break;
                         }
@@ -132,7 +137,11 @@ impl LeaseKeeper {
                 }
             }
         });
-        Self { expired, handle }
+        Self {
+            expired,
+            cancel_requested,
+            handle,
+        }
     }
 }
 
@@ -236,6 +245,38 @@ fn require_https_origin(base: &Url) -> Result<(), String> {
         return Ok(());
     }
     Err("server_requires_https_origin".into())
+}
+
+async fn unless_stopped_render<T>(
+    signals: &RenderSignals<'_>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if signals.stop_work() {
+        return None;
+    }
+    let stopped = async {
+        while !signals.stop_work() {
+            tokio::time::sleep(STOP_POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        answer = work => Some(answer),
+    }
+}
+
+async fn control_wait<T>(
+    signals: OpSignals<'_>,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    unless_stopped(
+        Some(signals),
+        tokio::time::timeout(CONTROL_WAIT_LIMIT, work),
+    )
+    .await
+    .ok_or_else(|| "worker_cancelled".to_owned())?
+    .map_err(|_| "render_worker_request_interrupted".to_owned())?
 }
 
 async fn unless_stopped<T>(
@@ -835,23 +876,28 @@ async fn monitor_spawned_command(
     tree: crate::process_tree::ProcessTree,
     signals: OpSignals<'_>,
 ) -> Result<(), String> {
-    let terminate_child = |child: &mut std::process::Child,
-                           tree: &crate::process_tree::ProcessTree| {
-        tree.terminate();
-        #[cfg(windows)]
-        let _ = tree.terminate_confirmed(Duration::from_secs(2));
-        let _ = child.kill();
-        let _ = child.wait();
-    };
     loop {
         if signals.stop_work() {
-            terminate_child(&mut child, &tree);
+            if tree
+                .terminate_and_confirm(&mut child, Duration::from_secs(2))
+                .is_err()
+            {
+                return Err("render_execution_failed".into());
+            }
             return Err("worker_cancelled".into());
         }
         if let Some(status) = child
             .try_wait()
             .map_err(|_| "render_execution_failed".to_owned())?
         {
+            // Even when the leader exited, confirm every descendant in the group/job is gone
+            // before returning so workspace cleanup or pack replacement never races live children.
+            if tree
+                .terminate_and_confirm(&mut child, Duration::from_secs(2))
+                .is_err()
+            {
+                return Err("render_execution_failed".into());
+            }
             if signals.stop_work() {
                 return Err("worker_cancelled".into());
             }
@@ -871,22 +917,11 @@ async fn run_monitored_command(
     if signals.stop_work() {
         return Err("worker_cancelled".into());
     }
-    crate::process_tree::configure(&mut cmd);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let child = cmd
-        .spawn()
+    let (child, tree) = crate::process_tree::spawn_attached(&mut cmd)
         .map_err(|_| "render_execution_failed".to_owned())?;
-    let tree = match crate::process_tree::ProcessTree::attach(&child) {
-        Ok(tree) => tree,
-        Err(_) => {
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("render_execution_failed".into());
-        }
-    };
     monitor_spawned_command(child, tree, signals).await
 }
 
@@ -964,6 +999,7 @@ async fn execute_pro_gpu_operation(
     data: &Path,
     workspace: &Path,
     input_path: &Path,
+    admitted_generation: Option<&str>,
     signals: OpSignals<'_>,
 ) -> Result<(std::path::PathBuf, String), String> {
     if signals.stop_work() {
@@ -998,13 +1034,21 @@ async fn execute_pro_gpu_operation(
     let settings_buf = settings_path.clone();
     let xdg_buf = xdg_cache.clone();
     let cache_buf = cache_dir.clone();
+    let expected_gen = admitted_generation.map(str::to_owned);
+    let launch_stop = Arc::new(AtomicBool::new(signals.stop_work()));
+    let launch_stop_cb = launch_stop.clone();
 
-    let (child, tree) = tokio::task::spawn_blocking(move || {
+    let mut spawn_task = tokio::task::spawn_blocking(move || {
         crate::accelerated_pack::with_verified_pro_gpu_lock(
             &data_buf,
             std::env::consts::OS,
             std::env::consts::ARCH,
-            |verified| {
+            |verified, gen_lease| {
+                // Recheck Stop/lease expiry AFTER acquiring READY and verifying the pack,
+                // immediately before spawning Python!
+                if launch_stop_cb.load(Ordering::Acquire) {
+                    return Err("worker_cancelled".into());
+                }
                 let manifest_raw = crate::runtime_store::read_bounded(
                     &verified
                         .ready_dir
@@ -1012,6 +1056,12 @@ async fn execute_pro_gpu_operation(
                     8 * 1024 * 1024,
                 )
                 .map_err(|_| "pro_gpu_pack_required".to_owned())?;
+                if let Some(expected) = expected_gen.as_deref() {
+                    let current = format!("{:x}", Sha256::digest(&manifest_raw));
+                    if current != expected {
+                        return Err("pro_gpu_pack_required".into());
+                    }
+                }
                 let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)
                     .map_err(|_| "pro_gpu_pack_required".to_owned())?;
                 let py_rel = manifest
@@ -1075,34 +1125,49 @@ async fn execute_pro_gpu_operation(
                         cmd.envs(env_vars);
                     }
                 }
-                crate::process_tree::configure(&mut cmd);
-                let mut child = cmd
-                    .spawn()
-                    .map_err(|_| "render_execution_failed".to_owned())?;
-                match crate::process_tree::ProcessTree::attach(&child) {
-                    Ok(tree) => Ok((child, tree)),
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        Err("render_execution_failed".into())
-                    }
+                if launch_stop_cb.load(Ordering::Acquire) {
+                    return Err("worker_cancelled".into());
                 }
+                let (mut child, tree) = crate::process_tree::spawn_attached(&mut cmd)
+                    .map_err(|_| "render_execution_failed".to_owned())?;
+                if launch_stop_cb.load(Ordering::Acquire) {
+                    let _ = tree.terminate_and_confirm(&mut child, Duration::from_secs(2));
+                    drop(gen_lease);
+                    return Err("worker_cancelled".into());
+                }
+                Ok((child, tree, gen_lease))
             },
         )
-    })
-    .await
-    .map_err(|_| "render_execution_failed".to_owned())??;
+    });
+
+    let (mut child, tree, _gen_lease) = tokio::select! {
+        res = &mut spawn_task => {
+            res.map_err(|_| "render_execution_failed".to_owned())??
+        }
+        () = async {
+            while !signals.stop_work() {
+                tokio::time::sleep(STOP_POLL).await;
+            }
+            launch_stop.store(true, Ordering::Release);
+        } => {
+            if let Ok(Ok((mut child, tree, gen_lease))) = spawn_task.await {
+                let confirm = tree.terminate_and_confirm(&mut child, Duration::from_secs(2));
+                drop(gen_lease);
+                confirm.map_err(|_| "render_execution_failed".to_owned())?;
+            }
+            return Err("worker_cancelled".into());
+        }
+    };
 
     if signals.stop_work() {
-        tree.terminate();
-        #[cfg(windows)]
-        let _ = tree.terminate_confirmed(Duration::from_secs(2));
-        let mut child = child;
-        let _ = child.kill();
-        let _ = child.wait();
+        let confirm = tree.terminate_and_confirm(&mut child, Duration::from_secs(2));
+        drop(_gen_lease);
+        confirm.map_err(|_| "render_execution_failed".to_owned())?;
         return Err("worker_cancelled".into());
     }
-    monitor_spawned_command(child, tree, signals).await?;
+    let mon_res = monitor_spawned_command(child, tree, signals).await;
+    drop(_gen_lease);
+    mon_res?;
     if !output_path.is_file() {
         return Err("render_execution_failed".into());
     }
@@ -1114,6 +1179,7 @@ async fn execute_pro_gpu_operation(
     Ok((output_path, content_type.into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_operation(
     client: &RenderWorkerClient,
     claim: &RenderClaim,
@@ -1121,23 +1187,29 @@ async fn execute_operation(
     workspace: &Path,
     pack_ffmpeg: Option<&Path>,
     profile: &DesktopHardwareProfile,
+    admitted_generation: Option<&str>,
     signals: &RenderSignals<'_>,
 ) {
     let mut deadline =
         tokio::time::Instant::now() + Duration::from_millis(claim.lease_ms.max(1_000));
-    let hb = match tokio::time::timeout_at(
-        deadline,
-        client.heartbeat(&claim.operation_id, &claim.claim_token, None),
+    let hb = match unless_stopped_render(
+        signals,
+        tokio::time::timeout_at(
+            deadline,
+            client.heartbeat(&claim.operation_id, &claim.claim_token, None),
+        ),
     )
     .await
     {
-        Ok(Ok(hb)) => hb,
-        Ok(Err(_)) | Err(_) => return,
+        Some(Ok(Ok(hb))) => hb,
+        Some(Ok(Err(_))) | Some(Err(_)) | None => return,
     };
     if hb.cancel_requested {
-        let _ = client
-            .cancel_ack(&claim.operation_id, &claim.claim_token)
-            .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.cancel_ack(&claim.operation_id, &claim.claim_token),
+        )
+        .await;
         return;
     }
     if hb.pause_requested || hb.refusal.is_some() {
@@ -1159,30 +1231,68 @@ async fn execute_operation(
         lease_expired: &keeper.expired,
     };
 
+    execute_operation_body(
+        client,
+        claim,
+        data,
+        workspace,
+        pack_ffmpeg,
+        profile,
+        admitted_generation,
+        op_signals,
+    )
+    .await;
+
+    // Post-cleanup recovery: if the server cancelled this claim, deliver bounded cancel_ack
+    // AFTER local processes and transfers have stopped cleanly (never aborted by LeaseKeeper drop).
+    if keeper.cancel_requested.load(Ordering::Acquire) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.cancel_ack(&claim.operation_id, &claim.claim_token),
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_operation_body(
+    client: &RenderWorkerClient,
+    claim: &RenderClaim,
+    data: &Path,
+    workspace: &Path,
+    pack_ffmpeg: Option<&Path>,
+    profile: &DesktopHardwareProfile,
+    admitted_generation: Option<&str>,
+    op_signals: OpSignals<'_>,
+) {
     let is_pro =
         ["restoration", "restoration_preview", "quick_edit"].contains(&claim.kind.as_str());
     if is_pro && !profile.pro_gpu_pack.installed {
-        let _ = client
-            .fail(
+        let _ = control_wait(
+            op_signals,
+            client.fail(
                 &claim.operation_id,
                 &claim.claim_token,
                 "pro_gpu_pack_required",
                 Some("Pro GPU pack is not installed or verified on this desktop"),
-            )
-            .await;
+            ),
+        )
+        .await;
         return;
     }
 
     let inputs_dir = workspace.join("inputs");
     if crate::runtime_store::private_directory(&inputs_dir).is_err() {
-        let _ = client
-            .fail(
+        let _ = control_wait(
+            op_signals,
+            client.fail(
                 &claim.operation_id,
                 &claim.claim_token,
                 "render_worker_io_failed",
                 Some("Unable to create render workspace"),
-            )
-            .await;
+            ),
+        )
+        .await;
         return;
     }
     let total_inputs = claim.inputs.len() as u64;
@@ -1206,35 +1316,46 @@ async fn execute_operation(
             Ok(_) => {}
             Err(code) if code == "worker_cancelled" => return,
             Err(code) => {
-                let _ = client
-                    .fail(&claim.operation_id, &claim.claim_token, &code, None)
-                    .await;
+                let _ = control_wait(
+                    op_signals,
+                    client.fail(&claim.operation_id, &claim.claim_token, &code, None),
+                )
+                .await;
                 return;
             }
         }
         if primary_input.is_none() {
             primary_input = Some(dest);
         }
-        let _ = client
-            .progress(
+        if control_wait(
+            op_signals,
+            client.progress(
                 &claim.operation_id,
                 &claim.claim_token,
                 "preparing",
                 (idx + 1) as u64,
                 Some(total_inputs),
                 None,
-            )
-            .await;
+            ),
+        )
+        .await
+        .is_err()
+            && op_signals.stop_work()
+        {
+            return;
+        }
     }
     let Some(input_path) = primary_input else {
-        let _ = client
-            .fail(
+        let _ = control_wait(
+            op_signals,
+            client.fail(
                 &claim.operation_id,
                 &claim.claim_token,
                 "render_settings_invalid",
                 Some("Render claim carried no inputs"),
-            )
-            .await;
+            ),
+        )
+        .await;
         return;
     };
 
@@ -1251,20 +1372,30 @@ async fn execute_operation(
                 _lease_guard = leased;
                 path
             } else {
-                let _ = client
-                    .fail(
+                let _ = control_wait(
+                    op_signals,
+                    client.fail(
                         &claim.operation_id,
                         &claim.claim_token,
                         "render_ffmpeg_unavailable",
                         Some("No verified FFmpeg binary is available on this desktop"),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 return;
             };
             execute_studio_render(claim, workspace, &ffmpeg_path, &input_path, op_signals).await
         }
         "restoration" | "restoration_preview" | "quick_edit" => {
-            execute_pro_gpu_operation(claim, data, workspace, &input_path, op_signals).await
+            execute_pro_gpu_operation(
+                claim,
+                data,
+                workspace,
+                &input_path,
+                admitted_generation,
+                op_signals,
+            )
+            .await
         }
         _ => Err("render_settings_invalid".into()),
     };
@@ -1273,9 +1404,11 @@ async fn execute_operation(
         Ok(res) => res,
         Err(code) if code == "worker_cancelled" => return,
         Err(code) => {
-            let _ = client
-                .fail(&claim.operation_id, &claim.claim_token, &code, None)
-                .await;
+            let _ = control_wait(
+                op_signals,
+                client.fail(&claim.operation_id, &claim.claim_token, &code, None),
+            )
+            .await;
             return;
         }
     };
@@ -1322,9 +1455,16 @@ async fn execute_operation(
                     "startTicks": cp.get("startTicks").and_then(|v| v.as_str()).unwrap_or("0"),
                     "endTicks": cp.get("endTicks").and_then(|v| v.as_str()).unwrap_or("600"),
                 });
-                let _ = client
-                    .plan_checkpoint(&claim.operation_id, &plan_body)
-                    .await;
+                if control_wait(
+                    op_signals,
+                    client.plan_checkpoint(&claim.operation_id, &plan_body),
+                )
+                .await
+                .is_err()
+                    && op_signals.stop_work()
+                {
+                    return;
+                }
             }
         }
     }
@@ -1348,9 +1488,11 @@ async fn execute_operation(
         Ok(res) => res,
         Err(code) if code == "worker_cancelled" => return,
         Err(code) => {
-            let _ = client
-                .fail(&claim.operation_id, &claim.claim_token, &code, None)
-                .await;
+            let _ = control_wait(
+                op_signals,
+                client.fail(&claim.operation_id, &claim.claim_token, &code, None),
+            )
+            .await;
             return;
         }
     };
@@ -1371,22 +1513,36 @@ async fn execute_operation(
                 "outputChecksum": output_sha,
                 "sizeInBytes": output_bytes.to_string(),
             });
-            let _ = client
-                .complete_checkpoint(&claim.operation_id, seq, &cp_done)
-                .await;
+            if control_wait(
+                op_signals,
+                client.complete_checkpoint(&claim.operation_id, seq, &cp_done),
+            )
+            .await
+            .is_err()
+                && op_signals.stop_work()
+            {
+                return;
+            }
         }
     }
 
-    let _ = client
-        .progress(
+    if control_wait(
+        op_signals,
+        client.progress(
             &claim.operation_id,
             &claim.claim_token,
             "rendering",
             1,
             Some(1),
             Some(output_bytes),
-        )
-        .await;
+        ),
+    )
+    .await
+    .is_err()
+        && op_signals.stop_work()
+    {
+        return;
+    }
 
     if op_signals.stop_work() {
         return;
@@ -1396,38 +1552,45 @@ async fn execute_operation(
         "resultAssetId": serde_json::Value::Null,
         "artifactSequence": 0,
     });
-    if let Err(code) = client
-        .validate(&claim.operation_id, &complete_payload)
-        .await
+    match control_wait(
+        op_signals,
+        client.validate(&claim.operation_id, &complete_payload),
+    )
+    .await
     {
-        let _ = client
-            .fail(&claim.operation_id, &claim.claim_token, &code, None)
+        Ok(_) => {}
+        Err(code) if code == "worker_cancelled" => return,
+        Err(code) => {
+            let _ = control_wait(
+                op_signals,
+                client.fail(&claim.operation_id, &claim.claim_token, &code, None),
+            )
             .await;
-        return;
+            return;
+        }
     }
     if op_signals.stop_work() {
         return;
     }
-    if let Err(code) = client
-        .complete(&claim.operation_id, &complete_payload)
-        .await
+    match control_wait(
+        op_signals,
+        client.complete(&claim.operation_id, &complete_payload),
+    )
+    .await
     {
-        let _ = client
-            .fail(&claim.operation_id, &claim.claim_token, &code, None)
+        Ok(_) => {}
+        Err(code) if code == "worker_cancelled" => {}
+        Err(code) => {
+            let _ = control_wait(
+                op_signals,
+                client.fail(&claim.operation_id, &claim.claim_token, &code, None),
+            )
             .await;
+        }
     }
 }
 
-/// Admits Desktop as a `render-worker` when `renderAdmission` is advertised by the server, and
-/// claims/executes queued `MediaOperation` jobs until cancelled or ended.
-pub(crate) async fn run(
-    worker: &WorkerTransport,
-    data: &Path,
-    profile: DesktopHardwareProfile,
-    pack_ffmpeg: Option<std::path::PathBuf>,
-    signals: RenderSignals<'_>,
-) {
-    let mut client: Option<RenderWorkerClient> = None;
+fn render_kinds_and_digest(profile: &DesktopHardwareProfile) -> (Vec<String>, String) {
     let mut kinds: Vec<String> = ["studio_export", "studio_preview"]
         .into_iter()
         .map(str::to_owned)
@@ -1449,13 +1612,53 @@ pub(crate) async fn run(
             .as_deref()
             .unwrap_or("standard")
     );
+    (kinds, engine_digest)
+}
+
+/// Admits Desktop as a `render-worker` when `renderAdmission` is advertised by the server, and
+/// claims/executes queued `MediaOperation` jobs until cancelled or ended.
+pub(crate) async fn run(
+    worker: &WorkerTransport,
+    data: &Path,
+    mut profile: DesktopHardwareProfile,
+    pack_ffmpeg: Option<std::path::PathBuf>,
+    signals: RenderSignals<'_>,
+) {
+    let mut client: Option<RenderWorkerClient> = None;
+    let mut admitted_generation = crate::accelerated_pack::current_pro_gpu_generation(
+        data,
+        &profile.platform,
+        &profile.architecture,
+    );
+    let mut kinds: Vec<String> = Vec::new();
+    #[allow(unused_assignments)]
+    let mut engine_digest = String::new();
 
     while !signals.over() {
         if signals.stop_work() {
             tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
             continue;
         }
+        let current_generation = crate::accelerated_pack::current_pro_gpu_generation(
+            data,
+            &profile.platform,
+            &profile.architecture,
+        );
+        if client.is_some() && current_generation != admitted_generation {
+            // Pro GPU pack generation changed after admission; re-probe and re-admit before
+            // claiming work against the new generation.
+            client = None;
+        }
         if client.is_none() {
+            admitted_generation = crate::accelerated_pack::current_pro_gpu_generation(
+                data,
+                &profile.platform,
+                &profile.architecture,
+            );
+            if let Some(updated) = crate::hardware_profile::probe_live_installed() {
+                profile = updated;
+            }
+            (kinds, engine_digest) = render_kinds_and_digest(&profile);
             let vram = profile
                 .gpus
                 .iter()
@@ -1545,6 +1748,7 @@ pub(crate) async fn run(
                     &workspace,
                     pack_ffmpeg.as_deref(),
                     &profile,
+                    admitted_generation.as_deref(),
                     &signals,
                 )
                 .await;
@@ -1982,13 +2186,35 @@ mod tests {
         }
     }
 
+    fn accept_bounded(listener: &TcpListener, timeout: Duration) -> Option<std::net::TcpStream> {
+        listener.set_nonblocking(true).ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    return Some(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn download_times_out_when_headers_stall_and_upload_times_out_when_ack_stalls() {
         // 1. Download header stall triggers bounded error well before TRANSFER_LIMIT.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream =
+                accept_bounded(&listener, Duration::from_secs(2)).expect("expected download GET");
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf);
             thread::sleep(Duration::from_millis(250));
@@ -2018,27 +2244,28 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "render_worker_input_interrupted");
-        let _ = server.join();
+        server.join().unwrap();
 
         // 2. Upload PUT receives all bytes, then server stalls headers past ack_limit -> fails cleanly.
         let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let up_addr = up_listener.local_addr().unwrap();
         let up_server = thread::spawn(move || {
             for _ in 0..3 {
-                if let Ok((mut stream, _)) = up_listener.accept() {
-                    let mut raw = Vec::new();
-                    let mut buf = [0u8; 1024];
-                    while let Ok(n) = stream.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        raw.extend_from_slice(&buf[..n]);
-                        if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.ends_with(b"payload") {
-                            break;
-                        }
+                let Some(mut stream) = accept_bounded(&up_listener, Duration::from_secs(2)) else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
                     }
-                    thread::sleep(Duration::from_millis(200));
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.ends_with(b"payload") {
+                        break;
+                    }
                 }
+                thread::sleep(Duration::from_millis(200));
             }
         });
         let up_client = make_local_render_client(up_addr);
@@ -2058,17 +2285,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "render_worker_upload_interrupted");
-        let _ = up_server.join();
+        up_server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn upload_stops_immediately_during_ack_body_and_lease_keeper_enforces_expiry() {
-        // 1. Stop during ack body parse interrupts immediately.
+        // 1. Stop during ack body parse interrupts immediately (triggered deterministically right
+        // after server flushes partial acknowledgment).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (partial_tx, partial_rx) = tokio::sync::oneshot::channel();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream =
+                accept_bounded(&listener, Duration::from_secs(2)).expect("expected upload PUT");
             let mut raw = Vec::new();
             let mut buf = [0u8; 1024];
             let header_end = loop {
@@ -2089,6 +2319,7 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":",
             );
             let _ = stream.flush();
+            let _ = partial_tx.send(());
             thread::sleep(Duration::from_millis(400));
         });
         let client = make_local_render_client(addr);
@@ -2114,7 +2345,7 @@ mod tests {
         };
         let cancel_trigger = cancelled.clone();
         let stopper = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), partial_rx).await;
             cancel_trigger.store(true, Ordering::Release);
         });
         let upload_res = client
@@ -2131,25 +2362,26 @@ mod tests {
             .await;
         stopper.await.unwrap();
         assert_eq!(upload_res.unwrap_err(), "worker_cancelled");
-        let _ = server.join();
+        server.join().unwrap();
 
-        // 2. LeaseKeeper marks lease expired when deadline elapses without extension.
+        // 2. LeaseKeeper marks lease expired when deadline elapses without extension AND
+        // sets `expired` immediately before any slow cancel_ack settles.
         let lease_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let lease_addr = lease_listener.local_addr().unwrap();
         let lease_server = thread::spawn(move || {
-            if let Ok((mut stream, _)) = lease_listener.accept() {
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 1024];
-                if let Ok(n) = stream.read(&mut buf) {
-                    raw.extend_from_slice(&buf[..n]);
-                }
-                let body = r#"{"leaseExtended":false,"leaseMs":1000,"cancelRequested":false,"pauseRequested":false,"refusal":null}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
+            let mut stream = accept_bounded(&lease_listener, Duration::from_secs(2))
+                .expect("expected heartbeat");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            if let Ok(n) = stream.read(&mut buf) {
+                raw.extend_from_slice(&buf[..n]);
             }
+            let body = r#"{"leaseExtended":false,"leaseMs":1000,"cancelRequested":false,"pauseRequested":false,"refusal":null}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
         });
         let lease_client = make_local_render_client(lease_addr);
         let keeper = LeaseKeeper::start(
@@ -2165,7 +2397,7 @@ mod tests {
             keeper.expired.load(Ordering::Acquire),
             "LeaseKeeper must expire once local deadline elapses without extension"
         );
-        let _ = (&op_signals, lease_server.join());
+        lease_server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

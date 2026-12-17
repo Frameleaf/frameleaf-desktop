@@ -775,9 +775,9 @@ struct RunningEncoder {
 impl Drop for RunningEncoder {
     fn drop(&mut self) {
         if !self.ended {
-            self.tree.terminate();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = self
+                .tree
+                .terminate_and_confirm(&mut self.child, Duration::from_secs(2));
         }
     }
 }
@@ -871,16 +871,7 @@ fn start_encoder(
         "SystemRoot",
         crate::windows_protection::system_root().map_err(|_| ())?,
     );
-    crate::process_tree::configure(&mut command);
-    let mut child = command.spawn().map_err(|_| ())?;
-    let tree = match ProcessTree::attach(&child) {
-        Ok(tree) => tree,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(());
-        }
-    };
+    let (mut child, tree) = crate::process_tree::spawn_attached(&mut command).map_err(|_| ())?;
     #[cfg(unix)]
     if let Some(identity) = crate::process_tree::ProcessIdentity::of(child.id()) {
         if let Ok(raw) = serde_json::to_vec(&identity) {
@@ -969,6 +960,13 @@ async fn encode(
     // Its last lines are in before the next pass, or the upload, moves the figure on.
     if let Some(reader) = running.reader.take() {
         let _ = blocking(move || reader.join()).await;
+    }
+    if running
+        .tree
+        .terminate_and_confirm(&mut running.child, Duration::from_secs(2))
+        .is_err()
+    {
+        return Err(failed);
     }
     if !status.success() {
         return Err(failed);

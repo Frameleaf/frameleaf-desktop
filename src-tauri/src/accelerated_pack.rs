@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
 };
 
@@ -62,6 +62,54 @@ const PROVIDERS: [&str; 3] = [
 const PRO_GPU_PROVIDERS: [&str; 2] = ["ProGpuCuda", "ProGpuMps"];
 /// Serializes changes to the unpacked pack between a download and the worker installing it.
 static READY: Mutex<()> = Mutex::new(());
+/// Active Pro GPU pack generation leases held by running render jobs; publication drains active
+/// leases before retiring an installed generation so live Python children never lose payload files.
+static PRO_GPU_LEASES: (Mutex<ProGpuLeaseState>, Condvar) =
+    (Mutex::new(ProGpuLeaseState { active: 0 }), Condvar::new());
+
+struct ProGpuLeaseState {
+    active: usize,
+}
+
+pub(crate) struct ProGpuGenerationLease {
+    _private: (),
+}
+
+impl Drop for ProGpuGenerationLease {
+    fn drop(&mut self) {
+        let mut state = PRO_GPU_LEASES
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = state.active.saturating_sub(1);
+        PRO_GPU_LEASES.1.notify_all();
+    }
+}
+
+fn acquire_pro_gpu_lease() -> ProGpuGenerationLease {
+    let mut state = PRO_GPU_LEASES
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.active = state.active.saturating_add(1);
+    ProGpuGenerationLease { _private: () }
+}
+
+fn wait_for_pro_gpu_leases_idle(cancel: &AtomicBool) -> Result<(), String> {
+    let mut state = PRO_GPU_LEASES
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while state.active > 0 {
+        check_cancel(cancel)?;
+        let (next, _) = PRO_GPU_LEASES
+            .1
+            .wait_timeout(state, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = next;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -468,19 +516,49 @@ pub(crate) fn verified_pro_gpu_ready(
     verify_pro_gpu_ready(&pro_gpu_ready(data), &keys, floor, os, arch)
 }
 
-/// Verify the installed Pro GPU pack and execute `f` while holding `READY` so unpack/swap cannot
-/// replace or remove `ready` between manifest/binary checks and process spawn.
-pub(crate) fn with_verified_pro_gpu_lock<T>(
-    data: &Path,
+/// Returns the manifest SHA-256 of the currently verified Pro GPU pack if one is ready.
+pub(crate) fn current_pro_gpu_generation(data: &Path, os: &str, arch: &str) -> Option<String> {
+    let _guard = READY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let verified = verified_pro_gpu_ready(data, os, arch).ok()?;
+    let raw = read_bounded(
+        &verified.ready_dir.join(ACCELERATED_MANIFEST),
+        8 * 1024 * 1024,
+    )
+    .ok()?;
+    Some(format!("{:x}", Sha256::digest(&raw)))
+}
+
+/// Verify the installed Pro GPU pack with explicit trust keys/floor and acquire a generation
+/// lease while running `f` under `READY`.
+pub(crate) fn with_verified_pro_gpu_lock_with<T>(
+    ready_dir: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
     os: &str,
     arch: &str,
-    f: impl FnOnce(&VerifiedProGpuPack) -> Result<T, String>,
+    f: impl FnOnce(&VerifiedProGpuPack, ProGpuGenerationLease) -> Result<T, String>,
 ) -> Result<T, String> {
     let _guard = READY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let verified = verified_pro_gpu_ready(data, os, arch)?;
-    f(&verified)
+    let verified = verify_pro_gpu_ready(ready_dir, keys, floor, os, arch)?;
+    let lease = acquire_pro_gpu_lease();
+    f(&verified, lease)
+}
+
+/// Verify the installed Pro GPU pack and execute `f` while holding `READY` and acquiring a
+/// `ProGpuGenerationLease` so `unpack_in` cannot retire or swap `ready` before the spawned
+/// process finishes and cleans up.
+pub(crate) fn with_verified_pro_gpu_lock<T>(
+    data: &Path,
+    os: &str,
+    arch: &str,
+    f: impl FnOnce(&VerifiedProGpuPack, ProGpuGenerationLease) -> Result<T, String>,
+) -> Result<T, String> {
+    let (floor, keys) = crate::release_policy::trust()?;
+    with_verified_pro_gpu_lock_with(&pro_gpu_ready(data), &keys, floor, os, arch, f)
 }
 
 /// Inspect Pro GPU pack coexistence status in `PRO_GPU_DIRECTORY` without modifying standard `accelerated-pack/`.
@@ -971,12 +1049,35 @@ fn unpack_in(
     let target_ready = store_root.join("ready");
     private_directory(&staging)?;
     let unpacked = unpack_into(delivery, &parts, &staging, keys, cancel).and_then(|()| {
+        // Pre-verify Pro GPU staging payload BEFORE draining/retiring an existing usable pack.
+        if PRO_GPU_PROVIDERS.contains(&delivery.0.provider.as_str()) {
+            verify_pro_gpu_ready(
+                &staging,
+                keys,
+                delivery.0.epoch,
+                &delivery.0.platform,
+                &delivery.0.architecture,
+            )?;
+            wait_for_pro_gpu_leases_idle(cancel)?;
+        }
         let _guard = READY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         check_cancel(cancel)?;
-        remove_tree(&target_ready);
-        fs::rename(&staging, &target_ready).map_err(|_| "accelerated_pack_storage_failed".into())
+        if fs::symlink_metadata(&target_ready).is_ok() {
+            let backup = store_root.join(format!("previous-{}", uuid::Uuid::new_v4()));
+            fs::rename(&target_ready, &backup)
+                .map_err(|_| "accelerated_pack_storage_failed".to_owned())?;
+            if fs::rename(&staging, &target_ready).is_err() {
+                let _ = fs::rename(&backup, &target_ready);
+                return Err("accelerated_pack_storage_failed".into());
+            }
+            remove_tree(&backup);
+            Ok(())
+        } else {
+            fs::rename(&staging, &target_ready)
+                .map_err(|_| "accelerated_pack_storage_failed".into())
+        }
     });
     match &unpacked {
         Ok(()) => remove_tree(&parts),
@@ -1006,7 +1107,7 @@ fn remove_stale_staging_in(store_root: &Path) {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with("staging-"))
+            .is_some_and(|name| name.starts_with("staging-") || name.starts_with("previous-"))
         {
             remove_tree(&entry.path());
         }
@@ -1562,25 +1663,66 @@ mod pro_gpu_tests {
         );
 
         // 4. Non-ProGpu provider in pro-gpu/ directory is rejected even when validly signed.
-        // 5. Verified Pro GPU pack cannot be swapped while `with_verified_pro_gpu_lock` is held.
-        let lock_entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release_lock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
+        // 5. `with_verified_pro_gpu_lock_with` holds `READY` against a competing thread and holds a
+        // generation lease preventing publication from retiring `ready` until released.
+        let m = make_manifest("ProGpuMps", 21);
+        let m_bytes = serde_json::to_vec(&m).unwrap();
+        let m_sig = signing.sign(&m_bytes);
+        fs::write(ready.join(ACCELERATED_MANIFEST), &m_bytes).unwrap();
+        fs::write(ready.join(ACCELERATED_SIGNATURE), m_sig.to_bytes()).unwrap();
+
+        let (in_cb_tx, in_cb_rx) = std::sync::mpsc::channel();
+        let (release_cb_tx, release_cb_rx) = std::sync::mpsc::channel();
+        let ready_clone = ready.clone();
+        let keys_clone = keys.clone();
+        let holder = std::thread::spawn(move || {
+            with_verified_pro_gpu_lock_with(
+                &ready_clone,
+                &keys_clone,
+                21,
+                "macos",
+                "aarch64",
+                |verified, lease| {
+                    assert_eq!(verified.provider, "ProGpuMps");
+                    in_cb_tx.send(()).unwrap();
+                    release_cb_rx.recv().unwrap();
+                    Ok(lease)
+                },
+            )
+            .unwrap()
+        });
+        in_cb_rx.recv().unwrap();
+        // While inside the callback, a competing thread attempting `READY.lock()` remains blocked
+        // until the callback returns, and proceeds immediately afterward.
+        let (competing_tx, competing_rx) = std::sync::mpsc::channel();
+        let competing = std::thread::spawn(move || {
             let _guard = READY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut m = make_manifest("ProGpuMps", 21);
-            let m_bytes = serde_json::to_vec(&m).unwrap();
-            let m_sig = signing.sign(&m_bytes);
-            fs::write(ready.join(ACCELERATED_MANIFEST), &m_bytes).unwrap();
-            fs::write(ready.join(ACCELERATED_SIGNATURE), m_sig.to_bytes()).unwrap();
-            let verified = verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap();
-            assert_eq!(verified.provider, "ProGpuMps");
-            let _ = &mut m;
-            lock_entered.store(true, Ordering::Release);
-            release_lock.store(true, Ordering::Release);
-        }
-        assert!(lock_entered.load(Ordering::Acquire) && release_lock.load(Ordering::Acquire));
+            competing_tx.send(()).unwrap();
+        });
+        assert!(
+            competing_rx
+                .recv_timeout(std::time::Duration::from_millis(60))
+                .is_err(),
+            "competing publisher must remain blocked while with_verified_pro_gpu_lock holds READY"
+        );
+        release_cb_tx.send(()).unwrap();
+        let held_lease = holder.join().unwrap();
+        assert!(
+            competing_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok(),
+            "competing publisher must proceed once callback returns"
+        );
+        competing.join().unwrap();
+        let cancel_wait = AtomicBool::new(true);
+        assert_eq!(
+            wait_for_pro_gpu_leases_idle(&cancel_wait).unwrap_err(),
+            "worker_setup_cancelled"
+        );
+        drop(held_lease);
+        assert!(wait_for_pro_gpu_leases_idle(&AtomicBool::new(false)).is_ok());
 
         let wrong_provider =
             serde_json::to_vec(&make_manifest("CoreMLExecutionProvider", 21)).unwrap();
