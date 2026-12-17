@@ -214,7 +214,7 @@ jobs:
               export FRAMELEAF_CUDA_STUB_DIR="$stub_dir"
             elif [ "$RUNNER_OS" = Windows ]; then
               cuda_bin="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin"
-              for dll in cublas64_12.dll cublasLt64_12.dll; do
+              for dll in cudart64_12.dll cublas64_12.dll cublasLt64_12.dll; do
                 cp "$cuda_bin/$dll" "$out/$dll"
               done
             fi
