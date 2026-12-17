@@ -2234,7 +2234,8 @@ mod tests {
         fs::create_dir_all(&root_dir).unwrap();
         fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let mut cases = vec![
+        #[allow(unused_mut)]
+        let mut cases = Vec::from([
             (
                 "CUDAExecutionProvider",
                 "nv_tensorrt_rtx",
@@ -2256,7 +2257,7 @@ mod tests {
                 "ready-gpu",
                 false,
             ),
-        ];
+        ]);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         cases.push((
             "ProGpuMps",
