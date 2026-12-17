@@ -2709,8 +2709,21 @@ async fn serve(
                     .split(':')
                     .next()
                     .unwrap_or("description");
-                progress.workload(workload, "unavailable", Some(code.clone()));
-                unprepared.insert(profile.model_key().to_owned(), code);
+                if allow_download
+                    && matches!(
+                        code.as_str(),
+                        "model_download_unavailable" | "model_download_interrupted"
+                    )
+                {
+                    unprepared.insert(
+                        profile.model_key().to_owned(),
+                        "workload_model_downloading".into(),
+                    );
+                    later.push(profile.clone());
+                } else {
+                    progress.workload(workload, "unavailable", Some(code.clone()));
+                    unprepared.insert(profile.model_key().to_owned(), code);
+                }
                 caches.push(None);
             }
             Err(code) => return Err(code),
@@ -2735,7 +2748,14 @@ async fn serve(
                     // Held across both, so the reason and its status change as one.
                     let mut failed = fetch_failed.lock().unwrap();
                     *failed = Some(code.clone());
-                    progress.workload("description", "unavailable", Some(code))
+                    for profile in &later {
+                        let workload = profile
+                            .model_key()
+                            .split(':')
+                            .next()
+                            .unwrap_or("description");
+                        progress.workload(workload, "unavailable", Some(code.clone()));
+                    }
                 }
             }
         }))

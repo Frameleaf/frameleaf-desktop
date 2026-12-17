@@ -915,11 +915,6 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
         "831f018ba1a7687b8bcc89b685819e542606c074",
     ),
     (
-        "frameleaf-florence2-sam2.1",
-        "ee5bba1d82bb8749febdf90f45e84b687142ba03",
-        "831f018ba1a7687b8bcc89b685819e542606c074",
-    ),
-    (
         "deepfilternet3",
         "5e56ac3e35c7db1a0d9ee5f2c3e2c818295a35d4",
         "5e56ac3e35c7db1a0d9ee5f2c3e2c818295a35d4",
