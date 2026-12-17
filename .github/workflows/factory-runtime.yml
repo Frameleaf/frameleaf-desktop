@@ -138,7 +138,7 @@ jobs:
               metal_flag='-DGGML_METAL=ON'
               ;;
             cuda-ort|pro-gpu-cuda)
-              gpu_flags=('-DGGML_CUDA=ON' '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static' '-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;89-real;89-virtual')
+              gpu_flags=('-DGGML_CUDA=ON' '-DGGML_CUDA_NO_VMM=ON' '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static' '-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;89-real;89-virtual')
               if [ "$RUNNER_OS" = Linux ]; then
                 curl -fsSL -o "$RUNNER_TEMP/cuda-keyring.deb" \
                   https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
