@@ -24,7 +24,10 @@ pub(super) fn validate(manifest: &Manifest) -> Result<(), String> {
         return Ok(());
     };
     if descriptor.kind != "metal-v1"
-        || manifest.provider != "CoreMLExecutionProvider"
+        || !matches!(
+            manifest.provider.as_str(),
+            "CoreMLExecutionProvider" | "ProGpuMps"
+        )
         || manifest.platform != "macos"
         || manifest.architecture != "aarch64"
         || !matches!(manifest.module_namespace, ModuleNamespace::Frameleaf)

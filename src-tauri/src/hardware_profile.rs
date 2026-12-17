@@ -254,6 +254,43 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
     probe_with(&LiveHardwareProbe, ctx)
 }
 
+static WORKER_HARDWARE_PATHS: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> =
+    std::sync::OnceLock::new();
+static ACTIVE_HARDWARE_ENGINES: std::sync::Mutex<Option<(Vec<String>, Option<u32>)>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn register_worker_paths(bundle: std::path::PathBuf, data: std::path::PathBuf) {
+    let _ = WORKER_HARDWARE_PATHS.set((bundle, data));
+}
+
+pub(crate) fn register_active_engines(engines: Vec<String>, runtime_epoch: Option<u32>) {
+    if let Ok(mut guard) = ACTIVE_HARDWARE_ENGINES.lock() {
+        *guard = Some((engines, runtime_epoch));
+    }
+}
+
+pub fn probe_live_installed() -> Option<DesktopHardwareProfile> {
+    let (bundle, data) = WORKER_HARDWARE_PATHS.get()?;
+    let pro_gpu_pack = crate::accelerated_pack::pro_gpu_status(
+        bundle,
+        data,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &crate::provider_selection::Host,
+    );
+    let (installed_engines, runtime_epoch) = ACTIVE_HARDWARE_ENGINES
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_default();
+    Some(probe_live(HardwareContext {
+        installed_engines,
+        pro_gpu_pack: Some(pro_gpu_pack),
+        runtime_epoch,
+        catalogue_epoch: None,
+    }))
+}
+
 pub(crate) fn probe_with(
     probe: &dyn HardwareProbe,
     ctx: HardwareContext,
@@ -334,7 +371,8 @@ pub(crate) fn probe_with(
                 }
             }
 
-            if !nvml_gpus.is_empty() {
+            let live_nvidia_empty = nvml_gpus.is_empty();
+            if !live_nvidia_empty {
                 for (idx, gpu) in nvml_gpus.into_iter().enumerate() {
                     let driver_version = gpu
                         .driver_version
@@ -362,16 +400,13 @@ pub(crate) fn probe_with(
                 encoders.insert(DesktopHardwareEncoder::HevcNvenc);
             }
 
-            let has_cuda_dll = probe
-                .env("SystemRoot")
-                .is_some_and(|root| probe.exists(&format!("{root}\\System32\\nvcuda.dll")));
             let has_nvenc_dll = probe
                 .env("SystemRoot")
                 .is_some_and(|root| probe.exists(&format!("{root}\\System32\\nvEncodeAPI64.dll")));
 
             for adapter in adapters {
                 if adapter.hardware_id.starts_with("PCI\\VEN_10DE") {
-                    if !gpus.iter().any(|g| g.vendor == DesktopGpuVendor::Nvidia) {
+                    if live_nvidia_empty {
                         gpus.push(DesktopGpuInfo {
                             vendor: DesktopGpuVendor::Nvidia,
                             name: fallback_name(&adapter.description, "NVIDIA GPU"),
@@ -382,7 +417,7 @@ pub(crate) fn probe_with(
                             compute_capability: None,
                         });
                     }
-                    if has_cuda_dll || has_nvenc_dll {
+                    if has_nvenc_dll {
                         encoders.insert(DesktopHardwareEncoder::H264Nvenc);
                         encoders.insert(DesktopHardwareEncoder::HevcNvenc);
                     }
@@ -439,7 +474,8 @@ pub(crate) fn probe_with(
                 None
             };
 
-            if !nvml_gpus.is_empty() {
+            let live_nvidia_empty = nvml_gpus.is_empty();
+            if !live_nvidia_empty {
                 for gpu in nvml_gpus {
                     if gpu
                         .compute_capability
@@ -484,10 +520,7 @@ pub(crate) fn probe_with(
                     .and_then(|s| non_empty(s.trim()));
 
                 match vendor_hex.as_str() {
-                    "0x10de"
-                        if !gpus.iter().any(|g| g.vendor == DesktopGpuVendor::Nvidia)
-                            && nvidia_driver_present =>
-                    {
+                    "0x10de" if live_nvidia_empty && nvidia_driver_present => {
                         gpus.push(DesktopGpuInfo {
                             vendor: DesktopGpuVendor::Nvidia,
                             name: product_name.unwrap_or_else(|| "NVIDIA GPU".to_owned()),
@@ -717,7 +750,7 @@ fn live_system_ram_bytes() -> u64 {
 #[cfg(target_os = "linux")]
 fn live_system_ram_bytes() -> u64 {
     let mut text = String::new();
-    let Ok(mut file) = std::fs::File::open("/proc/meminfo") else {
+    let Ok(file) = std::fs::File::open("/proc/meminfo") else {
         return 0;
     };
     if file.take(16384).read_to_string(&mut text).is_err() {
@@ -905,7 +938,7 @@ struct NvmlMemory {
 #[cfg(target_os = "linux")]
 fn live_nvidia_gpus() -> Vec<ProbedNvidiaGpu> {
     let nvml = unsafe {
-        let lib = libc::dlopen(b"libnvidia-ml.so.1\0".as_ptr().cast(), libc::RTLD_LAZY);
+        let lib = libc::dlopen(c"libnvidia-ml.so.1".as_ptr().cast(), libc::RTLD_LAZY);
         if !lib.is_null() {
             let out = probe_nvml_symbols(|sym| libc::dlsym(lib, sym.as_ptr().cast()));
             libc::dlclose(lib);
@@ -918,7 +951,7 @@ fn live_nvidia_gpus() -> Vec<ProbedNvidiaGpu> {
         return nvml;
     }
     unsafe {
-        let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr().cast(), libc::RTLD_LAZY);
+        let lib = libc::dlopen(c"libcuda.so.1".as_ptr().cast(), libc::RTLD_LAZY);
         if lib.is_null() {
             return Vec::new();
         }
@@ -931,10 +964,16 @@ fn live_nvidia_gpus() -> Vec<ProbedNvidiaGpu> {
 #[cfg(target_os = "windows")]
 fn live_nvidia_gpus() -> Vec<ProbedNvidiaGpu> {
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     let nvml = unsafe {
-        let module = LoadLibraryA(b"nvml.dll\0".as_ptr());
+        let module = LoadLibraryExA(
+            c"nvml.dll".as_ptr().cast(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if !module.is_null() {
             let out = probe_nvml_symbols(|sym| {
                 GetProcAddress(module, sym.as_ptr())
@@ -951,7 +990,11 @@ fn live_nvidia_gpus() -> Vec<ProbedNvidiaGpu> {
         return nvml;
     }
     unsafe {
-        let module = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+        let module = LoadLibraryExA(
+            c"nvcuda.dll".as_ptr().cast(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if module.is_null() {
             return Vec::new();
         }
@@ -1179,8 +1222,7 @@ fn live_windows_adapters() -> Vec<WindowsDisplayAdapter> {
             &raw mut bytes,
         ) != ERROR_SUCCESS
             || kind != REG_SZ
-            || bytes < 2
-            || bytes > 4096
+            || !(2..=4096).contains(&bytes)
         {
             return None;
         }
@@ -1522,5 +1564,73 @@ mod tests {
                 DesktopHardwareEncoder::HevcVaapi,
             ]
         );
+    }
+
+    #[test]
+    fn windows_fallback_keeps_all_nvidia_adapters_and_requires_nvenc_dll() {
+        let mut probe = FakeProbe::new("windows", "x86_64");
+        probe.env.insert("SystemRoot".into(), "C:\\Windows".into());
+        probe
+            .files
+            .insert("C:\\Windows\\System32\\nvcuda.dll".into());
+        probe.windows_adapters = vec![
+            WindowsDisplayAdapter {
+                hardware_id: "PCI\\VEN_10DE&DEV_2684".into(),
+                driver_version: "32.0.15.6094".into(),
+                description: "NVIDIA RTX A5000".into(),
+                vram_bytes: Some(24 * 1024 * 1024 * 1024),
+            },
+            WindowsDisplayAdapter {
+                hardware_id: "PCI\\VEN_10DE&DEV_2204".into(),
+                driver_version: "32.0.15.6094".into(),
+                description: "NVIDIA RTX 3090".into(),
+                vram_bytes: Some(24 * 1024 * 1024 * 1024),
+            },
+        ];
+
+        let without_nvenc = probe_with(&probe, HardwareContext::default());
+        assert_eq!(without_nvenc.gpus.len(), 2);
+        assert!(without_nvenc.hardware_encoders.is_empty());
+
+        probe
+            .files
+            .insert("C:\\Windows\\System32\\nvEncodeAPI64.dll".into());
+        let with_nvenc = probe_with(&probe, HardwareContext::default());
+        assert_eq!(with_nvenc.gpus.len(), 2);
+        assert!(with_nvenc
+            .hardware_encoders
+            .contains(&DesktopHardwareEncoder::H264Nvenc));
+        assert!(with_nvenc
+            .hardware_encoders
+            .contains(&DesktopHardwareEncoder::HevcNvenc));
+    }
+
+    #[test]
+    fn linux_fallback_keeps_all_nvidia_drm_cards() {
+        let mut probe = FakeProbe::new("linux", "x86_64");
+        probe.files.insert("/proc/driver/nvidia/version".into());
+        probe.contents.insert(
+            "/proc/driver/nvidia/version".into(),
+            "NVRM version: NVIDIA UNIX x86_64 Kernel Module  560.35.03  Fri Aug 16 2024".into(),
+        );
+        probe.dirs.insert(
+            "/sys/class/drm".into(),
+            vec!["card0".into(), "card1".into()],
+        );
+        for (card, name) in [("card0", "GPU A"), ("card1", "GPU B")] {
+            probe.contents.insert(
+                format!("/sys/class/drm/{card}/device/vendor"),
+                "0x10de\n".into(),
+            );
+            probe.contents.insert(
+                format!("/sys/class/drm/{card}/device/product_name"),
+                format!("{name}\n"),
+            );
+        }
+
+        let profile = probe_with(&probe, HardwareContext::default());
+        assert_eq!(profile.gpus.len(), 2);
+        assert_eq!(profile.gpus[0].name, "GPU A");
+        assert_eq!(profile.gpus[1].name, "GPU B");
     }
 }

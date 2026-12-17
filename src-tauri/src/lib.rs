@@ -1382,7 +1382,7 @@ pub fn run() {
 }
 
 fn worker_paths(app: &tauri::AppHandle) -> Result<worker_setup::SetupPaths, String> {
-    Ok(worker_setup::SetupPaths {
+    let paths = worker_setup::SetupPaths {
         app_version: app.package_info().version.to_string(),
         data: app
             .path()
@@ -1394,7 +1394,9 @@ fn worker_paths(app: &tauri::AppHandle) -> Result<worker_setup::SetupPaths, Stri
                 .resource_dir()
                 .map_err(|_| "app_resources_unavailable")?,
         ),
-    })
+    };
+    hardware_profile::register_worker_paths(paths.bundle.clone(), paths.data.clone());
+    Ok(paths)
 }
 
 pub(crate) async fn start_worker_setup(
@@ -1487,13 +1489,13 @@ async fn download_pro_gpu_pack(
     require_local(&window)?;
     let paths = worker_paths(&app)?;
     let handle = app.clone();
-    let status = app
+    let (status, committed) = app
         .state::<accelerated_pack::ProGpuPack>()
-        .download(paths.bundle, paths.data, move |status| {
+        .download_checked(paths.bundle, paths.data, move |status| {
             let _ = handle.emit_to("main", "pro-gpu-pack", status);
         })
         .await?;
-    if status.state == "ready" {
+    if committed && status.state == "ready" {
         restart_running_worker(&app, &state).await;
     }
     Ok(status)

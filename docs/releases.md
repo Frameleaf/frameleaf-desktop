@@ -449,7 +449,7 @@ with the same epoch reached a draft or a tester needs the next epoch: raise the
 record first.
 
 ```sh
-gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=21 -f accelerated=default
+gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=22 -f accelerated=default
 ```
 
 The app installs the accelerated manifest in its own store and qualifies each
@@ -897,7 +897,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
 
    ```sh
    gh workflow run factory-runtime.yml --repo Frameleaf/frameleaf-desktop --ref main \
-     -f platforms=<platforms> -f epoch=21 -f accelerated=default
+     -f platforms=<platforms> -f epoch=22 -f accelerated=default
    ```
 
    With `accelerated=default` a `windows` or `linux` run also builds the CUDA and

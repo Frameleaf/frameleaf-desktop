@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -180,7 +181,10 @@ def child(site: Path, stage: str) -> dict:
     try:
         import frameleaf_ml.main  # noqa: F401
     except Exception as error:  # the import is the check
-        problems.append(f"the runtime's serving module does not import: {type(error).__name__}: {error}")
+        problems.append(
+            f"the runtime's serving module does not import: {type(error).__name__}: {error}\n"
+            f"{traceback.format_exc()}"
+        )
     deep = []
     for module in list(sys.modules.values()):
         origin = getattr(module, "__file__", None)

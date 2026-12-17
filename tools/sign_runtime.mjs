@@ -286,7 +286,7 @@ function packProfile(profiles, built, name, profile, manifest) {
     Array.isArray(pack.targets) &&
     pack.targets.includes(`${manifest.platform}-${manifest.architecture}`) &&
     pack.python === profile.python &&
-    pack.extra === profile.extra
+    (pack.uvExtra ?? pack.extra) === (profile.uvExtra ?? profile.extra)
   );
 }
 async function present(path) {

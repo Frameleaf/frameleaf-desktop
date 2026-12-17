@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -18,6 +21,9 @@ use url::Url;
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const STOP_POLL: Duration = Duration::from_millis(100);
+const TRANSFER_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
+const STALL_LIMIT: Duration = Duration::from_secs(60);
 const MAX_RENDER_INPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const RENDER_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -124,8 +130,87 @@ struct RenderWorkerAdmissionRequest<'a> {
 
 pub(crate) struct RenderWorkerClient {
     http: Client,
+    transfer_http: Client,
     base: Url,
     pub session: RenderWorkerSession,
+}
+
+fn require_https_origin(base: &Url) -> Result<(), String> {
+    if base.scheme() == "https" {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if base.scheme() == "http" && matches!(base.host_str(), Some("127.0.0.1" | "::1" | "localhost"))
+    {
+        return Ok(());
+    }
+    Err("server_requires_https_origin".into())
+}
+
+async fn unless_stopped<T>(
+    signals: Option<&RenderSignals<'_>>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(signals) = signals else {
+        return Some(work.await);
+    };
+    if signals.stop_work() {
+        return None;
+    }
+    let stopped = async {
+        while !signals.stop_work() {
+            tokio::time::sleep(STOP_POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        answer = work => Some(answer),
+    }
+}
+
+struct TransferActivity {
+    last: Mutex<tokio::time::Instant>,
+    sent: AtomicU64,
+    total: u64,
+}
+
+impl TransferActivity {
+    fn new(total: u64) -> Self {
+        Self {
+            last: Mutex::new(tokio::time::Instant::now()),
+            sent: AtomicU64::new(0),
+            total,
+        }
+    }
+
+    fn moved(&self, bytes: u64) {
+        self.sent.fetch_add(bytes, Ordering::AcqRel);
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = tokio::time::Instant::now();
+    }
+
+    async fn stalled(&self, limit: Duration) {
+        loop {
+            let last = *self
+                .last
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let due = last + limit;
+            let remaining = self.sent.load(Ordering::Acquire) < self.total;
+            if remaining && tokio::time::Instant::now() >= due {
+                return;
+            }
+            let wake = if remaining {
+                due
+            } else {
+                tokio::time::Instant::now() + limit
+            };
+            tokio::time::sleep_until(wake).await;
+        }
+    }
 }
 
 fn normalize_origin(mut base: Url) -> Url {
@@ -154,6 +239,11 @@ impl RenderWorkerClient {
         engine_digest: &str,
     ) -> Result<Self, String> {
         let base = normalize_origin(base);
+        require_https_origin(&base)?;
+        let transfer_http = crate::transport::streaming_client_builder()
+            .timeout(TRANSFER_LIMIT)
+            .build()
+            .map_err(|_| "network_client_unavailable")?;
         let gpu_memory_bytes = profile
             .gpus
             .iter()
@@ -192,6 +282,7 @@ impl RenderWorkerClient {
         let session: RenderWorkerSession = crate::transport::json_limit(response, 65_536).await?;
         Ok(Self {
             http,
+            transfer_http,
             base,
             session,
         })
@@ -229,6 +320,7 @@ impl RenderWorkerClient {
         operation_id: &str,
         grant: &RenderInputGrant,
         dest: &Path,
+        signals: Option<&RenderSignals<'_>>,
     ) -> Result<u64, String> {
         let relative = grant.url.trim_start_matches('/');
         let url = if relative.starts_with("api/") {
@@ -238,39 +330,74 @@ impl RenderWorkerClient {
         } else {
             self.endpoint(&format!("operations/{operation_id}/inputs/{}", grant.url))?
         };
-        let mut response = self
-            .http
-            .get(url)
-            .header("x-frameleaf-worker-session", &self.session.session_token)
-            .send()
-            .await
-            .map_err(|_| "render_worker_input_interrupted")?;
+        if signals.is_some_and(RenderSignals::stop_work) {
+            return Err("worker_cancelled".into());
+        }
+        let mut response = unless_stopped(
+            signals,
+            self.transfer_http
+                .get(url)
+                .header("x-frameleaf-worker-session", &self.session.session_token)
+                .send(),
+        )
+        .await
+        .ok_or_else(|| "worker_cancelled".to_owned())?
+        .map_err(|_| "render_worker_input_interrupted")?;
         if !response.status().is_success() {
             return Err(format!("server_http_{}", response.status().as_u16()));
         }
-        let mut file = tokio::fs::File::create(dest)
-            .await
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RENDER_INPUT_BYTES)
+        {
+            return Err("render_worker_input_too_large".into());
+        }
+        let dest_buf = dest.to_path_buf();
+        let std_file = crate::transcode_runner::create_private(&dest_buf)
             .map_err(|_| "render_worker_io_failed")?;
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut hasher = Sha256::new();
         let mut written = 0u64;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "render_worker_input_interrupted")?
-        {
-            written = written
-                .checked_add(chunk.len() as u64)
-                .ok_or("render_worker_input_too_large")?;
+        loop {
+            let Some(next) =
+                unless_stopped(signals, tokio::time::timeout(STALL_LIMIT, response.chunk())).await
+            else {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err("worker_cancelled".into());
+            };
+            let chunk = match next {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(_)) | Err(_) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err("render_worker_input_interrupted".into());
+                }
+            };
+            let Some(next_written) = written.checked_add(chunk.len() as u64) else {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err("render_worker_input_too_large".into());
+            };
+            written = next_written;
             if written > MAX_RENDER_INPUT_BYTES {
+                drop(file);
                 let _ = tokio::fs::remove_file(dest).await;
                 return Err("render_worker_input_too_large".into());
             }
-            file.write_all(&chunk)
-                .await
-                .map_err(|_| "render_worker_io_failed")?;
+            if file.write_all(&chunk).await.is_err() {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err("render_worker_io_failed".into());
+            }
             hasher.update(&chunk);
         }
-        file.flush().await.map_err(|_| "render_worker_io_failed")?;
+        if file.flush().await.is_err() {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err("render_worker_io_failed".into());
+        }
         if let Some(expected) = grant.checksum.as_deref() {
             if expected.len() == 64 && format!("{:x}", hasher.finalize()) != expected {
                 let _ = tokio::fs::remove_file(dest).await;
@@ -356,6 +483,7 @@ impl RenderWorkerClient {
         crate::transport::json_limit(response, 65_536).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn upload_artifact_file(
         &self,
         operation_id: &str,
@@ -363,6 +491,26 @@ impl RenderWorkerClient {
         chunk_key: &str,
         role: Option<&str>,
         path: &Path,
+    ) -> Result<(u64, String), String> {
+        self.upload_artifact_file_with_signals(
+            operation_id,
+            claim_token,
+            chunk_key,
+            role,
+            path,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn upload_artifact_file_with_signals(
+        &self,
+        operation_id: &str,
+        claim_token: &str,
+        chunk_key: &str,
+        role: Option<&str>,
+        path: &Path,
+        signals: Option<&RenderSignals<'_>>,
     ) -> Result<(u64, String), String> {
         use tokio::io::AsyncReadExt;
         let meta = tokio::fs::metadata(path)
@@ -405,30 +553,51 @@ impl RenderWorkerClient {
             }
         }
         for attempt in 0..3u32 {
+            if signals.is_some_and(RenderSignals::stop_work) {
+                return Err("worker_cancelled".into());
+            }
             let stream_file = tokio::fs::File::open(path)
                 .await
                 .map_err(|_| "render_worker_io_failed")?;
-            let stream = futures_util::stream::try_unfold(stream_file, |mut file| async move {
-                let mut chunk = vec![0u8; RENDER_STREAM_CHUNK_BYTES];
-                let n = file.read(&mut chunk).await?;
-                if n == 0 {
-                    Ok::<_, std::io::Error>(None)
-                } else {
-                    chunk.truncate(n);
-                    Ok(Some((chunk, file)))
+            let activity = Arc::new(TransferActivity::new(total_bytes));
+            let moved = activity.clone();
+            let stream = futures_util::stream::try_unfold(stream_file, move |mut file| {
+                let moved = moved.clone();
+                async move {
+                    let mut chunk = vec![0u8; RENDER_STREAM_CHUNK_BYTES];
+                    let n = file.read(&mut chunk).await?;
+                    if n == 0 {
+                        Ok::<_, std::io::Error>(None)
+                    } else {
+                        chunk.truncate(n);
+                        moved.moved(n as u64);
+                        Ok(Some((chunk, file)))
+                    }
                 }
             });
-            let result = self
-                .http
+            let sending = self
+                .transfer_http
                 .put(url.clone())
                 .header("x-frameleaf-worker-session", &self.session.session_token)
                 .header("x-render-claim-token", claim_token)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", total_bytes.to_string())
                 .body(reqwest::Body::wrap_stream(stream))
-                .send()
-                .await;
-            match result {
+                .send();
+            let attempt_res = tokio::select! {
+                biased;
+                _ = async {
+                    loop {
+                        if signals.is_some_and(RenderSignals::stop_work) {
+                            break;
+                        }
+                        tokio::time::sleep(STOP_POLL).await;
+                    }
+                }, if signals.is_some() => return Err("worker_cancelled".into()),
+                () = activity.stalled(STALL_LIMIT) => Err("render_worker_upload_interrupted".to_owned()),
+                res = sending => res.map_err(|_| "render_worker_upload_interrupted".to_owned()),
+            };
+            match attempt_res {
                 Ok(response) => {
                     let parsed: RenderWriteResult =
                         crate::transport::json_limit(response, 65_536).await?;
@@ -438,9 +607,12 @@ impl RenderWorkerClient {
                     return Err("render_worker_upload_interrupted".into());
                 }
                 Err(_) if attempt < 2 => {
+                    if signals.is_some_and(RenderSignals::stop_work) {
+                        return Err("worker_cancelled".into());
+                    }
                     tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt + 1))).await;
                 }
-                Err(_) => return Err("render_worker_upload_interrupted".into()),
+                Err(code) => return Err(code),
             }
         }
         Err("render_worker_upload_interrupted".into())
@@ -473,7 +645,11 @@ impl RenderWorkerClient {
         operation_id: &str,
         payload: &serde_json::Value,
     ) -> Result<RenderWriteResult, String> {
-        self.post_op(operation_id, "validate", payload).await
+        let res = self.post_op(operation_id, "validate", payload).await?;
+        if !res.accepted {
+            return Err("render_worker_request_interrupted".into());
+        }
+        Ok(res)
     }
 
     pub(crate) async fn complete(
@@ -481,7 +657,11 @@ impl RenderWorkerClient {
         operation_id: &str,
         payload: &serde_json::Value,
     ) -> Result<RenderWriteResult, String> {
-        self.post_op(operation_id, "complete", payload).await
+        let res = self.post_op(operation_id, "complete", payload).await?;
+        if !res.accepted {
+            return Err("render_worker_request_interrupted".into());
+        }
+        Ok(res)
     }
 
     pub(crate) async fn fail(
@@ -536,27 +716,49 @@ async fn run_monitored_command(
     claim: &RenderClaim,
     signals: &RenderSignals<'_>,
 ) -> Result<(), String> {
+    if signals.stop_work() {
+        return Err("worker_cancelled".into());
+    }
+    crate::process_tree::configure(&mut cmd);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
         .map_err(|_| "render_execution_failed".to_owned())?;
+    let tree = match crate::process_tree::ProcessTree::attach(&child) {
+        Ok(tree) => tree,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("render_execution_failed".into());
+        }
+    };
+    let terminate_child = |child: &mut std::process::Child,
+                           tree: &crate::process_tree::ProcessTree| {
+        tree.terminate();
+        #[cfg(windows)]
+        let _ = tree.terminate_confirmed(Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let mut last_hb = tokio::time::Instant::now();
     loop {
+        if signals.stop_work() {
+            terminate_child(&mut child, &tree);
+            return Err("worker_cancelled".into());
+        }
         if let Some(status) = child
             .try_wait()
             .map_err(|_| "render_execution_failed".to_owned())?
         {
+            if signals.stop_work() {
+                return Err("worker_cancelled".into());
+            }
             if !status.success() {
                 return Err("render_execution_failed".into());
             }
             return Ok(());
-        }
-        if signals.stop_work() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("worker_cancelled".into());
         }
         if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
             last_hb = tokio::time::Instant::now();
@@ -565,16 +767,14 @@ async fn run_monitored_command(
                 .await
             {
                 if hb.cancel_requested {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child, &tree);
                     let _ = client
                         .cancel_ack(&claim.operation_id, &claim.claim_token)
                         .await;
                     return Err("worker_cancelled".into());
                 }
                 if hb.pause_requested || hb.refusal.is_some() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child, &tree);
                     return Err("worker_cancelled".into());
                 }
             }
@@ -615,43 +815,42 @@ async fn execute_studio_render(
     if output_opts.is_empty() {
         return Err("render_settings_invalid".into());
     }
+    let format = crate::transcode_args::OutputFormat::from_studio(
+        claim.settings.get("format").and_then(|v| v.as_str()),
+        &claim.kind,
+    )?;
     let (validated_in, validated_out) =
-        crate::transcode_args::validate_split(&input_opts, &output_opts)
+        crate::transcode_args::validate_split_for_format(&input_opts, &output_opts, format)
             .map_err(|_| "render_settings_invalid".to_owned())?;
-    let ext = if claim.kind == "studio_preview" {
-        "jpg"
-    } else {
-        match claim
-            .settings
-            .get("format")
-            .and_then(|v| v.as_str())
-            .unwrap_or("mp4")
-        {
-            "webm" => "webm",
-            "mov" | "quicktime" => "mov",
-            _ => "mp4",
-        }
-    };
-    let output_path = workspace.join(format!("output.{ext}"));
+    let output_path = workspace.join(format!("output.{}", format.extension()));
     let pass_log = workspace.join("pass");
-    let args = crate::transcode_args::ffmpeg_args_with_input(
+    let args = crate::transcode_args::ffmpeg_args_with_format(
         input_path,
         &output_path,
         &pass_log,
         &validated_in,
         &validated_out,
         crate::transcode_args::Pass::Only,
+        format,
     );
     let mut cmd = std::process::Command::new(ffmpeg_path);
-    cmd.args(&args);
+    cmd.args(&args)
+        .current_dir(workspace)
+        .env_clear()
+        .env("LANG", "C")
+        .env("TMPDIR", workspace)
+        .env("TMP", workspace)
+        .env("TEMP", workspace);
+    if let Some(tools) = ffmpeg_path.parent() {
+        cmd.env("PATH", tools);
+    }
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        crate::windows_protection::system_root().map_err(|_| "render_execution_failed")?,
+    );
     run_monitored_command(cmd, client, claim, signals).await?;
-    let content_type = match ext {
-        "jpg" => "image/jpeg",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        _ => "video/mp4",
-    };
-    Ok((output_path, content_type.into()))
+    Ok((output_path, format.content_type().into()))
 }
 
 async fn execute_pro_gpu_operation(
@@ -683,7 +882,8 @@ async fn execute_pro_gpu_operation(
         .ok_or("pro_gpu_pack_required")?;
     let rel_path =
         crate::native_runtime::relative(py_rel).map_err(|_| "pro_gpu_pack_required".to_owned())?;
-    let py_bin = verified.ready_dir.join("payload").join(rel_path);
+    let payload_root = verified.ready_dir.join("payload");
+    let py_bin = payload_root.join(rel_path);
     if !py_bin.is_file() {
         return Err("pro_gpu_pack_required".into());
     }
@@ -706,13 +906,57 @@ async fn execute_pro_gpu_operation(
         .await
         .map_err(|_| "render_worker_io_failed")?;
 
+    let cache_dir = workspace.join("cache");
+    let xdg_cache = workspace.join("xdg-cache");
+    let _ = crate::runtime_store::private_directory(&cache_dir);
+    let _ = crate::runtime_store::private_directory(&xdg_cache);
+
     let mut cmd = std::process::Command::new(&py_bin);
     cmd.arg("-I")
         .arg("-B")
         .arg("-m")
         .arg("frameleaf_ml.video_restoration")
         .arg("--run-job")
-        .arg(&settings_path);
+        .arg(&settings_path)
+        .current_dir(workspace)
+        .env_clear()
+        .env("LANG", "C")
+        .env("TMPDIR", workspace)
+        .env("TMP", workspace)
+        .env("TEMP", workspace)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("HF_HOME", cache_dir.join("huggingface"))
+        .env("TORCH_HOME", cache_dir.join("torch"))
+        .env("HF_HUB_OFFLINE", "1")
+        .env("TRANSFORMERS_OFFLINE", "1");
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            let mut folders = Vec::new();
+            if let Some(files) = manifest.get("files").and_then(|v| v.as_object()) {
+                for folder in crate::native_runtime::device_library_folders(
+                    &verified.provider,
+                    files.keys().map(String::as_str),
+                ) {
+                    let rel = crate::native_runtime::relative(&folder)
+                        .map_err(|_| "pro_gpu_pack_required".to_owned())?;
+                    folders.push(payload_root.join(rel));
+                }
+            }
+            let program_files = crate::host_install::windows_program_files()
+                .map_err(|_| "render_execution_failed".to_owned())?;
+            let env_vars = crate::native_runtime::windows_environment(
+                &system_root,
+                workspace,
+                &folders,
+                program_files.as_os_str(),
+            )
+            .map_err(|_| "render_execution_failed".to_owned())?;
+            cmd.envs(env_vars);
+        }
+    }
     run_monitored_command(cmd, client, claim, signals).await?;
     if !output_path.is_file() {
         return Err("render_execution_failed".into());
@@ -784,14 +1028,18 @@ async fn execute_operation(
             return;
         }
         let dest = inputs_dir.join(format!("{idx}-input"));
-        if let Err(code) = client
-            .download_input_to_file(&claim.operation_id, grant, &dest)
+        match client
+            .download_input_to_file(&claim.operation_id, grant, &dest, Some(signals))
             .await
         {
-            let _ = client
-                .fail(&claim.operation_id, &claim.claim_token, &code, None)
-                .await;
-            return;
+            Ok(_) => {}
+            Err(code) if code == "worker_cancelled" => return,
+            Err(code) => {
+                let _ = client
+                    .fail(&claim.operation_id, &claim.claim_token, &code, None)
+                    .await;
+                return;
+            }
         }
         if primary_input.is_none() {
             primary_input = Some(dest);
@@ -821,10 +1069,17 @@ async fn execute_operation(
 
     let rendered = match claim.kind.as_str() {
         "studio_export" | "studio_preview" => {
-            let ffmpeg_bin = pack_ffmpeg
-                .map(Path::to_path_buf)
-                .or_else(crate::transcode_runner::locate_host_ffmpeg);
-            let Some(ffmpeg_path) = ffmpeg_bin else {
+            if signals.stop_work() {
+                return;
+            }
+            let _lease_guard;
+            let ffmpeg_path = if let Some(path) = pack_ffmpeg {
+                path.to_path_buf()
+            } else if let Some(leased) = crate::transcode_runner::locate_host_ffmpeg_leased() {
+                let path = leased.path.clone();
+                _lease_guard = leased;
+                path
+            } else {
                 let _ = client
                     .fail(
                         &claim.operation_id,
@@ -901,17 +1156,22 @@ async fn execute_operation(
         }
     }
 
+    if signals.stop_work() {
+        return;
+    }
     let (output_bytes, output_sha) = match client
-        .upload_artifact_file(
+        .upload_artifact_file_with_signals(
             &claim.operation_id,
             &claim.claim_token,
             &default_chunk_key,
             Some("media"),
             &output_path,
+            Some(signals),
         )
         .await
     {
         Ok(res) => res,
+        Err(code) if code == "worker_cancelled" => return,
         Err(code) => {
             let _ = client
                 .fail(&claim.operation_id, &claim.claim_token, &code, None)
@@ -950,6 +1210,9 @@ async fn execute_operation(
         )
         .await;
 
+    if signals.stop_work() {
+        return;
+    }
     let complete_payload = serde_json::json!({
         "claimToken": claim.claim_token,
         "resultAssetId": serde_json::Value::Null,
@@ -962,6 +1225,9 @@ async fn execute_operation(
         let _ = client
             .fail(&claim.operation_id, &claim.claim_token, &code, None)
             .await;
+        return;
+    }
+    if signals.stop_work() {
         return;
     }
     if let Err(code) = client
@@ -1058,9 +1324,42 @@ pub(crate) async fn run(
         let kind_refs: Vec<&str> = kinds.iter().map(String::as_str).collect();
         match active.claim(Some(&kind_refs)).await {
             Ok(Some(claim)) => {
-                let workspace = data.join("render-worker").join(&claim.operation_id);
-                let _ = crate::runtime_store::private_directory(&data.join("render-worker"));
-                let _ = crate::runtime_store::private_directory(&workspace);
+                if signals.stop_work() {
+                    continue;
+                }
+                let root = data.join("render-worker");
+                if crate::runtime_store::private_directory(&root).is_err() {
+                    let _ = active
+                        .fail(
+                            &claim.operation_id,
+                            &claim.claim_token,
+                            "render_worker_io_failed",
+                            Some("Unable to initialize render root"),
+                        )
+                        .await;
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                    continue;
+                }
+                let workspace = root.join(format!("job-{}", uuid::Uuid::new_v4()));
+                if crate::runtime_store::private_directory(&workspace).is_err() {
+                    let _ = active
+                        .fail(
+                            &claim.operation_id,
+                            &claim.claim_token,
+                            "render_worker_io_failed",
+                            Some("Unable to create render workspace"),
+                        )
+                        .await;
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                    continue;
+                }
+                struct WorkspaceGuard(std::path::PathBuf);
+                impl Drop for WorkspaceGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                let _workspace_guard = WorkspaceGuard(workspace.clone());
                 execute_operation(
                     active,
                     &claim,
@@ -1071,7 +1370,6 @@ pub(crate) async fn run(
                     &signals,
                 )
                 .await;
-                let _ = std::fs::remove_dir_all(&workspace);
             }
             Ok(None) => {
                 tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
@@ -1385,5 +1683,105 @@ mod tests {
         assert_eq!(digest.len(), 64);
         assert_eq!(digest, canonical_sha256(&b));
         assert_ne!(digest, "0");
+    }
+
+    #[tokio::test]
+    async fn admit_with_secret_rejects_non_https_remote_origin() {
+        let admission = RenderAdmissionResponse {
+            render_worker_id: "01950000-0000-7000-8000-000000000001".into(),
+            enrollment_secret: "secret-at-least-16-chars".into(),
+            destination: "lan".into(),
+            kinds: vec!["studio_export".into()],
+        };
+        let err = match RenderWorkerClient::admit_with_secret(
+            crate::transport::client().unwrap(),
+            Url::parse("http://192.168.1.50:2283/").unwrap(),
+            &admission,
+            &test_profile(),
+            "digest-http",
+        )
+        .await
+        {
+            Ok(_) => panic!("expected HTTPS origin error"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "server_requires_https_origin");
+    }
+
+    #[tokio::test]
+    async fn validate_and_complete_reject_accepted_false_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for reply_idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let (status, body) = if reply_idx == 0 {
+                    (
+                        "201 Created",
+                        serde_json::json!({
+                            "workerId": "01950000-0000-7000-8000-000000000001",
+                            "sessionToken": "session-tok-refuse",
+                            "expiresAt": "2026-12-17T00:00:00Z",
+                            "scopes": ["studio_export"],
+                            "leaseMs": 120000,
+                            "heartbeatIntervalMs": 30000
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("200 OK", r#"{"accepted":false}"#.to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let admission = RenderAdmissionResponse {
+            render_worker_id: "01950000-0000-7000-8000-000000000001".into(),
+            enrollment_secret: "secret-at-least-16-chars".into(),
+            destination: "lan".into(),
+            kinds: vec!["studio_export".into()],
+        };
+        let client = RenderWorkerClient::admit_with_secret(
+            crate::transport::client().unwrap(),
+            Url::parse(&format!("http://{addr}/")).unwrap(),
+            &admission,
+            &test_profile(),
+            "digest-refuse",
+        )
+        .await
+        .unwrap();
+        let payload = serde_json::json!({ "claimToken": "00000000-0000-4000-8000-000000000003" });
+        assert!(client.validate("op-1", &payload).await.is_err());
+        assert!(client.complete("op-1", &payload).await.is_err());
+        server.join().unwrap();
     }
 }

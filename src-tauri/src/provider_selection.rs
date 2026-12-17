@@ -276,7 +276,10 @@ fn nvidia_driver(version: &str) -> Option<(u32, u32)> {
 /// or a version in another form, the answer is no and qualification decides as before. One
 /// adapter with a driver that is new enough is enough.
 pub(crate) fn driver_outdated(provider: &str, os: &str, probe: &dyn Probe) -> bool {
-    if (provider, os) != ("CUDAExecutionProvider", "windows") {
+    if !matches!(
+        (provider, os),
+        ("CUDAExecutionProvider" | "ProGpuCuda", "windows")
+    ) {
         return false;
     }
     let drivers: Vec<Option<(u32, u32)>> = probe
@@ -383,14 +386,23 @@ pub(crate) fn device_identity(provider: &str, os: &str, probe: &dyn Probe) -> St
             cards.extend(amd_cards(probe));
             let mut nv = probe.list("/proc/driver/nvidia/gpus");
             nv.sort();
+            let has_nv = !nv.is_empty();
             cards.extend(nv);
             if cards.is_empty() {
                 String::new()
             } else {
+                let nv_driver = if has_nv {
+                    probe
+                        .read("/proc/driver/nvidia/version")
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{}\n{}",
+                    "{}\n{}\n{}",
                     cards.join("\n"),
-                    probe.read("/proc/sys/kernel/osrelease").unwrap_or_default()
+                    probe.read("/proc/sys/kernel/osrelease").unwrap_or_default(),
+                    nv_driver,
                 )
             }
         }
@@ -1507,10 +1519,32 @@ pub(crate) mod tests {
                 .adapter(NVIDIA_CARD, "27.21.14.5671")
                 .adapter("pci\\ven_10de&dev_1c82", "32.0.15.6094")
         ));
-        // Only CUDA on Windows is judged this way.
+        // Only CUDA / ProGpuCuda on Windows is judged this way.
         let old = Fixture::default().adapter(NVIDIA_CARD, "27.21.14.5671");
+        assert!(driver_outdated("ProGpuCuda", "windows", &old));
+        assert!(!driver_outdated("ProGpuCuda", "linux", &old));
         assert!(!driver_outdated(CUDA, "linux", &old));
         assert!(!driver_outdated(OPENVINO, "windows", &old));
+
+        // Linux Vulkan identity includes NVIDIA driver version when NVIDIA contributes.
+        let vk_v1 = Fixture::default()
+            .file(
+                "/proc/driver/nvidia/gpus/0000:01:00.0/information",
+                "Model: NVIDIA RTX\n",
+            )
+            .file("/proc/sys/kernel/osrelease", "6.8.0-generic\n")
+            .file("/proc/driver/nvidia/version", "NVRM 560.35.03\n");
+        let vk_v2 = Fixture::default()
+            .file(
+                "/proc/driver/nvidia/gpus/0000:01:00.0/information",
+                "Model: NVIDIA RTX\n",
+            )
+            .file("/proc/sys/kernel/osrelease", "6.8.0-generic\n")
+            .file("/proc/driver/nvidia/version", "NVRM 565.57.01\n");
+        assert_ne!(
+            device_identity("VulkanExecutionProvider", "linux", &vk_v1),
+            device_identity("VulkanExecutionProvider", "linux", &vk_v2)
+        );
     }
 
     #[test]

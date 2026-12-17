@@ -233,7 +233,8 @@ pub async fn enroll(
 struct EnrollmentWireRequest<'a> {
     #[serde(flatten)]
     base: &'a crate::connection::EnrollmentRequest,
-    hardware_profile: crate::hardware_profile::DesktopHardwareProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hardware_profile: Option<crate::hardware_profile::DesktopHardwareProfile>,
     capabilities: Vec<&'static str>,
 }
 
@@ -252,7 +253,7 @@ pub(crate) async fn enroll_with_identity(
     )?;
     let dto = EnrollmentWireRequest {
         base: &base_dto,
-        hardware_profile: crate::hardware_profile::probe_live(Default::default()),
+        hardware_profile: crate::hardware_profile::probe_live_installed(),
         capabilities: vec!["render"],
     };
     let base = normalize_server(&saved.server)?;
@@ -314,7 +315,7 @@ pub(crate) async fn issue_worker_session_as(
         device,
         clock_skew_ms,
     )?;
-    dto.hardware_profile = Some(crate::hardware_profile::probe_live(Default::default()));
+    dto.hardware_profile = crate::hardware_profile::probe_live_installed();
     dto.protocol_version = Some(3);
     let base = normalize_server(&saved.server)?;
     let response = client

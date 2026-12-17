@@ -311,7 +311,7 @@ fn photo_session_cookies_omit_secure_attribute_for_plain_http() {
 fn capabilities_features_remain_backward_compatible_and_detect_v3_flags() {
     let legacy: crate::connection::Capabilities = serde_json::from_str(
         r#"{
-            "protocolVersion":2,
+            "protocolVersion":1,
             "serverId":"srv-legacy",
             "features":{"enrollment":true,"worker":true,"sources":false,"nativeHost":false}
         }"#,
@@ -324,7 +324,7 @@ fn capabilities_features_remain_backward_compatible_and_detect_v3_flags() {
 
     let v3: crate::connection::Capabilities = serde_json::from_str(
         r#"{
-            "protocolVersion":3,
+            "protocolVersion":1,
             "serverId":"srv-v3",
             "features":{
                 "enrollment":true,

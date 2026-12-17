@@ -2128,6 +2128,8 @@ pub(crate) fn inventory_profiles(
     #[serde(rename_all = "camelCase")]
     struct Inventory {
         protocol_version: u32,
+        #[serde(default)]
+        v3_protocol_version: Option<u8>,
         provider: String,
         #[serde(default)]
         v3_provider: Option<String>,
@@ -2149,7 +2151,7 @@ pub(crate) fn inventory_profiles(
     }
     let invalid = || "worker_model_inventory_invalid".to_string();
     let inventory: Inventory = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-    let is_v3 = inventory.protocol_version == 3;
+    let is_v3 = inventory.v3_protocol_version == Some(3) || inventory.protocol_version == 3;
     let entries = if is_v3 {
         inventory.v3_workloads.unwrap_or(inventory.workloads)
     } else {
@@ -2165,6 +2167,7 @@ pub(crate) fn inventory_profiles(
         inventory.provider == provider
     };
     if !matches!(inventory.protocol_version, 2 | 3)
+        || (inventory.v3_protocol_version.is_some() && inventory.v3_protocol_version != Some(3))
         || !provider_matches
         || inventory.runtime_source_revision != source
         || (!is_v3 && entries.len() != 4)
@@ -2457,6 +2460,11 @@ async fn prepare_on(
         std::env::consts::OS,
         std::env::consts::ARCH,
         &crate::provider_selection::Host,
+    );
+    crate::hardware_profile::register_worker_paths(paths.bundle.clone(), paths.data.clone());
+    crate::hardware_profile::register_active_engines(
+        vec![installed.provider().to_owned()],
+        u32::try_from(installed.epoch()).ok(),
     );
     let render_hw_profile =
         crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext {
@@ -6857,6 +6865,37 @@ mod tests {
         // The profile is hashed into its model key: nothing may be added to it.
         value["workloads"][0]["profiles"][0]["somethingNew"] = serde_json::json!(1);
         assert!(inventory_profiles(&value, source, "CPUExecutionProvider").is_err());
+    }
+
+    #[test]
+    fn inventory_accepts_v3_and_additive_openapi_v3_protocol_version() {
+        let source = "25b22c16e47a27a2eb50017d838497abce850d11";
+        let mut direct_v3 = inventory_fixture();
+        direct_v3["protocolVersion"] = serde_json::json!(3);
+        let (groups_direct, statuses_direct) =
+            inventory_profiles(&direct_v3, source, "CPUExecutionProvider").unwrap();
+        assert_eq!(groups_direct.len(), 3);
+        assert_eq!(statuses_direct.len(), 4);
+
+        let mut additive_v3 = inventory_fixture();
+        additive_v3["protocolVersion"] = serde_json::json!(2);
+        additive_v3["v3ProtocolVersion"] = serde_json::json!(3);
+        additive_v3["v3Workloads"] = additive_v3["workloads"].clone();
+        additive_v3["v3Workloads"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "workload": "inpaint",
+                "state": "pro-gpu-required",
+                "modelNames": [],
+                "modelKeys": [],
+                "profiles": []
+            }));
+        let (groups_add, statuses_add) =
+            inventory_profiles(&additive_v3, source, "CPUExecutionProvider").unwrap();
+        assert_eq!(groups_add.len(), 3);
+        assert_eq!(statuses_add.len(), 5);
+        assert_eq!(statuses_add[4].state, "pro-gpu-required");
     }
 
     #[test]

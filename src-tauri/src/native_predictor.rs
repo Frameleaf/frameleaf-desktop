@@ -240,11 +240,14 @@ fn task_scoped(code: &str) -> bool {
     matches!(
         code,
         "worker_result_refused"
+            | "worker_result_invalid"
+            | "worker_result_too_large"
             | "worker_lease_refused"
             | "worker_lease_lost"
             | "worker_lease_expired"
             | "worker_execution_deadline"
             | "worker_input_interrupted"
+            | "worker_input_io_failed"
             | "worker_input_invalid"
             | "worker_input_too_large"
             | "worker_text_invalid"
@@ -1772,11 +1775,30 @@ async fn bounded_fail_direct(
     }
 }
 
+fn resolve_contained_artifact(
+    path_str: &str,
+    allowed_root: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    let root = allowed_root.ok_or_else(|| "worker_result_invalid".to_owned())?;
+    let raw = Path::new(path_str);
+    let meta = std::fs::symlink_metadata(raw).map_err(|_| "worker_result_invalid".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("worker_result_invalid".into());
+    }
+    let canon_root = std::fs::canonicalize(root).map_err(|_| "worker_result_invalid".to_owned())?;
+    let canon_file = std::fs::canonicalize(raw).map_err(|_| "worker_result_invalid".to_owned())?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("worker_result_invalid".into());
+    }
+    Ok(canon_file)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn complete_with_grace(
     transport: &WorkerTransport,
     task: &DirectTask,
     value: &Value,
+    allowed_artifact_root: Option<&Path>,
     cancel: &mut watch::Receiver<bool>,
     stop_flag: &AtomicBool,
     stop_notify: &Notify,
@@ -1786,8 +1808,22 @@ async fn complete_with_grace(
     let shared_deadline =
         || *cleanup_deadline.get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
 
+    let kind = value.get("resultKind").and_then(Value::as_str);
+    let verified_artifact = if kind == Some("artifact-upload") {
+        if let Some(artifact_val) = value.get("artifactFile") {
+            let path_str = artifact_val
+                .as_str()
+                .ok_or_else(|| "worker_result_invalid".to_owned())?;
+            Some(resolve_contained_artifact(path_str, allowed_artifact_root)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _artifact_guard = TempGrantGuard(verified_artifact.clone());
+
     let submit_fut = async {
-        let kind = value.get("resultKind").and_then(Value::as_str);
         match kind {
             Some("binary-base64") => {
                 let encoded = value
@@ -1826,12 +1862,10 @@ async fn complete_with_grace(
                     .await
             }
             Some("artifact-upload") => {
-                if let Some(path_str) = value.get("artifactFile").and_then(Value::as_str) {
+                if let Some(ref artifact_path) = verified_artifact {
                     let ack = transport
-                        .upload_task_artifact_file(&task.id, std::path::Path::new(path_str))
-                        .await;
-                    let _ = tokio::fs::remove_file(path_str).await;
-                    let ack = ack?;
+                        .upload_task_artifact_file(&task.id, artifact_path)
+                        .await?;
                     return transport
                         .complete_direct_envelope(
                             task,
@@ -2027,11 +2061,18 @@ impl Drop for TempGrantGuard {
     }
 }
 
+struct TempGrantDirGuard(std::path::PathBuf);
+impl Drop for TempGrantDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct LaneItem {
     task: DirectTask,
     lease: DirectLease,
     input: Vec<u8>,
-    temp_file: Option<std::path::PathBuf>,
+    temp_file: Option<Arc<TempGrantGuard>>,
     began: Instant,
 }
 
@@ -2359,6 +2400,22 @@ impl DirectPredictor {
         };
         ready?;
 
+        let lane_scratches: Vec<std::path::PathBuf> = self
+            .children
+            .iter()
+            .map(|lane| lane.child.scratch().to_path_buf())
+            .collect();
+        let grant_parent = lane_scratches
+            .first()
+            .and_then(|s| s.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let grants_dir = grant_parent.join(format!("frameleaf-grants-{}", uuid::Uuid::new_v4()));
+        let _grants_dir_guard = if crate::runtime_store::private_directory(&grants_dir).is_ok() {
+            Some(TempGrantDirGuard(grants_dir.clone()))
+        } else {
+            None
+        };
+
         let lane_count = self.clients.len();
         let mut lane_txs = Vec::with_capacity(lane_count);
         let mut priority_txs = Vec::with_capacity(lane_count);
@@ -2366,7 +2423,7 @@ impl DirectPredictor {
         let mut priority_rxs = Vec::with_capacity(lane_count);
         for _ in 0..lane_count {
             let (tx, rx) = mpsc::channel::<LaneItem>(16);
-            let (ptx, prx) = mpsc::channel::<LaneItem>(8);
+            let (ptx, prx) = mpsc::channel::<LaneItem>(16);
             lane_txs.push(tx);
             priority_txs.push(ptx);
             lane_rxs.push(rx);
@@ -2419,7 +2476,7 @@ impl DirectPredictor {
                             }
                             continue;
                         }
-                        maybe = prx.recv(), if prx_open && (active.len() < lane_at_once + 1 || stopping) => {
+                        maybe = prx.recv(), if prx_open && (active.len() < lane_at_once || stopping) => {
                             match maybe {
                                 Some(item) => item,
                                 None => {
@@ -2446,7 +2503,7 @@ impl DirectPredictor {
                         temp_file,
                         began,
                     } = next_item;
-                    let _temp_guard = TempGrantGuard(temp_file);
+                    let _temp_guard = temp_file;
                     task.input_base64 = None;
                     // Do not start queued predictions once cancellation/stop is signalled.
                     if *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
@@ -2548,6 +2605,7 @@ impl DirectPredictor {
         let submit_settled_notify = settled_notify.clone();
         let submit_cancel = cancel.clone();
         let submit_deadline = cleanup_deadline.clone();
+        let submit_scratches = lane_scratches.clone();
         let task_failure_streak = Arc::new(AtomicU32::new(0));
         let submit_failure_streak = task_failure_streak.clone();
         let submit_handle = tokio::spawn(async move {
@@ -2574,6 +2632,7 @@ impl DirectPredictor {
                                 let task_stop_notify = submit_stop_notify.clone();
                                 let task_deadline = submit_deadline.clone();
                                 let task_lane_crash = submit_lane_crash.clone();
+                                let lane_scratch = submit_scratches.get(lane_index).cloned();
                                 in_flight.push(async move {
                                     let model_key = task.model_key.clone();
                                     let settled = match outcome {
@@ -2587,6 +2646,7 @@ impl DirectPredictor {
                                                     &t,
                                                     &task,
                                                     &value,
+                                                    lane_scratch.as_deref(),
                                                     &mut task_cancel,
                                                     &task_stop,
                                                     &task_stop_notify,
@@ -2907,11 +2967,23 @@ impl DirectPredictor {
                     let total = in_hand.fetch_add(batch_len, Ordering::AcqRel) + batch_len;
                     (hooks.on_running)(total);
 
-                    // Start lease heartbeating immediately upon claim for every task in the batch.
+                    // Start lease heartbeating immediately upon claim for every valid task in the batch.
+                    // Validate runtimeOptions BEFORE decoding inline payloads or scheduling grant downloads.
                     // Interactive tasks (priority >= 10) preempt background work.
                     let mut inline_ready = Vec::new();
                     let mut pending = VecDeque::new();
+                    let mut grant_io_failures: u32 = 0;
                     for task in tasks {
+                        if let Err(code) = validate_runtime_options(&task) {
+                            (hooks.on_dropped)(&task.model_key, &code);
+                            let _ =
+                                bounded_fail_direct(&transport, &task, failure_report(&code), None)
+                                    .await;
+                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            (hooks.on_running)(left);
+                            settled_notify.notify_waiters();
+                            continue;
+                        }
                         let lease = DirectLease::start(transport.clone(), task.clone());
                         if task.input_base64.is_some() && task.resolve_media_grant().is_none() {
                             inline_ready.push((task, lease));
@@ -2973,6 +3045,8 @@ impl DirectPredictor {
                                     let mut dl_cancel = loop_cancel.clone();
                                     let dl_stop_flag = stop_flag.clone();
                                     let dl_stop_notify = stop_notify.clone();
+                                    let dl_grants_dir = grants_dir.clone();
+                                    let io_backoff = grant_io_failures;
                                     downloads.push(async move {
                                         let res = tokio::select! {
                                             biased;
@@ -2985,11 +3059,20 @@ impl DirectPredictor {
                                             res = async {
                                                 if let Some(grant) = task.resolve_media_grant() {
                                                     if grant.bytes > 16 * 1024 * 1024 {
-                                                        let path = std::env::temp_dir().join(format!(
-                                                            "frameleaf-grant-{}-{}.bin",
-                                                            task.id,
+                                                        if io_backoff > 0 {
+                                                            tokio::time::sleep(Duration::from_millis(
+                                                                500 * u64::from(io_backoff.min(10)),
+                                                            ))
+                                                            .await;
+                                                        }
+                                                        if crate::runtime_store::private_directory(&dl_grants_dir).is_err() {
+                                                            return Err("worker_input_io_failed".to_owned());
+                                                        }
+                                                        let path = dl_grants_dir.join(format!(
+                                                            "frameleaf-grant-{}.bin",
                                                             uuid::Uuid::new_v4()
                                                         ));
+                                                        let temp_guard = Arc::new(TempGrantGuard(Some(path.clone())));
                                                         let verified = t.download_media_grant_to_file(&task, &path).await?;
                                                         let descriptor = serde_json::json!({
                                                             "kind": "media-grant",
@@ -3000,7 +3083,7 @@ impl DirectPredictor {
                                                         })
                                                         .to_string()
                                                         .into_bytes();
-                                                        return Ok((descriptor, Some(path)));
+                                                        return Ok((descriptor, Some(temp_guard)));
                                                     }
                                                 }
                                                 t.input_direct(&task).await.map(|b| (b, None))
@@ -3017,9 +3100,7 @@ impl DirectPredictor {
                             break;
                         };
                         if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
-                            if let Ok((_, Some(path))) = input_res {
-                                let _ = std::fs::remove_file(path);
-                            }
+                            drop(input_res);
                             let deadline = *cleanup_deadline
                                 .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
                             if !lease.loss().as_deref().is_some_and(lease_gone) {
@@ -3039,19 +3120,16 @@ impl DirectPredictor {
                         }
                         let input_res = match lease.loss() {
                             Some(code) => {
-                                if let Ok((_, Some(path))) = input_res {
-                                    let _ = std::fs::remove_file(path);
-                                }
+                                drop(input_res);
                                 Err(code)
                             }
                             None => input_res,
                         };
                         match input_res {
                             Ok((bytes, temp_file)) => {
+                                grant_io_failures = 0;
                                 if let Err(code) = validate_runtime_options(&task) {
-                                    if let Some(path) = temp_file {
-                                        let _ = std::fs::remove_file(path);
-                                    }
+                                    drop(temp_file);
                                     drop(lease);
                                     (hooks.on_dropped)(&task.model_key, &code);
                                     let _ = bounded_fail_direct(
@@ -3103,9 +3181,7 @@ impl DirectPredictor {
                                             });
                                         }
                                         Err(code) => {
-                                            if let Some(path) = temp_file {
-                                                let _ = std::fs::remove_file(path);
-                                            }
+                                            drop(temp_file);
                                             if code == "worker_cancelled" {
                                                 let deadline =
                                                     *cleanup_deadline.get_or_init(|| {
@@ -3148,9 +3224,7 @@ impl DirectPredictor {
                                         }
                                     }
                                 } else {
-                                    if let Some(path) = temp_file {
-                                        let _ = std::fs::remove_file(path);
-                                    }
+                                    drop(temp_file);
                                     drop(lease);
                                     let _ = bounded_fail_direct(
                                         &transport,
@@ -3183,6 +3257,9 @@ impl DirectPredictor {
                                 settled_notify.notify_waiters();
                             }
                             Err(code) => {
+                                if code == "worker_input_io_failed" {
+                                    grant_io_failures = grant_io_failures.saturating_add(1);
+                                }
                                 drop(lease);
                                 (hooks.on_dropped)(&task.model_key, &code);
                                 if !lease_gone(&code) {
@@ -4304,6 +4381,7 @@ mod direct_tests {
             &transport,
             &task,
             &json!({"ok": true}),
+            None,
             &mut cancel_rx,
             &stop_flag,
             &stop_notify,
@@ -4344,6 +4422,7 @@ mod direct_tests {
             &transport,
             &task,
             &json!({"ok": true}),
+            None,
             &mut cancel_rx,
             &stop_flag,
             &stop_notify,
@@ -4381,6 +4460,8 @@ mod direct_tests {
         let server_addr = server.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let recorded_server = recorded.clone();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_on_fail = cancel_tx.clone();
         std::thread::spawn(move || {
             let mut handed = false;
             for socket in server.incoming() {
@@ -4421,6 +4502,7 @@ mod direct_tests {
                         .unwrap()
                         .push(("fail".to_owned(), code));
                     write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                    let _ = cancel_on_fail.send(true);
                 } else if path.ends_with("/result") {
                     recorded_server
                         .lock()
@@ -4439,7 +4521,6 @@ mod direct_tests {
             &format!("http://{server_addr}/"),
             true,
         ));
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let (_pause_tx, pause_rx) = watch::channel(false);
         let result = predictor
             .run_pipelined(
@@ -4452,10 +4533,86 @@ mod direct_tests {
             )
             .await;
         let _ = predictor.stop();
-        assert_eq!(result.unwrap_err(), "worker_result_too_large");
+        assert!(
+            result.is_ok(),
+            "local result size rejection must stay task-scoped: {result:?}"
+        );
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![("fail".to_owned(), Some("inference-failed".to_owned()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_with_grace_enforces_artifact_file_containment_and_cleans_up_on_timeout() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = tmp.join(format!("frameleaf-art-contain-{}", uuid::Uuid::new_v4()));
+        let scratch = root.join("scratch");
+        let outside = root.join("outside.bin");
+        let inside = scratch.join("artifact.bin");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&outside, b"secret-outside").unwrap();
+        std::fs::write(&inside, b"artifact-bytes").unwrap();
+        let _dir_guard = TempGrantDirGuard(root.clone());
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let stop_flag = AtomicBool::new(false);
+        let stop_notify = Notify::new();
+        let cleanup_deadline = OnceLock::new();
+        let transport = WorkerTransport::test_direct("http://127.0.0.1:1/", true);
+        let task = sample_direct_task("art-outside");
+        let err = complete_with_grace(
+            &transport,
+            &task,
+            &json!({
+                "resultKind": "artifact-upload",
+                "artifactFile": outside.to_string_lossy(),
+            }),
+            Some(&scratch),
+            &mut cancel_rx,
+            &stop_flag,
+            &stop_notify,
+            &cleanup_deadline,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "worker_result_invalid");
+        assert!(outside.exists(), "outside file must not be read or deleted");
+
+        // Contained artifact file is cleaned up even when grace timeout cancels upload.
+        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = slow.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let transport = WorkerTransport::test_direct(&format!("http://{slow_addr}/"), true);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let timeout_res = complete_with_grace(
+            &transport,
+            &task,
+            &json!({
+                "resultKind": "artifact-upload",
+                "artifactFile": inside.to_string_lossy(),
+            }),
+            Some(&scratch),
+            &mut cancel_rx,
+            &stop_flag,
+            &stop_notify,
+            &cleanup_deadline,
+            false,
+        )
+        .await;
+        stopper.await.unwrap();
+        assert_eq!(timeout_res.unwrap_err(), "worker_cancelled");
+        assert!(
+            !inside.exists(),
+            "artifact file must be removed on upload timeout"
         );
     }
 

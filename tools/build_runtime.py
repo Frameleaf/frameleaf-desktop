@@ -473,6 +473,21 @@ def stage_qwen_binary(source: Path, expected: str, site: Path, notices: Path, sy
     if sha256(destination) != expected:
         raise BuildError("runtime_qwen_binary_digest_mismatch")
     destination.chmod(0o755)
+    for entry in sorted(source.iterdir()):
+        if entry.name in {executable, "LICENSE"}:
+            continue
+        is_runtime_lib = (
+            (system == "windows" and entry.name.lower().endswith(".dll"))
+            or (system == "linux" and ".so" in entry.name)
+        )
+        if not is_runtime_lib:
+            continue
+        info = regular(entry)
+        if not stat.S_ISREG(info.st_mode):
+            raise BuildError("runtime_qwen_input_invalid")
+        copied = destination.parent / entry.name
+        shutil.copyfile(entry, copied)
+        copied.chmod(0o755)
     shutil.copyfile(license_file, notices / "llama.cpp-LICENSE.txt")
     return destination
 
@@ -939,11 +954,29 @@ def build(
                 env=smoke_env,
             )
         )
+        backend_provider = {
+            "ProGpuCuda": "CUDAExecutionProvider",
+            "ProGpuMps": CPU_PROVIDER,
+        }.get(profile["provider"], profile["provider"])
+        providers = set(smoke["providers"])
         if (
             Path(smoke["prefix"]).resolve() != (payload / "python").resolve()
-            or not {profile["provider"], CPU_PROVIDER} <= set(smoke["providers"])
+            or CPU_PROVIDER not in providers
+            or (backend_provider not in providers and profile["provider"] not in providers)
         ):
             raise BuildError("runtime_relocation_failed")
+        if profile["provider"] in {"ProGpuCuda", "ProGpuMps"}:
+            run(
+                [
+                    executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    f"import {module_namespace}.video_restoration",
+                ],
+                cwd=work,
+                env=smoke_env,
+            )
         if ffmpeg_receipt:
             # From its final place, like the interpreter above.
             banner = run([payload / ffmpeg_receipt["entryPoint"], "-version"], cwd=work, env=smoke_env)

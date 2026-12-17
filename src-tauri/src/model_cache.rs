@@ -421,6 +421,61 @@ pub(crate) async fn acquire_file_with_progress(
     result
 }
 
+/// Delete one `(revision_dir, task, model)` cache directory without disturbing sibling task or
+/// model directories that share the same snapshot revision. Prunes empty parent dirs.
+fn remove_cache_entry(
+    root: &Path,
+    revision_dir: &str,
+    task: &str,
+    model: &str,
+) -> Result<(), String> {
+    let failed = || "model_cache_remove_failed".to_string();
+    crate::native_runtime::absolute_directory(root)?;
+    if !valid_single_segment(revision_dir)
+        || !valid_single_segment(task)
+        || !valid_single_segment(model)
+    {
+        return Err(failed());
+    }
+    let rev_path = root.join(revision_dir);
+    let Ok(rev_meta) = fs::symlink_metadata(&rev_path) else {
+        return Ok(());
+    };
+    if !rev_meta.is_dir() {
+        return remove_contained(root, revision_dir);
+    }
+    let task_path = rev_path.join(task);
+    let Ok(task_meta) = fs::symlink_metadata(&task_path) else {
+        return Ok(());
+    };
+    if task_meta.file_type().is_symlink() {
+        return Err(failed());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if task_meta.file_attributes() & 0x400 != 0 {
+            return Err(failed());
+        }
+    }
+    if task_meta.is_dir() {
+        remove_contained(&task_path, model)?;
+        let _ = fs::remove_dir(&task_path);
+    } else {
+        remove_contained(&rev_path, task)?;
+    }
+    let _ = fs::remove_dir(&rev_path);
+    Ok(())
+}
+
+fn valid_single_segment(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 /// Delete one direct child of the cache root. Links are never followed or removed, and the
 /// resolved path must still be a child of the resolved root.
 pub(crate) fn remove_contained(root: &Path, name: &str) -> Result<(), String> {
@@ -965,7 +1020,7 @@ const DECISIVE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
-    "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
+    "562be8becc3482c162b502e7973182eec850bb15",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -1114,7 +1169,7 @@ fn hugging_face_revision_for(
         })
 }
 
-fn valid_cache_task(task: &str) -> bool {
+pub(crate) fn valid_cache_task(task: &str) -> bool {
     matches!(
         task,
         "clip"
@@ -1251,11 +1306,11 @@ async fn prepare_from_multi(
         result => return result,
     };
     check_cancel(cancel)?;
-    for name in [
+    for revision_dir in [
         plan.revision.to_owned(),
         format!(".staging-{}", plan.revision),
     ] {
-        if remove_contained(root, &name).is_err() {
+        if remove_cache_entry(root, &revision_dir, plan.task, plan.name).is_err() {
             return Err(code);
         }
     }
@@ -1455,23 +1510,36 @@ async fn prepare_once_multi(
     }
     absolute_directory(root)?;
     check_cancel(cancel)?;
+    if !valid_single_segment(plan.revision)
+        || !valid_single_segment(plan.task)
+        || !valid_single_segment(plan.name)
+    {
+        return Err("model_plan_invalid".into());
+    }
     let active = root.join(plan.revision);
-    let complete = fs::symlink_metadata(&active).is_ok();
+    let active_model = active.join(plan.task).join(plan.name);
+    let complete = fs::symlink_metadata(&active_model).is_ok();
     let candidate = if complete {
         active.clone()
     } else {
         root.join(format!(".staging-{}", plan.revision))
     };
     if complete {
-        absolute_directory(&candidate)?;
+        absolute_directory(&active)?;
+        absolute_directory(&active.join(plan.task))?;
+        absolute_directory(&active_model)?;
     } else {
         private_directory(&candidate)?;
     }
-    let model = candidate.join(plan.task).join(plan.name);
-    if !complete {
-        private_directory(&candidate.join(plan.task))?;
-        private_directory(&model)?;
-    }
+    let model = if complete {
+        active_model.clone()
+    } else {
+        let task_dir = candidate.join(plan.task);
+        let model_dir = task_dir.join(plan.name);
+        private_directory(&task_dir)?;
+        private_directory(&model_dir)?;
+        model_dir
+    };
     if complete {
         drop_non_deciding_files(&model, plan.hashes, cancel)?;
     }
@@ -1592,7 +1660,17 @@ async fn prepare_once_multi(
     check_inventory(&model, plan.sizes, cancel)?;
     check_cancel(cancel)?;
     if !complete {
-        fs::rename(&candidate, &active).map_err(|_| "model_cache_publish_failed")?;
+        if fs::symlink_metadata(&active).is_err() {
+            fs::rename(&candidate, &active).map_err(|_| "model_cache_publish_failed")?;
+        } else {
+            // Preserve sibling task/model caches that share this snapshot revision.
+            absolute_directory(&active)?;
+            let active_task = active.join(plan.task);
+            private_directory(&active_task)?;
+            fs::rename(&model, &active_model).map_err(|_| "model_cache_publish_failed")?;
+            let _ = fs::remove_dir(candidate.join(plan.task));
+            let _ = fs::remove_dir(&candidate);
+        }
     }
     Ok(active)
 }
@@ -2272,7 +2350,7 @@ mod tests {
                 commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{name}: {commit} is not a commit"
             );
-            if profile["runtimeSourceRevision"] != "3676ff7deddd1ff69911b4d2f7a571746d8c6d19" {
+            if profile["runtimeSourceRevision"] != "562be8becc3482c162b502e7973182eec850bb15" {
                 assert_ne!(commit, revision, "{name}");
             }
             // A runtime that hashes every file keeps the card, written from Desktop's own copy; a
@@ -2823,5 +2901,78 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "worker_setup_cancelled");
         assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_revision_preserves_sibling_task_on_stage_and_repair() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // Stage first task (`clip`).
+        let clip_plan = staged.plan();
+        prepare(clip_plan, &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        let clip_dir = root
+            .0
+            .join(clip_plan.revision)
+            .join("clip")
+            .join(clip_plan.name);
+        assert!(clip_dir.join("visual/model.onnx").is_file());
+
+        // Stage a sibling task (`subject-matte`) under the SAME snapshot revision + model name
+        // via `prepare_from` so it goes through staging -> publication while `clip` exists.
+        let matte_hashes = serde_json::json!({
+            "visual/model.onnx": weights_hash(),
+            "models--frameleaf--test/refs/main": format!("{:x}", Sha256::digest(clip_plan.revision.as_bytes())),
+        });
+        let matte_sizes = std::collections::BTreeMap::from([
+            ("visual/model.onnx".into(), 7),
+            ("models--frameleaf--test/refs/main".into(), 40),
+        ]);
+        let matte_plan = CachePlan {
+            task: "subject-matte",
+            name: clip_plan.name,
+            revision: clip_plan.revision,
+            hashes: matte_hashes.as_object().unwrap(),
+            sizes: &matte_sizes,
+        };
+        let (hugging_face, server) = serve(vec![reply("200 OK", "", 7, b"weights")]);
+        prepare_from(
+            &hugging_face,
+            matte_plan,
+            &root.0,
+            &client,
+            &cancel,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let _ = server.join().unwrap();
+        let matte_dir = root
+            .0
+            .join(clip_plan.revision)
+            .join("subject-matte")
+            .join(clip_plan.name);
+        assert!(clip_dir.join("visual/model.onnx").is_file());
+        assert!(matte_dir.join("visual/model.onnx").is_file());
+
+        // Corrupt `subject-matte`'s file to trigger repair in `prepare_fast`; `clip` must remain intact!
+        fs::write(matte_dir.join("visual/model.onnx"), b"corrupted").unwrap();
+        let err = prepare_fast(matte_plan, &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err, "model_download_permission_required");
+        assert!(
+            clip_dir.join("visual/model.onnx").is_file(),
+            "repairing sibling task must preserve existing task cache"
+        );
+        assert!(
+            !matte_dir.exists(),
+            "corrupted task directory should be cleaned up during repair"
+        );
     }
 }

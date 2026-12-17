@@ -94,6 +94,7 @@ struct PackManifest {
     platform: String,
     architecture: String,
     provider: String,
+    python: String,
     epoch: u64,
     files: BTreeMap<String, Artifact>,
 }
@@ -439,6 +440,17 @@ fn verify_pro_gpu_ready(
     }
     if manifest.epoch == 0 || manifest.epoch < floor {
         return Err("accelerated_pack_epoch_mismatch".into());
+    }
+    let python_rel =
+        relative(&manifest.python).map_err(|_| "accelerated_pack_manifest_invalid".to_owned())?;
+    if !manifest.files.contains_key(&manifest.python) {
+        return Err("accelerated_pack_manifest_invalid".into());
+    }
+    let payload = ready_dir.join("payload");
+    crate::native_runtime::verify_files(&payload, &manifest.files)
+        .map_err(|_| "accelerated_pack_missing".to_owned())?;
+    if !payload.join(python_rel).is_file() {
+        return Err("accelerated_pack_missing".into());
     }
     Ok(VerifiedProGpuPack {
         ready_dir: ready_dir.to_path_buf(),
@@ -947,6 +959,7 @@ fn unpack_in(
         let _guard = READY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_cancel(cancel)?;
         remove_tree(&target_ready);
         fs::rename(&staging, &target_ready).map_err(|_| "accelerated_pack_storage_failed".into())
     });
@@ -1026,18 +1039,23 @@ fn reconcile_parts_in(delivery: &Delivery, store_root: &Path) -> Result<u64, Str
     Ok(received.min(delivery.bytes()))
 }
 
+#[derive(Clone)]
+struct ActiveDownload {
+    status: PackStatus,
+    cancel: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
 /// The app's one download of an accelerated pack.
 #[derive(Default)]
 pub(crate) struct AcceleratedPack {
     /// The status while a download runs; what is on disk says the rest.
-    active: Arc<Mutex<Option<PackStatus>>>,
-    cancel: Arc<AtomicBool>,
-    cancel_notify: Arc<tokio::sync::Notify>,
+    active: Arc<Mutex<Option<ActiveDownload>>>,
 }
 impl AcceleratedPack {
     pub(crate) fn status(&self, bundle: &Path, data: &Path, probe: &dyn Probe) -> PackStatus {
-        if let Some(active) = self.active.lock().unwrap().clone() {
-            return active;
+        if let Some(active) = self.active.lock().unwrap().as_ref() {
+            return active.status.clone();
         }
         match crate::release_policy::trust() {
             Ok((floor, keys)) => status_with(
@@ -1063,8 +1081,10 @@ impl AcceleratedPack {
     }
     /// Stop the running download. What it received stays and the next download resumes it.
     pub(crate) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        if let Some(active) = self.active.lock().unwrap().as_ref() {
+            active.cancel.store(true, Ordering::Release);
+            active.notify.notify_waiters();
+        }
     }
     /// Download and unpack the offered pack; the person asked for it. Returns once it is ready
     /// for the worker, was cancelled or failed; `notify` hears every change on the way.
@@ -1087,7 +1107,9 @@ impl AcceleratedPack {
             bytes: delivery.bytes(),
             ..PackStatus::default()
         };
-        struct ActiveGuard<'a>(&'a Mutex<Option<PackStatus>>);
+        let op_cancel = Arc::new(AtomicBool::new(false));
+        let op_notify = Arc::new(tokio::sync::Notify::new());
+        struct ActiveGuard<'a>(&'a Mutex<Option<ActiveDownload>>);
         impl Drop for ActiveGuard<'_> {
             fn drop(&mut self) {
                 if let Ok(mut active) = self.0.lock() {
@@ -1100,19 +1122,36 @@ impl AcceleratedPack {
             if active.is_some() {
                 return Err("accelerated_pack_busy".into());
             }
-            *active = Some(starting.clone());
+            *active = Some(ActiveDownload {
+                status: starting.clone(),
+                cancel: op_cancel.clone(),
+                notify: op_notify.clone(),
+            });
         }
         let _active_guard = ActiveGuard(&self.active);
-        self.cancel.store(false, Ordering::Release);
         notify(starting);
-        let result = self.run(&delivery, &data, &notify).await;
+        let result = self
+            .run(&delivery, &data, &op_cancel, &op_notify, &notify)
+            .await;
         if let Err(code) = &result {
             if code != "worker_setup_cancelled" {
                 remember_failure(&data, &delivery.0.manifest_sha256, code);
             }
         }
         drop(_active_guard);
-        let status = status_of(&data, Some(&delivery));
+        let status = match &result {
+            Ok(()) => status_of(&data, Some(&delivery)),
+            Err(code) if code != "worker_setup_cancelled" => PackStatus {
+                state: "failed".into(),
+                provider: Some(delivery.provider().into()),
+                bytes: delivery.bytes(),
+                received_bytes: 0,
+                code: Some(code.clone()),
+                declined: false,
+                metered: false,
+            },
+            Err(_) => status_of(&data, Some(&delivery)),
+        };
         notify(status.clone());
         Ok(status)
     }
@@ -1120,15 +1159,20 @@ impl AcceleratedPack {
         &self,
         delivery: &Delivery,
         data: &Path,
+        cancel: &Arc<AtomicBool>,
+        cancel_notify: &Arc<tokio::sync::Notify>,
         notify: &(impl Fn(PackStatus) + Send + Sync),
     ) -> Result<(), String> {
-        self.run_in(delivery, &root(data), notify).await
+        self.run_in(delivery, &root(data), cancel, cancel_notify, notify)
+            .await
     }
 
     async fn run_in(
         &self,
         delivery: &Delivery,
         store_root: &Path,
+        cancel: &Arc<AtomicBool>,
+        cancel_notify: &Arc<tokio::sync::Notify>,
         notify: &(impl Fn(PackStatus) + Send + Sync),
     ) -> Result<(), String> {
         private_directory(store_root)?;
@@ -1151,9 +1195,9 @@ impl AcceleratedPack {
         let active = self.active.clone();
         let progress = |received: u64| {
             let mut active = active.lock().unwrap();
-            if let Some(status) = active.as_mut() {
-                status.received_bytes = received;
-                let snapshot = status.clone();
+            if let Some(entry) = active.as_mut() {
+                entry.status.received_bytes = received;
+                let snapshot = entry.status.clone();
                 drop(active);
                 notify(snapshot);
             }
@@ -1162,8 +1206,8 @@ impl AcceleratedPack {
             biased;
             _ = async {
                 loop {
-                    let notified = self.cancel_notify.notified();
-                    if self.cancel.load(Ordering::Acquire) {
+                    let notified = cancel_notify.notified();
+                    if cancel.load(Ordering::Acquire) {
                         break;
                     }
                     notified.await;
@@ -1171,25 +1215,22 @@ impl AcceleratedPack {
             } => {
                 return Err("worker_setup_cancelled".into());
             }
-            fetched = fetch_parts_in(delivery, store_root, &client, &urls, &self.cancel, &progress) => {
+            fetched = fetch_parts_in(delivery, store_root, &client, &urls, cancel, &progress) => {
                 fetched?;
             }
         }
         let unpacking = {
             let mut active = self.active.lock().unwrap();
-            active.as_mut().map(|status| {
-                status.state = "unpacking".into();
-                status.clone()
+            active.as_mut().map(|entry| {
+                entry.status.state = "unpacking".into();
+                entry.status.clone()
             })
         };
         if let Some(snapshot) = unpacking {
             notify(snapshot);
         }
-        let (delivery, store_root, cancel) = (
-            delivery.clone(),
-            store_root.to_path_buf(),
-            self.cancel.clone(),
-        );
+        let (delivery, store_root, cancel) =
+            (delivery.clone(), store_root.to_path_buf(), cancel.clone());
         tauri::async_runtime::spawn_blocking(move || {
             let (_, keys) = crate::release_policy::trust()?;
             unpack_in(&delivery, &store_root, &keys, &cancel)
@@ -1199,7 +1240,12 @@ impl AcceleratedPack {
     }
 }
 
-fn status_of_in(store_root: &Path, delivery: Option<&Delivery>) -> PackStatus {
+fn status_of_pro_gpu(
+    store_root: &Path,
+    delivery: Option<&Delivery>,
+    keys: Option<&[VerifyingKey]>,
+    floor: u64,
+) -> PackStatus {
     let Some(delivery) = delivery else {
         return PackStatus {
             state: "none".into(),
@@ -1211,7 +1257,18 @@ fn status_of_in(store_root: &Path, delivery: Option<&Delivery>) -> PackStatus {
         .and_then(|raw| serde_json::from_slice::<Failure>(&raw).ok())
         .filter(|f| f.manifest_sha256 == delivery.0.manifest_sha256 && code_shaped(&f.code))
         .map(|f| f.code);
-    let ready_ok = ready_matches_in(&store_root.join("ready"), delivery);
+    let ready_dir = store_root.join("ready");
+    let ready_ok = ready_matches_in(&ready_dir, delivery)
+        && keys.is_some_and(|keys| {
+            verify_pro_gpu_ready(
+                &ready_dir,
+                keys,
+                floor,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .is_ok()
+        });
     let state = if ready_ok {
         "ready"
     } else if failure.is_some() {
@@ -1239,8 +1296,8 @@ pub(crate) struct ProGpuPack(AcceleratedPack);
 
 impl ProGpuPack {
     pub(crate) fn status(&self, bundle: &Path, data: &Path, probe: &dyn Probe) -> PackStatus {
-        if let Some(active) = self.0.active.lock().unwrap().clone() {
-            return active;
+        if let Some(active) = self.0.active.lock().unwrap().as_ref() {
+            return active.status.clone();
         }
         let store_root = pro_gpu_root(data);
         match crate::release_policy::trust() {
@@ -1252,7 +1309,7 @@ impl ProGpuPack {
                 std::env::consts::ARCH,
                 probe,
             ) {
-                Ok(delivery) => status_of_in(&store_root, Some(&delivery)),
+                Ok(delivery) => status_of_pro_gpu(&store_root, Some(&delivery), Some(&keys), floor),
                 Err(code) if code == "provider_driver_outdated" => {
                     let delivery = pro_gpu_candidate_with(
                         bundle,
@@ -1270,9 +1327,9 @@ impl ProGpuPack {
                         ..PackStatus::default()
                     }
                 }
-                Err(_) => status_of_in(&store_root, None),
+                Err(_) => status_of_pro_gpu(&store_root, None, None, floor),
             },
-            Err(_) => status_of_in(&store_root, None),
+            Err(_) => status_of_pro_gpu(&store_root, None, None, 0),
         }
     }
 
@@ -1290,17 +1347,31 @@ impl ProGpuPack {
         self.0.cancel();
     }
 
-    pub(crate) async fn download(
+    pub(crate) async fn download_checked(
         &self,
         bundle: PathBuf,
         data: PathBuf,
         notify: impl Fn(PackStatus) + Send + Sync + 'static,
-    ) -> Result<PackStatus, String> {
+    ) -> Result<(PackStatus, bool), String> {
         let probe = crate::provider_selection::Host;
         let delivery = pro_gpu_offer_or_reason(&bundle, &probe)?;
+        let (floor, keys) = crate::release_policy::trust()?;
         let store_root = pro_gpu_root(&data);
-        if ready_matches_in(&pro_gpu_ready(&data), &delivery) {
-            return Ok(status_of_in(&store_root, Some(&delivery)));
+        let ready_dir = pro_gpu_ready(&data);
+        let already_ready = ready_matches_in(&ready_dir, &delivery)
+            && verify_pro_gpu_ready(
+                &ready_dir,
+                &keys,
+                floor,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .is_ok();
+        if already_ready {
+            return Ok((
+                status_of_pro_gpu(&store_root, Some(&delivery), Some(&keys), floor),
+                false,
+            ));
         }
         let starting = PackStatus {
             state: "downloading".into(),
@@ -1308,7 +1379,9 @@ impl ProGpuPack {
             bytes: delivery.bytes(),
             ..PackStatus::default()
         };
-        struct ActiveGuard<'a>(&'a Mutex<Option<PackStatus>>);
+        let op_cancel = Arc::new(AtomicBool::new(false));
+        let op_notify = Arc::new(tokio::sync::Notify::new());
+        struct ActiveGuard<'a>(&'a Mutex<Option<ActiveDownload>>);
         impl Drop for ActiveGuard<'_> {
             fn drop(&mut self) {
                 if let Ok(mut active) = self.0.lock() {
@@ -1321,12 +1394,18 @@ impl ProGpuPack {
             if active.is_some() {
                 return Err("accelerated_pack_busy".into());
             }
-            *active = Some(starting.clone());
+            *active = Some(ActiveDownload {
+                status: starting.clone(),
+                cancel: op_cancel.clone(),
+                notify: op_notify.clone(),
+            });
         }
         let _active_guard = ActiveGuard(&self.0.active);
-        self.0.cancel.store(false, Ordering::Release);
         notify(starting);
-        let result = self.0.run_in(&delivery, &store_root, &notify).await;
+        let result = self
+            .0
+            .run_in(&delivery, &store_root, &op_cancel, &op_notify, &notify)
+            .await;
         if let Err(code) = &result {
             if code != "worker_setup_cancelled"
                 && code_shaped(code)
@@ -1341,9 +1420,31 @@ impl ProGpuPack {
             }
         }
         drop(_active_guard);
-        let status = status_of_in(&store_root, Some(&delivery));
+        let (status, committed) = match &result {
+            Ok(()) => {
+                let status = status_of_pro_gpu(&store_root, Some(&delivery), Some(&keys), floor);
+                let is_ready = status.state == "ready";
+                (status, is_ready)
+            }
+            Err(code) if code != "worker_setup_cancelled" => (
+                PackStatus {
+                    state: "failed".into(),
+                    provider: Some(delivery.provider().into()),
+                    bytes: delivery.bytes(),
+                    received_bytes: 0,
+                    code: Some(code.clone()),
+                    declined: false,
+                    metered: false,
+                },
+                false,
+            ),
+            Err(_) => (
+                status_of_pro_gpu(&store_root, Some(&delivery), Some(&keys), floor),
+                false,
+            ),
+        };
         notify(status.clone());
-        Ok(status)
+        Ok((status, committed))
     }
 }
 
@@ -1372,8 +1473,8 @@ mod pro_gpu_tests {
 
     #[test]
     fn pro_gpu_verification_rejects_unsigned_tampered_and_low_epoch_packs() {
-        let root_dir =
-            std::env::temp_dir().join(format!("frameleaf-pro-gpu-{}", uuid::Uuid::new_v4()));
+        let root_base = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root_dir = root_base.join(format!("frameleaf-pro-gpu-{}", uuid::Uuid::new_v4()));
         struct Guard(PathBuf);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -1398,7 +1499,7 @@ mod pro_gpu_tests {
                 "architecture": "aarch64",
                 "provider": provider,
                 "python": "python/bin/python3.12",
-                "sourceRevision": "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
+                "sourceRevision": "562be8becc3482c162b502e7973182eec850bb15",
                 "files": {
                     "python/bin/python3.12": {
                         "bytes": 4,
@@ -1410,18 +1511,34 @@ mod pro_gpu_tests {
 
         // 1. Missing signature file is rejected.
         let valid_raw = serde_json::to_vec(&make_manifest("ProGpuMps", 21)).unwrap();
+        let py_file = ready.join("payload/python/bin/python3.12");
+        fs::create_dir_all(py_file.parent().unwrap()).unwrap();
+        fs::write(&py_file, b"test").unwrap();
         fs::write(ready.join(ACCELERATED_MANIFEST), &valid_raw).unwrap();
         assert_eq!(
             verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap_err(),
             "runtime_signature_invalid"
         );
 
-        // 2. Valid signature and epoch >= floor passes.
+        // 2. Valid signature, payload, and epoch >= floor passes.
         let valid_sig = signing.sign(&valid_raw);
         fs::write(ready.join(ACCELERATED_SIGNATURE), valid_sig.to_bytes()).unwrap();
         let verified = verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap();
         assert_eq!(verified.provider, "ProGpuMps");
         assert_eq!(verified.epoch, 21);
+
+        // 2b. Removing or tampering a listed payload file fails verification.
+        fs::write(&py_file, b"evil").unwrap();
+        assert_eq!(
+            verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap_err(),
+            "accelerated_pack_missing"
+        );
+        fs::remove_file(&py_file).unwrap();
+        assert_eq!(
+            verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap_err(),
+            "accelerated_pack_missing"
+        );
+        fs::write(&py_file, b"test").unwrap();
 
         // 3. Epoch below floor is rejected even when validly signed.
         assert_eq!(
@@ -1472,7 +1589,7 @@ mod pro_gpu_tests {
             "architecture": "aarch64",
             "provider": "ProGpuMps",
             "python": "python/bin/python3.12",
-            "sourceRevision": "3676ff7deddd1ff69911b4d2f7a571746d8c6d19",
+            "sourceRevision": "562be8becc3482c162b502e7973182eec850bb15",
             "files": BTreeMap::from([(
                 "python/bin/python3.12",
                 json!({

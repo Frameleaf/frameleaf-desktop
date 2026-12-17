@@ -15,6 +15,55 @@ pub(crate) enum Pass {
     Second,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Mp4,
+    Mov,
+    Webm,
+    Jpg,
+}
+
+impl OutputFormat {
+    pub(crate) fn from_studio(value: Option<&str>, kind: &str) -> Result<Self, String> {
+        if kind == "studio_preview" {
+            return Ok(Self::Jpg);
+        }
+        match value.unwrap_or("mp4") {
+            "mp4" => Ok(Self::Mp4),
+            "mov" | "quicktime" => Ok(Self::Mov),
+            "webm" => Ok(Self::Webm),
+            _ => Err("render_settings_invalid".into()),
+        }
+    }
+
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Jpg => "jpg",
+        }
+    }
+
+    pub(crate) fn ffmpeg_muxer(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Jpg => "mjpeg",
+        }
+    }
+
+    pub(crate) fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::Mov => "video/quicktime",
+            Self::Webm => "video/webm",
+            Self::Jpg => "image/jpeg",
+        }
+    }
+}
+
 fn number(value: &str, low: u32, high: u32) -> bool {
     !value.is_empty()
         && value.len() <= 7
@@ -263,6 +312,25 @@ pub(crate) fn validate_split(
     Ok((input.to_vec(), output.to_vec()))
 }
 
+pub(crate) fn validate_split_for_format(
+    input: &[String],
+    output: &[String],
+    format: OutputFormat,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let (validated_in, validated_out) = validate_split(input, output)?;
+    let refused = || "transcode_options_refused".to_string();
+    for pair in validated_out.as_chunks::<2>().0 {
+        let flag = pair[0].as_str();
+        if flag == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            return Err(refused());
+        }
+        if flag == "-tag:v" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            return Err(refused());
+        }
+    }
+    Ok((validated_in, validated_out))
+}
+
 /// The server's options, checked.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String>, String> {
@@ -289,6 +357,26 @@ pub(crate) fn ffmpeg_args_with_input(
     options: &[String],
     pass: Pass,
 ) -> Vec<OsString> {
+    ffmpeg_args_with_format(
+        input,
+        output,
+        pass_log,
+        input_options,
+        options,
+        pass,
+        OutputFormat::Mp4,
+    )
+}
+
+pub(crate) fn ffmpeg_args_with_format(
+    input: &Path,
+    output: &Path,
+    pass_log: &Path,
+    input_options: &[String],
+    options: &[String],
+    pass: Pass,
+    format: OutputFormat,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-nostdin",
         "-hide_banner",
@@ -305,7 +393,16 @@ pub(crate) fn ffmpeg_args_with_input(
     args.extend(input_options.iter().map(OsString::from));
     args.push(OsString::from("-i"));
     args.push(input.into());
-    args.extend(options.iter().map(OsString::from));
+    for pair in options.chunks_exact(2) {
+        if pair[0] == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            continue;
+        }
+        if pair[0] == "-tag:v" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            continue;
+        }
+        args.push(OsString::from(&pair[0]));
+        args.push(OsString::from(&pair[1]));
+    }
     let number = match pass {
         Pass::Only => None,
         Pass::First => Some("1"),
@@ -318,7 +415,7 @@ pub(crate) fn ffmpeg_args_with_input(
     if pass == Pass::First {
         args.extend(["-f", "null", "-"].map(OsString::from));
     } else {
-        args.extend(["-f", "mp4"].map(OsString::from));
+        args.extend(["-f", format.ffmpeg_muxer()].map(OsString::from));
         args.push(output.as_os_str().to_owned());
     }
     args
@@ -684,5 +781,55 @@ mod tests {
         .is_ok());
         assert!(validate_split(&list(&["-vaapi_device", "/etc/passwd"]), &list(&base()),).is_err());
         assert!(validate_split(&list(&["-hwaccel", "http://evil"]), &list(&base()),).is_err());
+    }
+
+    #[test]
+    fn studio_formats_select_matching_muxer_and_reject_container_specific_flags() {
+        let webm_opts = list(&[
+            "-c:v", "vp9", "-c:a", "libopus", "-map", "0:0", "-map", "0:1",
+        ]);
+        assert!(validate_split_for_format(&[], &webm_opts, OutputFormat::Webm).is_ok());
+        let args = ffmpeg_args_with_format(
+            Path::new("/in.mov"),
+            Path::new("/out.webm"),
+            Path::new("/pass"),
+            &[],
+            &webm_opts,
+            Pass::Only,
+            OutputFormat::Webm,
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.windows(2).any(|w| w == ["-f", "webm"]));
+
+        let movflags_opts = list(&[
+            "-c:v",
+            "vp9",
+            "-c:a",
+            "libopus",
+            "-map",
+            "0:0",
+            "-movflags",
+            "faststart",
+        ]);
+        assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Webm).is_err());
+        assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Mov).is_ok());
+
+        let jpg_args = ffmpeg_args_with_format(
+            Path::new("/in.mov"),
+            Path::new("/out.jpg"),
+            Path::new("/pass"),
+            &[],
+            &list(&["-c:v", "libx264", "-c:a", "aac", "-map", "0:0"]),
+            Pass::Only,
+            OutputFormat::Jpg,
+        );
+        let jpg_text: Vec<String> = jpg_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(jpg_text.windows(2).any(|w| w == ["-f", "mjpeg"]));
     }
 }

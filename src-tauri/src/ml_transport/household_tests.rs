@@ -79,6 +79,8 @@ struct State {
     protocol_v3: bool,
     /// Recorded JSON payloads for v3 endpoints (`ready`, `models`, `result`).
     recorded_v3: Vec<(String, Value)>,
+    /// task_id -> (next expected chunk sequence, assigned artifact_id)
+    artifacts: HashMap<String, (u32, String)>,
 }
 
 fn refuse(status: u16, message: &str) -> (u16, Vec<u8>) {
@@ -351,14 +353,51 @@ impl State {
                     json!({"runtimeSourceRevision":"fixture","provider":payload["provider"],"models":[]}),
                 )
             }
-            ("PUT", _, Some((_id, rest))) if rest.starts_with("artifacts/") => {
-                let seq: u32 = rest
+            ("PUT", _, Some((task_id, rest))) if rest.starts_with("artifacts/") => {
+                let Some(seq) = rest
                     .strip_prefix("artifacts/")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                };
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let mut q_sha = None;
+                let mut q_bytes = None;
+                let mut q_artifact_id = None;
+                for pair in query.split('&').filter(|p| !p.is_empty()) {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "sha256" => q_sha = Some(v),
+                            "bytes" => q_bytes = Some(v),
+                            "artifactId" => q_artifact_id = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+                if q_sha != Some(raw_sha.as_str())
+                    || q_bytes.and_then(|b| b.parse::<usize>().ok()) != Some(raw_len)
+                {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                }
+                let artifact_id = if seq == 0 {
+                    let id = q_artifact_id
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+                    self.artifacts.insert(task_id.to_owned(), (1, id.clone()));
+                    id
+                } else {
+                    let Some((expected_seq, expected_id)) = self.artifacts.get_mut(task_id) else {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    };
+                    if *expected_seq != seq || q_artifact_id != Some(expected_id.as_str()) {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    }
+                    *expected_seq += 1;
+                    expected_id.clone()
+                };
                 reply(json!({
                     "accepted": true,
-                    "artifactId": Uuid::new_v4().to_string(),
+                    "artifactId": artifact_id,
                     "sequence": seq,
                     "sha256": raw_sha,
                     "bytes": raw_len as u64,
@@ -1197,6 +1236,12 @@ async fn protocol_v3_negotiation_and_result_envelopes_work_end_to_end() {
     let worker = server.session(&device).await.unwrap();
     assert!(worker.is_protocol_v3().await);
 
+    let caps = transport::capabilities(&transport::client().unwrap(), &device.saved)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(caps.worker_protocol_v3);
+
     let profile =
         crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext::default());
 
@@ -1297,15 +1342,15 @@ async fn protocol_v3_negotiation_and_result_envelopes_work_end_to_end() {
             .leases
             .insert(lease_id.clone(), (device.id.clone(), rev));
     }
-    let artifact_bytes = vec![0x5Au8; 2048];
+    let artifact_bytes = vec![0x5Au8; MAX_V3_BINARY_RESULT + 1024];
     let upload = worker
         .upload_task_artifact(&task.id, 0, None, &artifact_bytes)
         .await
         .unwrap();
     assert!(upload.accepted);
     assert!(Uuid::parse_str(&upload.artifact_id).is_ok());
-    assert_eq!(upload.sequence, 0);
-    assert_eq!(upload.bytes, 2048);
+    assert_eq!(upload.sequence, 1);
+    assert_eq!(upload.bytes, artifact_bytes.len() as u64);
 
     assert!(worker
         .complete_direct_envelope(

@@ -1,7 +1,7 @@
 use crate::{
     connection::{normalize_server, DeviceIdentity, SavedConnection},
     credentials,
-    hardware_profile::{probe_live, DesktopHardwareProfile, HardwareContext},
+    hardware_profile::DesktopHardwareProfile,
     transport,
     worker::{bind_renewal, reserve_proof_batched_at, SavedWorker, SessionResponse},
 };
@@ -524,7 +524,7 @@ pub struct DirectTask {
     pub execution_deadline: String,
 }
 impl DirectTask {
-    pub fn decode_inline_input(&self) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn decode_inline_raw(&self) -> Result<Option<Vec<u8>>, String> {
         let Some(encoded) = self.input_base64.as_deref() else {
             return Ok(None);
         };
@@ -536,6 +536,21 @@ impl DirectTask {
         }
         Ok(Some(bytes))
     }
+    pub(crate) fn verify_input_sha256(&self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(expected) = self.input_sha256.as_deref() {
+            if !digest_valid(expected, 64) || hash(bytes) != expected {
+                return Err("worker_input_invalid".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn decode_inline_input(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(bytes) = self.decode_inline_raw()? else {
+            return Ok(None);
+        };
+        self.verify_input_sha256(&bytes)?;
+        Ok(Some(bytes))
+    }
     pub fn resolve_media_grant(&self) -> Option<MediaGrantInput> {
         if let Some(grant) = &self.input_grant {
             if grant.kind == "media-grant" {
@@ -543,7 +558,7 @@ impl DirectTask {
             }
         }
         if self.input_kind == InputKind::Text {
-            if let Ok(Some(raw)) = self.decode_inline_input() {
+            if let Ok(Some(raw)) = self.decode_inline_raw() {
                 if let Ok(grant) = serde_json::from_slice::<MediaGrantInput>(&raw) {
                     if grant.kind == "media-grant" {
                         return Some(grant);
@@ -794,10 +809,11 @@ impl Connection {
     }
     async fn renew(&mut self, protocol_v3: bool) -> Result<(), String> {
         let payload = if protocol_v3 {
-            serde_json::json!({
-                "hardwareProfile": probe_live(HardwareContext::default()),
-            })
-            .to_string()
+            if let Some(profile) = crate::hardware_profile::probe_live_installed() {
+                serde_json::json!({ "hardwareProfile": profile }).to_string()
+            } else {
+                "{}".to_owned()
+            }
         } else {
             "{}".to_owned()
         };
@@ -1598,7 +1614,8 @@ impl WorkerTransport {
             let expires = millis(&task.expires_at)?;
             let deadline = millis(&task.execution_deadline)?;
             let valid_deadlines = deadline >= expires
-                && now_ms.is_none_or(|now| deadline > now && deadline <= now + 720_000);
+                && now_ms
+                    .is_none_or(|now| expires > now && deadline > now && deadline <= now + 720_000);
             if !valid_id
                 || task.model_key.is_empty()
                 || task.model_key.len() > 256
@@ -1617,12 +1634,20 @@ impl WorkerTransport {
         Ok(tasks)
     }
     pub(crate) async fn input_direct(&self, task: &DirectTask) -> Result<Vec<u8>, String> {
-        if let Some(grant) = &task.input_grant {
-            if grant.bytes > MAX_INPUT as u64 {
-                return Err("worker_input_too_large".into());
+        let grant = task.resolve_media_grant();
+        if let Some(grant) = &grant {
+            if grant.bytes == 0
+                || grant.bytes > MAX_INPUT as u64
+                || !digest_valid(&grant.file_sha256, 64)
+            {
+                return Err(if grant.bytes > MAX_INPUT as u64 {
+                    "worker_input_too_large"
+                } else {
+                    "worker_input_invalid"
+                }
+                .into());
             }
-        }
-        if let Some(inline) = task.decode_inline_input()? {
+        } else if let Some(inline) = task.decode_inline_input()? {
             return Ok(inline);
         }
         let mut response = self
@@ -1665,6 +1690,13 @@ impl WorkerTransport {
         if bytes.is_empty() {
             return Err("worker_input_invalid".into());
         }
+        if let Some(grant) = &grant {
+            if (bytes.len() as u64) != grant.bytes || hash(&bytes) != grant.file_sha256 {
+                return Err("worker_input_invalid".into());
+            }
+        } else {
+            task.verify_input_sha256(&bytes)?;
+        }
         Ok(bytes)
     }
     /// Stream a large `media-grant` input (up to 2 GiB) directly to disk without buffering in RAM.
@@ -1704,9 +1736,9 @@ impl WorkerTransport {
                 return Err("worker_input_invalid".into());
             }
         }
-        let mut file = tokio::fs::File::create(dest)
-            .await
+        let std_file = crate::transcode_runner::create_private(dest)
             .map_err(|_| "worker_input_io_failed".to_owned())?;
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut hasher = Sha256::new();
         let mut written: u64 = 0;
         while let Some(chunk) = response
@@ -1905,29 +1937,40 @@ impl WorkerTransport {
             let request = request
                 .header("content-type", "application/octet-stream")
                 .body(data.to_vec());
-            let clock = connection.clock.clone();
-            drop(connection);
-            let response =
-                match tokio::time::timeout(std::time::Duration::from_secs(120), request.send())
-                    .await
-                {
-                    Ok(Ok(res)) => res,
-                    _ => {
-                        if attempt < 2 {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                150 * u64::from(attempt + 1),
-                            ))
-                            .await;
-                            continue;
-                        }
-                        return Err("worker_request_interrupted".to_owned());
-                    }
-                };
-            if let Some(skew) = transport::clock_skew(&response) {
-                clock.set(skew);
+            let sent =
+                tokio::time::timeout(std::time::Duration::from_secs(120), request.send()).await;
+            if let Ok(Ok(ref res)) = sent {
+                if let Some(skew) = transport::clock_skew(res) {
+                    connection.clock.set(skew);
+                }
             }
-            match worker_json(response, 65_536).await {
-                Ok(ack) => return Ok(ack),
+            drop(connection);
+            let response = match sent {
+                Ok(Ok(res)) => res,
+                _ => {
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            150 * u64::from(attempt + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err("worker_request_interrupted".to_owned());
+                }
+            };
+            match worker_json::<TaskArtifactUploadAck>(response, 65_536).await {
+                Ok(ack) => {
+                    if !ack.accepted
+                        || ack.sequence != sequence
+                        || ack.bytes != bytes as u64
+                        || ack.sha256 != sha256
+                        || ack.artifact_id.is_empty()
+                        || artifact_id.is_some_and(|expected| ack.artifact_id != expected)
+                    {
+                        return Err("worker_result_invalid".into());
+                    }
+                    return Ok(ack);
+                }
                 Err(code)
                     if attempt < 2
                         && (matches!(code.as_str(), "server_http_408" | "server_http_429")
@@ -2014,13 +2057,17 @@ impl WorkerTransport {
                 break;
             }
             let chunk = &buf[..filled];
-            hasher.update(chunk);
-            total_bytes = total_bytes
+            let next_total = total_bytes
                 .checked_add(filled as u64)
                 .ok_or("worker_result_too_large")?;
+            if next_total > MAX_V3_ARTIFACT_RESULT as u64 {
+                return Err("worker_result_too_large".into());
+            }
+            hasher.update(chunk);
             let ack = self
                 .upload_task_artifact_chunk(task_id, sequence, artifact_id.as_deref(), chunk)
                 .await?;
+            total_bytes = next_total;
             if artifact_id.is_none() {
                 artifact_id = Some(ack.artifact_id);
             }

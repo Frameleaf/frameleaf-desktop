@@ -452,6 +452,14 @@ impl ProfileData {
             {
                 return Err(invalid());
             }
+            let m_task = model["task"].as_str().ok_or_else(invalid)?;
+            if !crate::model_cache::valid_cache_task(m_task) {
+                return Err(invalid());
+            }
+            let m_type = model["type"].as_str().ok_or_else(invalid)?;
+            if m_type.is_empty() || m_type.len() > 64 {
+                return Err(invalid());
+            }
             let artifacts = model["artifacts"]
                 .as_object()
                 .filter(|v| !v.is_empty() && v.len() <= 4096)
@@ -2004,7 +2012,7 @@ mod tests {
         for profile in epoch32 {
             assert_eq!(
                 profile.runtime_source_revision,
-                "3676ff7deddd1ff69911b4d2f7a571746d8c6d19"
+                "562be8becc3482c162b502e7973182eec850bb15"
             );
             assert!(profile
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
@@ -2286,6 +2294,11 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/ocr-profile.json")).unwrap();
         ocr["spec"]["engine"] = json!("qwen-gguf");
         assert!(parse(&ocr).is_err());
+
+        let mut bad_task: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/ocr-profile.json")).unwrap();
+        bad_task["spec"]["models"][0]["task"] = json!(null);
+        assert!(parse(&bad_task).is_err());
     }
     /// FD-31 qualification: downloads every catalogue profile of `FRAMELEAF_STAGE_MODELS` (comma
     /// separated) for runtime source `FRAMELEAF_STAGE_SOURCE` into `FRAMELEAF_STAGE_ROOT`, the way the

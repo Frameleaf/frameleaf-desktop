@@ -346,9 +346,25 @@ fn located_host() -> Option<Arc<Encoder>> {
     }
     known.0.clone()
 }
-pub(crate) fn locate_host_ffmpeg() -> Option<PathBuf> {
-    located_host().and_then(|enc| enc.ready().ok().map(|(_, f)| f.path))
+pub(crate) struct LeasedFfmpeg {
+    pub(crate) path: PathBuf,
+    pub(crate) _lease: Option<CodeLease>,
 }
+
+pub(crate) fn locate_host_ffmpeg_leased() -> Option<LeasedFfmpeg> {
+    let enc = located_host()?;
+    match enc.ready() {
+        Ok((lease, ffmpeg)) => Some(LeasedFfmpeg {
+            path: ffmpeg.path,
+            _lease: lease,
+        }),
+        Err(_) => {
+            forget_host();
+            None
+        }
+    }
+}
+
 fn forget_host() {
     *HOST.lock().unwrap_or_else(|poison| poison.into_inner()) = (None, Some(Instant::now()));
 }
@@ -738,7 +754,7 @@ async fn download(worker: &WorkerTransport, job: &Job, path: &Path) -> Result<()
         .ok_or(End::HandBack("insufficient-disk"))
 }
 
-fn create_private(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
