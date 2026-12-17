@@ -20,7 +20,8 @@ use url::Url;
 
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const HEADER_WAIT_LIMIT: Duration = Duration::from_secs(60);
+const ACK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const STOP_POLL: Duration = Duration::from_millis(100);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
 const STALL_LIMIT: Duration = Duration::from_secs(60);
@@ -46,6 +47,98 @@ impl<'a> RenderSignals<'a> {
 
     fn stop_work(&self) -> bool {
         self.over() || self.paused.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpSignals<'a> {
+    render: &'a RenderSignals<'a>,
+    lease_expired: &'a AtomicBool,
+}
+
+impl<'a> OpSignals<'a> {
+    fn stop_work(&self) -> bool {
+        self.render.stop_work() || self.lease_expired.load(Ordering::Acquire)
+    }
+}
+
+struct LeaseKeeper {
+    expired: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl LeaseKeeper {
+    fn start(
+        client: RenderWorkerClient,
+        operation_id: String,
+        claim_token: String,
+        initial_deadline: tokio::time::Instant,
+        heartbeat_interval_ms: u64,
+        lease_ms: u64,
+    ) -> Self {
+        let expired = Arc::new(AtomicBool::new(false));
+        let flag = expired.clone();
+        let hb_interval = Duration::from_millis(heartbeat_interval_ms.clamp(250, 20_000))
+            .min(Duration::from_millis((lease_ms.max(1_000) / 2).max(250)));
+        let handle = tokio::spawn(async move {
+            let mut deadline = initial_deadline;
+            let mut next_beat = tokio::time::Instant::now() + hb_interval;
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+                tokio::time::sleep_until(next_beat.min(deadline)).await;
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+                match tokio::time::timeout_at(
+                    deadline,
+                    client.heartbeat(&operation_id, &claim_token, None),
+                )
+                .await
+                {
+                    Ok(Ok(hb)) => {
+                        if hb.cancel_requested {
+                            let _ = client.cancel_ack(&operation_id, &claim_token).await;
+                            flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        if hb.pause_requested || hb.refusal.is_some() {
+                            flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        if hb.lease_extended {
+                            let next_lease = Duration::from_millis(hb.lease_ms.max(1_000));
+                            deadline = tokio::time::Instant::now() + next_lease;
+                            next_beat = tokio::time::Instant::now()
+                                + hb_interval.min((next_lease / 2).max(Duration::from_millis(250)));
+                        } else {
+                            // Server declined to extend; do not move the local deadline forward.
+                            next_beat = (tokio::time::Instant::now() + hb_interval).min(deadline);
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        let retry = Duration::from_secs(2).min(hb_interval);
+                        next_beat = (tokio::time::Instant::now() + retry).min(deadline);
+                    }
+                }
+            }
+        });
+        Self { expired, handle }
+    }
+}
+
+impl Drop for LeaseKeeper {
+    fn drop(&mut self) {
+        self.handle.abort();
     }
 }
 
@@ -80,7 +173,6 @@ pub struct RenderClaim {
     pub operation_id: String,
     pub kind: String,
     pub claim_token: String,
-    #[allow(dead_code)]
     pub lease_ms: u64,
     #[serde(default)]
     pub snapshot: serde_json::Value,
@@ -99,9 +191,7 @@ pub struct RenderClaim {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderHeartbeatResponse {
-    #[allow(dead_code)]
     pub lease_extended: bool,
-    #[allow(dead_code)]
     pub lease_ms: u64,
     pub cancel_requested: bool,
     pub pause_requested: bool,
@@ -128,6 +218,7 @@ struct RenderWorkerAdmissionRequest<'a> {
     codecs: Vec<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RenderWorkerClient {
     http: Client,
     transfer_http: Client,
@@ -148,7 +239,7 @@ fn require_https_origin(base: &Url) -> Result<(), String> {
 }
 
 async fn unless_stopped<T>(
-    signals: Option<&RenderSignals<'_>>,
+    signals: Option<OpSignals<'_>>,
     work: impl std::future::Future<Output = T>,
 ) -> Option<T> {
     let Some(signals) = signals else {
@@ -192,23 +283,23 @@ impl TransferActivity {
             .unwrap_or_else(|poison| poison.into_inner()) = tokio::time::Instant::now();
     }
 
-    async fn stalled(&self, limit: Duration) {
+    async fn stalled(&self, chunk_limit: Duration, ack_limit: Duration) {
         loop {
             let last = *self
                 .last
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let due = last + limit;
-            let remaining = self.sent.load(Ordering::Acquire) < self.total;
-            if remaining && tokio::time::Instant::now() >= due {
+            let finished_bytes = self.sent.load(Ordering::Acquire) >= self.total;
+            let due = last
+                + if finished_bytes {
+                    ack_limit
+                } else {
+                    chunk_limit
+                };
+            if tokio::time::Instant::now() >= due {
                 return;
             }
-            let wake = if remaining {
-                due
-            } else {
-                tokio::time::Instant::now() + limit
-            };
-            tokio::time::sleep_until(wake).await;
+            tokio::time::sleep_until(due).await;
         }
     }
 }
@@ -315,12 +406,14 @@ impl RenderWorkerClient {
         Ok(Some(claim))
     }
 
-    pub(crate) async fn download_input_to_file(
+    async fn download_input_to_file_bounded(
         &self,
         operation_id: &str,
         grant: &RenderInputGrant,
         dest: &Path,
-        signals: Option<&RenderSignals<'_>>,
+        signals: Option<OpSignals<'_>>,
+        header_limit: Duration,
+        chunk_limit: Duration,
     ) -> Result<u64, String> {
         let relative = grant.url.trim_start_matches('/');
         let url = if relative.starts_with("api/") {
@@ -330,18 +423,22 @@ impl RenderWorkerClient {
         } else {
             self.endpoint(&format!("operations/{operation_id}/inputs/{}", grant.url))?
         };
-        if signals.is_some_and(RenderSignals::stop_work) {
+        if signals.is_some_and(|s| s.stop_work()) {
             return Err("worker_cancelled".into());
         }
         let mut response = unless_stopped(
             signals,
-            self.transfer_http
-                .get(url)
-                .header("x-frameleaf-worker-session", &self.session.session_token)
-                .send(),
+            tokio::time::timeout(
+                header_limit,
+                self.transfer_http
+                    .get(url)
+                    .header("x-frameleaf-worker-session", &self.session.session_token)
+                    .send(),
+            ),
         )
         .await
         .ok_or_else(|| "worker_cancelled".to_owned())?
+        .map_err(|_| "render_worker_input_interrupted".to_owned())?
         .map_err(|_| "render_worker_input_interrupted")?;
         if !response.status().is_success() {
             return Err(format!("server_http_{}", response.status().as_u16()));
@@ -360,7 +457,7 @@ impl RenderWorkerClient {
         let mut written = 0u64;
         loop {
             let Some(next) =
-                unless_stopped(signals, tokio::time::timeout(STALL_LIMIT, response.chunk())).await
+                unless_stopped(signals, tokio::time::timeout(chunk_limit, response.chunk())).await
             else {
                 drop(file);
                 let _ = tokio::fs::remove_file(dest).await;
@@ -492,27 +589,35 @@ impl RenderWorkerClient {
         role: Option<&str>,
         path: &Path,
     ) -> Result<(u64, String), String> {
-        self.upload_artifact_file_with_signals(
+        self.upload_artifact_file_bounded(
             operation_id,
             claim_token,
             chunk_key,
             role,
             path,
             None,
+            STALL_LIMIT,
+            ACK_WAIT_LIMIT,
         )
         .await
     }
 
-    pub(crate) async fn upload_artifact_file_with_signals(
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_artifact_file_bounded(
         &self,
         operation_id: &str,
         claim_token: &str,
         chunk_key: &str,
         role: Option<&str>,
         path: &Path,
-        signals: Option<&RenderSignals<'_>>,
+        signals: Option<OpSignals<'_>>,
+        chunk_limit: Duration,
+        ack_limit: Duration,
     ) -> Result<(u64, String), String> {
         use tokio::io::AsyncReadExt;
+        if signals.is_some_and(|s| s.stop_work()) {
+            return Err("worker_cancelled".into());
+        }
         let meta = tokio::fs::metadata(path)
             .await
             .map_err(|_| "render_worker_io_failed")?;
@@ -526,9 +631,9 @@ impl RenderWorkerClient {
         let mut hasher = Sha256::new();
         let mut total_bytes = 0u64;
         loop {
-            let n = hash_file
-                .read(&mut buf)
+            let n = unless_stopped(signals, hash_file.read(&mut buf))
                 .await
+                .ok_or_else(|| "worker_cancelled".to_owned())?
                 .map_err(|_| "render_worker_io_failed")?;
             if n == 0 {
                 break;
@@ -553,7 +658,7 @@ impl RenderWorkerClient {
             }
         }
         for attempt in 0..3u32 {
-            if signals.is_some_and(RenderSignals::stop_work) {
+            if signals.is_some_and(|s| s.stop_work()) {
                 return Err("worker_cancelled".into());
             }
             let stream_file = tokio::fs::File::open(path)
@@ -588,26 +693,41 @@ impl RenderWorkerClient {
                 biased;
                 _ = async {
                     loop {
-                        if signals.is_some_and(RenderSignals::stop_work) {
+                        if signals.is_some_and(|s| s.stop_work()) {
                             break;
                         }
                         tokio::time::sleep(STOP_POLL).await;
                     }
                 }, if signals.is_some() => return Err("worker_cancelled".into()),
-                () = activity.stalled(STALL_LIMIT) => Err("render_worker_upload_interrupted".to_owned()),
+                () = activity.stalled(chunk_limit, ack_limit) => Err("render_worker_upload_interrupted".to_owned()),
                 res = sending => res.map_err(|_| "render_worker_upload_interrupted".to_owned()),
             };
-            match attempt_res {
+            let ack_res: Result<RenderWriteResult, String> = match attempt_res {
                 Ok(response) => {
-                    let parsed: RenderWriteResult =
-                        crate::transport::json_limit(response, 65_536).await?;
-                    if parsed.accepted {
-                        return Ok((total_bytes, checksum));
-                    }
-                    return Err("render_worker_upload_interrupted".into());
+                    let parsed = unless_stopped(
+                        signals,
+                        tokio::time::timeout(
+                            ack_limit,
+                            crate::transport::json_limit::<RenderWriteResult>(response, 65_536),
+                        ),
+                    )
+                    .await
+                    .ok_or_else(|| "worker_cancelled".to_owned())?;
+                    parsed.unwrap_or_else(|_| Err("render_worker_upload_interrupted".into()))
                 }
-                Err(_) if attempt < 2 => {
-                    if signals.is_some_and(RenderSignals::stop_work) {
+                Err(code) => Err(code),
+            };
+            match ack_res {
+                Ok(parsed) if parsed.accepted => return Ok((total_bytes, checksum)),
+                Ok(_) => return Err("render_worker_upload_interrupted".into()),
+                Err(code)
+                    if attempt < 2
+                        && (code == "render_worker_upload_interrupted"
+                            || code == "server_response_interrupted"
+                            || matches!(code.as_str(), "server_http_408" | "server_http_429")
+                            || code.starts_with("server_http_5")) =>
+                {
+                    if signals.is_some_and(|s| s.stop_work()) {
                         return Err("worker_cancelled".into());
                     }
                     tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt + 1))).await;
@@ -710,30 +830,11 @@ impl RenderWorkerClient {
     }
 }
 
-async fn run_monitored_command(
-    mut cmd: std::process::Command,
-    client: &RenderWorkerClient,
-    claim: &RenderClaim,
-    signals: &RenderSignals<'_>,
+async fn monitor_spawned_command(
+    mut child: std::process::Child,
+    tree: crate::process_tree::ProcessTree,
+    signals: OpSignals<'_>,
 ) -> Result<(), String> {
-    if signals.stop_work() {
-        return Err("worker_cancelled".into());
-    }
-    crate::process_tree::configure(&mut cmd);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| "render_execution_failed".to_owned())?;
-    let tree = match crate::process_tree::ProcessTree::attach(&child) {
-        Ok(tree) => tree,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("render_execution_failed".into());
-        }
-    };
     let terminate_child = |child: &mut std::process::Child,
                            tree: &crate::process_tree::ProcessTree| {
         tree.terminate();
@@ -742,7 +843,6 @@ async fn run_monitored_command(
         let _ = child.kill();
         let _ = child.wait();
     };
-    let mut last_hb = tokio::time::Instant::now();
     loop {
         if signals.stop_work() {
             terminate_child(&mut child, &tree);
@@ -760,36 +860,42 @@ async fn run_monitored_command(
             }
             return Ok(());
         }
-        if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
-            last_hb = tokio::time::Instant::now();
-            if let Ok(hb) = client
-                .heartbeat(&claim.operation_id, &claim.claim_token, None)
-                .await
-            {
-                if hb.cancel_requested {
-                    terminate_child(&mut child, &tree);
-                    let _ = client
-                        .cancel_ack(&claim.operation_id, &claim.claim_token)
-                        .await;
-                    return Err("worker_cancelled".into());
-                }
-                if hb.pause_requested || hb.refusal.is_some() {
-                    terminate_child(&mut child, &tree);
-                    return Err("worker_cancelled".into());
-                }
-            }
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
+async fn run_monitored_command(
+    mut cmd: std::process::Command,
+    signals: OpSignals<'_>,
+) -> Result<(), String> {
+    if signals.stop_work() {
+        return Err("worker_cancelled".into());
+    }
+    crate::process_tree::configure(&mut cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd
+        .spawn()
+        .map_err(|_| "render_execution_failed".to_owned())?;
+    let tree = match crate::process_tree::ProcessTree::attach(&child) {
+        Ok(tree) => tree,
+        Err(_) => {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("render_execution_failed".into());
+        }
+    };
+    monitor_spawned_command(child, tree, signals).await
+}
+
 async fn execute_studio_render(
-    client: &RenderWorkerClient,
     claim: &RenderClaim,
     workspace: &Path,
     ffmpeg_path: &Path,
     input_path: &Path,
-    signals: &RenderSignals<'_>,
+    signals: OpSignals<'_>,
 ) -> Result<(std::path::PathBuf, String), String> {
     let input_opts: Vec<String> = claim
         .settings
@@ -849,43 +955,19 @@ async fn execute_studio_render(
         "SystemRoot",
         crate::windows_protection::system_root().map_err(|_| "render_execution_failed")?,
     );
-    run_monitored_command(cmd, client, claim, signals).await?;
+    run_monitored_command(cmd, signals).await?;
     Ok((output_path, format.content_type().into()))
 }
 
 async fn execute_pro_gpu_operation(
-    client: &RenderWorkerClient,
     claim: &RenderClaim,
     data: &Path,
     workspace: &Path,
     input_path: &Path,
-    signals: &RenderSignals<'_>,
+    signals: OpSignals<'_>,
 ) -> Result<(std::path::PathBuf, String), String> {
-    let verified = crate::accelerated_pack::verified_pro_gpu_ready(
-        data,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
-    .map_err(|_| "pro_gpu_pack_required".to_owned())?;
-    let manifest_raw = crate::runtime_store::read_bounded(
-        &verified
-            .ready_dir
-            .join(crate::provider_selection::ACCELERATED_MANIFEST),
-        8 * 1024 * 1024,
-    )
-    .map_err(|_| "pro_gpu_pack_required".to_owned())?;
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&manifest_raw).map_err(|_| "pro_gpu_pack_required".to_owned())?;
-    let py_rel = manifest
-        .get("python")
-        .and_then(|v| v.as_str())
-        .ok_or("pro_gpu_pack_required")?;
-    let rel_path =
-        crate::native_runtime::relative(py_rel).map_err(|_| "pro_gpu_pack_required".to_owned())?;
-    let payload_root = verified.ready_dir.join("payload");
-    let py_bin = payload_root.join(rel_path);
-    if !py_bin.is_file() {
-        return Err("pro_gpu_pack_required".into());
+    if signals.stop_work() {
+        return Err("worker_cancelled".into());
     }
     let output_path = workspace.join(if claim.kind == "quick_edit" {
         "output.png"
@@ -911,53 +993,116 @@ async fn execute_pro_gpu_operation(
     let _ = crate::runtime_store::private_directory(&cache_dir);
     let _ = crate::runtime_store::private_directory(&xdg_cache);
 
-    let mut cmd = std::process::Command::new(&py_bin);
-    cmd.arg("-I")
-        .arg("-B")
-        .arg("-m")
-        .arg("frameleaf_ml.video_restoration")
-        .arg("--run-job")
-        .arg(&settings_path)
-        .current_dir(workspace)
-        .env_clear()
-        .env("LANG", "C")
-        .env("TMPDIR", workspace)
-        .env("TMP", workspace)
-        .env("TEMP", workspace)
-        .env("XDG_CACHE_HOME", &xdg_cache)
-        .env("HF_HOME", cache_dir.join("huggingface"))
-        .env("TORCH_HOME", cache_dir.join("torch"))
-        .env("HF_HUB_OFFLINE", "1")
-        .env("TRANSFORMERS_OFFLINE", "1");
-    #[cfg(unix)]
-    cmd.env("PATH", "/usr/bin:/bin");
-    #[cfg(windows)]
-    {
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            let mut folders = Vec::new();
-            if let Some(files) = manifest.get("files").and_then(|v| v.as_object()) {
-                for folder in crate::native_runtime::device_library_folders(
-                    &verified.provider,
-                    files.keys().map(String::as_str),
-                ) {
-                    let rel = crate::native_runtime::relative(&folder)
-                        .map_err(|_| "pro_gpu_pack_required".to_owned())?;
-                    folders.push(payload_root.join(rel));
+    let data_buf = data.to_path_buf();
+    let workspace_buf = workspace.to_path_buf();
+    let settings_buf = settings_path.clone();
+    let xdg_buf = xdg_cache.clone();
+    let cache_buf = cache_dir.clone();
+
+    let (child, tree) = tokio::task::spawn_blocking(move || {
+        crate::accelerated_pack::with_verified_pro_gpu_lock(
+            &data_buf,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            |verified| {
+                let manifest_raw = crate::runtime_store::read_bounded(
+                    &verified
+                        .ready_dir
+                        .join(crate::provider_selection::ACCELERATED_MANIFEST),
+                    8 * 1024 * 1024,
+                )
+                .map_err(|_| "pro_gpu_pack_required".to_owned())?;
+                let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)
+                    .map_err(|_| "pro_gpu_pack_required".to_owned())?;
+                let py_rel = manifest
+                    .get("python")
+                    .and_then(|v| v.as_str())
+                    .ok_or("pro_gpu_pack_required")?;
+                let rel_path = crate::native_runtime::relative(py_rel)
+                    .map_err(|_| "pro_gpu_pack_required".to_owned())?;
+                let payload_root = verified.ready_dir.join("payload");
+                let py_bin = payload_root.join(rel_path);
+                if !py_bin.is_file() {
+                    return Err("pro_gpu_pack_required".into());
                 }
-            }
-            let program_files = crate::host_install::windows_program_files()
-                .map_err(|_| "render_execution_failed".to_owned())?;
-            let env_vars = crate::native_runtime::windows_environment(
-                &system_root,
-                workspace,
-                &folders,
-                program_files.as_os_str(),
-            )
-            .map_err(|_| "render_execution_failed".to_owned())?;
-            cmd.envs(env_vars);
-        }
+
+                let mut cmd = std::process::Command::new(&py_bin);
+                cmd.arg("-I")
+                    .arg("-B")
+                    .arg("-m")
+                    .arg("frameleaf_ml.video_restoration")
+                    .arg("--run-job")
+                    .arg(&settings_buf)
+                    .current_dir(&workspace_buf)
+                    .env_clear()
+                    .env("LANG", "C")
+                    .env("TMPDIR", &workspace_buf)
+                    .env("TMP", &workspace_buf)
+                    .env("TEMP", &workspace_buf)
+                    .env("XDG_CACHE_HOME", &xdg_buf)
+                    .env("HF_HOME", cache_buf.join("huggingface"))
+                    .env("TORCH_HOME", cache_buf.join("torch"))
+                    .env("HF_HUB_OFFLINE", "1")
+                    .env("TRANSFORMERS_OFFLINE", "1")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(unix)]
+                cmd.env("PATH", "/usr/bin:/bin");
+                #[cfg(windows)]
+                {
+                    if let Some(system_root) = std::env::var_os("SystemRoot") {
+                        let mut folders = Vec::new();
+                        if let Some(files) = manifest.get("files").and_then(|v| v.as_object()) {
+                            for folder in crate::native_runtime::device_library_folders(
+                                &verified.provider,
+                                files.keys().map(String::as_str),
+                            ) {
+                                let rel = crate::native_runtime::relative(&folder)
+                                    .map_err(|_| "pro_gpu_pack_required".to_owned())?;
+                                folders.push(payload_root.join(rel));
+                            }
+                        }
+                        let program_files = crate::host_install::windows_program_files()
+                            .map_err(|_| "render_execution_failed".to_owned())?;
+                        let env_vars = crate::native_runtime::windows_environment(
+                            &system_root,
+                            &workspace_buf,
+                            &folders,
+                            program_files.as_os_str(),
+                        )
+                        .map_err(|_| "render_execution_failed".to_owned())?;
+                        cmd.envs(env_vars);
+                    }
+                }
+                crate::process_tree::configure(&mut cmd);
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|_| "render_execution_failed".to_owned())?;
+                match crate::process_tree::ProcessTree::attach(&child) {
+                    Ok(tree) => Ok((child, tree)),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        Err("render_execution_failed".into())
+                    }
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|_| "render_execution_failed".to_owned())??;
+
+    if signals.stop_work() {
+        tree.terminate();
+        #[cfg(windows)]
+        let _ = tree.terminate_confirmed(Duration::from_secs(2));
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("worker_cancelled".into());
     }
-    run_monitored_command(cmd, client, claim, signals).await?;
+    monitor_spawned_command(child, tree, signals).await?;
     if !output_path.is_file() {
         return Err("render_execution_failed".into());
     }
@@ -978,12 +1123,16 @@ async fn execute_operation(
     profile: &DesktopHardwareProfile,
     signals: &RenderSignals<'_>,
 ) {
-    let hb = match client
-        .heartbeat(&claim.operation_id, &claim.claim_token, None)
-        .await
+    let mut deadline =
+        tokio::time::Instant::now() + Duration::from_millis(claim.lease_ms.max(1_000));
+    let hb = match tokio::time::timeout_at(
+        deadline,
+        client.heartbeat(&claim.operation_id, &claim.claim_token, None),
+    )
+    .await
     {
-        Ok(hb) => hb,
-        Err(_) => return,
+        Ok(Ok(hb)) => hb,
+        Ok(Err(_)) | Err(_) => return,
     };
     if hb.cancel_requested {
         let _ = client
@@ -994,6 +1143,21 @@ async fn execute_operation(
     if hb.pause_requested || hb.refusal.is_some() {
         return;
     }
+    if hb.lease_extended {
+        deadline = tokio::time::Instant::now() + Duration::from_millis(hb.lease_ms.max(1_000));
+    }
+    let keeper = LeaseKeeper::start(
+        client.clone(),
+        claim.operation_id.clone(),
+        claim.claim_token.clone(),
+        deadline,
+        client.session.heartbeat_interval_ms,
+        claim.lease_ms,
+    );
+    let op_signals = OpSignals {
+        render: signals,
+        lease_expired: &keeper.expired,
+    };
 
     let is_pro =
         ["restoration", "restoration_preview", "quick_edit"].contains(&claim.kind.as_str());
@@ -1024,12 +1188,19 @@ async fn execute_operation(
     let total_inputs = claim.inputs.len() as u64;
     let mut primary_input: Option<std::path::PathBuf> = None;
     for (idx, grant) in claim.inputs.iter().enumerate() {
-        if signals.stop_work() {
+        if op_signals.stop_work() {
             return;
         }
         let dest = inputs_dir.join(format!("{idx}-input"));
         match client
-            .download_input_to_file(&claim.operation_id, grant, &dest, Some(signals))
+            .download_input_to_file_bounded(
+                &claim.operation_id,
+                grant,
+                &dest,
+                Some(op_signals),
+                HEADER_WAIT_LIMIT,
+                STALL_LIMIT,
+            )
             .await
         {
             Ok(_) => {}
@@ -1069,7 +1240,7 @@ async fn execute_operation(
 
     let rendered = match claim.kind.as_str() {
         "studio_export" | "studio_preview" => {
-            if signals.stop_work() {
+            if op_signals.stop_work() {
                 return;
             }
             let _lease_guard;
@@ -1090,11 +1261,10 @@ async fn execute_operation(
                     .await;
                 return;
             };
-            execute_studio_render(client, claim, workspace, &ffmpeg_path, &input_path, signals)
-                .await
+            execute_studio_render(claim, workspace, &ffmpeg_path, &input_path, op_signals).await
         }
         "restoration" | "restoration_preview" | "quick_edit" => {
-            execute_pro_gpu_operation(client, claim, data, workspace, &input_path, signals).await
+            execute_pro_gpu_operation(claim, data, workspace, &input_path, op_signals).await
         }
         _ => Err("render_settings_invalid".into()),
     };
@@ -1126,6 +1296,9 @@ async fn execute_operation(
 
     if claim.kind != "studio_export" && !claim.checkpoints.is_empty() {
         for (idx, cp) in claim.checkpoints.iter().enumerate() {
+            if op_signals.stop_work() {
+                return;
+            }
             if let Some(seq) = cp.get("sequence").and_then(|v| v.as_u64()) {
                 let seq_u32 = u32::try_from(seq).unwrap_or(idx as u32);
                 let chunk_key = cp
@@ -1156,17 +1329,19 @@ async fn execute_operation(
         }
     }
 
-    if signals.stop_work() {
+    if op_signals.stop_work() {
         return;
     }
     let (output_bytes, output_sha) = match client
-        .upload_artifact_file_with_signals(
+        .upload_artifact_file_bounded(
             &claim.operation_id,
             &claim.claim_token,
             &default_chunk_key,
             Some("media"),
             &output_path,
-            Some(signals),
+            Some(op_signals),
+            STALL_LIMIT,
+            ACK_WAIT_LIMIT,
         )
         .await
     {
@@ -1179,6 +1354,9 @@ async fn execute_operation(
             return;
         }
     };
+    if op_signals.stop_work() {
+        return;
+    }
     if claim.kind != "studio_export" && !claim.checkpoints.is_empty() {
         if let Some(cp) = claim.checkpoints.first() {
             let seq = cp.get("sequence").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -1210,7 +1388,7 @@ async fn execute_operation(
         )
         .await;
 
-    if signals.stop_work() {
+    if op_signals.stop_work() {
         return;
     }
     let complete_payload = serde_json::json!({
@@ -1227,7 +1405,7 @@ async fn execute_operation(
             .await;
         return;
     }
-    if signals.stop_work() {
+    if op_signals.stop_work() {
         return;
     }
     if let Err(code) = client
@@ -1783,5 +1961,211 @@ mod tests {
         assert!(client.validate("op-1", &payload).await.is_err());
         assert!(client.complete("op-1", &payload).await.is_err());
         server.join().unwrap();
+    }
+
+    fn make_local_render_client(addr: std::net::SocketAddr) -> RenderWorkerClient {
+        RenderWorkerClient {
+            http: crate::transport::client_builder().build().unwrap(),
+            transfer_http: crate::transport::streaming_client_builder()
+                .timeout(TRANSFER_LIMIT)
+                .build()
+                .unwrap(),
+            base: Url::parse(&format!("http://{addr}/")).unwrap(),
+            session: RenderWorkerSession {
+                worker_id: "01950000-0000-7000-8000-000000000001".into(),
+                session_token: "session-tok".into(),
+                expires_at: "2026-12-17T00:00:00Z".into(),
+                scopes: vec!["studio_export".into()],
+                lease_ms: 10_000,
+                heartbeat_interval_ms: 1_000,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn download_times_out_when_headers_stall_and_upload_times_out_when_ack_stalls() {
+        // 1. Download header stall triggers bounded error well before TRANSFER_LIMIT.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            thread::sleep(Duration::from_millis(250));
+        });
+        let client = make_local_render_client(addr);
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("render-dl-stall-{}", uuid::Uuid::new_v4()));
+        crate::runtime_store::private_directory(&dir).unwrap();
+        let grant = RenderInputGrant {
+            input_id: "in-1".into(),
+            kind: "source".into(),
+            resource_id: "res-1".into(),
+            checksum: None,
+            url: "input.bin".into(),
+            expires_at: "2026-12-17T00:00:00Z".into(),
+        };
+        let err = client
+            .download_input_to_file_bounded(
+                "op-1",
+                &grant,
+                &dir.join("out.bin"),
+                None,
+                Duration::from_millis(60),
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "render_worker_input_interrupted");
+        let _ = server.join();
+
+        // 2. Upload PUT receives all bytes, then server stalls headers past ack_limit -> fails cleanly.
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_server = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = up_listener.accept() {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.ends_with(b"payload") {
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+        let up_client = make_local_render_client(up_addr);
+        let artifact = dir.join("artifact.bin");
+        std::fs::write(&artifact, b"payload").unwrap();
+        let err = up_client
+            .upload_artifact_file_bounded(
+                "op-1",
+                "tok-1",
+                "chunk-0",
+                None,
+                &artifact,
+                None,
+                Duration::from_millis(60),
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "render_worker_upload_interrupted");
+        let _ = up_server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_stops_immediately_during_ack_body_and_lease_keeper_enforces_expiry() {
+        // 1. Stop during ack body parse interrupts immediately.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            while raw.len() < header_end + 7 {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"accepted\":",
+            );
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(400));
+        });
+        let client = make_local_render_client(addr);
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("render-ack-stop-{}", uuid::Uuid::new_v4()));
+        crate::runtime_store::private_directory(&dir).unwrap();
+        let artifact = dir.join("artifact.bin");
+        std::fs::write(&artifact, b"payload").unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let paused = AtomicBool::new(false);
+        let ended = AtomicBool::new(false);
+        let lease_expired = AtomicBool::new(false);
+        let render = RenderSignals {
+            cancelled: &cancelled,
+            paused: &paused,
+            ended: &ended,
+        };
+        let op_signals = OpSignals {
+            render: &render,
+            lease_expired: &lease_expired,
+        };
+        let cancel_trigger = cancelled.clone();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.store(true, Ordering::Release);
+        });
+        let upload_res = client
+            .upload_artifact_file_bounded(
+                "op-1",
+                "tok-1",
+                "chunk-0",
+                None,
+                &artifact,
+                Some(op_signals),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await;
+        stopper.await.unwrap();
+        assert_eq!(upload_res.unwrap_err(), "worker_cancelled");
+        let _ = server.join();
+
+        // 2. LeaseKeeper marks lease expired when deadline elapses without extension.
+        let lease_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let lease_addr = lease_listener.local_addr().unwrap();
+        let lease_server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = lease_listener.accept() {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = stream.read(&mut buf) {
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = r#"{"leaseExtended":false,"leaseMs":1000,"cancelRequested":false,"pauseRequested":false,"refusal":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let lease_client = make_local_render_client(lease_addr);
+        let keeper = LeaseKeeper::start(
+            lease_client,
+            "op-lease".into(),
+            "tok-lease".into(),
+            tokio::time::Instant::now() + Duration::from_millis(450),
+            250,
+            1_000,
+        );
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert!(
+            keeper.expired.load(Ordering::Acquire),
+            "LeaseKeeper must expire once local deadline elapses without extension"
+        );
+        let _ = (&op_signals, lease_server.join());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

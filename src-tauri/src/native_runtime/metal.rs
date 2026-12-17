@@ -204,7 +204,7 @@ mod tests {
             "runtime":{"system":"Darwin","architecture":"arm64","deviceEvidence":facts},
             "deviceExecution":{"provider":"CoreMLExecutionProvider","facts":facts,"models":[{"sha256":"c".repeat(64),"calls":2,"computeBuffers":12,"computeDispatches":518,"gpuNanoseconds":1000.0}]},
             "execution":[{"reason":null,"state":"ready-mixed","nodes":{"CoreMLExecutionProvider":2}}]});
-        let spec = json!({"modelKey":"fixture","provider":"CoreMLExecutionProvider","preprocessingSha256":"d".repeat(64),"fixtureSha256":"e".repeat(64),"models":[{"type":"textual","artifacts":{"textual/model.onnx":"c".repeat(64)}}]});
+        let spec = json!({"protocolVersion":1,"modelKey":"fixture","provider":"CoreMLExecutionProvider","preprocessingSha256":"d".repeat(64),"fixtureSha256":"e".repeat(64),"models":[{"type":"textual","artifacts":{"textual/model.onnx":"c".repeat(64)}}]});
         (report, spec)
     }
 

@@ -568,17 +568,21 @@ fn refused_since<'a>(
 ) -> Option<&'a tokio::time::Instant> {
     refused_at.get(key_workload(&item.workload))
 }
-/// How many tasks of each kind the server lets one computer run at once (`concurrency` in the
-/// `/models` reply, from the administrator's Jobs setting). One where the reply does not say.
-fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
-    let list = if inventory["protocolVersion"] == 3 {
+fn inventory_workload_entries(inventory: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    let is_v3 = inventory["v3ProtocolVersion"] == 3 || inventory["protocolVersion"] == 3;
+    if is_v3 {
         inventory["v3Workloads"]
             .as_array()
             .or_else(|| inventory["workloads"].as_array())
     } else {
         inventory["workloads"].as_array()
-    };
-    list.into_iter()
+    }
+}
+/// How many tasks of each kind the server lets one computer run at once (`concurrency` in the
+/// `/models` reply, from the administrator's Jobs setting). One where the reply does not say.
+fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+    inventory_workload_entries(inventory)
+        .into_iter()
         .flatten()
         .filter_map(|entry| {
             let limit = entry["concurrency"].as_u64().unwrap_or(1).clamp(1, 64) as u32;
@@ -1966,14 +1970,7 @@ async fn returning_lease<T>(
 /// signature need the same models on this computer.
 fn inventory_signature(inventory: &serde_json::Value) -> Vec<(String, String, Vec<String>)> {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
-    let list = if inventory["protocolVersion"] == 3 {
-        inventory["v3Workloads"]
-            .as_array()
-            .or_else(|| inventory["workloads"].as_array())
-    } else {
-        inventory["workloads"].as_array()
-    };
-    let mut signature: Vec<_> = list
+    let mut signature: Vec<_> = inventory_workload_entries(inventory)
         .into_iter()
         .flatten()
         .map(|entry| {
@@ -6896,6 +6893,17 @@ mod tests {
         assert_eq!(groups_add.len(), 3);
         assert_eq!(statuses_add.len(), 5);
         assert_eq!(statuses_add[4].state, "pro-gpu-required");
+
+        let sig_before = inventory_signature(&additive_v3);
+        let conc_before = inventory_concurrency(&additive_v3);
+        let mut changed_v3 = additive_v3.clone();
+        changed_v3["v3Workloads"][4]["concurrency"] = serde_json::json!(4);
+        changed_v3["v3Workloads"][4]["state"] = serde_json::json!("disabled");
+        let sig_after = inventory_signature(&changed_v3);
+        let conc_after = inventory_concurrency(&changed_v3);
+        assert_ne!(sig_before, sig_after);
+        assert_ne!(conc_before, conc_after);
+        assert_eq!(conc_after.get("inpaint"), Some(&4));
     }
 
     #[test]

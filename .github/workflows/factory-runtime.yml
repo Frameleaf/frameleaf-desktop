@@ -311,6 +311,7 @@ jobs:
         env:
           FACTORY_PRIVATE_KEY: ${{ secrets.DESKTOP_RELEASE_ED25519_PRIVATE_KEY }}
           RUNTIME_TARGET: ${{ matrix.target }}
+          RUNTIME_PROFILE: ${{ matrix.profile }}
           RUNTIME_EPOCH: ${{ inputs.epoch }}
           RUNTIME_PROFILE: ${{ matrix.profile }}
         shell: bash
@@ -412,6 +413,7 @@ jobs:
         env:
           FACTORY_PRIVATE_KEY: ${{ secrets.DESKTOP_RELEASE_ED25519_PRIVATE_KEY }}
           RUNTIME_TARGET: ${{ matrix.target }}
+          RUNTIME_PROFILE: ${{ matrix.profile }}
           RUNTIME_EPOCH: ${{ inputs.epoch }}
         shell: bash
         run: |

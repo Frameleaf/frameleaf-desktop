@@ -421,13 +421,18 @@ def pinned_requirements(text: str, pins: dict[str, dict[str, str]]) -> str:
     return text
 
 
-def dependency_indexes(system: str, architecture: str) -> list[str]:
-    # Linux CPU wheels use the dedicated feed; keep Windows/macOS on their locked PyPI wheels.
+def dependency_indexes(system: str, architecture: str, provider: str = "") -> list[str]:
+    # Linux wheels use the dedicated PyTorch CPU or CUDA feed; keep Windows/macOS on PyPI.
     indexes = ["--default-index", "https://pypi.org/simple"]
     if system == "linux" and architecture in {"x86_64", "aarch64"}:
+        wheel_index = (
+            "https://download.pytorch.org/whl/cu126"
+            if provider == "ProGpuCuda"
+            else "https://download.pytorch.org/whl/cpu"
+        )
         indexes += [
             "--index",
-            "https://download.pytorch.org/whl/cpu",
+            wheel_index,
             "--index-strategy",
             "unsafe-best-match",
         ]
@@ -816,7 +821,7 @@ def build(
                     if build_tools.stat().st_size
                     else []
                 ),
-                *dependency_indexes(system, architecture),
+                *dependency_indexes(system, architecture, profile["provider"]),
                 "-r",
                 usual,
             ],

@@ -317,8 +317,54 @@ pub(crate) fn validate_split_for_format(
     output: &[String],
     format: OutputFormat,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let (validated_in, validated_out) = validate_split(input, output)?;
     let refused = || "transcode_options_refused".to_string();
+    if format == OutputFormat::Jpg {
+        if input.len() > 12
+            || !input.len().is_multiple_of(2)
+            || output.len() > MAX_OPTIONS
+            || !output.len().is_multiple_of(2)
+        {
+            return Err(refused());
+        }
+        let mut seen_input = BTreeSet::new();
+        for pair in input.as_chunks::<2>().0 {
+            let (flag, value) = (pair[0].as_str(), pair[1].as_str());
+            if input_value_allowed(flag, value) != Some(true) || !seen_input.insert(flag) {
+                return Err(refused());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut maps = 0;
+        for pair in output.as_chunks::<2>().0 {
+            let (flag, value) = (pair[0].as_str(), pair[1].as_str());
+            let allowed = match flag {
+                "-c:v" => value == "mjpeg",
+                "-frames:v" => value == "1",
+                "-q:v" => number(value, 1, 31),
+                "-pix_fmt" => matches!(value, "yuvj420p" | "yuvj422p" | "yuvj444p" | "yuv420p"),
+                "-vf" => filters(value),
+                "-map" => stream(value),
+                "-map_metadata" => value == "-1",
+                "-fps_mode" => value == "passthrough",
+                "-v" => value == "verbose",
+                "-threads" => number(value, 1, 1024),
+                _ => false,
+            };
+            if !allowed {
+                return Err(refused());
+            }
+            if flag == "-map" {
+                maps += 1;
+            } else if !seen.insert(flag) {
+                return Err(refused());
+            }
+        }
+        if maps > 1 {
+            return Err(refused());
+        }
+        return Ok((input.to_vec(), output.to_vec()));
+    }
+    let (validated_in, validated_out) = validate_split(input, output)?;
     for pair in validated_out.as_chunks::<2>().0 {
         let flag = pair[0].as_str();
         if flag == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
@@ -393,7 +439,7 @@ pub(crate) fn ffmpeg_args_with_format(
     args.extend(input_options.iter().map(OsString::from));
     args.push(OsString::from("-i"));
     args.push(input.into());
-    for pair in options.chunks_exact(2) {
+    for pair in options.as_chunks::<2>().0 {
         if pair[0] == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
             continue;
         }
@@ -402,6 +448,24 @@ pub(crate) fn ffmpeg_args_with_format(
         }
         args.push(OsString::from(&pair[0]));
         args.push(OsString::from(&pair[1]));
+    }
+    if format == OutputFormat::Jpg {
+        if !options
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == "-c:v")
+        {
+            args.extend(["-c:v", "mjpeg"].map(OsString::from));
+        }
+        if !options
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == "-frames:v")
+        {
+            args.extend(["-frames:v", "1"].map(OsString::from));
+        }
     }
     let number = match pass {
         Pass::Only => None,
@@ -817,12 +881,23 @@ mod tests {
         assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Webm).is_err());
         assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Mov).is_ok());
 
+        // JPG validation uses a single-frame MJPEG allowlist and keeps export rules untouched.
+        assert!(validate_split_for_format(
+            &[],
+            &list(&["-c:v", "libx264", "-c:a", "aac", "-map", "0:0"]),
+            OutputFormat::Jpg,
+        )
+        .is_err());
+        assert!(validate(&[], &list(&["-c:v", "mjpeg", "-c:a", "aac", "-map", "0:0"])).is_err());
+
+        let jpg_opts = list(&["-c:v", "mjpeg", "-map", "0:0", "-q:v", "3"]);
+        assert!(validate_split_for_format(&[], &jpg_opts, OutputFormat::Jpg).is_ok());
         let jpg_args = ffmpeg_args_with_format(
             Path::new("/in.mov"),
             Path::new("/out.jpg"),
             Path::new("/pass"),
             &[],
-            &list(&["-c:v", "libx264", "-c:a", "aac", "-map", "0:0"]),
+            &jpg_opts,
             Pass::Only,
             OutputFormat::Jpg,
         );
@@ -830,6 +905,8 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        assert!(jpg_text.windows(2).any(|w| w == ["-c:v", "mjpeg"]));
+        assert!(jpg_text.windows(2).any(|w| w == ["-frames:v", "1"]));
         assert!(jpg_text.windows(2).any(|w| w == ["-f", "mjpeg"]));
     }
 }

@@ -1020,7 +1020,7 @@ const DECISIVE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
-    "562be8becc3482c162b502e7973182eec850bb15",
+    "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -1527,6 +1527,21 @@ async fn prepare_once_multi(
     if complete {
         absolute_directory(&active)?;
         absolute_directory(&active.join(plan.task))?;
+        let active_meta = fs::symlink_metadata(&active_model)
+            .map_err(|_| "runtime_file_unavailable".to_owned())?;
+        if active_meta.file_type().is_symlink() {
+            return Err("runtime_root_invalid".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if active_meta.file_attributes() & 0x400 != 0 {
+                return Err("runtime_root_invalid".into());
+            }
+        }
+        if !active_meta.is_dir() {
+            return Err("runtime_file_unavailable".into());
+        }
         absolute_directory(&active_model)?;
     } else {
         private_directory(&candidate)?;
@@ -2350,7 +2365,7 @@ mod tests {
                 commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{name}: {commit} is not a commit"
             );
-            if profile["runtimeSourceRevision"] != "562be8becc3482c162b502e7973182eec850bb15" {
+            if profile["runtimeSourceRevision"] != "64eae8b8b2d8ef62db65f75bcc863f36667dd598" {
                 assert_ne!(commit, revision, "{name}");
             }
             // A runtime that hashes every file keeps the card, written from Desktop's own copy; a
@@ -2974,5 +2989,44 @@ mod tests {
             !matte_dir.exists(),
             "corrupted task directory should be cleaned up during repair"
         );
+    }
+
+    #[tokio::test]
+    async fn non_directory_active_model_entry_is_repaired_while_symlink_stays_rejected() {
+        let root = Root::new();
+        let staged = Staged::new(&root.0);
+        let plan = staged.plan();
+        let client = crate::transport::client().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let rev_dir = root.0.join(plan.revision);
+        let task_dir = rev_dir.join(plan.task);
+        fs::create_dir_all(&task_dir).unwrap();
+        let model_entry = task_dir.join(plan.name);
+
+        // Ordinary regular file at active_model must trigger repair -> model_download_permission_required.
+        fs::write(&model_entry, b"not-a-directory").unwrap();
+        let err = prepare_fast(plan, &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err, "model_download_permission_required");
+        assert!(
+            !model_entry.exists(),
+            "repair should have removed non-directory entry"
+        );
+
+        // Re-create directory for symlink test.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&task_dir).unwrap();
+            let target = root.0.join("elsewhere");
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &model_entry).unwrap();
+            let err = prepare_fast(plan, &root.0, &client, &cancel, false, |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err, "runtime_root_invalid");
+            assert!(fs::symlink_metadata(&model_entry).is_ok());
+        }
     }
 }

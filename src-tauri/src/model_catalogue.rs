@@ -2012,7 +2012,7 @@ mod tests {
         for profile in epoch32 {
             assert_eq!(
                 profile.runtime_source_revision,
-                "562be8becc3482c162b502e7973182eec850bb15"
+                "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
             );
             assert!(profile
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")

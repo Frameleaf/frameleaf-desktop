@@ -59,7 +59,7 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
-    "562be8becc3482c162b502e7973182eec850bb15",
+    "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -1473,7 +1473,7 @@ impl VerifiedRuntime {
             .unwrap_or("onnx");
         if name.contains('/')
             || matches!(name, "qualification.json" | "report.json")
-            || value["protocolVersion"] != 1
+            || !matches!(value["protocolVersion"].as_u64(), Some(1..=3))
             || !value["provider"]
                 .as_str()
                 .is_some_and(|p| provider_matches_runtime(self.provider(), engine, p))
@@ -1653,7 +1653,9 @@ fn validate_report(
             return Err(invalid());
         }
     }
-    if report["protocolVersion"] != 1
+    if !matches!(report["protocolVersion"].as_u64(), Some(1..=3))
+        || (!spec["protocolVersion"].is_null()
+            && report["protocolVersion"] != spec["protocolVersion"])
         || report["bindingSha256"] != binding
         || !report["reason"].is_null()
         || report["runtimeFingerprint"]
@@ -2232,7 +2234,7 @@ mod tests {
         fs::create_dir_all(&root_dir).unwrap();
         fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let cases: &[(&str, &str, &str, &str, bool)] = &[
+        let mut cases = vec![
             (
                 "CUDAExecutionProvider",
                 "nv_tensorrt_rtx",
@@ -2254,14 +2256,15 @@ mod tests {
                 "ready-gpu",
                 false,
             ),
-            (
-                "ProGpuMps",
-                "MetalExecutionProvider",
-                "qwen-gguf",
-                "ready-gpu",
-                true,
-            ),
         ];
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        cases.push((
+            "ProGpuMps",
+            "MetalExecutionProvider",
+            "qwen-gguf",
+            "ready-gpu",
+            true,
+        ));
 
         for (idx, &(runtime_provider, spec_provider, engine, state, include_observer)) in
             cases.iter().enumerate()
@@ -2404,6 +2407,121 @@ mod tests {
                 res.err()
             );
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn qualify_explained_and_validate_report_accept_v3_onnx_specs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-v3-qual-{}", uuid::Uuid::new_v4()));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(root_dir.clone());
+        let rt_dir = root_dir.join("rt");
+        let cache_dir = root_dir.join("cache");
+        let priv_dir = root_dir.join("priv");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fixture = b"fixture-bytes";
+        let fixture_sha = format!("{:x}", Sha256::digest(fixture));
+        let prep_sha = "b".repeat(64);
+        let spec = serde_json::json!({
+            "protocolVersion": 3,
+            "engine": "onnx",
+            "provider": "CUDAExecutionProvider",
+            "modelKey": "ocr:1234",
+            "fixtureFile": "fixture.bin",
+            "fixtureSha256": fixture_sha,
+            "preprocessingSha256": prep_sha,
+            "deadlineSeconds": 60,
+        });
+        let spec_bytes = serde_json::to_vec(&spec).unwrap();
+        let report = serde_json::json!({
+            "protocolVersion": 3,
+            "engine": "onnx",
+            "provider": "CUDAExecutionProvider",
+            "modelKey": "ocr:1234",
+            "fixtureSha256": fixture_sha,
+            "preprocessingSha256": prep_sha,
+            "bindingSha256": format!("{:x}", Sha256::digest(&spec_bytes)),
+            "reason": null,
+            "runtimeFingerprint": "c".repeat(64),
+            "state": "ready-accelerator",
+            "coldMilliseconds": 12.0,
+            "warmMilliseconds": 3.0,
+            "execution": [{
+                "reason": null,
+                "state": "ready-accelerator",
+                "nodes": { "CUDAExecutionProvider": 1 },
+            }],
+        });
+        let report_json = serde_json::to_string(&report).unwrap();
+        let py_script = format!("#!/bin/sh\ncat <<'EOF' > report.json\n{report_json}\nEOF\n");
+        let py_rel = "python/bin/python3.12";
+        let py_path = rt_dir.join(py_rel);
+        fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        fs::write(&py_path, py_script.as_bytes()).unwrap();
+        fs::set_permissions(&py_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut files = serde_json::Map::new();
+        files.insert(
+            py_rel.into(),
+            serde_json::json!({
+                "bytes": py_script.len() as u64,
+                "sha256": format!("{:x}", Sha256::digest(py_script.as_bytes())),
+            }),
+        );
+        let runtime = VerifiedRuntime {
+            root: rt_dir,
+            manifest: serde_json::from_value(serde_json::json!({
+                "schemaVersion": 1,
+                "protocolVersion": 1,
+                "epoch": 21,
+                "platform": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "provider": "CUDAExecutionProvider",
+                "python": py_rel,
+                "sourceRevision": "a".repeat(40),
+                "files": files,
+            }))
+            .unwrap(),
+            manifest_sha256: "e".repeat(64),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut refused = None;
+        let res = runtime.qualify_explained(
+            &cache_dir,
+            &priv_dir,
+            &spec_bytes,
+            fixture,
+            &cancel,
+            &mut refused,
+        );
+        assert!(res.is_ok(), "v3 ONNX qualification failed: {:?}", res.err());
+
+        let mut mismatched = report.clone();
+        mismatched["protocolVersion"] = serde_json::json!(1);
+        assert!(validate_report(
+            &mismatched,
+            &spec,
+            &format!("{:x}", Sha256::digest(&spec_bytes)),
+            "CUDAExecutionProvider",
+            None,
+            None,
+        )
+        .is_err());
     }
     #[test]
     fn scratch_owner_is_published_only_with_its_lock_held() {

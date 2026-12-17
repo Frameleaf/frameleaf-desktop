@@ -2973,12 +2973,59 @@ impl DirectPredictor {
                     let mut inline_ready = Vec::new();
                     let mut pending = VecDeque::new();
                     let mut grant_io_failures: u32 = 0;
-                    for task in tasks {
+                    let mut tasks_iter = tasks.into_iter();
+                    while let Some(task) = tasks_iter.next() {
+                        if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
+                            let deadline = *cleanup_deadline
+                                .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                            let report = if validate_runtime_options(&task).is_err() {
+                                failure_report("worker_runtime_options_invalid")
+                            } else {
+                                WorkerFailure::Cancelled
+                            };
+                            let _ = bounded_fail_direct(&transport, &task, report, Some(deadline))
+                                .await;
+                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            (hooks.on_running)(left);
+                            settled_notify.notify_waiters();
+                            for rem in tasks_iter {
+                                let rem_report = if validate_runtime_options(&rem).is_err() {
+                                    failure_report("worker_runtime_options_invalid")
+                                } else {
+                                    WorkerFailure::Cancelled
+                                };
+                                let _ = bounded_fail_direct(
+                                    &transport,
+                                    &rem,
+                                    rem_report,
+                                    Some(deadline),
+                                )
+                                .await;
+                                let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                (hooks.on_running)(left);
+                                settled_notify.notify_waiters();
+                            }
+                            break;
+                        }
                         if let Err(code) = validate_runtime_options(&task) {
                             (hooks.on_dropped)(&task.model_key, &code);
-                            let _ =
-                                bounded_fail_direct(&transport, &task, failure_report(&code), None)
-                                    .await;
+                            let mut cancel_watch = loop_cancel.clone();
+                            let cancelled_mid_report = tokio::select! {
+                                biased;
+                                _ = wait_stop(&mut cancel_watch, &stop_flag, &stop_notify) => true,
+                                _ = bounded_fail_direct(&transport, &task, failure_report(&code), None) => false,
+                            };
+                            if cancelled_mid_report {
+                                let deadline = *cleanup_deadline
+                                    .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                                let _ = bounded_fail_direct(
+                                    &transport,
+                                    &task,
+                                    failure_report(&code),
+                                    Some(deadline),
+                                )
+                                .await;
+                            }
                             let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                             (hooks.on_running)(left);
                             settled_notify.notify_waiters();
@@ -4700,6 +4747,103 @@ mod direct_tests {
         assert!(!dispatched.load(Ordering::Acquire));
         holder.await.unwrap().unwrap();
         assert_eq!(claims.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn early_runtime_options_validation_respects_shared_cancellation_deadline() {
+        let sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_port = sidecar.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let _ = read_http_request(&mut stream);
+                write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+            }
+        });
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let (fail_started_tx, fail_started_rx) = tokio::sync::oneshot::channel();
+        let fail_tx = Arc::new(Mutex::new(Some(fail_started_tx)));
+        std::thread::spawn(move || {
+            let mut claimed = false;
+            for socket in server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path.ends_with("/worker/claim") {
+                    if !claimed {
+                        claimed = true;
+                        let tasks: Vec<Value> = (0..4)
+                            .map(|i| {
+                                let task = sample_direct_task(&format!("rt-{i}"));
+                                json!({
+                                    "id": task.id,
+                                    "taskId": task.task_id,
+                                    "modelKey": task.model_key,
+                                    "configJson": task.config_json,
+                                    "inputKind": "image",
+                                    "maxInputBytes": task.max_input_bytes,
+                                    "inputBase64": task.input_base64,
+                                    "protocolVersion": 3,
+                                    "runtimeOptions": { "unexpectedKey": true },
+                                    "expiresAt": task.expires_at,
+                                    "executionDeadline": task.execution_deadline,
+                                })
+                            })
+                            .collect();
+                        write_json(&mut stream, 200, &json!({ "tasks": tasks }).to_string());
+                    } else {
+                        write_json(&mut stream, 200, r#"{"tasks":[]}"#);
+                    }
+                } else if path.ends_with("/fail") {
+                    if let Some(tx) = fail_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(Duration::from_secs(3));
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                }
+            }
+        });
+
+        let runtime = testing::DyingRuntime::build();
+        let mut predictor = runtime.start_direct_on("clip:test", sidecar_port, 1);
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{server_addr}/"),
+            true,
+        ));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let mut ready_cancel = cancel_rx.clone();
+        predictor.wait_ready(&mut ready_cancel).await.unwrap();
+
+        let cancel_task = tokio::spawn(async move {
+            let _ = fail_started_rx.await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let started = Instant::now();
+        predictor
+            .run_pipelined(
+                transport,
+                vec!["clip:test".to_owned()],
+                Arc::new(AtomicUsize::new(2)),
+                cancel_rx,
+                pause_rx,
+                noop_hooks(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        cancel_task.await.unwrap();
+        let _ = predictor.stop();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "early invalid runtimeOptions cleanup exceeded shared deadline: {elapsed:?}"
+        );
     }
 
     #[tokio::test]

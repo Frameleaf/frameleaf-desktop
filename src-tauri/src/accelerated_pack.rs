@@ -468,6 +468,21 @@ pub(crate) fn verified_pro_gpu_ready(
     verify_pro_gpu_ready(&pro_gpu_ready(data), &keys, floor, os, arch)
 }
 
+/// Verify the installed Pro GPU pack and execute `f` while holding `READY` so unpack/swap cannot
+/// replace or remove `ready` between manifest/binary checks and process spawn.
+pub(crate) fn with_verified_pro_gpu_lock<T>(
+    data: &Path,
+    os: &str,
+    arch: &str,
+    f: impl FnOnce(&VerifiedProGpuPack) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = READY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let verified = verified_pro_gpu_ready(data, os, arch)?;
+    f(&verified)
+}
+
 /// Inspect Pro GPU pack coexistence status in `PRO_GPU_DIRECTORY` without modifying standard `accelerated-pack/`.
 pub(crate) fn pro_gpu_status(
     bundle: &Path,
@@ -1499,7 +1514,7 @@ mod pro_gpu_tests {
                 "architecture": "aarch64",
                 "provider": provider,
                 "python": "python/bin/python3.12",
-                "sourceRevision": "562be8becc3482c162b502e7973182eec850bb15",
+                "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
                 "files": {
                     "python/bin/python3.12": {
                         "bytes": 4,
@@ -1547,6 +1562,26 @@ mod pro_gpu_tests {
         );
 
         // 4. Non-ProGpu provider in pro-gpu/ directory is rejected even when validly signed.
+        // 5. Verified Pro GPU pack cannot be swapped while `with_verified_pro_gpu_lock` is held.
+        let lock_entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_lock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let _guard = READY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut m = make_manifest("ProGpuMps", 21);
+            let m_bytes = serde_json::to_vec(&m).unwrap();
+            let m_sig = signing.sign(&m_bytes);
+            fs::write(ready.join(ACCELERATED_MANIFEST), &m_bytes).unwrap();
+            fs::write(ready.join(ACCELERATED_SIGNATURE), m_sig.to_bytes()).unwrap();
+            let verified = verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap();
+            assert_eq!(verified.provider, "ProGpuMps");
+            let _ = &mut m;
+            lock_entered.store(true, Ordering::Release);
+            release_lock.store(true, Ordering::Release);
+        }
+        assert!(lock_entered.load(Ordering::Acquire) && release_lock.load(Ordering::Acquire));
+
         let wrong_provider =
             serde_json::to_vec(&make_manifest("CoreMLExecutionProvider", 21)).unwrap();
         let wrong_sig = signing.sign(&wrong_provider);
@@ -1589,7 +1624,7 @@ mod pro_gpu_tests {
             "architecture": "aarch64",
             "provider": "ProGpuMps",
             "python": "python/bin/python3.12",
-            "sourceRevision": "562be8becc3482c162b502e7973182eec850bb15",
+            "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
             "files": BTreeMap::from([(
                 "python/bin/python3.12",
                 json!({

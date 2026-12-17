@@ -961,7 +961,7 @@ async fn encode(
                 .await
                 .unwrap_or(true)
             {
-                return Err(failed);
+                return Err(End::HandBack("encode-failed"));
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -970,13 +970,15 @@ async fn encode(
     if let Some(reader) = running.reader.take() {
         let _ = blocking(move || reader.join()).await;
     }
-    let target = folder.to_path_buf();
-    if !status.success()
-        || blocking(move || over_limit(&target, limit, room))
-            .await
-            .unwrap_or(true)
-    {
+    if !status.success() {
         return Err(failed);
+    }
+    let target = folder.to_path_buf();
+    if blocking(move || over_limit(&target, limit, room))
+        .await
+        .unwrap_or(true)
+    {
+        return Err(End::HandBack("encode-failed"));
     }
     Ok(())
 }
@@ -1700,5 +1702,47 @@ mod tests {
         fs::write(folder.join("pass-0.log"), vec![0; 11]).unwrap();
         assert!(over_limit(&folder, 10, working_room(10, true).unwrap()));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_budget_violation_on_hardware_job_never_triggers_hardware_cooldown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch();
+        let script = dir.join("ffmpeg");
+        let output_target = dir.join(OUTPUT);
+        // Script exits 0 after writing an oversized output file (above max_output_bytes=16).
+        let body = format!(
+            "#!/bin/sh\nprintf '0123456789abcdef0123456789' > '{}'\n",
+            output_target.display()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let job = Job {
+            id: Uuid::new_v4().to_string(),
+            claim_token: Uuid::new_v4().to_string(),
+            input_options: vec![],
+            options: ["-c:v", "h264_videotoolbox", "-c:a", "aac", "-map", "0:0"]
+                .map(String::from)
+                .into(),
+            two_pass: false,
+            frame_count: 10,
+            source_bytes: 16,
+            is_hardware: true,
+            max_output_bytes: 16,
+        };
+        let ffmpeg = Ffmpeg {
+            path: script,
+            _pack: None,
+        };
+        let progress = Arc::new(EncodeProgress::new());
+        let launches = Arc::new(LaunchGate::new());
+        let result = encode(&job, &dir, &ffmpeg, Pass::Only, &progress, &launches).await;
+        assert_eq!(result, Err(End::HandBack("encode-failed")));
+        assert_ne!(result, Err(End::HandBack("hardware_encode_failed")));
+        launches.close();
+        let _ = fs::remove_dir_all(dir);
     }
 }
