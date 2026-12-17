@@ -992,8 +992,15 @@ def build(
         if qwen_relative is not None:
             # First execution of a freshly copied Metal-enabled llama-server on macOS runners
             # can take ~30-40s under syspolicyd/Gatekeeper scanning before printing --version.
+            qwen_env = dict(smoke_env)
+            cuda_stub_dir = os.environ.get("FRAMELEAF_CUDA_STUB_DIR")
+            if system == "linux" and cuda_stub_dir:
+                existing_ld = qwen_env.get("LD_LIBRARY_PATH", "")
+                qwen_env["LD_LIBRARY_PATH"] = (
+                    f"{cuda_stub_dir}:{existing_ld}" if existing_ld else cuda_stub_dir
+                )
             version = subprocess.run(
-                [payload / qwen_relative, "--version"], cwd=work, env=smoke_env,
+                [payload / qwen_relative, "--version"], cwd=work, env=qwen_env,
                 capture_output=True, check=True, timeout=90,
             )
             if not re.search(rb"\b" + QWEN_LLAMA_REVISION[:9].encode() + rb"[a-f0-9]*\b", version.stdout + version.stderr):

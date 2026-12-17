@@ -203,6 +203,15 @@ jobs:
                 patchelf --set-rpath "\$ORIGIN" "$out/$soname"
               done
               patchelf --set-rpath "\$ORIGIN" "$out/$name"
+              # GPU-less Linux runners lack the NVIDIA driver's libcuda.so.1; provide the CUDA
+              # stub ONLY via LD_LIBRARY_PATH for --version smoke checks (never shipped in pack).
+              stub_src="/usr/local/cuda-12.9/targets/x86_64-linux/lib/stubs/libcuda.so"
+              if [ ! -e "$stub_src" ]; then stub_src="/usr/local/cuda-12.9/lib64/stubs/libcuda.so"; fi
+              stub_dir="$RUNNER_TEMP/cuda-stub"
+              mkdir -p "$stub_dir"
+              ln -sf "$stub_src" "$stub_dir/libcuda.so.1"
+              echo "FRAMELEAF_CUDA_STUB_DIR=$stub_dir" >> "$GITHUB_ENV"
+              export FRAMELEAF_CUDA_STUB_DIR="$stub_dir"
             elif [ "$RUNNER_OS" = Windows ]; then
               cuda_bin="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin"
               for dll in cublas64_12.dll cublasLt64_12.dll; do
@@ -223,7 +232,12 @@ jobs:
             fi
           fi
           cp "$llama/LICENSE" "$out/LICENSE"
-          "$out/$name" --version 2>&1 | grep -E 'build 11146, commit 7fe450e19'
+          version_out="$(LD_LIBRARY_PATH="${FRAMELEAF_CUDA_STUB_DIR:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$out/$name" --version 2>&1)" || {
+            echo "$version_out" >&2
+            exit 1
+          }
+          echo "$version_out"
+          echo "$version_out" | grep -E 'build 11146, commit 7fe450e19'
           echo "QWEN_RUNTIME=$out" >> "$GITHUB_ENV"
           digest="$(python -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/$name")"
           echo "QWEN_SHA256=$digest" >> "$GITHUB_ENV"
