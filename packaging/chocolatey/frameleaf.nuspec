@@ -2,13 +2,13 @@
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>frameleaf</id>
-    <version>1.3.9</version>
+    <version>1.3.10</version>
     <packageSourceUrl>https://github.com/Frameleaf/frameleaf-desktop/tree/main/packaging/chocolatey</packageSourceUrl>
     <owners>Frameleaf</owners>
     <title>Frameleaf Desktop</title>
     <authors>Frameleaf</authors>
     <projectUrl>https://frameleaf.app/download/</projectUrl>
-    <iconUrl>https://cdn.jsdelivr.net/gh/Frameleaf/frameleaf-desktop@v1.3.9/src-tauri/icons/128x128@2x.png</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/Frameleaf/frameleaf-desktop@v1.3.10/src-tauri/icons/128x128@2x.png</iconUrl>
     <licenseUrl>https://github.com/Frameleaf/frameleaf-desktop/blob/main/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <projectSourceUrl>https://github.com/Frameleaf/frameleaf-desktop</projectSourceUrl>
@@ -22,7 +22,7 @@ Frameleaf Desktop for Windows connects to your Frameleaf server and to Frameleaf
 
 Frameleaf Desktop and Frameleaf Server are open source under the AGPLv3 license.
 ]]></description>
-    <releaseNotes>https://github.com/Frameleaf/frameleaf-desktop/releases/tag/v1.3.9</releaseNotes>
+    <releaseNotes>https://github.com/Frameleaf/frameleaf-desktop/releases/tag/v1.3.10</releaseNotes>
   </metadata>
   <files>
     <file src="tools\**" target="tools" />
