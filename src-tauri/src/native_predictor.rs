@@ -2,12 +2,14 @@
 //! have left inference running, and on every failure that is not confined to one task.
 use crate::{
     ml_transport::{
-        AcceptedQualification, ClaimedTask, DirectTask, InputKind, WorkerFailure, WorkerTransport,
+        AcceptedQualification, ClaimedTask, DirectResultEnvelope, DirectTask, InputKind,
+        WorkerFailure, WorkerTransport, MAX_V3_BINARY_RESULT, MAX_V3_RESULT_PAYLOAD,
     },
     native_runtime::{NativeSidecar, QualifiedRuntime},
     runtime_store::InstalledRuntime,
     transport,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{
     multipart::{Form, Part},
     Client,
@@ -238,14 +240,18 @@ fn task_scoped(code: &str) -> bool {
     matches!(
         code,
         "worker_result_refused"
+            | "worker_result_invalid"
+            | "worker_result_too_large"
             | "worker_lease_refused"
             | "worker_lease_lost"
             | "worker_lease_expired"
             | "worker_execution_deadline"
             | "worker_input_interrupted"
+            | "worker_input_io_failed"
             | "worker_input_invalid"
             | "worker_input_too_large"
             | "worker_text_invalid"
+            | "worker_runtime_options_invalid"
             | "runtime_prediction_refused"
             | "runtime_prediction_overloaded" // A status with no name the worker knows (a 4xx this app has never heard of, a 5xx from a
                                               // busy server) while fetching, heartbeating or reporting one task says nothing about the
@@ -262,6 +268,7 @@ fn failure_report(code: &str) -> WorkerFailure {
     match code {
         // The lease is handed back unfinished: stop, pause, sign-out, quit, or a wait for power.
         "worker_cancelled" => WorkerFailure::Cancelled,
+        "worker_runtime_options_invalid" => WorkerFailure::InvalidRuntimeOptions,
         "worker_input_invalid"
         | "worker_input_too_large"
         | "worker_text_invalid"
@@ -272,6 +279,427 @@ fn failure_report(code: &str) -> WorkerFailure {
         | "runtime_not_ready" => WorkerFailure::ModelUnavailable,
         _ => WorkerFailure::InferenceFailed,
     }
+}
+
+/// Validate per-workload `runtimeOptions` against strict Protocol v3 bounds (`SPEC.md` §2.2.C).
+/// Invalid options return `worker_runtime_options_invalid` -> `invalid-runtime-options` without
+/// withdrawing model qualification.
+pub(crate) fn validate_runtime_options(task: &DirectTask) -> Result<(), String> {
+    let Some(options) = task.runtime_options.as_ref() else {
+        return Ok(());
+    };
+    let invalid = || "worker_runtime_options_invalid".to_owned();
+    let obj = options.as_object().ok_or_else(invalid)?;
+    let workload = task.model_key.split_once(':').map(|(w, _)| w).unwrap_or("");
+
+    let check_keys =
+        |map: &serde_json::Map<String, Value>, allowed: &[&str]| -> Result<(), String> {
+            if map.keys().any(|k| !allowed.contains(&k.as_str())) {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+    let check_score = |v: &Value| -> Result<(), String> {
+        let score = v.as_f64().ok_or_else(invalid)?;
+        if !score.is_finite() || !(0.1..=1.0).contains(&score) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    let check_unit = |v: &Value| -> Result<(), String> {
+        let val = v.as_f64().ok_or_else(invalid)?;
+        if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    let check_string_list = |v: &Value, max_items: usize, max_len: usize| -> Result<(), String> {
+        let arr = v.as_array().ok_or_else(invalid)?;
+        if arr.len() > max_items {
+            return Err(invalid());
+        }
+        for item in arr {
+            let s = item.as_str().ok_or_else(invalid)?;
+            if s.is_empty()
+                || s.len() > max_len
+                || s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    };
+    let check_lang = |v: &Value, max_len: usize| -> Result<(), String> {
+        let s = v.as_str().ok_or_else(invalid)?;
+        if s.len() < 2
+            || s.len() > max_len
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+
+    match workload {
+        "ocr" => {
+            check_keys(
+                obj,
+                &[
+                    "detection",
+                    "recognition",
+                    "languageVariant",
+                    "detectionMinScore",
+                    "recognitionMinScore",
+                    "minScore",
+                    "maxResolution",
+                    "scoreMode",
+                ],
+            )?;
+            if let Some(det) = obj.get("detection") {
+                let det = det.as_object().ok_or_else(invalid)?;
+                check_keys(det, &["minScore", "maxResolution", "scoreMode"])?;
+                if let Some(score) = det.get("minScore") {
+                    check_score(score)?;
+                }
+                if let Some(res) = det.get("maxResolution") {
+                    let px = res.as_u64().ok_or_else(invalid)?;
+                    if !(512..=8192).contains(&px) {
+                        return Err(invalid());
+                    }
+                }
+                if let Some(mode) = det.get("scoreMode") {
+                    let s = mode.as_str().ok_or_else(invalid)?;
+                    if !matches!(s, "fast" | "slow") {
+                        return Err(invalid());
+                    }
+                }
+            }
+            if let Some(rec) = obj.get("recognition") {
+                let rec = rec.as_object().ok_or_else(invalid)?;
+                check_keys(rec, &["minScore"])?;
+                if let Some(score) = rec.get("minScore") {
+                    check_score(score)?;
+                }
+            }
+            if let Some(variant) = obj.get("languageVariant") {
+                let s = variant.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "LATIN" | "EN" | "KOREAN" | "ESLAV" | "EL" | "TH") {
+                    return Err(invalid());
+                }
+            }
+            for key in ["detectionMinScore", "recognitionMinScore", "minScore"] {
+                if let Some(score) = obj.get(key) {
+                    check_score(score)?;
+                }
+            }
+            if let Some(res) = obj.get("maxResolution") {
+                let px = res.as_u64().ok_or_else(invalid)?;
+                if !(512..=8192).contains(&px) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(mode) = obj.get("scoreMode") {
+                let s = mode.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "fast" | "slow") {
+                    return Err(invalid());
+                }
+            }
+        }
+        "face" | "face-eye-score" => {
+            check_keys(
+                obj,
+                &[
+                    "detection",
+                    "recognition",
+                    "computeEyeScore",
+                    "eyeScores",
+                    "minScore",
+                    "maxFaces",
+                ],
+            )?;
+            if let Some(det) = obj.get("detection") {
+                let det = det.as_object().ok_or_else(invalid)?;
+                check_keys(det, &["minScore"])?;
+                if let Some(score) = det.get("minScore") {
+                    check_score(score)?;
+                }
+            }
+            if let Some(rec) = obj.get("recognition") {
+                let rec = rec.as_object().ok_or_else(invalid)?;
+                check_keys(rec, &["eyeScores"])?;
+                if let Some(eye) = rec.get("eyeScores") {
+                    eye.as_bool().ok_or_else(invalid)?;
+                }
+            }
+            if let Some(eye) = obj.get("computeEyeScore") {
+                eye.as_bool().ok_or_else(invalid)?;
+            }
+            if let Some(eye) = obj.get("eyeScores") {
+                eye.as_bool().ok_or_else(invalid)?;
+            }
+            if let Some(score) = obj.get("minScore") {
+                check_score(score)?;
+            }
+            if let Some(mf) = obj.get("maxFaces") {
+                let n = mf.as_u64().ok_or_else(invalid)?;
+                if !(1..=256).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "description" | "video-moment-captions" | "assistant-plan" => {
+            check_keys(
+                obj,
+                &[
+                    "length",
+                    "maxTokens",
+                    "names",
+                    "look",
+                    "never",
+                    "tags",
+                    "maxTags",
+                    "extra",
+                    "template",
+                    "nsfwContext",
+                    "promptKind",
+                ],
+            )?;
+            if let Some(length) = obj.get("length") {
+                let s = length.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "short" | "medium" | "detailed") {
+                    return Err(invalid());
+                }
+            }
+            if let Some(max_tokens) = obj.get("maxTokens") {
+                let n = max_tokens.as_u64().ok_or_else(invalid)?;
+                if !(64..=1024).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(names) = obj.get("names") {
+                check_string_list(names, 64, 128)?;
+            }
+            if let Some(look) = obj.get("look") {
+                check_string_list(look, 32, 128)?;
+            }
+            if let Some(never) = obj.get("never") {
+                check_string_list(never, 32, 128)?;
+            }
+            if let Some(tags) = obj.get("tags") {
+                tags.as_bool().ok_or_else(invalid)?;
+            }
+            if let Some(max_tags) = obj.get("maxTags") {
+                let n = max_tags.as_u64().ok_or_else(invalid)?;
+                if !matches!(n, 3 | 6 | 12) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(extra) = obj.get("extra") {
+                let s = extra.as_str().ok_or_else(invalid)?;
+                if s.len() > 512 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(template) = obj.get("template") {
+                let s = template.as_str().ok_or_else(invalid)?;
+                if s.len() > 2048 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(nsfw) = obj.get("nsfwContext") {
+                let nsfw = nsfw.as_object().ok_or_else(invalid)?;
+                check_keys(nsfw, &["isNsfw"])?;
+                if let Some(flag) = nsfw.get("isNsfw") {
+                    flag.as_bool().ok_or_else(invalid)?;
+                }
+            }
+            if let Some(kind) = obj.get("promptKind") {
+                let s = kind.as_str().ok_or_else(invalid)?;
+                if !matches!(s, "photo" | "video-moment") {
+                    return Err(invalid());
+                }
+            }
+        }
+        "clip" => {
+            check_keys(obj, &["language"])?;
+            if let Some(lang) = obj.get("language") {
+                let s = lang.as_str().ok_or_else(invalid)?;
+                if s.len() > 64 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "speech-transcribe" | "speech-translate" => {
+            check_keys(
+                obj,
+                &[
+                    "language",
+                    "sourceLanguage",
+                    "targetLanguage",
+                    "timestamps",
+                    "wordTimestamps",
+                    "diarize",
+                ],
+            )?;
+            for field in ["language", "sourceLanguage", "targetLanguage"] {
+                if let Some(lang) = obj.get(field) {
+                    check_lang(lang, 16)?;
+                }
+            }
+            for flag in ["timestamps", "wordTimestamps", "diarize"] {
+                if let Some(val) = obj.get(flag) {
+                    val.as_bool().ok_or_else(invalid)?;
+                }
+            }
+        }
+        "animal-detect" | "animal-embed" | "nsfw-detection" | "subject-matte" => {
+            check_keys(
+                obj,
+                &["detection", "minScore", "threshold", "maxDetections"],
+            )?;
+            if let Some(det) = obj.get("detection") {
+                let det = det.as_object().ok_or_else(invalid)?;
+                check_keys(det, &["minScore"])?;
+                if let Some(score) = det.get("minScore") {
+                    check_score(score)?;
+                }
+            }
+            for key in ["minScore", "threshold"] {
+                if let Some(score) = obj.get(key) {
+                    check_score(score)?;
+                }
+            }
+            if let Some(max_det) = obj.get("maxDetections") {
+                let n = max_det.as_u64().ok_or_else(invalid)?;
+                if !(1..=64).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "scan-split" => {
+            check_keys(obj, &["minAreaRatio", "maxPages"])?;
+            if let Some(ratio) = obj.get("minAreaRatio") {
+                let r = ratio.as_f64().ok_or_else(invalid)?;
+                if !r.is_finite() || !(0.01..=1.0).contains(&r) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(pages) = obj.get("maxPages") {
+                let n = pages.as_u64().ok_or_else(invalid)?;
+                if !(1..=32).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        "voice-cleanup" => {
+            check_keys(obj, &["strength"])?;
+            if let Some(strength) = obj.get("strength") {
+                check_unit(strength)?;
+            }
+        }
+        "music-gen" => {
+            check_keys(
+                obj,
+                &[
+                    "prompt",
+                    "durationSeconds",
+                    "duration",
+                    "bpm",
+                    "mood",
+                    "seed",
+                ],
+            )?;
+            if let Some(prompt) = obj.get("prompt") {
+                let s = prompt.as_str().ok_or_else(invalid)?;
+                if s.len() > 1000 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            for key in ["durationSeconds", "duration"] {
+                if let Some(d) = obj.get(key) {
+                    let secs = d.as_f64().ok_or_else(invalid)?;
+                    if !secs.is_finite() || !(1.0..=300.0).contains(&secs) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            if let Some(bpm) = obj.get("bpm") {
+                let n = bpm.as_u64().ok_or_else(invalid)?;
+                if !(20..=300).contains(&n) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(mood) = obj.get("mood") {
+                let s = mood.as_str().ok_or_else(invalid)?;
+                if s.is_empty() || s.len() > 64 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(seed) = obj.get("seed") {
+                let n = seed.as_u64().ok_or_else(invalid)?;
+                if n > 2_147_483_647 {
+                    return Err(invalid());
+                }
+            }
+        }
+        "restoration-faithful"
+        | "restoration-creative"
+        | "photo-repair"
+        | "colourise"
+        | "interpolation"
+        | "generative-edit"
+        | "semantic-mask"
+        | "inpaint" => {
+            check_keys(
+                obj,
+                &[
+                    "prompt",
+                    "negativePrompt",
+                    "strength",
+                    "scale",
+                    "targetFps",
+                    "seed",
+                ],
+            )?;
+            if let Some(prompt) = obj.get("prompt") {
+                let s = prompt.as_str().ok_or_else(invalid)?;
+                if s.len() > 1000 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(neg) = obj.get("negativePrompt") {
+                let s = neg.as_str().ok_or_else(invalid)?;
+                if s.len() > 500 || s.bytes().any(|b| b == 0) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(strength) = obj.get("strength") {
+                check_unit(strength)?;
+            }
+            if let Some(scale) = obj.get("scale") {
+                let s = scale.as_f64().ok_or_else(invalid)?;
+                if !s.is_finite() || !(1.0..=8.0).contains(&s) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(fps) = obj.get("targetFps") {
+                let f = fps.as_f64().ok_or_else(invalid)?;
+                if !f.is_finite() || !(12.0..=240.0).contains(&f) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(seed) = obj.get("seed") {
+                let n = seed.as_u64().ok_or_else(invalid)?;
+                if n > 2_147_483_647 {
+                    return Err(invalid());
+                }
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
 }
 /// The server no longer honours this lease, or the credential behind it: it hears nothing more
 /// about the task, neither a result nor a failure.
@@ -1347,11 +1775,49 @@ async fn bounded_fail_direct(
     }
 }
 
+fn resolve_contained_artifact(
+    path_str: &str,
+    allowed_root: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    let root = allowed_root.ok_or_else(|| "worker_result_invalid".to_owned())?;
+    let raw = Path::new(path_str);
+    let meta = std::fs::symlink_metadata(raw).map_err(|_| "worker_result_invalid".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("worker_result_invalid".into());
+    }
+    let canon_root = std::fs::canonicalize(root).map_err(|_| "worker_result_invalid".to_owned())?;
+    let canon_file = std::fs::canonicalize(raw).map_err(|_| "worker_result_invalid".to_owned())?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("worker_result_invalid".into());
+    }
+    Ok(canon_file)
+}
+
+fn own_contained_artifact(
+    value: &Value,
+    allowed_root: Option<&Path>,
+) -> Result<TempGrantGuard, String> {
+    let kind = value.get("resultKind").and_then(Value::as_str);
+    if kind == Some("artifact-upload") {
+        if let Some(artifact_val) = value.get("artifactFile") {
+            let path_str = artifact_val
+                .as_str()
+                .ok_or_else(|| "worker_result_invalid".to_owned())?;
+            return Ok(TempGrantGuard(Some(resolve_contained_artifact(
+                path_str,
+                allowed_root,
+            )?)));
+        }
+    }
+    Ok(TempGrantGuard(None))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn complete_with_grace(
     transport: &WorkerTransport,
     task: &DirectTask,
     value: &Value,
+    allowed_artifact_root: Option<&Path>,
     cancel: &mut watch::Receiver<bool>,
     stop_flag: &AtomicBool,
     stop_notify: &Notify,
@@ -1360,12 +1826,97 @@ async fn complete_with_grace(
 ) -> Result<bool, String> {
     let shared_deadline =
         || *cleanup_deadline.get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
-    let complete = transport.complete_direct(task, value);
-    tokio::pin!(complete);
+
+    let kind = value.get("resultKind").and_then(Value::as_str);
+    let _artifact_guard = own_contained_artifact(value, allowed_artifact_root)?;
+
+    let submit_fut = async {
+        match kind {
+            Some("binary-base64") => {
+                let encoded = value
+                    .get("resultBase64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "worker_result_invalid".to_owned())?;
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "worker_result_invalid".to_owned())?;
+                if bytes.len() > MAX_V3_BINARY_RESULT {
+                    let ack = transport
+                        .upload_task_artifact(&task.id, 0, None, &bytes)
+                        .await?;
+                    return transport
+                        .complete_direct_envelope(
+                            task,
+                            &DirectResultEnvelope::ArtifactUpload {
+                                artifact_id: &ack.artifact_id,
+                                sha256: &ack.sha256,
+                                bytes: ack.bytes,
+                                mime_type: value.get("mimeType").and_then(Value::as_str),
+                                metadata: value.get("metadata"),
+                            },
+                        )
+                        .await;
+                }
+                transport
+                    .complete_direct_envelope(
+                        task,
+                        &DirectResultEnvelope::BinaryBase64 {
+                            bytes: &bytes,
+                            mime_type: value.get("mimeType").and_then(Value::as_str),
+                            metadata: value.get("metadata"),
+                        },
+                    )
+                    .await
+            }
+            Some("artifact-upload") => {
+                if let Some(ref artifact_path) = _artifact_guard.0 {
+                    let ack = transport
+                        .upload_task_artifact_file(&task.id, artifact_path)
+                        .await?;
+                    return transport
+                        .complete_direct_envelope(
+                            task,
+                            &DirectResultEnvelope::ArtifactUpload {
+                                artifact_id: &ack.artifact_id,
+                                sha256: &ack.sha256,
+                                bytes: ack.bytes,
+                                mime_type: value.get("mimeType").and_then(Value::as_str),
+                                metadata: value.get("metadata"),
+                            },
+                        )
+                        .await;
+                }
+                let encoded = value
+                    .get("resultBase64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "worker_result_invalid".to_owned())?;
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "worker_result_invalid".to_owned())?;
+                let ack = transport
+                    .upload_task_artifact(&task.id, 0, None, &bytes)
+                    .await?;
+                transport
+                    .complete_direct_envelope(
+                        task,
+                        &DirectResultEnvelope::ArtifactUpload {
+                            artifact_id: &ack.artifact_id,
+                            sha256: &ack.sha256,
+                            bytes: ack.bytes,
+                            mime_type: value.get("mimeType").and_then(Value::as_str),
+                            metadata: value.get("metadata"),
+                        },
+                    )
+                    .await
+            }
+            _ => transport.complete_direct(task, value).await,
+        }
+    };
+    tokio::pin!(submit_fut);
     if already_stopping || *cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
         let limit = shared_deadline();
         return if tokio::time::Instant::now() < limit {
-            tokio::time::timeout_at(limit, &mut complete)
+            tokio::time::timeout_at(limit, &mut submit_fut)
                 .await
                 .unwrap_or_else(|_| Err("worker_cancelled".to_owned()))
         } else {
@@ -1374,11 +1925,11 @@ async fn complete_with_grace(
     }
     tokio::select! {
         biased;
-        res = &mut complete => res,
+        res = &mut submit_fut => res,
         _ = wait_stop(cancel, stop_flag, stop_notify) => {
             let limit = shared_deadline();
             if tokio::time::Instant::now() < limit {
-                tokio::time::timeout_at(limit, &mut complete)
+                tokio::time::timeout_at(limit, &mut submit_fut)
                     .await
                     .unwrap_or_else(|_| Err("worker_cancelled".to_owned()))
             } else {
@@ -1508,10 +2059,27 @@ impl Drop for DirectLease {
     }
 }
 
+struct TempGrantGuard(Option<std::path::PathBuf>);
+impl Drop for TempGrantGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct TempGrantDirGuard(std::path::PathBuf);
+impl Drop for TempGrantDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct LaneItem {
     task: DirectTask,
     lease: DirectLease,
     input: Vec<u8>,
+    temp_file: Option<Arc<TempGrantGuard>>,
     began: Instant,
 }
 
@@ -1570,7 +2138,12 @@ impl DirectLaneClient {
         input: Vec<u8>,
         duration: Duration,
     ) -> Result<Value, String> {
-        let form = Form::new().text("entries", task.config_json.clone());
+        let mut form = Form::new().text("entries", task.pure_config_json());
+        if let Some(opts) = &task.runtime_options {
+            let serialized = serde_json::to_string(opts)
+                .map_err(|_| "worker_runtime_options_invalid".to_owned())?;
+            form = form.text("runtimeOptions", serialized);
+        }
         let form = match task.input_kind {
             InputKind::Text => form.text(
                 "text",
@@ -1597,7 +2170,12 @@ impl DirectLaneClient {
                 true => "worker_execution_deadline",
                 false => "runtime_prediction_interrupted",
             })?;
-        let value: Value = match transport::json_limit(response, 4 * 1024 * 1024).await {
+        let limit = if task.protocol_version == Some(3) {
+            MAX_V3_RESULT_PAYLOAD
+        } else {
+            4 * 1024 * 1024
+        };
+        let value: Value = match transport::json_limit(response, limit).await {
             Ok(value) => value,
             Err(code)
                 if matches!(
@@ -1829,13 +2407,34 @@ impl DirectPredictor {
         };
         ready?;
 
+        let lane_scratches: Vec<std::path::PathBuf> = self
+            .children
+            .iter()
+            .map(|lane| lane.child.scratch().to_path_buf())
+            .collect();
+        let grant_parent = lane_scratches
+            .first()
+            .and_then(|s| s.parent().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let grants_dir = grant_parent.join(format!("frameleaf-grants-{}", uuid::Uuid::new_v4()));
+        let _grants_dir_guard = if crate::runtime_store::private_directory(&grants_dir).is_ok() {
+            Some(TempGrantDirGuard(grants_dir.clone()))
+        } else {
+            None
+        };
+
         let lane_count = self.clients.len();
         let mut lane_txs = Vec::with_capacity(lane_count);
+        let mut priority_txs = Vec::with_capacity(lane_count);
         let mut lane_rxs = Vec::with_capacity(lane_count);
+        let mut priority_rxs = Vec::with_capacity(lane_count);
         for _ in 0..lane_count {
             let (tx, rx) = mpsc::channel::<LaneItem>(16);
+            let (ptx, prx) = mpsc::channel::<LaneItem>(16);
             lane_txs.push(tx);
+            priority_txs.push(ptx);
             lane_rxs.push(rx);
+            priority_rxs.push(prx);
         }
         let (result_tx, mut result_rx) = mpsc::channel::<LaneOutcome>(32);
 
@@ -1854,11 +2453,12 @@ impl DirectPredictor {
 
         // 1) Spawn one independent inference pool per sidecar lane (GPU + CPU run in parallel!).
         let mut lane_handles = Vec::with_capacity(lane_count);
-        for (lane_index, ((lane, client), mut rx)) in self
+        for (lane_index, (((lane, client), mut rx), mut prx)) in self
             .children
             .iter()
             .zip(self.clients.iter().cloned())
             .zip(lane_rxs)
+            .zip(priority_rxs)
             .enumerate()
         {
             let lane_at_once = lane.at_once.max(1);
@@ -1870,101 +2470,122 @@ impl DirectPredictor {
             let stop_notify = stop_notify.clone();
             lane_handles.push(tokio::spawn(async move {
                 let mut active = FuturesUnordered::new();
+                let mut prx_open = true;
+                let mut rx_open = true;
                 loop {
                     let stopping =
                         *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire);
-                    tokio::select! {
+                    let next_item = tokio::select! {
                         biased;
                         Some(done) = active.next(), if !active.is_empty() => {
                             if result_tx.send(done).await.is_err() {
                                 break;
                             }
+                            continue;
                         }
-                        maybe = rx.recv(), if active.len() < lane_at_once || stopping => {
-                            let Some(LaneItem {
-                                mut task,
-                                mut lease,
-                                input,
-                                began,
-                            }) = maybe else {
-                                break;
-                            };
-                            task.input_base64 = None;
-                            // Do not start queued predictions once cancellation/stop is signalled.
-                            if *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
-                                let code = lease
-                                    .loss()
-                                    .unwrap_or_else(|| "worker_cancelled".to_owned());
-                                drop(lease);
-                                let done = LaneOutcome {
-                                    lane_index,
-                                    task,
-                                    lease: None,
-                                    began,
-                                    outcome: Err(code),
-                                };
-                                if result_tx.send(done).await.is_err() {
-                                    break;
+                        maybe = prx.recv(), if prx_open && (active.len() < lane_at_once || stopping) => {
+                            match maybe {
+                                Some(item) => item,
+                                None => {
+                                    prx_open = false;
+                                    continue;
                                 }
-                                continue;
                             }
-                            if let Some(code) = lease.loss() {
-                                drop(lease);
-                                let done = LaneOutcome {
-                                    lane_index,
-                                    task,
-                                    lease: None,
-                                    began,
-                                    outcome: Err(code),
-                                };
-                                if result_tx.send(done).await.is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if let Some((workload, _)) = task.model_key.split_once(':') {
-                                on_activity(Some(workload));
-                            }
-                            let client = client.clone();
-                            let transport = transport.clone();
-                            let mut task_cancel = lane_cancel.clone();
-                            let task_stop_flag = stop_flag.clone();
-                            let task_stop_notify = stop_notify.clone();
-                            active.push(async move {
-                                let outcome = match transport
-                                    .now()
-                                    .and_then(|now_ms| direct_execution_duration(&task, now_ms))
-                                {
-                                    Err(code) => Err(code),
-                                    Ok(duration) => {
-                                        let pred = client.predict(&task, input, duration);
-                                        tokio::pin!(pred);
-                                        tokio::select! {
-                                            biased;
-                                            _ = wait_stop(
-                                                &mut task_cancel,
-                                                &task_stop_flag,
-                                                &task_stop_notify,
-                                            ) => Err("worker_cancelled".to_owned()),
-                                            code = lease.wait_lost() => Err(code),
-                                            _ = tokio::time::sleep(duration) => {
-                                                Err("worker_execution_deadline".to_owned())
-                                            }
-                                            res = &mut pred => res,
-                                        }
-                                    }
-                                };
-                                let kept_lease = if outcome.is_ok() { Some(lease) } else { None };
-                                LaneOutcome {
-                                    lane_index,
-                                    task,
-                                    lease: kept_lease,
-                                    began,
-                                    outcome,
-                                }
-                            });
                         }
+                        maybe = rx.recv(), if rx_open && ((active.len() < lane_at_once && (!prx_open || prx.is_empty())) || stopping) => {
+                            match maybe {
+                                Some(item) => item,
+                                None => {
+                                    rx_open = false;
+                                    continue;
+                                }
+                            }
+                        }
+                        else => break,
+                    };
+                    let LaneItem {
+                        mut task,
+                        mut lease,
+                        input,
+                        temp_file,
+                        began,
+                    } = next_item;
+                    let _temp_guard = temp_file;
+                    task.input_base64 = None;
+                    // Do not start queued predictions once cancellation/stop is signalled.
+                    if *lane_cancel.borrow_and_update() || stop_flag.load(Ordering::Acquire) {
+                        let code = lease
+                            .loss()
+                            .unwrap_or_else(|| "worker_cancelled".to_owned());
+                        drop(lease);
+                        let done = LaneOutcome {
+                            lane_index,
+                            task,
+                            lease: None,
+                            began,
+                            outcome: Err(code),
+                        };
+                        if result_tx.send(done).await.is_err() {
+                            break;
+                        }
+                        continue;
                     }
+                    if let Some(code) = lease.loss() {
+                        drop(lease);
+                        let done = LaneOutcome {
+                            lane_index,
+                            task,
+                            lease: None,
+                            began,
+                            outcome: Err(code),
+                        };
+                        if result_tx.send(done).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some((workload, _)) = task.model_key.split_once(':') {
+                        on_activity(Some(workload));
+                    }
+                    let client = client.clone();
+                    let transport = transport.clone();
+                    let mut task_cancel = lane_cancel.clone();
+                    let task_stop_flag = stop_flag.clone();
+                    let task_stop_notify = stop_notify.clone();
+                    active.push(async move {
+                        let _guard = _temp_guard;
+                        let outcome = match transport
+                            .now()
+                            .and_then(|now_ms| direct_execution_duration(&task, now_ms))
+                        {
+                            Err(code) => Err(code),
+                            Ok(duration) => {
+                                let pred = client.predict(&task, input, duration);
+                                tokio::pin!(pred);
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_stop(
+                                        &mut task_cancel,
+                                        &task_stop_flag,
+                                        &task_stop_notify,
+                                    ) => Err("worker_cancelled".to_owned()),
+                                    code = lease.wait_lost() => Err(code),
+                                    _ = tokio::time::sleep(duration) => {
+                                        Err("worker_execution_deadline".to_owned())
+                                    }
+                                    res = &mut pred => res,
+                                }
+                            }
+                        };
+                        let kept_lease = if outcome.is_ok() { Some(lease) } else { None };
+                        LaneOutcome {
+                            lane_index,
+                            task,
+                            lease: kept_lease,
+                            began,
+                            outcome,
+                        }
+                    });
                 }
                 while let Some(done) = active.next().await {
                     if result_tx.send(done).await.is_err() {
@@ -1991,6 +2612,7 @@ impl DirectPredictor {
         let submit_settled_notify = settled_notify.clone();
         let submit_cancel = cancel.clone();
         let submit_deadline = cleanup_deadline.clone();
+        let submit_scratches = lane_scratches.clone();
         let task_failure_streak = Arc::new(AtomicU32::new(0));
         let submit_failure_streak = task_failure_streak.clone();
         let submit_handle = tokio::spawn(async move {
@@ -2017,11 +2639,18 @@ impl DirectPredictor {
                                 let task_stop_notify = submit_stop_notify.clone();
                                 let task_deadline = submit_deadline.clone();
                                 let task_lane_crash = submit_lane_crash.clone();
+                                let lane_scratch = submit_scratches.get(lane_index).cloned();
                                 in_flight.push(async move {
                                     let model_key = task.model_key.clone();
                                     let settled = match outcome {
                                         Ok(value) => {
-                                            if let Some(code) =
+                                            let _lease_loss_artifact_guard =
+                                                own_contained_artifact(
+                                                    &value,
+                                                    lane_scratch.as_deref(),
+                                                )
+                                                .ok();
+                                            let outcome_res = if let Some(code) =
                                                 lease.as_ref().and_then(DirectLease::loss)
                                             {
                                                 Err(code)
@@ -2030,6 +2659,7 @@ impl DirectPredictor {
                                                     &t,
                                                     &task,
                                                     &value,
+                                                    lane_scratch.as_deref(),
                                                     &mut task_cancel,
                                                     &task_stop,
                                                     &task_stop_notify,
@@ -2059,7 +2689,9 @@ impl DirectPredictor {
                                                     }
                                                 }
                                                 Ok(sent)
-                                            }
+                                            };
+                                            drop(_lease_loss_artifact_guard);
+                                            outcome_res
                                         }
                                         Err(code) => {
                                             if !lease_gone(&code) {
@@ -2350,17 +2982,102 @@ impl DirectPredictor {
                     let total = in_hand.fetch_add(batch_len, Ordering::AcqRel) + batch_len;
                     (hooks.on_running)(total);
 
-                    // Start lease heartbeating immediately upon claim for every task in the batch.
+                    // Validate runtimeOptions BEFORE decoding inline payloads or scheduling grant downloads,
+                    // and start leases for EVERY valid task in the batch BEFORE awaiting invalid-task reports.
                     let mut inline_ready = Vec::new();
                     let mut pending = VecDeque::new();
-                    for task in tasks {
-                        let lease = DirectLease::start(transport.clone(), task.clone());
-                        if task.input_base64.is_some() {
-                            inline_ready.push((task, lease));
-                        } else {
-                            pending.push_back((task, lease));
+                    let mut invalid_tasks: Vec<(DirectTask, String)> = Vec::new();
+                    let mut grant_io_failures: u32 = 0;
+
+                    if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
+                        let deadline = *cleanup_deadline
+                            .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                        for task in tasks {
+                            let report = if validate_runtime_options(&task).is_err() {
+                                failure_report("worker_runtime_options_invalid")
+                            } else {
+                                WorkerFailure::Cancelled
+                            };
+                            let _ = bounded_fail_direct(&transport, &task, report, Some(deadline))
+                                .await;
+                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            (hooks.on_running)(left);
+                            settled_notify.notify_waiters();
+                        }
+                    } else {
+                        for task in tasks {
+                            if let Err(code) = validate_runtime_options(&task) {
+                                invalid_tasks.push((task, code));
+                            } else {
+                                let lease = DirectLease::start(transport.clone(), task.clone());
+                                if task.input_base64.is_some()
+                                    && task.resolve_media_grant().is_none()
+                                {
+                                    inline_ready.push((task, lease));
+                                } else if task.is_interactive() {
+                                    pending.push_front((task, lease));
+                                } else {
+                                    pending.push_back((task, lease));
+                                }
+                            }
+                        }
+                        let mut invalid_iter = invalid_tasks.into_iter();
+                        while let Some((task, code)) = invalid_iter.next() {
+                            if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update()
+                            {
+                                let deadline = *cleanup_deadline
+                                    .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                                (hooks.on_dropped)(&task.model_key, &code);
+                                let _ = bounded_fail_direct(
+                                    &transport,
+                                    &task,
+                                    failure_report(&code),
+                                    Some(deadline),
+                                )
+                                .await;
+                                let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                (hooks.on_running)(left);
+                                settled_notify.notify_waiters();
+                                for (rem, rem_code) in invalid_iter {
+                                    (hooks.on_dropped)(&rem.model_key, &rem_code);
+                                    let _ = bounded_fail_direct(
+                                        &transport,
+                                        &rem,
+                                        failure_report(&rem_code),
+                                        Some(deadline),
+                                    )
+                                    .await;
+                                    let left =
+                                        in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                    (hooks.on_running)(left);
+                                    settled_notify.notify_waiters();
+                                }
+                                break;
+                            }
+                            (hooks.on_dropped)(&task.model_key, &code);
+                            let mut cancel_watch = loop_cancel.clone();
+                            let cancelled_mid_report = tokio::select! {
+                                biased;
+                                _ = wait_stop(&mut cancel_watch, &stop_flag, &stop_notify) => true,
+                                _ = bounded_fail_direct(&transport, &task, failure_report(&code), None) => false,
+                            };
+                            if cancelled_mid_report {
+                                let deadline = *cleanup_deadline
+                                    .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
+                                let _ = bounded_fail_direct(
+                                    &transport,
+                                    &task,
+                                    failure_report(&code),
+                                    Some(deadline),
+                                )
+                                .await;
+                            }
+                            let left = in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            (hooks.on_running)(left);
+                            settled_notify.notify_waiters();
                         }
                     }
+                    inline_ready.sort_by_key(|(t, _)| std::cmp::Reverse(t.priority.unwrap_or(0)));
 
                     // Helper closure isn't needed for async dispatch: process inline tasks first
                     // (0 RTTs) and then stream non-inline downloads incrementally into lanes.
@@ -2375,9 +3092,11 @@ impl DirectPredictor {
                             } else if let Some(code) = lease.loss() {
                                 Err(code)
                             } else {
-                                task.decode_inline_input().and_then(|opt| {
-                                    opt.ok_or_else(|| "worker_input_invalid".to_owned())
-                                })
+                                task.decode_inline_input()
+                                    .and_then(|opt| {
+                                        opt.ok_or_else(|| "worker_input_invalid".to_owned())
+                                    })
+                                    .map(|bytes| (bytes, None))
                             };
                             Some((task, lease, res))
                         } else {
@@ -2410,6 +3129,8 @@ impl DirectPredictor {
                                     let mut dl_cancel = loop_cancel.clone();
                                     let dl_stop_flag = stop_flag.clone();
                                     let dl_stop_notify = stop_notify.clone();
+                                    let dl_grants_dir = grants_dir.clone();
+                                    let io_backoff = grant_io_failures;
                                     downloads.push(async move {
                                         let res = tokio::select! {
                                             biased;
@@ -2419,7 +3140,38 @@ impl DirectPredictor {
                                                 &dl_stop_notify,
                                             ) => Err("worker_cancelled".to_owned()),
                                             code = lease.wait_lost() => Err(code),
-                                            res = t.input_direct(&task) => res,
+                                            res = async {
+                                                if let Some(grant) = task.resolve_media_grant() {
+                                                    if grant.bytes > 16 * 1024 * 1024 {
+                                                        if io_backoff > 0 {
+                                                            tokio::time::sleep(Duration::from_millis(
+                                                                500 * u64::from(io_backoff.min(10)),
+                                                            ))
+                                                            .await;
+                                                        }
+                                                        if crate::runtime_store::private_directory(&dl_grants_dir).is_err() {
+                                                            return Err("worker_input_io_failed".to_owned());
+                                                        }
+                                                        let path = dl_grants_dir.join(format!(
+                                                            "frameleaf-grant-{}.bin",
+                                                            uuid::Uuid::new_v4()
+                                                        ));
+                                                        let temp_guard = Arc::new(TempGrantGuard(Some(path.clone())));
+                                                        let verified = t.download_media_grant_to_file(&task, &path).await?;
+                                                        let descriptor = serde_json::json!({
+                                                            "kind": "media-grant",
+                                                            "mediaGrantPath": path.to_string_lossy(),
+                                                            "fileSha256": verified.file_sha256,
+                                                            "bytes": verified.bytes,
+                                                            "mimeType": verified.mime_type,
+                                                        })
+                                                        .to_string()
+                                                        .into_bytes();
+                                                        return Ok((descriptor, Some(temp_guard)));
+                                                    }
+                                                }
+                                                t.input_direct(&task).await.map(|b| (b, None))
+                                            } => res,
                                         };
                                         (task, lease, res)
                                     });
@@ -2432,6 +3184,7 @@ impl DirectPredictor {
                             break;
                         };
                         if stop_flag.load(Ordering::Acquire) || *loop_cancel.borrow_and_update() {
+                            drop(input_res);
                             let deadline = *cleanup_deadline
                                 .get_or_init(|| tokio::time::Instant::now() + HAND_BACK_GRACE);
                             if !lease.loss().as_deref().is_some_and(lease_gone) {
@@ -2450,12 +3203,38 @@ impl DirectPredictor {
                             continue;
                         }
                         let input_res = match lease.loss() {
-                            Some(code) => Err(code),
+                            Some(code) => {
+                                drop(input_res);
+                                Err(code)
+                            }
                             None => input_res,
                         };
                         match input_res {
-                            Ok(bytes) => {
+                            Ok((bytes, temp_file)) => {
+                                grant_io_failures = 0;
+                                if let Err(code) = validate_runtime_options(&task) {
+                                    drop(temp_file);
+                                    drop(lease);
+                                    (hooks.on_dropped)(&task.model_key, &code);
+                                    let _ = bounded_fail_direct(
+                                        &transport,
+                                        &task,
+                                        failure_report(&code),
+                                        None,
+                                    )
+                                    .await;
+                                    let left =
+                                        in_hand.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                                    (hooks.on_running)(left);
+                                    settled_notify.notify_waiters();
+                                    continue;
+                                }
                                 if let Some(&lane) = self.model_to_lane.get(&task.model_key) {
+                                    let sender = if task.is_interactive() {
+                                        &priority_txs[lane]
+                                    } else {
+                                        &lane_txs[lane]
+                                    };
                                     let reserved = tokio::select! {
                                         biased;
                                         _ = wait_stop(
@@ -2464,7 +3243,7 @@ impl DirectPredictor {
                                             &stop_notify,
                                         ) => Err("worker_cancelled".to_owned()),
                                         code = lease.wait_lost() => Err(code),
-                                        permit = lane_txs[lane].reserve() => {
+                                        permit = sender.reserve() => {
                                             match permit {
                                                 Ok(permit) => Ok(permit),
                                                 Err(_) => {
@@ -2481,10 +3260,12 @@ impl DirectPredictor {
                                                 task,
                                                 lease,
                                                 input: bytes,
+                                                temp_file,
                                                 began,
                                             });
                                         }
                                         Err(code) => {
+                                            drop(temp_file);
                                             if code == "worker_cancelled" {
                                                 let deadline =
                                                     *cleanup_deadline.get_or_init(|| {
@@ -2527,6 +3308,7 @@ impl DirectPredictor {
                                         }
                                     }
                                 } else {
+                                    drop(temp_file);
                                     drop(lease);
                                     let _ = bounded_fail_direct(
                                         &transport,
@@ -2559,6 +3341,9 @@ impl DirectPredictor {
                                 settled_notify.notify_waiters();
                             }
                             Err(code) => {
+                                if code == "worker_input_io_failed" {
+                                    grant_io_failures = grant_io_failures.saturating_add(1);
+                                }
                                 drop(lease);
                                 (hooks.on_dropped)(&task.model_key, &code);
                                 if !lease_gone(&code) {
@@ -2623,6 +3408,7 @@ impl DirectPredictor {
             stop_notify.notify_waiters();
         }
         drop(lane_txs);
+        drop(priority_txs);
         for handle in lane_handles {
             let _ = handle.await;
         }
@@ -3679,6 +4465,7 @@ mod direct_tests {
             &transport,
             &task,
             &json!({"ok": true}),
+            None,
             &mut cancel_rx,
             &stop_flag,
             &stop_notify,
@@ -3719,6 +4506,7 @@ mod direct_tests {
             &transport,
             &task,
             &json!({"ok": true}),
+            None,
             &mut cancel_rx,
             &stop_flag,
             &stop_notify,
@@ -3756,6 +4544,8 @@ mod direct_tests {
         let server_addr = server.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let recorded_server = recorded.clone();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_on_fail = cancel_tx.clone();
         std::thread::spawn(move || {
             let mut handed = false;
             for socket in server.incoming() {
@@ -3796,6 +4586,7 @@ mod direct_tests {
                         .unwrap()
                         .push(("fail".to_owned(), code));
                     write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                    let _ = cancel_on_fail.send(true);
                 } else if path.ends_with("/result") {
                     recorded_server
                         .lock()
@@ -3814,7 +4605,6 @@ mod direct_tests {
             &format!("http://{server_addr}/"),
             true,
         ));
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let (_pause_tx, pause_rx) = watch::channel(false);
         let result = predictor
             .run_pipelined(
@@ -3827,10 +4617,86 @@ mod direct_tests {
             )
             .await;
         let _ = predictor.stop();
-        assert_eq!(result.unwrap_err(), "worker_result_too_large");
+        assert!(
+            result.is_ok(),
+            "local result size rejection must stay task-scoped: {result:?}"
+        );
         assert_eq!(
             *recorded.lock().unwrap(),
             vec![("fail".to_owned(), Some("inference-failed".to_owned()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_with_grace_enforces_artifact_file_containment_and_cleans_up_on_timeout() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = tmp.join(format!("frameleaf-art-contain-{}", uuid::Uuid::new_v4()));
+        let scratch = root.join("scratch");
+        let outside = root.join("outside.bin");
+        let inside = scratch.join("artifact.bin");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&outside, b"secret-outside").unwrap();
+        std::fs::write(&inside, b"artifact-bytes").unwrap();
+        let _dir_guard = TempGrantDirGuard(root.clone());
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let stop_flag = AtomicBool::new(false);
+        let stop_notify = Notify::new();
+        let cleanup_deadline = OnceLock::new();
+        let transport = WorkerTransport::test_direct("http://127.0.0.1:1/", true);
+        let task = sample_direct_task("art-outside");
+        let err = complete_with_grace(
+            &transport,
+            &task,
+            &json!({
+                "resultKind": "artifact-upload",
+                "artifactFile": outside.to_string_lossy(),
+            }),
+            Some(&scratch),
+            &mut cancel_rx,
+            &stop_flag,
+            &stop_notify,
+            &cleanup_deadline,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "worker_result_invalid");
+        assert!(outside.exists(), "outside file must not be read or deleted");
+
+        // Contained artifact file is cleaned up even when grace timeout cancels upload.
+        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = slow.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let transport = WorkerTransport::test_direct(&format!("http://{slow_addr}/"), true);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let timeout_res = complete_with_grace(
+            &transport,
+            &task,
+            &json!({
+                "resultKind": "artifact-upload",
+                "artifactFile": inside.to_string_lossy(),
+            }),
+            Some(&scratch),
+            &mut cancel_rx,
+            &stop_flag,
+            &stop_notify,
+            &cleanup_deadline,
+            false,
+        )
+        .await;
+        stopper.await.unwrap();
+        assert_eq!(timeout_res.unwrap_err(), "worker_cancelled");
+        assert!(
+            !inside.exists(),
+            "artifact file must be removed on upload timeout"
         );
     }
 
@@ -3918,6 +4784,281 @@ mod direct_tests {
         assert!(!dispatched.load(Ordering::Acquire));
         holder.await.unwrap().unwrap();
         assert_eq!(claims.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn early_runtime_options_validation_respects_shared_cancellation_deadline() {
+        let sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_port = sidecar.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let _ = read_http_request(&mut stream);
+                write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+            }
+        });
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let (fail_started_tx, fail_started_rx) = tokio::sync::oneshot::channel();
+        let fail_tx = Arc::new(Mutex::new(Some(fail_started_tx)));
+        std::thread::spawn(move || {
+            let mut claimed = false;
+            for socket in server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path.ends_with("/worker/claim") {
+                    if !claimed {
+                        claimed = true;
+                        let tasks: Vec<Value> = (0..4)
+                            .map(|i| {
+                                let task = sample_direct_task(&format!("rt-{i}"));
+                                json!({
+                                    "id": task.id,
+                                    "taskId": task.task_id,
+                                    "modelKey": task.model_key,
+                                    "configJson": task.config_json,
+                                    "inputKind": "image",
+                                    "maxInputBytes": task.max_input_bytes,
+                                    "inputBase64": task.input_base64,
+                                    "protocolVersion": 3,
+                                    "runtimeOptions": { "unexpectedKey": true },
+                                    "expiresAt": task.expires_at,
+                                    "executionDeadline": task.execution_deadline,
+                                })
+                            })
+                            .collect();
+                        write_json(&mut stream, 200, &json!({ "tasks": tasks }).to_string());
+                    } else {
+                        write_json(&mut stream, 200, r#"{"tasks":[]}"#);
+                    }
+                } else if path.ends_with("/fail") {
+                    if let Some(tx) = fail_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(Duration::from_secs(3));
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                }
+            }
+        });
+
+        let runtime = testing::DyingRuntime::build();
+        let mut predictor = runtime.start_direct_on("clip:test", sidecar_port, 1);
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{server_addr}/"),
+            true,
+        ));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let mut ready_cancel = cancel_rx.clone();
+        predictor.wait_ready(&mut ready_cancel).await.unwrap();
+
+        let cancel_task = tokio::spawn(async move {
+            let _ = fail_started_rx.await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let started = Instant::now();
+        predictor
+            .run_pipelined(
+                transport,
+                vec!["clip:test".to_owned()],
+                Arc::new(AtomicUsize::new(2)),
+                cancel_rx,
+                pause_rx,
+                noop_hooks(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        cancel_task.await.unwrap();
+        let _ = predictor.stop();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "early invalid runtimeOptions cleanup exceeded shared deadline: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_task_lease_starts_before_invalid_sibling_fail_reports_and_lost_lease_cleans_contained_artifact(
+    ) {
+        // 1. Contained artifact ownership cleans up even when skipped due to lease loss,
+        // while outside paths remain strictly untouched.
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = tmp.join(format!("frameleaf-lease-loss-art-{}", uuid::Uuid::new_v4()));
+        let scratch = root.join("scratch");
+        let outside = root.join("outside.bin");
+        let inside = scratch.join("orphaned.bin");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&outside, b"keep-outside").unwrap();
+        std::fs::write(&inside, b"clean-inside").unwrap();
+        let _dir_guard = TempGrantDirGuard(root.clone());
+
+        let inside_guard = own_contained_artifact(
+            &json!({ "resultKind": "artifact-upload", "artifactFile": inside.to_string_lossy() }),
+            Some(&scratch),
+        );
+        assert!(inside_guard.is_ok());
+        drop(inside_guard);
+        assert!(
+            !inside.exists(),
+            "contained artifact must be removed when lease loss skips completion"
+        );
+
+        let outside_res = own_contained_artifact(
+            &json!({ "resultKind": "artifact-upload", "artifactFile": outside.to_string_lossy() }),
+            Some(&scratch),
+        );
+        assert_eq!(outside_res.err().as_deref(), Some("worker_result_invalid"));
+        assert!(outside.exists(), "uncontained path must never be removed");
+
+        // 2. Valid task in batch starts lease renewal BEFORE invalid sibling /fail reports finish.
+        let sidecar = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sidecar_port = sidecar.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in sidecar.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path == "/ping" {
+                    write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+                } else {
+                    write_json(&mut stream, 200, r#"{"ok":true}"#);
+                }
+            }
+        });
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let hb_before_fail_done = Arc::new(AtomicBool::new(false));
+        let fail_finished = Arc::new(AtomicBool::new(false));
+        let hb_flag = hb_before_fail_done.clone();
+        let fail_flag = fail_finished.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        std::thread::spawn(move || {
+            let mut claimed = false;
+            for socket in server.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                if path.ends_with("/worker/claim") {
+                    if !claimed {
+                        claimed = true;
+                        let future_short = (OffsetDateTime::now_utc()
+                            + time::Duration::milliseconds(2200))
+                        .format(&Rfc3339)
+                        .unwrap();
+                        let mut bad = sample_direct_task("bad-opts");
+                        bad.expires_at = future_short.clone();
+                        let mut good = sample_direct_task("good-opts");
+                        good.expires_at = future_short;
+                        let tasks = vec![
+                            json!({
+                                "id": bad.id,
+                                "taskId": bad.task_id,
+                                "modelKey": bad.model_key,
+                                "configJson": bad.config_json,
+                                "inputKind": "image",
+                                "maxInputBytes": bad.max_input_bytes,
+                                "inputBase64": bad.input_base64,
+                                "protocolVersion": 3,
+                                "runtimeOptions": { "unexpectedKey": true },
+                                "expiresAt": bad.expires_at,
+                                "executionDeadline": bad.execution_deadline,
+                            }),
+                            json!({
+                                "id": good.id,
+                                "taskId": good.task_id,
+                                "modelKey": good.model_key,
+                                "configJson": good.config_json,
+                                "inputKind": "image",
+                                "maxInputBytes": good.max_input_bytes,
+                                "inputBase64": good.input_base64,
+                                "protocolVersion": 3,
+                                "expiresAt": good.expires_at,
+                                "executionDeadline": good.execution_deadline,
+                            }),
+                        ];
+                        write_json(&mut stream, 200, &json!({ "tasks": tasks }).to_string());
+                    } else {
+                        write_json(&mut stream, 200, r#"{"tasks":[]}"#);
+                    }
+                } else if path.ends_with("/fail") {
+                    let f = fail_flag.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let body = br#"{"accepted":true}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_secs(3));
+                        f.store(true, Ordering::Release);
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    });
+                } else if path.ends_with("/heartbeat") {
+                    if !fail_flag.load(Ordering::Acquire) {
+                        hb_flag.store(true, Ordering::Release);
+                        if let Some(tx) = done_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    let future_60s = (OffsetDateTime::now_utc() + time::Duration::seconds(60))
+                        .format(&Rfc3339)
+                        .unwrap();
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "accepted": true, "expiresAt": future_60s }).to_string(),
+                    );
+                } else {
+                    write_json(&mut stream, 200, r#"{"accepted":true}"#);
+                }
+            }
+        });
+
+        let runtime = testing::DyingRuntime::build();
+        let mut predictor = runtime.start_direct_on("clip:test", sidecar_port, 1);
+        let transport = Arc::new(WorkerTransport::test_direct(
+            &format!("http://{server_addr}/"),
+            true,
+        ));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let mut ready_cancel = cancel_rx.clone();
+        predictor.wait_ready(&mut ready_cancel).await.unwrap();
+
+        let stopper = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+            let _ = cancel_tx.send(true);
+        });
+        predictor
+            .run_pipelined(
+                transport,
+                vec!["clip:test".to_owned()],
+                Arc::new(AtomicUsize::new(2)),
+                cancel_rx,
+                pause_rx,
+                noop_hooks(),
+            )
+            .await
+            .unwrap();
+        stopper.await.unwrap();
+        let _ = predictor.stop();
+        assert!(
+            hb_before_fail_done.load(Ordering::Acquire),
+            "valid task lease must begin renewing before invalid-sibling /fail reports complete"
+        );
     }
 
     #[tokio::test]

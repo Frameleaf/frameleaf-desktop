@@ -59,12 +59,52 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
+    "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
 
+fn provider_matches_runtime(runtime_provider: &str, engine: &str, spec_provider: &str) -> bool {
+    if !valid_runtime_provider(spec_provider) {
+        return false;
+    }
+    if engine == "qwen-gguf" {
+        spec_provider == runtime_provider
+            || (runtime_provider == "CoreMLExecutionProvider"
+                && spec_provider == "MetalExecutionProvider")
+            || (runtime_provider == "OpenVINOExecutionProvider"
+                && spec_provider == "VulkanExecutionProvider")
+            || (runtime_provider == "ProGpuMps"
+                && matches!(spec_provider, "MetalExecutionProvider" | "ProGpuMps"))
+            || (runtime_provider == "ProGpuCuda"
+                && matches!(spec_provider, "CUDAExecutionProvider" | "ProGpuCuda"))
+    } else {
+        spec_provider == runtime_provider
+            || (runtime_provider == "CUDAExecutionProvider" && spec_provider == "nv_tensorrt_rtx")
+            || (runtime_provider == "ProGpuCuda" && spec_provider == "CUDAExecutionProvider")
+            || (runtime_provider == "ProGpuMps" && spec_provider == "CoreMLExecutionProvider")
+    }
+}
+
 pub(crate) fn supports_direct_mode(source_revision: &str) -> bool {
     DIRECT_MODE_RUNTIMES.contains(&source_revision)
+}
+
+fn valid_runtime_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "CPUExecutionProvider"
+            | "CUDAExecutionProvider"
+            | "CoreMLExecutionProvider"
+            | "OpenVINOExecutionProvider"
+            | "MIGraphXExecutionProvider"
+            | "DmlExecutionProvider"
+            | "nv_tensorrt_rtx"
+            | "MetalExecutionProvider"
+            | "VulkanExecutionProvider"
+            | "ProGpuCuda"
+            | "ProGpuMps"
+    )
 }
 
 pub(crate) fn digest_valid(value: &str, length: usize) -> bool {
@@ -192,14 +232,7 @@ impl VerifiedRuntime {
             || manifest.epoch == 0
             || manifest.platform != std::env::consts::OS
             || manifest.architecture != std::env::consts::ARCH
-            || !matches!(
-                manifest.provider.as_str(),
-                "CPUExecutionProvider"
-                    | "CUDAExecutionProvider"
-                    | "CoreMLExecutionProvider"
-                    | "OpenVINOExecutionProvider"
-                    | "MIGraphXExecutionProvider"
-            )
+            || !valid_runtime_provider(&manifest.provider)
             || !digest_valid(&manifest.source_revision, 40)
             || manifest.files.is_empty()
             || manifest.files.len() > 100_000
@@ -245,14 +278,7 @@ impl VerifiedRuntime {
             || manifest.epoch == 0
             || manifest.platform != std::env::consts::OS
             || manifest.architecture != std::env::consts::ARCH
-            || !matches!(
-                manifest.provider.as_str(),
-                "CPUExecutionProvider"
-                    | "CUDAExecutionProvider"
-                    | "CoreMLExecutionProvider"
-                    | "OpenVINOExecutionProvider"
-                    | "MIGraphXExecutionProvider"
-            )
+            || !valid_runtime_provider(&manifest.provider)
             || !digest_valid(&manifest.source_revision, 40)
             || manifest.files.is_empty()
             || manifest.files.len() > 100_000
@@ -812,6 +838,9 @@ impl NativeSidecar {
     pub fn working_dir(&self) -> &Path {
         &self.scratch
     }
+    pub(crate) fn scratch(&self) -> &Path {
+        &self.scratch
+    }
     pub fn authorization(&self) -> &str {
         self.token.as_str()
     }
@@ -1263,12 +1292,12 @@ impl VerifiedRuntime {
 /// compiler cuDNN and cuFFT use, cuFFT's linker. Windows looks for a library named that way in
 /// the program's folder, the OS directory and `PATH`, none of which is inside the pack.
 #[cfg(any(windows, test))]
-fn device_library_folders<'a>(
+pub(crate) fn device_library_folders<'a>(
     provider: &str,
     files: impl Iterator<Item = &'a str>,
 ) -> BTreeSet<String> {
     let mut folders = BTreeSet::new();
-    if provider != "CUDAExecutionProvider" {
+    if !matches!(provider, "CUDAExecutionProvider" | "ProGpuCuda") {
         return folders;
     }
     for name in files {
@@ -1299,7 +1328,7 @@ fn device_library_folders<'a>(
 /// CUDA qualification is refused (`native_device_execution_evidence_required`) on a computer
 /// whose CUDA works. The OS's registered folder is given, never an inherited value.
 #[cfg(any(windows, test))]
-fn windows_environment(
+pub(crate) fn windows_environment(
     system_root: &std::ffi::OsStr,
     scratch: &Path,
     library_folders: &[PathBuf],
@@ -1438,10 +1467,16 @@ impl VerifiedRuntime {
             .map(|v| v.as_u64().unwrap_or(0))
             .unwrap_or(120);
         relative(name)?;
+        let engine = value
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("onnx");
         if name.contains('/')
             || matches!(name, "qualification.json" | "report.json")
-            || value["protocolVersion"] != 1
-            || value["provider"] != self.provider()
+            || !matches!(value["protocolVersion"].as_u64(), Some(1..=3))
+            || !value["provider"]
+                .as_str()
+                .is_some_and(|p| provider_matches_runtime(self.provider(), engine, p))
             || value["modelKey"]
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 256)
@@ -1618,7 +1653,9 @@ fn validate_report(
             return Err(invalid());
         }
     }
-    if report["protocolVersion"] != 1
+    if !matches!(report["protocolVersion"].as_u64(), Some(1..=3))
+        || (!spec["protocolVersion"].is_null()
+            && report["protocolVersion"] != spec["protocolVersion"])
         || report["bindingSha256"] != binding
         || !report["reason"].is_null()
         || report["runtimeFingerprint"]
@@ -1641,11 +1678,21 @@ fn validate_report(
             .strip_prefix('b')
             .and_then(|item| item.split_once('-'))
             .ok_or_else(invalid)?;
+        let spec_provider = spec["provider"].as_str().ok_or_else(invalid)?;
+        let provider_ok = provider_matches_runtime(runtime_provider, "qwen-gguf", spec_provider);
+        let state_ok = if spec_provider == "CPUExecutionProvider" {
+            report["state"] == "ready-cpu"
+        } else {
+            matches!(
+                report["state"].as_str(),
+                Some("ready-gpu" | "ready-accelerator" | "ready-mixed")
+            )
+        };
         if report["engine"] != "qwen-gguf"
-            || spec["provider"] != "CPUExecutionProvider"
-            || runtime_provider != "CPUExecutionProvider"
-            || expected_collector.is_some()
-            || report["state"] != "ready-cpu"
+            || !provider_ok
+            || !state_ok
+            || (expected_collector.is_some() && spec_provider == "CPUExecutionProvider")
+            || !report["deviceExecution"].is_null()
             || execution.len() != 3
             || execution.get("binarySha256").and_then(|item| item.as_str()) != Some(binary)
             || number.is_empty()
@@ -1680,17 +1727,7 @@ fn validate_report(
         return Err(invalid());
     }
     let provider = spec["provider"].as_str().ok_or_else(invalid)?;
-    // The providers a runtime profile can declare (server `runtime-profiles.json`), and only the
-    // one this runtime was signed for.
-    if provider != runtime_provider
-        || !matches!(
-            provider,
-            "CPUExecutionProvider"
-                | "CUDAExecutionProvider"
-                | "CoreMLExecutionProvider"
-                | "OpenVINOExecutionProvider"
-        )
-    {
+    if !provider_matches_runtime(runtime_provider, "onnx", provider) {
         return Err(invalid());
     }
     // CoreML can keep work on the processor inside its own nodes, so it never reports
@@ -1710,19 +1747,28 @@ fn validate_report(
     let mut mixed = false;
     for item in execution {
         let nodes = item["nodes"].as_object().ok_or_else(invalid)?;
+        let expected_node = if nodes.contains_key(provider) {
+            provider
+        } else if runtime_provider == "ProGpuCuda" && nodes.contains_key("CUDAExecutionProvider") {
+            "CUDAExecutionProvider"
+        } else if runtime_provider == "ProGpuMps" && nodes.contains_key("CoreMLExecutionProvider") {
+            "CoreMLExecutionProvider"
+        } else {
+            provider
+        };
         if !item["reason"].is_null()
             || nodes
-                .get(provider)
+                .get(expected_node)
                 .and_then(|v| v.as_u64())
                 .is_none_or(|n| n == 0)
             || nodes.iter().any(|(key, v)| {
-                (key != provider && key != "CPUExecutionProvider")
+                (key != expected_node && key != "CPUExecutionProvider")
                     || !v.as_u64().is_some_and(|n| n > 0 && n <= 200_000)
             })
         {
             return Err(invalid());
         }
-        let state = if provider == "CPUExecutionProvider" {
+        let state = if expected_node == "CPUExecutionProvider" {
             "ready-cpu"
         } else if always_mixed || nodes.contains_key("CPUExecutionProvider") {
             mixed = true;
@@ -2164,9 +2210,319 @@ mod tests {
             );
         }
         // Providers no runtime profile declares are refused even when the runtime names them.
-        for provider in ["MIGraphXExecutionProvider", "TensorrtExecutionProvider", ""] {
+        for provider in ["TensorrtExecutionProvider", "UnknownExecutionProvider", ""] {
             assert!(check(provider, "ready-accelerator", false, provider).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qualify_explained_accepts_supported_provider_alias_pairs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-alias-qual-{}", uuid::Uuid::new_v4()));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(root_dir.clone());
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        #[allow(unused_mut)]
+        let mut cases = Vec::from([
+            (
+                "CUDAExecutionProvider",
+                "nv_tensorrt_rtx",
+                "onnx",
+                "ready-accelerator",
+                false,
+            ),
+            (
+                "ProGpuCuda",
+                "CUDAExecutionProvider",
+                "onnx",
+                "ready-accelerator",
+                false,
+            ),
+            (
+                "OpenVINOExecutionProvider",
+                "VulkanExecutionProvider",
+                "qwen-gguf",
+                "ready-gpu",
+                false,
+            ),
+        ]);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        cases.push((
+            "ProGpuMps",
+            "MetalExecutionProvider",
+            "qwen-gguf",
+            "ready-gpu",
+            true,
+        ));
+
+        for (idx, &(runtime_provider, spec_provider, engine, state, include_observer)) in
+            cases.iter().enumerate()
+        {
+            let rt_dir = root_dir.join(format!("rt-{idx}"));
+            let cache_dir = root_dir.join(format!("cache-{idx}"));
+            let priv_dir = root_dir.join(format!("priv-{idx}"));
+            fs::create_dir_all(&rt_dir).unwrap();
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::create_dir_all(&priv_dir).unwrap();
+            fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let fixture = b"fixture-bytes";
+            let fixture_sha = format!("{:x}", Sha256::digest(fixture));
+            let prep_sha = "b".repeat(64);
+            let mut spec = serde_json::json!({
+                "protocolVersion": 1,
+                "engine": engine,
+                "provider": spec_provider,
+                "modelKey": format!("test:{spec_provider}"),
+                "fixtureFile": "fixture.bin",
+                "fixtureSha256": fixture_sha,
+                "preprocessingSha256": prep_sha,
+                "deadlineSeconds": 60,
+            });
+            let mut report = serde_json::json!({
+                "protocolVersion": 1,
+                "engine": engine,
+                "provider": spec_provider,
+                "modelKey": format!("test:{spec_provider}"),
+                "fixtureSha256": fixture_sha,
+                "preprocessingSha256": prep_sha,
+                "bindingSha256": format!("{:x}", Sha256::digest(serde_json::to_vec(&spec).unwrap())),
+                "reason": null,
+                "runtimeFingerprint": "c".repeat(64),
+                "state": state,
+            });
+
+            let llama_bin = b"fake-llama";
+            let llama_sha = format!("{:x}", Sha256::digest(llama_bin));
+            if engine == "qwen-gguf" {
+                let llama_path = rt_dir.join(
+                    "python/lib/python3.12/site-packages/frameleaf_ml/native-bin/llama-server",
+                );
+                fs::create_dir_all(llama_path.parent().unwrap()).unwrap();
+                fs::write(&llama_path, llama_bin).unwrap();
+                report["qwenExecution"] = serde_json::json!({
+                    "build": "b11146-7fe450e19",
+                    "binarySha256": llama_sha,
+                    "coldMilliseconds": [10.0, 12.0],
+                });
+            } else {
+                spec["models"] = serde_json::json!([]);
+                report["coldMilliseconds"] = serde_json::json!(10.0);
+                report["warmMilliseconds"] = serde_json::json!(5.0);
+                report["execution"] = serde_json::json!([{
+                    "state": state,
+                    "reason": null,
+                    "nodes": { spec_provider: 4 }
+                }]);
+            }
+
+            let spec_bytes = serde_json::to_vec(&spec).unwrap();
+            let spec_sha = format!("{:x}", Sha256::digest(&spec_bytes));
+            report["bindingSha256"] = serde_json::json!(spec_sha);
+            let report_json = serde_json::to_string(&report).unwrap();
+
+            let py_script = format!("#!/bin/sh\ncat <<'EOF' > report.json\n{report_json}\nEOF\n");
+            let py_rel = "python/bin/python3.12";
+            let py_path = rt_dir.join(py_rel);
+            fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+            fs::write(&py_path, py_script.as_bytes()).unwrap();
+            fs::set_permissions(&py_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut files = serde_json::Map::new();
+            files.insert(
+                py_rel.into(),
+                serde_json::json!({
+                    "bytes": py_script.len() as u64,
+                    "sha256": format!("{:x}", Sha256::digest(py_script.as_bytes())),
+                }),
+            );
+            if engine == "qwen-gguf" {
+                files.insert(
+                    "python/lib/python3.12/site-packages/frameleaf_ml/native-bin/llama-server"
+                        .into(),
+                    serde_json::json!({
+                        "bytes": llama_bin.len() as u64,
+                        "sha256": llama_sha,
+                    }),
+                );
+            }
+            if include_observer {
+                let pkg = "private/frameleaf_desktop_ml";
+                fs::create_dir_all(rt_dir.join(pkg)).unwrap();
+                for name in metal::FILES {
+                    let p = rt_dir.join(pkg).join(name);
+                    fs::write(&p, b"obs").unwrap();
+                    files.insert(
+                        format!("{pkg}/{name}"),
+                        serde_json::json!({
+                            "bytes": 3u64,
+                            "sha256": format!("{:x}", Sha256::digest(b"obs")),
+                        }),
+                    );
+                }
+            }
+            let manifest_json = serde_json::json!({
+                "schemaVersion": 1,
+                "protocolVersion": 1,
+                "epoch": 21,
+                "platform": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "provider": runtime_provider,
+                "moduleNamespace": "frameleaf_ml",
+                "python": py_rel,
+                "sourceRevision": "a".repeat(40),
+                "deviceObserver": if include_observer { serde_json::json!({"kind": "metal-v1"}) } else { serde_json::Value::Null },
+                "files": files,
+            });
+            let runtime = VerifiedRuntime {
+                root: rt_dir,
+                manifest: serde_json::from_value(manifest_json).unwrap(),
+                manifest_sha256: "e".repeat(64),
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut refused = None;
+            let res = runtime.qualify_explained(
+                &cache_dir,
+                &priv_dir,
+                &spec_bytes,
+                fixture,
+                &cancel,
+                &mut refused,
+            );
+            assert!(
+                res.is_ok(),
+                "alias pair {runtime_provider}/{spec_provider} failed: {:?} (refused={refused:?})",
+                res.err()
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn qualify_explained_and_validate_report_accept_v3_onnx_specs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-v3-qual-{}", uuid::Uuid::new_v4()));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(root_dir.clone());
+        let rt_dir = root_dir.join("rt");
+        let cache_dir = root_dir.join("cache");
+        let priv_dir = root_dir.join("priv");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fixture = b"fixture-bytes";
+        let fixture_sha = format!("{:x}", Sha256::digest(fixture));
+        let prep_sha = "b".repeat(64);
+        let spec = serde_json::json!({
+            "protocolVersion": 3,
+            "engine": "onnx",
+            "provider": "CUDAExecutionProvider",
+            "modelKey": "ocr:1234",
+            "fixtureFile": "fixture.bin",
+            "fixtureSha256": fixture_sha,
+            "preprocessingSha256": prep_sha,
+            "deadlineSeconds": 60,
+        });
+        let spec_bytes = serde_json::to_vec(&spec).unwrap();
+        let report = serde_json::json!({
+            "protocolVersion": 3,
+            "engine": "onnx",
+            "provider": "CUDAExecutionProvider",
+            "modelKey": "ocr:1234",
+            "fixtureSha256": fixture_sha,
+            "preprocessingSha256": prep_sha,
+            "bindingSha256": format!("{:x}", Sha256::digest(&spec_bytes)),
+            "reason": null,
+            "runtimeFingerprint": "c".repeat(64),
+            "state": "ready-accelerator",
+            "coldMilliseconds": 12.0,
+            "warmMilliseconds": 3.0,
+            "execution": [{
+                "reason": null,
+                "state": "ready-accelerator",
+                "nodes": { "CUDAExecutionProvider": 1 },
+            }],
+        });
+        let report_json = serde_json::to_string(&report).unwrap();
+        let py_script = format!("#!/bin/sh\ncat <<'EOF' > report.json\n{report_json}\nEOF\n");
+        let py_rel = "python/bin/python3.12";
+        let py_path = rt_dir.join(py_rel);
+        fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        fs::write(&py_path, py_script.as_bytes()).unwrap();
+        fs::set_permissions(&py_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut files = serde_json::Map::new();
+        files.insert(
+            py_rel.into(),
+            serde_json::json!({
+                "bytes": py_script.len() as u64,
+                "sha256": format!("{:x}", Sha256::digest(py_script.as_bytes())),
+            }),
+        );
+        let runtime = VerifiedRuntime {
+            root: rt_dir,
+            manifest: serde_json::from_value(serde_json::json!({
+                "schemaVersion": 1,
+                "protocolVersion": 1,
+                "epoch": 21,
+                "platform": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "provider": "CUDAExecutionProvider",
+                "python": py_rel,
+                "sourceRevision": "a".repeat(40),
+                "files": files,
+            }))
+            .unwrap(),
+            manifest_sha256: "e".repeat(64),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut refused = None;
+        let res = runtime.qualify_explained(
+            &cache_dir,
+            &priv_dir,
+            &spec_bytes,
+            fixture,
+            &cancel,
+            &mut refused,
+        );
+        assert!(res.is_ok(), "v3 ONNX qualification failed: {:?}", res.err());
+
+        let mut mismatched = report.clone();
+        mismatched["protocolVersion"] = serde_json::json!(1);
+        assert!(validate_report(
+            &mismatched,
+            &spec,
+            &format!("{:x}", Sha256::digest(&spec_bytes)),
+            "CUDAExecutionProvider",
+            None,
+            None,
+        )
+        .is_err());
     }
     #[test]
     fn scratch_owner_is_published_only_with_its_lock_held() {

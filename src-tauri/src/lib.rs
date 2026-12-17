@@ -20,6 +20,7 @@ mod discovery;
 mod drop_import;
 mod file_manager_import;
 mod folder_watch;
+pub mod hardware_profile;
 mod host_carry;
 mod host_commands;
 pub mod host_control;
@@ -60,6 +61,7 @@ mod profile_elevation;
 mod provider_selection;
 mod reconnect;
 pub mod release_policy;
+mod render_worker;
 mod resource_policy;
 pub mod runtime_store;
 mod saved_sign_in;
@@ -123,16 +125,7 @@ pub(crate) struct LoginResponse {
 /// `keep_worker_session`: this is a check of the connection in use and its worker is running.
 /// Answers the view, and whether that worker's session was kept instead of a new one issued.
 async fn prepare(saved: &mut SavedConnection, keep_worker_session: bool) -> (ConnectionView, bool) {
-    let unavailable = Features {
-        enrollment: false,
-        worker: false,
-        worker_session: false,
-        worker_auto_setup: false,
-        worker_withdrawal_notice: false,
-        worker_concurrent_leases: false,
-        sources: false,
-        native_host: false,
-    };
+    let unavailable = Features::default();
     let client = match transport::client() {
         Ok(c) => c,
         Err(_) => {
@@ -206,16 +199,7 @@ async fn prepare_view(
     keep_worker_session: bool,
     kept: &mut bool,
 ) -> ConnectionView {
-    let unavailable = Features {
-        enrollment: false,
-        worker: false,
-        worker_session: false,
-        worker_auto_setup: false,
-        worker_withdrawal_notice: false,
-        worker_concurrent_leases: false,
-        sources: false,
-        native_host: false,
-    };
+    let unavailable = Features::default();
     match capabilities {
         Ok(Some(caps)) => {
             if connection::persist_server_identity(saved, &caps.server_id, |value| {
@@ -1062,6 +1046,7 @@ pub fn run() {
         .manage(host_setup::HostSetup::default())
         .manage(worker_setup::WorkerSetup::default())
         .manage(accelerated_pack::AcceleratedPack::default())
+        .manage(accelerated_pack::ProGpuPack::default())
         .manage(source_consent::SourceConsent::default())
         .manage(source_import::SourceJobs::default())
         .manage(folder_watch::FolderWatches::default())
@@ -1194,6 +1179,11 @@ pub fn run() {
             offline_albums::offline_album_browse_library,
             worker_setup_status,
             accelerated_pack_status,
+            pro_gpu_pack_status,
+            download_pro_gpu_pack,
+            decline_pro_gpu_pack,
+            cancel_pro_gpu_pack_download,
+            hardware_profile_status,
             download_accelerated_pack,
             decline_accelerated_pack,
             cancel_accelerated_pack_download,
@@ -1392,7 +1382,7 @@ pub fn run() {
 }
 
 fn worker_paths(app: &tauri::AppHandle) -> Result<worker_setup::SetupPaths, String> {
-    Ok(worker_setup::SetupPaths {
+    let paths = worker_setup::SetupPaths {
         app_version: app.package_info().version.to_string(),
         data: app
             .path()
@@ -1404,7 +1394,9 @@ fn worker_paths(app: &tauri::AppHandle) -> Result<worker_setup::SetupPaths, Stri
                 .resource_dir()
                 .map_err(|_| "app_resources_unavailable")?,
         ),
-    })
+    };
+    hardware_profile::register_worker_paths(paths.bundle.clone(), paths.data.clone());
+    Ok(paths)
 }
 
 pub(crate) async fn start_worker_setup(
@@ -1470,6 +1462,91 @@ async fn accelerated_pack_status(
             .is_ok_and(|network| network.unmetered == Some(false));
     }
     Ok(status)
+}
+
+#[tauri::command]
+async fn pro_gpu_pack_status(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<hardware_profile::DesktopProGpuPackStatus, String> {
+    require_local(&window)?;
+    let paths = worker_paths(&app)?;
+    Ok(accelerated_pack::pro_gpu_status(
+        &paths.bundle,
+        &paths.data,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &provider_selection::Host,
+    ))
+}
+
+#[tauri::command]
+async fn download_pro_gpu_pack(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<accelerated_pack::PackStatus, String> {
+    require_local(&window)?;
+    let paths = worker_paths(&app)?;
+    let handle = app.clone();
+    let (status, committed) = app
+        .state::<accelerated_pack::ProGpuPack>()
+        .download_checked(paths.bundle, paths.data, move |status| {
+            let _ = handle.emit_to("main", "pro-gpu-pack", status);
+        })
+        .await?;
+    if committed && status.state == "ready" {
+        restart_running_worker(&app, &state).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn decline_pro_gpu_pack(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<accelerated_pack::PackStatus, String> {
+    require_local(&window)?;
+    let paths = worker_paths(&app)?;
+    Ok(app.state::<accelerated_pack::ProGpuPack>().decline(
+        &paths.bundle,
+        &paths.data,
+        &provider_selection::Host,
+    ))
+}
+
+#[tauri::command]
+async fn cancel_pro_gpu_pack_download(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    require_local(&window)?;
+    app.state::<accelerated_pack::ProGpuPack>().cancel();
+    Ok(())
+}
+
+#[tauri::command]
+async fn hardware_profile_status(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<hardware_profile::DesktopHardwareProfile, String> {
+    require_local(&window)?;
+    let paths = worker_paths(&app)?;
+    let pro_gpu_pack = accelerated_pack::pro_gpu_status(
+        &paths.bundle,
+        &paths.data,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &provider_selection::Host,
+    );
+    Ok(hardware_profile::probe_live(
+        hardware_profile::HardwareContext {
+            installed_engines: Vec::new(),
+            pro_gpu_pack: Some(pro_gpu_pack),
+            runtime_epoch: None,
+            catalogue_epoch: None,
+        },
+    ))
 }
 
 /// The person chose Download: nothing else ever starts this transfer. The worker is restarted

@@ -78,17 +78,22 @@ export function factoryProfileFor(target, accelerated) {
  * `none` (or false) none. The installer's pack is never one of them: the processor manifest of
  * such a pack is not signed. */
 export function factoryPacksFor(target, accelerated) {
-  const large = acceleratedProfiles(target).filter(
+  const allLarge = acceleratedProfiles(target).filter(
     (name) => profiles.profiles[name].extra !== profile.extra,
   );
-  const named = large.includes(accelerated);
-  const installer = factoryProfileFor(target, named ? "default" : accelerated);
+  const standardLarge = allLarge.filter(
+    (name) => !profiles.profiles[name].optional,
+  );
+  const named = allLarge.includes(accelerated);
+  const installer = factoryProfileFor(target, named || accelerated === "all" ? "default" : accelerated);
   const delivered =
     accelerated === true || accelerated === "default"
-      ? large
-      : named
-        ? [accelerated]
-        : [];
+      ? standardLarge
+      : accelerated === "all"
+        ? allLarge
+        : named
+          ? [accelerated]
+          : [];
   return [
     { profile: installer, delivered: false },
     ...delivered.map((name) => ({ profile: name, delivered: true })),

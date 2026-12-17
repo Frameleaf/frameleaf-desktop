@@ -401,10 +401,30 @@ class RuntimeBuilderTests(unittest.TestCase):
                         "frameleaf_ml",
                         metal_observer=True,
                     )
+            for provider, approved in [
+                ("MIGraphXExecutionProvider", [("linux", "x86_64")]),
+                ("ProGpuCuda", [("windows", "x86_64"), ("linux", "x86_64")]),
+                ("ProGpuMps", [("macos", "aarch64")]),
+            ]:
+                for system, architecture in approved:
+                    value = builder.manifest(
+                        *arguments, system, architecture, provider, "frameleaf_ml"
+                    )
+                    self.assertEqual(value["provider"], provider)
+                for system, architecture in [
+                    ("macos", "aarch64"),
+                    ("macos", "x86_64"),
+                    ("windows", "x86_64"),
+                    ("linux", "x86_64"),
+                    ("linux", "aarch64"),
+                ]:
+                    if (system, architecture) not in approved:
+                        with self.assertRaises(builder.BuildError):
+                            builder.manifest(*arguments, system, architecture, provider)
             # A provider nobody approved has no recipe.
             with self.assertRaises(builder.BuildError):
                 builder.manifest(
-                    *arguments, "linux", "x86_64", "MIGraphXExecutionProvider"
+                    *arguments, "linux", "x86_64", "TensorrtExecutionProvider"
                 )
 
     def test_only_the_gpu_wheel_comes_from_the_cuda_feed(self):

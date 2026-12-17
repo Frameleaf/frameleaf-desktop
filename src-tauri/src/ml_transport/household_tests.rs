@@ -75,6 +75,12 @@ struct State {
     claim_delay: std::time::Duration,
     /// Every authenticated request's path, in the order the server handled it.
     handled: Vec<String>,
+    /// Whether capabilities advertise `workerProtocolV3: true`.
+    protocol_v3: bool,
+    /// Recorded JSON payloads for v3 endpoints (`ready`, `models`, `result`).
+    recorded_v3: Vec<(String, Value)>,
+    /// task_id -> (next expected chunk sequence, assigned artifact_id)
+    artifacts: HashMap<String, (u32, String)>,
 }
 
 fn refuse(status: u16, message: &str) -> (u16, Vec<u8>) {
@@ -106,6 +112,8 @@ impl State {
         proof: Option<String>,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
+        let raw_len = body.len();
+        let raw_sha = hash(body);
         let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         if (method, path) == ("GET", "/api/desktop/capabilities") {
             return reply(
@@ -113,6 +121,7 @@ impl State {
                 "enrollment":true,"worker":true,"workerSession":true,"workerAutoSetup":true,
                 "workerWithdrawalNotice":self.withdrawal_notice,
                 "workerConcurrentLeases":self.concurrency.is_some(),
+                "workerProtocolV3":self.protocol_v3,
                 "sources":false,"nativeHost":false}}),
             );
         }
@@ -188,7 +197,8 @@ impl State {
             .as_str()
             .and_then(|payload| serde_json::from_str(payload).ok())
             .unwrap_or(Value::Null);
-        let task = path
+        let path_only = path.split_once('?').map_or(path, |(base, _)| base);
+        let task = path_only
             .strip_prefix("/api/desktop/tasks/")
             .and_then(|rest| rest.split_once('/'));
         let held = |leases: &HashMap<String, (String, u32)>, id: &str| {
@@ -208,6 +218,9 @@ impl State {
                 // And one from before several leases does not know `slots`.
                 if self.concurrency.is_some() {
                     known.push("slots");
+                }
+                if self.protocol_v3 {
+                    known.extend(["protocolVersion", "maxTasks", "inlineInputMaxBytes"]);
                 }
                 if payload
                     .as_object()
@@ -232,23 +245,42 @@ impl State {
                 if self.withdrawn.contains(&device) && payload["reportWithdrawn"] == true {
                     return refuse(409, "desktop_qualification_hold");
                 }
+                let use_batch = self.protocol_v3
+                    || payload["maxTasks"].as_u64().is_some_and(|m| m > 1)
+                    || payload["inlineInputMaxBytes"]
+                        .as_u64()
+                        .is_some_and(|b| b > 0);
                 let waiting = self.queued.entry(device.clone()).or_default();
                 if *waiting == 0 {
-                    return reply(json!({"task":null}));
+                    return reply(if use_batch {
+                        json!({"task":null,"tasks":[]})
+                    } else {
+                        json!({"task":null})
+                    });
                 }
                 *waiting -= 1;
                 let id = Uuid::new_v4().to_string();
                 self.leases
                     .insert(id.clone(), (device.clone(), self.revision));
                 let live = &self.sessions[&device];
-                reply(json!({"task":{"id":id,"taskId":Uuid::new_v4().to_string(),
+                let mut task = json!({"id":id,"taskId":Uuid::new_v4().to_string(),
                     "deviceId":device,"sessionId":session,
                     "authorizationEpoch":self.epochs[&device],"generation":1,
                     "qualificationId":live.qualification,
                     "qualificationExpiresAt":live.qualification_expires,
                     "modelKey":MODEL,"configJson":"{}","configSha256":hash(b"{}"),
                     "inputSha256":hash(INPUT),"inputKind":"image","maxInputBytes":1024,
-                    "expiresAt":self.stamp(60),"executionDeadline":self.stamp(120)}}))
+                    "expiresAt":self.stamp(60),"executionDeadline":self.stamp(120)});
+                if self.protocol_v3 {
+                    task["protocolVersion"] = 3.into();
+                    task["priority"] = 10.into();
+                    task["runtimeOptions"] = json!({ "maxResolution": 1280 });
+                }
+                reply(if use_batch {
+                    json!({"task":task.clone(),"tasks":[task]})
+                } else {
+                    json!({"task":task})
+                })
             }
             ("POST", "/api/desktop/worker/heartbeat", _) => {
                 let id = payload["id"].as_str().unwrap_or_default();
@@ -258,6 +290,29 @@ impl State {
                     reply(json!({"accepted":false,"expiresAt":null}))
                 }
             }
+            ("POST", "/api/desktop/worker/session", _) => {
+                // Enforce `DesktopRenewRequestSchema`: strictly `{ protocolVersion?, hardwareProfile?, sleepState? }`.
+                const ALLOWED: [&str; 3] = ["protocolVersion", "hardwareProfile", "sleepState"];
+                let Some(obj) = payload.as_object() else {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                };
+                if obj.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                }
+                if !self.protocol_v3 && !obj.is_empty() {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                }
+                let live = &self.sessions[&device];
+                reply(json!({
+                    "sessionId": live.id,
+                    "workerToken": live.token,
+                    "authorizationEpoch": self.epochs[&device],
+                    "expiresAt": self.stamp(3600),
+                    "scopes": ["library-inference"],
+                    "modelKeys": [],
+                    "protocolVersion": if self.protocol_v3 { 3 } else { 1 },
+                }))
+            }
             ("GET", _, Some((id, "input"))) => match held(&self.leases, id) {
                 None => refuse(401, "desktop_lease_invalid"),
                 Some(revision) if revision != self.revision => {
@@ -265,8 +320,127 @@ impl State {
                 }
                 Some(_) => (200, INPUT.to_vec()),
             },
+            ("POST", "/api/desktop/worker/ready", _) => {
+                // Enforce `DesktopReadyModelsSchema`: strictly `{ modelKeys, protocolVersion?, hardwareProfile?, sleepState? }`.
+                const ALLOWED: [&str; 4] = [
+                    "modelKeys",
+                    "protocolVersion",
+                    "hardwareProfile",
+                    "sleepState",
+                ];
+                let Some(obj) = payload.as_object() else {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                };
+                if !obj.contains_key("modelKeys")
+                    || obj.keys().any(|k| !ALLOWED.contains(&k.as_str()))
+                {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                }
+                if let Some(sleep) = obj.get("sleepState") {
+                    if !matches!(
+                        sleep.as_str(),
+                        Some("awake" | "paused" | "sleeping" | "offline")
+                    ) {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    }
+                }
+                self.recorded_v3.push(("ready".into(), payload.clone()));
+                reply(json!({"accepted":true,"modelKeys":obj["modelKeys"]}))
+            }
+            ("POST", "/api/desktop/worker/models", _) => {
+                self.recorded_v3.push(("models".into(), payload.clone()));
+                reply(
+                    json!({"runtimeSourceRevision":"fixture","provider":payload["provider"],"models":[]}),
+                )
+            }
+            ("PUT", _, Some((task_id, rest))) if rest.starts_with("artifacts/") => {
+                let Some(seq) = rest
+                    .strip_prefix("artifacts/")
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                };
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let mut q_sha = None;
+                let mut q_bytes = None;
+                let mut q_artifact_id = None;
+                for pair in query.split('&').filter(|p| !p.is_empty()) {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "sha256" => q_sha = Some(v),
+                            "bytes" => q_bytes = Some(v),
+                            "artifactId" => q_artifact_id = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+                if q_sha != Some(raw_sha.as_str())
+                    || q_bytes.and_then(|b| b.parse::<usize>().ok()) != Some(raw_len)
+                {
+                    return refuse(400, "desktop_worker_payload_invalid");
+                }
+                let artifact_id = if seq == 0 {
+                    let id = q_artifact_id
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+                    self.artifacts.insert(task_id.to_owned(), (1, id.clone()));
+                    id
+                } else {
+                    let Some((expected_seq, expected_id)) = self.artifacts.get_mut(task_id) else {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    };
+                    if *expected_seq != seq || q_artifact_id != Some(expected_id.as_str()) {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    }
+                    *expected_seq += 1;
+                    expected_id.clone()
+                };
+                reply(json!({
+                    "accepted": true,
+                    "artifactId": artifact_id,
+                    "sequence": seq,
+                    "sha256": raw_sha,
+                    "bytes": raw_len as u64,
+                }))
+            }
             ("POST", _, Some((id, kind @ ("result" | "fail")))) => {
                 let kind = if kind == "result" { "result" } else { "fail" };
+                if kind == "result" {
+                    // Enforce `DesktopResultSchema`: strictly `{ result, resultKind?, resultSha256?, resultBytes?, artifactId? }`.
+                    const ALLOWED: [&str; 5] = [
+                        "result",
+                        "resultKind",
+                        "resultSha256",
+                        "resultBytes",
+                        "artifactId",
+                    ];
+                    let Some(obj) = payload.as_object() else {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    };
+                    if !obj.get("result").is_some_and(|r| r.is_object())
+                        || obj.keys().any(|k| !ALLOWED.contains(&k.as_str()))
+                    {
+                        return refuse(400, "desktop_worker_payload_invalid");
+                    }
+                    if let Some(rk) = obj.get("resultKind") {
+                        if !matches!(
+                            rk.as_str(),
+                            Some("json" | "binary-base64" | "artifact-upload")
+                        ) {
+                            return refuse(400, "desktop_worker_payload_invalid");
+                        }
+                    }
+                    if let Some(sha) = obj.get("resultSha256") {
+                        let valid_sha = sha.as_str().is_some_and(|s| {
+                            s.len() == 64
+                                && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        });
+                        if !valid_sha {
+                            return refuse(400, "desktop_worker_payload_invalid");
+                        }
+                    }
+                    self.recorded_v3.push(("result".into(), payload.clone()));
+                }
                 self.reports.entry(device.clone()).or_default().push(kind);
                 if kind == "fail" {
                     let code = payload["code"].as_str().unwrap_or_default();
@@ -428,7 +602,8 @@ impl FakeServer {
         // As `worker_setup::prepare_on`: several leases only where the server offers them.
         .with_concurrent_leases(several)
         // As `worker_setup::prepare_on`: only a server that advertises the notice is asked.
-        .with_withdrawal_notice(notice))
+        .with_withdrawal_notice(notice)
+        .with_protocol_v3(capabilities.worker_protocol_v3))
     }
     /// The qualification the server holds for this worker's session, as `prepare` would obtain it.
     pub(crate) async fn qualification(&self, worker: &WorkerTransport) -> AcceptedQualification {
@@ -515,6 +690,14 @@ impl FakeServer {
     pub(crate) fn claims(&self) -> (Vec<u64>, Vec<u64>) {
         let state = self.state.lock().unwrap();
         (state.slots.clone(), state.waits.clone())
+    }
+    /// Advertise `workerProtocolV3: true` on `/api/desktop/capabilities`.
+    pub(crate) fn offer_protocol_v3(&self) {
+        self.state.lock().unwrap().protocol_v3 = true;
+    }
+    /// Recorded v3 payloads seen by the fake server.
+    pub(crate) fn recorded_v3(&self) -> Vec<(String, Value)> {
+        self.state.lock().unwrap().recorded_v3.clone()
     }
     /// Understand and advertise the withdrawal notice from now on.
     pub(crate) fn offer_withdrawal_notice(&self) {
@@ -963,4 +1146,249 @@ async fn slots_are_sent_only_to_a_server_that_lets_a_desktop_hold_several_leases
     assert_ne!(first.id, second.id);
     assert!(third.unwrap().is_none());
     assert_eq!(server.claims(), (vec![4, 3, 2], vec![20_000, 20_000, 0, 0]));
+}
+
+#[test]
+fn canonical_json_matches_server_golden_sha256_vectors() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let a64 = "a".repeat(64);
+    let b64 = "b".repeat(64);
+    let c64 = "c".repeat(64);
+    let d64 = "d".repeat(64);
+    let e64 = "e".repeat(64);
+
+    let vectors: Vec<(&str, serde_json::Value, String, &str)> = vec![
+        (
+            "sorted nested keys, primitives, arrays, and -0 normalization",
+            serde_json::json!({
+                "z": true,
+                "a": 1,
+                "m": [null, false, 0, -0.0, 0.5, { "d": "text", "b": "line\n\"quoted\"" }],
+                "nested": { "b": "café 日本語", "a": 1280 },
+            }),
+            r#"{"a":1,"m":[null,false,0,0,0.5,{"b":"line\n\"quoted\"","d":"text"}],"nested":{"a":1280,"b":"café 日本語"},"z":true}"#.to_string(),
+            "2c8ed27dec85443ca020c0cc7c09716559489eb164f7d0696e360d3f54535a98",
+        ),
+        (
+            "v1 model identity payload",
+            serde_json::json!({
+                "protocolVersion": 1,
+                "entries": {
+                    "ocr": {
+                        "detection": { "modelName": "PP-OCRv6_small", "options": { "maxResolution": 1280, "minScore": 0.5 } },
+                        "recognition": { "modelName": "PP-OCRv6_small", "options": { "minScore": 0.8 } },
+                    },
+                },
+                "models": [
+                    {
+                        "name": "PP-OCRv6_small",
+                        "task": "ocr",
+                        "type": "detection",
+                        "artifacts": { "detection/model.onnx": a64 },
+                    },
+                ],
+                "preprocessingSha256": b64,
+            }),
+            format!(
+                r#"{{"entries":{{"ocr":{{"detection":{{"modelName":"PP-OCRv6_small","options":{{"maxResolution":1280,"minScore":0.5}}}},"recognition":{{"modelName":"PP-OCRv6_small","options":{{"minScore":0.8}}}}}}}},"models":[{{"artifacts":{{"detection/model.onnx":"{a64}"}},"name":"PP-OCRv6_small","task":"ocr","type":"detection"}}],"preprocessingSha256":"{b64}","protocolVersion":1}}"#
+            ),
+            "630940e01f7e4104c20dadf74f0fa1e3b64d17508f0641d82e6a3bed49f05111",
+        ),
+        (
+            "v3 decoupled model identity payload",
+            serde_json::json!({
+                "protocolVersion": 3,
+                "workload": "description",
+                "models": [
+                    {
+                        "name": "Qwen3.5-4B",
+                        "task": "image-enrichment",
+                        "type": "visual",
+                        "artifacts": {
+                            "visual/mmproj.gguf": c64,
+                            "visual/model.gguf": d64,
+                        },
+                    },
+                ],
+                "preprocessingSha256": e64,
+            }),
+            format!(
+                r#"{{"models":[{{"artifacts":{{"visual/mmproj.gguf":"{c64}","visual/model.gguf":"{d64}"}},"name":"Qwen3.5-4B","task":"image-enrichment","type":"visual"}}],"preprocessingSha256":"{e64}","protocolVersion":3,"workload":"description"}}"#
+            ),
+            "979bd9c7961fc775f8e0ff029ab97e87e8a9b751c99a7a66d8682758b50fa22e",
+        ),
+    ];
+
+    for (name, value, expected_json, expected_sha) in vectors {
+        let actual = serde_json_canonicalizer::to_string(&value).expect(name);
+        assert_eq!(actual, expected_json, "{name}");
+        assert_eq!(sha_hex(&actual), expected_sha, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn protocol_v3_negotiation_and_result_envelopes_work_end_to_end() {
+    let server = FakeServer::start();
+    server.offer_protocol_v3();
+    let device = server.enrol();
+    let worker = server.session(&device).await.unwrap();
+    assert!(worker.is_protocol_v3().await);
+
+    let caps = transport::capabilities(&transport::client().unwrap(), &device.saved)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(caps.worker_protocol_v3);
+
+    let profile =
+        crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext::default());
+
+    let inventory = worker
+        .model_inventory_v3("rev-1", "CoreMLExecutionProvider", Some(&profile))
+        .await
+        .unwrap();
+    assert_eq!(inventory["provider"], "CoreMLExecutionProvider");
+
+    let providers = vec![
+        "CoreMLExecutionProvider".to_owned(),
+        "CPUExecutionProvider".to_owned(),
+    ];
+    assert!(worker
+        .register_ready_v3(
+            &["key-1".to_owned()],
+            Some(&providers),
+            Some(&profile),
+            Some(true),
+        )
+        .await
+        .unwrap());
+
+    // Strict `DirectTask` claim via `claim_batch_tracked` with stripped configJson & top-level v3 fields.
+    server.queue(&device, 1);
+    let claimed = worker
+        .claim_batch_tracked(&[MODEL.to_owned()], 1, None, 0, 0, None, None)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].config_json, "{}");
+    assert!(claimed[0].config_sha256.is_some());
+    assert!(claimed[0].input_sha256.is_some());
+    assert_eq!(claimed[0].protocol_version, Some(3));
+    assert_eq!(claimed[0].priority, Some(10));
+    assert_eq!(
+        claimed[0].runtime_options,
+        Some(json!({ "maxResolution": 1280 }))
+    );
+
+    let lease_id = claimed[0].id.clone();
+    let task = DirectTask {
+        id: lease_id.clone(),
+        task_id: Uuid::new_v4().to_string(),
+        model_key: MODEL.into(),
+        config_json: "{}".into(),
+        config_sha256: None,
+        input_sha256: None,
+        input_kind: InputKind::Image,
+        max_input_bytes: 1024,
+        input_base64: None,
+        qualification_id: None,
+        qualification_expires_at: None,
+        protocol_version: Some(3),
+        priority: Some(10),
+        runtime_options: Some(json!({ "maxResolution": 1280 })),
+        input_grant: None,
+        expires_at: stamp(60),
+        execution_deadline: stamp(120),
+    };
+
+    // BinaryBase64 exceeding MAX_V3_BINARY_RESULT (8 MiB) must fail locally before transport.
+    let too_big = vec![0xABu8; MAX_V3_BINARY_RESULT + 1];
+    assert_eq!(
+        worker
+            .complete_direct_envelope(
+                &task,
+                &DirectResultEnvelope::BinaryBase64 {
+                    bytes: &too_big,
+                    mime_type: Some("image/png"),
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        "worker_result_too_large"
+    );
+
+    // Valid BinaryBase64 envelope (< 8 MiB) delivers strict DesktopResultSchema payload.
+    let small_png = b"\x89PNG\r\n\x1a\nfixture-bytes";
+    assert!(worker
+        .complete_direct_envelope(
+            &task,
+            &DirectResultEnvelope::BinaryBase64 {
+                bytes: small_png,
+                mime_type: Some("image/png"),
+                metadata: Some(&json!({ "width": 64, "height": 64 })),
+            },
+        )
+        .await
+        .unwrap());
+
+    // Re-insert lease for PUT artifact upload + ArtifactUpload result envelope.
+    {
+        let mut state = server.state.lock().unwrap();
+        let rev = state.revision;
+        state
+            .leases
+            .insert(lease_id.clone(), (device.id.clone(), rev));
+    }
+    let artifact_bytes = vec![0x5Au8; MAX_V3_BINARY_RESULT + 1024];
+    let upload = worker
+        .upload_task_artifact(&task.id, 0, None, &artifact_bytes)
+        .await
+        .unwrap();
+    assert!(upload.accepted);
+    assert!(Uuid::parse_str(&upload.artifact_id).is_ok());
+    assert_eq!(upload.sequence, 1);
+    assert_eq!(upload.bytes, artifact_bytes.len() as u64);
+
+    assert!(worker
+        .complete_direct_envelope(
+            &task,
+            &DirectResultEnvelope::ArtifactUpload {
+                artifact_id: &upload.artifact_id,
+                sha256: &upload.sha256,
+                bytes: upload.bytes,
+                mime_type: Some("audio/wav"),
+                metadata: Some(&json!({ "durationMs": 500 })),
+            },
+        )
+        .await
+        .unwrap());
+
+    let recorded = server.recorded_v3();
+    assert_eq!(recorded[0].0, "models");
+    assert_eq!(recorded[0].1["protocolVersion"], 3);
+    assert_eq!(
+        recorded[0].1["hardwareProfile"]["platform"],
+        profile.platform
+    );
+    assert_eq!(recorded[1].0, "ready");
+    assert_eq!(recorded[1].1["protocolVersion"], 3);
+    assert_eq!(recorded[1].1["sleepState"], "sleeping");
+    assert!(recorded[1].1.get("sleeping").is_none());
+    assert!(recorded[1].1.get("providers").is_none());
+    assert_eq!(recorded[2].0, "result");
+    assert_eq!(recorded[2].1["resultKind"], "binary-base64");
+    assert_eq!(recorded[2].1["result"]["mimeType"], "image/png");
+    assert_eq!(
+        recorded[2].1["result"]["base64"],
+        STANDARD.encode(small_png)
+    );
+    assert_eq!(recorded[2].1["resultBytes"], small_png.len());
+    assert_eq!(recorded[3].0, "result");
+    assert_eq!(recorded[3].1["resultKind"], "artifact-upload");
+    assert_eq!(recorded[3].1["artifactId"], upload.artifact_id);
+    assert_eq!(recorded[3].1["result"]["artifactId"], upload.artifact_id);
+    assert_eq!(recorded[3].1["result"]["mimeType"], "audio/wav");
 }

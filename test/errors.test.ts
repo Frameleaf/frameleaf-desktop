@@ -18,6 +18,12 @@ const notErrorCodes = new Set([
   'x86_64', // CPU architecture reported at enrollment
   'email_code', 'recovery_code', // sign-in method names
   'photo_source_identity_changed', // the server's reply that tells a removed folder apart (FL-1645); never shown
+  'h264_videotoolbox', 'hevc_videotoolbox', 'videotoolbox_vld', // FFmpeg VideoToolbox codec / hwaccel names
+  'h264_nvenc', 'hevc_nvenc', 'av1_nvenc', // FFmpeg NVENC codec names
+  'h264_qsv', 'hevc_qsv', 'av1_qsv', // FFmpeg QuickSync codec names
+  'h264_vaapi', 'hevc_vaapi', 'av1_vaapi', // FFmpeg VA-API codec names
+  'h264_amf', 'hevc_amf', 'av1_amf', // FFmpeg AMD AMF codec names
+  'nv_tensorrt_rtx', // ONNX TensorRT RTX provider identifier
 ]);
 
 // The components that still hold the only copy for some codes. Every other file's copy is in

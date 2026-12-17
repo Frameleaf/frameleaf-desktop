@@ -1,6 +1,8 @@
 use crate::{
     connection::{normalize_server, DeviceIdentity, SavedConnection},
-    credentials, transport,
+    credentials,
+    hardware_profile::DesktopHardwareProfile,
+    transport,
     worker::{bind_renewal, reserve_proof_batched_at, SavedWorker, SessionResponse},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -19,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     model_catalogue::ApprovedProfile,
-    native_runtime::QualifiedRuntime,
+    native_runtime::{digest_valid, QualifiedRuntime},
     runtime_store::{InstalledRuntime, RuntimeAttestation, Staging},
 };
 
@@ -357,6 +359,10 @@ impl AcceptedQualification {
 }
 
 const MAX_INPUT: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_MEDIA_GRANT_INPUT: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_V3_BINARY_RESULT: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_V3_RESULT_PAYLOAD: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_V3_ARTIFACT_RESULT: usize = 512 * 1024 * 1024;
 fn millis(value: &str) -> Result<i64, String> {
     OffsetDateTime::parse(value, &Rfc3339)
         .map(|v| (v.unix_timestamp_nanos() / 1_000_000) as i64)
@@ -473,6 +479,19 @@ impl ClaimedTask {
         Ok(())
     }
 }
+/// Streaming input descriptor for media > 16 MiB (Protocol v3).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaGrantInput {
+    pub kind: String,
+    pub file_sha256: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
 /// Fast-path task claimed directly without qualification ceremony or redundant payload hashing.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -481,6 +500,10 @@ pub struct DirectTask {
     pub task_id: String,
     pub model_key: String,
     pub config_json: String,
+    #[serde(default)]
+    pub config_sha256: Option<String>,
+    #[serde(default)]
+    pub input_sha256: Option<String>,
     pub input_kind: InputKind,
     pub max_input_bytes: usize,
     #[serde(default)]
@@ -489,11 +512,19 @@ pub struct DirectTask {
     pub qualification_id: Option<String>,
     #[serde(default)]
     pub qualification_expires_at: Option<String>,
+    #[serde(default)]
+    pub protocol_version: Option<u8>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub runtime_options: Option<serde_json::Value>,
+    #[serde(default)]
+    pub input_grant: Option<MediaGrantInput>,
     pub expires_at: String,
     pub execution_deadline: String,
 }
 impl DirectTask {
-    pub fn decode_inline_input(&self) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn decode_inline_raw(&self) -> Result<Option<Vec<u8>>, String> {
         let Some(encoded) = self.input_base64.as_deref() else {
             return Ok(None);
         };
@@ -504,6 +535,55 @@ impl DirectTask {
             return Err("worker_input_invalid".into());
         }
         Ok(Some(bytes))
+    }
+    pub(crate) fn verify_input_sha256(&self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(expected) = self.input_sha256.as_deref() {
+            if !digest_valid(expected, 64) || hash(bytes) != expected {
+                return Err("worker_input_invalid".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn decode_inline_input(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(bytes) = self.decode_inline_raw()? else {
+            return Ok(None);
+        };
+        self.verify_input_sha256(&bytes)?;
+        Ok(Some(bytes))
+    }
+    pub fn resolve_media_grant(&self) -> Option<MediaGrantInput> {
+        if let Some(grant) = &self.input_grant {
+            if grant.kind == "media-grant" {
+                return Some(grant.clone());
+            }
+        }
+        if self.input_kind == InputKind::Text {
+            if let Ok(Some(raw)) = self.decode_inline_raw() {
+                if let Ok(grant) = serde_json::from_slice::<MediaGrantInput>(&raw) {
+                    if grant.kind == "media-grant" {
+                        return Some(grant);
+                    }
+                }
+            }
+        }
+        None
+    }
+    pub fn is_interactive(&self) -> bool {
+        self.priority.unwrap_or(0) >= 10
+    }
+    pub fn pure_config_json(&self) -> String {
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&self.config_json) else {
+            return self.config_json.clone();
+        };
+        if let Some(obj) = val.as_object_mut() {
+            let removed = obj.remove("priority").is_some()
+                | obj.remove("runtimeOptions").is_some()
+                | obj.remove("inputGrant").is_some();
+            if removed {
+                return serde_json::to_string(&val).unwrap_or_else(|_| self.config_json.clone());
+            }
+        }
+        self.config_json.clone()
     }
     pub fn renew_lease(&mut self, expires_at: &str, at: i64) -> Result<(), String> {
         let expires = millis(expires_at)?;
@@ -530,13 +610,53 @@ struct Ack {
     accepted: bool,
     expires_at: Option<String>,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkerFailure {
     InferenceFailed,
     InputInvalid,
+    InvalidRuntimeOptions,
     ModelUnavailable,
     Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskArtifactUploadAck {
+    pub accepted: bool,
+    pub artifact_id: String,
+    pub sequence: u32,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderAdmissionResponse {
+    pub render_worker_id: String,
+    #[serde(alias = "enrolmentSecret")]
+    pub enrollment_secret: String,
+    #[serde(default)]
+    pub destination: String,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DirectResultEnvelope<'a> {
+    Json(&'a serde_json::Value),
+    BinaryBase64 {
+        bytes: &'a [u8],
+        mime_type: Option<&'a str>,
+        metadata: Option<&'a serde_json::Value>,
+    },
+    ArtifactUpload {
+        artifact_id: &'a str,
+        sha256: &'a str,
+        bytes: u64,
+        mime_type: Option<&'a str>,
+        metadata: Option<&'a serde_json::Value>,
+    },
 }
 
 // Leave room for the 20-second claim and the longest ten-minute execution.
@@ -680,20 +800,29 @@ impl Connection {
         stored.next_sequence = self.reserved;
         stored
     }
-    async fn ensure_current(&mut self) -> Result<(), String> {
+    async fn ensure_current(&mut self, protocol_v3: bool) -> Result<(), String> {
         self.resync().await?;
         if renewal_due(&self.worker, self.now()?)? {
-            self.renew().await?;
+            self.renew(protocol_v3).await?;
         }
         Ok(())
     }
-    async fn renew(&mut self) -> Result<(), String> {
+    async fn renew(&mut self, protocol_v3: bool) -> Result<(), String> {
+        let payload = if protocol_v3 {
+            if let Some(profile) = crate::hardware_profile::probe_live_installed() {
+                serde_json::json!({ "hardwareProfile": profile }).to_string()
+            } else {
+                "{}".to_owned()
+            }
+        } else {
+            "{}".to_owned()
+        };
         let req = self
             .build_request(
                 Method::POST,
                 "api/desktop/worker/session",
                 "renew",
-                "{}",
+                &payload,
                 false,
             )
             .await?;
@@ -810,10 +939,11 @@ impl ConnectionLock {
 /// dropping a caller mid-renewal cannot release the lock before the rotated token is persisted.
 async fn ensure_current_owned(
     connection: OwnedMutexGuard<Connection>,
+    protocol_v3: bool,
 ) -> Result<OwnedMutexGuard<Connection>, String> {
     tokio::spawn(async move {
         let mut connection = connection;
-        connection.ensure_current().await?;
+        connection.ensure_current(protocol_v3).await?;
         Ok(connection)
     })
     .await
@@ -884,7 +1014,7 @@ async fn request_owned(
 /// One signed request at a time, in sequence order: the lock is held from the moment a sequence
 /// number is reserved until that request's response headers have arrived, so concurrent callers
 /// (claims, heartbeats, inputs, results, and transcodes) never reach the server out of sequence.
-pub struct WorkerTransport(ConnectionLock, Arc<ServerClock>);
+pub struct WorkerTransport(ConnectionLock, Arc<ServerClock>, Arc<AtomicBool>);
 
 /// A refusal of one task's model, by name. The others carry on.
 fn qualification_refusal(message: &str) -> Option<String> {
@@ -1236,7 +1366,7 @@ impl WorkerTransport {
     {
         let mut connection = self.0.lock_owned().await;
         if ensure_session {
-            connection = ensure_current_owned(connection).await?;
+            connection = ensure_current_owned(connection, self.2.load(Ordering::Acquire)).await?;
         } else {
             connection.resync().await?;
         }
@@ -1271,8 +1401,31 @@ impl WorkerTransport {
     }
     /// Register ready models directly on the server without running fixture qualification.
     /// Returns `Ok(true)` when accepted, `Err("server_http_404" | "server_http_405")` on older servers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn register_ready(&self, model_keys: &[String]) -> Result<bool, String> {
-        let payload = serde_json::json!({ "modelKeys": model_keys }).to_string();
+        self.register_ready_v3(model_keys, None, None, None).await
+    }
+
+    pub(crate) async fn register_ready_v3(
+        &self,
+        model_keys: &[String],
+        _providers: Option<&[String]>,
+        hardware_profile: Option<&DesktopHardwareProfile>,
+        sleeping: Option<bool>,
+    ) -> Result<bool, String> {
+        let protocol_v3 = self.2.load(Ordering::Acquire);
+        let mut payload = serde_json::json!({ "modelKeys": model_keys });
+        if protocol_v3 {
+            payload["protocolVersion"] = 3.into();
+            if let Some(profile) = hardware_profile {
+                payload["hardwareProfile"] =
+                    serde_json::to_value(profile).map_err(|_| "worker_hardware_profile_invalid")?;
+            }
+            if let Some(sleeping) = sleeping {
+                payload["sleepState"] = if sleeping { "sleeping" } else { "awake" }.into();
+            }
+        }
+        let payload = payload.to_string();
         let response = self
             .send_serialized(
                 Method::POST,
@@ -1284,6 +1437,68 @@ impl WorkerTransport {
             )
             .await?;
         Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        model_keys: Option<&[String]>,
+        hardware_profile: Option<&DesktopHardwareProfile>,
+    ) -> Result<bool, String> {
+        let mut payload = serde_json::json!({});
+        if let Some(keys) = model_keys {
+            payload["modelKeys"] = serde_json::json!(keys);
+        }
+        if let Some(profile) = hardware_profile {
+            payload["hardwareProfile"] =
+                serde_json::to_value(profile).map_err(|_| "worker_hardware_profile_invalid")?;
+        }
+        let response = self
+            .send_serialized(
+                Method::POST,
+                "api/desktop/worker/resume",
+                "resume",
+                &payload.to_string(),
+                false,
+                true,
+            )
+            .await?;
+        Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn render_admission(
+        &self,
+        gpu_memory_bytes: Option<u64>,
+        max_concurrent_operations: Option<u32>,
+        engine_digest: Option<&str>,
+        kinds: &[&str],
+    ) -> Result<RenderAdmissionResponse, String> {
+        let mut payload = serde_json::json!({
+            "capabilities": ["render"],
+        });
+        if let Some(vram) = gpu_memory_bytes {
+            payload["gpuMemoryBytes"] = vram.into();
+        }
+        if let Some(conc) = max_concurrent_operations {
+            payload["maxConcurrentOperations"] = conc.into();
+        }
+        if let Some(digest) = engine_digest {
+            payload["engineDigest"] = digest.into();
+        }
+        if !kinds.is_empty() {
+            payload["kinds"] = serde_json::json!(kinds);
+        }
+        let response = self
+            .send_serialized(
+                Method::POST,
+                "api/desktop/worker/render-admission",
+                "render-admission",
+                &payload.to_string(),
+                false,
+                true,
+            )
+            .await?;
+        worker_json(response, 65_536).await
     }
     /// Claim up to `max_tasks` tasks in one call, requesting inline input bytes up to
     /// `inline_input_max_bytes` so thumbnails/text avoid an extra round trip.
@@ -1323,6 +1538,7 @@ impl WorkerTransport {
         if model_keys.is_empty() {
             return Err("worker_models_unavailable".into());
         }
+        let protocol_v3 = self.2.load(Ordering::Acquire);
         let Some(response) = self
             .send_serialized_tracked(
                 Method::POST,
@@ -1350,6 +1566,9 @@ impl WorkerTransport {
                         "maxTasks": effective_max_tasks,
                         "inlineInputMaxBytes": inline_input_max_bytes,
                     });
+                    if protocol_v3 {
+                        payload["protocolVersion"] = 3.into();
+                    }
                     if let Some(slots) = req_slots.filter(|_| concurrent_leases) {
                         payload["slots"] = slots.clamp(1, 64).into();
                     }
@@ -1369,6 +1588,7 @@ impl WorkerTransport {
         } else {
             reply.task.into_iter().collect()
         };
+        let now_ms = self.now().ok();
         for task in &tasks {
             let valid_id = !task.id.is_empty()
                 && task.id.len() <= 128
@@ -1376,10 +1596,37 @@ impl WorkerTransport {
                     .id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            let valid_grant = task.input_grant.as_ref().is_none_or(|grant| {
+                grant.kind == "media-grant"
+                    && grant.bytes > 0
+                    && grant.bytes <= MAX_MEDIA_GRANT_INPUT
+                    && digest_valid(&grant.file_sha256, 64)
+            });
+            let valid_config = serde_json::from_str::<serde_json::Value>(&task.config_json)
+                .is_ok_and(|value| value.is_object());
+            let valid_config_sha = task.config_sha256.as_ref().is_none_or(|sha| {
+                digest_valid(sha, 64) && hash(task.config_json.as_bytes()) == *sha
+            });
+            let valid_input_sha = task
+                .input_sha256
+                .as_ref()
+                .is_none_or(|sha| digest_valid(sha, 64));
+            let expires = millis(&task.expires_at)?;
+            let deadline = millis(&task.execution_deadline)?;
+            let valid_deadlines = deadline >= expires
+                && now_ms
+                    .is_none_or(|now| expires > now && deadline > now && deadline <= now + 720_000);
             if !valid_id
+                || task.model_key.is_empty()
+                || task.model_key.len() > 256
                 || task.max_input_bytes == 0
                 || task.max_input_bytes > MAX_INPUT
                 || task.config_json.len() > 65_536
+                || !valid_config
+                || !valid_config_sha
+                || !valid_input_sha
+                || !valid_deadlines
+                || !valid_grant
             {
                 return Err("worker_claim_invalid".into());
             }
@@ -1387,7 +1634,20 @@ impl WorkerTransport {
         Ok(tasks)
     }
     pub(crate) async fn input_direct(&self, task: &DirectTask) -> Result<Vec<u8>, String> {
-        if let Some(inline) = task.decode_inline_input()? {
+        let grant = task.resolve_media_grant();
+        if let Some(grant) = &grant {
+            if grant.bytes == 0
+                || grant.bytes > MAX_INPUT as u64
+                || !digest_valid(&grant.file_sha256, 64)
+            {
+                return Err(if grant.bytes > MAX_INPUT as u64 {
+                    "worker_input_too_large"
+                } else {
+                    "worker_input_invalid"
+                }
+                .into());
+            }
+        } else if let Some(inline) = task.decode_inline_input()? {
             return Ok(inline);
         }
         let mut response = self
@@ -1430,7 +1690,83 @@ impl WorkerTransport {
         if bytes.is_empty() {
             return Err("worker_input_invalid".into());
         }
+        if let Some(grant) = &grant {
+            if (bytes.len() as u64) != grant.bytes || hash(&bytes) != grant.file_sha256 {
+                return Err("worker_input_invalid".into());
+            }
+        } else {
+            task.verify_input_sha256(&bytes)?;
+        }
         Ok(bytes)
+    }
+    /// Stream a large `media-grant` input (up to 2 GiB) directly to disk without buffering in RAM.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn download_media_grant_to_file(
+        &self,
+        task: &DirectTask,
+        dest: &std::path::Path,
+    ) -> Result<MediaGrantInput, String> {
+        use tokio::io::AsyncWriteExt;
+
+        let grant = task
+            .resolve_media_grant()
+            .ok_or_else(|| "worker_input_invalid".to_owned())?;
+        if grant.bytes == 0
+            || grant.bytes > MAX_MEDIA_GRANT_INPUT
+            || !digest_valid(&grant.file_sha256, 64)
+        {
+            return Err("worker_input_invalid".into());
+        }
+        let mut response = self
+            .send_serialized(
+                Method::GET,
+                &format!("api/desktop/tasks/{}/input", task.id),
+                &format!("input:{}", task.id),
+                "",
+                true,
+                false,
+            )
+            .await?;
+        if !response.status().is_success() {
+            let (status, message) = refused(response).await;
+            return Err(worker_refusal(status, &message));
+        }
+        if let Some(len) = response.content_length() {
+            if len != grant.bytes {
+                return Err("worker_input_invalid".into());
+            }
+        }
+        let std_file = crate::transcode_runner::create_private(dest)
+            .map_err(|_| "worker_input_io_failed".to_owned())?;
+        let mut file = tokio::fs::File::from_std(std_file);
+        let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "worker_input_interrupted")?
+        {
+            let next = written
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "worker_input_too_large".to_owned())?;
+            if next > grant.bytes {
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err("worker_input_too_large".into());
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| "worker_input_io_failed".to_owned())?;
+            hasher.update(&chunk);
+            written = next;
+        }
+        file.flush()
+            .await
+            .map_err(|_| "worker_input_io_failed".to_owned())?;
+        if written != grant.bytes || format!("{:x}", hasher.finalize()) != grant.file_sha256 {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err("worker_input_invalid".into());
+        }
+        Ok(grant)
     }
     pub(crate) async fn heartbeat_direct(&self, task: &mut DirectTask) -> Result<bool, String> {
         let payload = serde_json::json!({ "id": task.id }).to_string();
@@ -1456,11 +1792,106 @@ impl WorkerTransport {
         task: &DirectTask,
         result: &serde_json::Value,
     ) -> Result<bool, String> {
-        if !result.is_object() {
-            return Err("worker_result_invalid".into());
-        }
-        let payload = serde_json::json!({ "result": result }).to_string();
-        if payload.len() > 4 * 1024 * 1024 {
+        self.complete_direct_envelope(task, &DirectResultEnvelope::Json(result))
+            .await
+    }
+
+    pub(crate) async fn complete_direct_envelope(
+        &self,
+        task: &DirectTask,
+        envelope: &DirectResultEnvelope<'_>,
+    ) -> Result<bool, String> {
+        let is_v3 = task.protocol_version == Some(3) || self.2.load(Ordering::Acquire);
+        let max_payload = if is_v3 {
+            MAX_V3_RESULT_PAYLOAD
+        } else {
+            4 * 1024 * 1024
+        };
+        let payload = match envelope {
+            DirectResultEnvelope::Json(result) => {
+                if !result.is_object() {
+                    return Err("worker_result_invalid".into());
+                }
+                if is_v3 && task.protocol_version == Some(3) {
+                    let digest = format!(
+                        "{:x}",
+                        Sha256::digest(
+                            serde_json::to_vec(result).map_err(|_| "worker_result_invalid")?
+                        )
+                    );
+                    serde_json::json!({
+                        "resultKind": "json",
+                        "result": result,
+                        "resultSha256": digest,
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({ "result": result }).to_string()
+                }
+            }
+            DirectResultEnvelope::BinaryBase64 {
+                bytes,
+                mime_type,
+                metadata,
+            } => {
+                if bytes.is_empty() || bytes.len() > MAX_V3_BINARY_RESULT {
+                    return Err("worker_result_too_large".into());
+                }
+                let digest = format!("{:x}", Sha256::digest(bytes));
+                let mut inner = serde_json::json!({
+                    "base64": STANDARD.encode(bytes),
+                    "sha256": digest,
+                    "bytes": bytes.len(),
+                });
+                if let Some(mime) = mime_type {
+                    inner["mimeType"] = (*mime).into();
+                }
+                if let Some(meta) = metadata {
+                    inner["metadata"] = (*meta).clone();
+                }
+                serde_json::json!({
+                    "result": inner,
+                    "resultKind": "binary-base64",
+                    "resultSha256": digest,
+                    "resultBytes": bytes.len(),
+                })
+                .to_string()
+            }
+            DirectResultEnvelope::ArtifactUpload {
+                artifact_id,
+                sha256,
+                bytes,
+                mime_type,
+                metadata,
+            } => {
+                if *bytes == 0
+                    || *bytes > MAX_V3_ARTIFACT_RESULT as u64
+                    || !digest_valid(sha256, 64)
+                {
+                    return Err("worker_result_invalid".into());
+                }
+                let mut inner = serde_json::json!({
+                    "artifactId": artifact_id,
+                    "sha256": sha256,
+                    "bytes": bytes,
+                });
+                if let Some(mime) = mime_type {
+                    inner["mimeType"] = (*mime).into();
+                }
+                if let Some(meta) = metadata {
+                    inner["metadata"] = (*meta).clone();
+                }
+                serde_json::json!({
+                    "result": inner,
+                    "resultKind": "artifact-upload",
+                    "resultSha256": sha256,
+                    "resultBytes": bytes,
+                    "artifactId": artifact_id,
+                })
+                .to_string()
+            }
+        };
+        if payload.len() > max_payload {
             return Err("worker_result_too_large".into());
         }
         let response = self
@@ -1474,6 +1905,184 @@ impl WorkerTransport {
             )
             .await?;
         Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+    }
+
+    async fn upload_task_artifact_chunk(
+        &self,
+        task_id: &str,
+        sequence: u32,
+        artifact_id: Option<&str>,
+        data: &[u8],
+    ) -> Result<TaskArtifactUploadAck, String> {
+        let sha256 = format!("{:x}", Sha256::digest(data));
+        let bytes = data.len();
+        let mut path = format!(
+            "api/desktop/tasks/{task_id}/artifacts/{sequence}?sha256={sha256}&bytes={bytes}"
+        );
+        if let Some(id) = artifact_id {
+            path.push_str(&format!("&artifactId={id}"));
+        }
+        for attempt in 0..3u32 {
+            let mut connection = self.0.lock_owned().await;
+            connection.resync().await?;
+            let (connection, request) = build_request_owned(
+                connection,
+                Method::PUT,
+                path.clone(),
+                format!("artifact:{task_id}:{sequence}"),
+                String::new(),
+                true,
+            )
+            .await?;
+            let request = request
+                .header("content-type", "application/octet-stream")
+                .body(data.to_vec());
+            let sent =
+                tokio::time::timeout(std::time::Duration::from_secs(120), request.send()).await;
+            if let Ok(Ok(ref res)) = sent {
+                if let Some(skew) = transport::clock_skew(res) {
+                    connection.clock.set(skew);
+                }
+            }
+            drop(connection);
+            let response = match sent {
+                Ok(Ok(res)) => res,
+                _ => {
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            150 * u64::from(attempt + 1),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err("worker_request_interrupted".to_owned());
+                }
+            };
+            match worker_json::<TaskArtifactUploadAck>(response, 65_536).await {
+                Ok(ack) => {
+                    if !ack.accepted
+                        || ack.sequence != sequence
+                        || ack.bytes != bytes as u64
+                        || ack.sha256 != sha256
+                        || ack.artifact_id.is_empty()
+                        || artifact_id.is_some_and(|expected| ack.artifact_id != expected)
+                    {
+                        return Err("worker_result_invalid".into());
+                    }
+                    return Ok(ack);
+                }
+                Err(code)
+                    if attempt < 2
+                        && (matches!(code.as_str(), "server_http_408" | "server_http_429")
+                            || code.starts_with("server_http_5")) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        150 * u64::from(attempt + 1),
+                    ))
+                    .await;
+                }
+                Err(code) => return Err(code),
+            }
+        }
+        Err("worker_request_interrupted".into())
+    }
+
+    pub(crate) async fn upload_task_artifact(
+        &self,
+        task_id: &str,
+        sequence: u32,
+        artifact_id: Option<&str>,
+        data: &[u8],
+    ) -> Result<TaskArtifactUploadAck, String> {
+        if data.is_empty() || data.len() > MAX_V3_ARTIFACT_RESULT {
+            return Err("worker_result_too_large".into());
+        }
+        let overall_sha256 = format!("{:x}", Sha256::digest(data));
+        let mut current_artifact_id = artifact_id.map(str::to_owned);
+        let mut last_seq = sequence;
+        for (idx, chunk) in data.chunks(MAX_V3_BINARY_RESULT).enumerate() {
+            let seq = sequence
+                .checked_add(idx as u32)
+                .ok_or("worker_result_invalid")?;
+            let ack = self
+                .upload_task_artifact_chunk(task_id, seq, current_artifact_id.as_deref(), chunk)
+                .await?;
+            if current_artifact_id.is_none() {
+                current_artifact_id = Some(ack.artifact_id);
+            }
+            last_seq = seq;
+        }
+        Ok(TaskArtifactUploadAck {
+            accepted: true,
+            artifact_id: current_artifact_id.ok_or("worker_result_invalid")?,
+            sequence: last_seq,
+            sha256: overall_sha256,
+            bytes: data.len() as u64,
+        })
+    }
+
+    pub(crate) async fn upload_task_artifact_file(
+        &self,
+        task_id: &str,
+        path: &std::path::Path,
+    ) -> Result<TaskArtifactUploadAck, String> {
+        use tokio::io::AsyncReadExt;
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| "worker_result_invalid".to_owned())?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_V3_ARTIFACT_RESULT as u64 {
+            return Err("worker_result_too_large".into());
+        }
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| "worker_result_invalid".to_owned())?;
+        let mut buf = vec![0u8; MAX_V3_BINARY_RESULT];
+        let mut hasher = Sha256::new();
+        let mut total_bytes = 0u64;
+        let mut sequence = 0u32;
+        let mut artifact_id: Option<String> = None;
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = file
+                    .read(&mut buf[filled..])
+                    .await
+                    .map_err(|_| "worker_result_invalid".to_owned())?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let chunk = &buf[..filled];
+            let next_total = total_bytes
+                .checked_add(filled as u64)
+                .ok_or("worker_result_too_large")?;
+            if next_total > MAX_V3_ARTIFACT_RESULT as u64 {
+                return Err("worker_result_too_large".into());
+            }
+            hasher.update(chunk);
+            let ack = self
+                .upload_task_artifact_chunk(task_id, sequence, artifact_id.as_deref(), chunk)
+                .await?;
+            total_bytes = next_total;
+            if artifact_id.is_none() {
+                artifact_id = Some(ack.artifact_id);
+            }
+            sequence = sequence.checked_add(1).ok_or("worker_result_invalid")?;
+        }
+        if total_bytes == 0 {
+            return Err("worker_result_invalid".into());
+        }
+        Ok(TaskArtifactUploadAck {
+            accepted: true,
+            artifact_id: artifact_id.ok_or("worker_result_invalid")?,
+            sequence: sequence.saturating_sub(1),
+            sha256: format!("{:x}", hasher.finalize()),
+            bytes: total_bytes,
+        })
     }
     pub(crate) async fn fail_direct(
         &self,
@@ -1498,12 +2107,34 @@ impl WorkerTransport {
         source: &str,
         provider: &str,
     ) -> Result<serde_json::Value, String> {
-        let concurrent_leases = self.0.lock().await.concurrent_leases;
-        // Protocol 2: the reply carries the server's catalogue profile of each model it selected.
-        let mut payload = serde_json::json!({"runtimeSourceRevision":source,"provider":provider,"protocolVersion":2});
+        self.model_inventory_v3(source, provider, None).await
+    }
+
+    pub(crate) async fn model_inventory_v3(
+        &self,
+        source: &str,
+        provider: &str,
+        hardware_profile: Option<&DesktopHardwareProfile>,
+    ) -> Result<serde_json::Value, String> {
+        let (concurrent_leases, protocol_v3) = (
+            self.0.lock().await.concurrent_leases,
+            self.2.load(Ordering::Acquire),
+        );
+        let protocol_version = if protocol_v3 { 3 } else { 2 };
+        let mut payload = serde_json::json!({
+            "runtimeSourceRevision": source,
+            "provider": provider,
+            "protocolVersion": protocol_version,
+        });
         if concurrent_leases {
             // The reply then says how many tasks of each kind may run at once here.
             payload["concurrentLeases"] = true.into();
+        }
+        if protocol_v3 {
+            if let Some(profile) = hardware_profile {
+                payload["hardwareProfile"] =
+                    serde_json::to_value(profile).map_err(|_| "worker_hardware_profile_invalid")?;
+            }
         }
         let payload = payload.to_string();
         let response = self
@@ -1569,7 +2200,7 @@ impl WorkerTransport {
     }
     pub(crate) async fn maintain_session(&self) -> Result<(), String> {
         let connection = self.0.lock_owned().await;
-        let _ = ensure_current_owned(connection).await?;
+        let _ = ensure_current_owned(connection, self.2.load(Ordering::Acquire)).await?;
         Ok(())
     }
     /// The server's time now, in milliseconds: this computer's clock corrected by what the
@@ -1597,9 +2228,21 @@ impl WorkerTransport {
         self.0.get_mut().concurrent_leases = supported;
         self
     }
+    pub(crate) fn with_protocol_v3(self, supported: bool) -> Self {
+        self.2.store(supported, Ordering::Release);
+        self
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn is_protocol_v3(&self) -> bool {
+        self.2.load(Ordering::Acquire)
+    }
     fn over(connection: Connection) -> Self {
         let clock = connection.clock.clone();
-        Self(ConnectionLock::new(connection), clock)
+        Self(
+            ConnectionLock::new(connection),
+            clock,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
     #[cfg(test)]
     pub(crate) async fn next_sequence(&self) -> u32 {
@@ -1684,7 +2327,8 @@ impl WorkerTransport {
         if payload.len() > 4 * 1024 * 1024 {
             return Err("worker_payload_invalid".into());
         }
-        let connection = ensure_current_owned(self.0.lock_owned().await).await?;
+        let connection =
+            ensure_current_owned(self.0.lock_owned().await, self.2.load(Ordering::Acquire)).await?;
         let (connection, response) = request_owned(
             connection,
             Method::POST,
@@ -1813,7 +2457,7 @@ impl WorkerTransport {
         connection.resync().await?;
         let at = connection.now()?;
         let keys = claim_models(qualifications, &connection.worker, at)?;
-        let connection = ensure_current_owned(connection).await?;
+        let connection = ensure_current_owned(connection, self.2.load(Ordering::Acquire)).await?;
         claim_models(qualifications, &connection.worker, connection.now()?)?;
         let mut payload = serde_json::json!({"modelKeys":keys,"waitMs":wait_ms.min(20_000)});
         if let Some(slots) = slots.filter(|_| connection.concurrent_leases) {

@@ -14,10 +14,10 @@ on:
         type: string
         required: true
       accelerated:
-        description: 'GPU packs: default = CoreML in the macos-aarch64 pack, plus the CUDA and OpenVINO packs for Windows and Linux x86_64 as downloadable release parts; none = processor only; cuda-ort / openvino-ort = the processor pack plus only that downloadable pack'
+        description: 'GPU packs: default = CoreML in the macos-aarch64 pack, plus CUDA and OpenVINO packs for Windows and Linux x86_64; none = processor only; cuda-ort / openvino-ort / rocm-ort / pro-gpu-cuda / pro-gpu-mps = specific downloadable pack; all = standard + optional Pro GPU & ROCm packs'
         type: choice
         default: default
-        options: [default, none, cuda-ort, openvino-ort]
+        options: [default, none, cuda-ort, openvino-ort, rocm-ort, pro-gpu-cuda, pro-gpu-mps, all]
 permissions:
   contents: read
 concurrency:
@@ -121,7 +121,7 @@ jobs:
       # (no host-specific CPU flags); it must report the 9-character commit and build number Library and
       # Desktop require (docs/qwen-description-qualification.md).
       - name: Build the pinned llama-server for photo descriptions
-        if: matrix.profile == 'cpu-ort'
+        if: contains(fromJSON('["cpu-ort", "coreml-ort", "cuda-ort", "openvino-ort", "rocm-ort", "pro-gpu-cuda", "pro-gpu-mps"]'), matrix.profile)
         shell: bash
         run: |
           set -euo pipefail
@@ -131,13 +131,57 @@ jobs:
           git -C "$llama" checkout -q FETCH_HEAD
           git -C "$llama" config core.abbrev 9
           cmake=(uvx --from cmake==3.31.6 cmake)
+          metal_flag='-DGGML_METAL=OFF'
+          gpu_flags=()
+          case "${{ matrix.profile }}" in
+            coreml-ort|pro-gpu-mps)
+              metal_flag='-DGGML_METAL=ON'
+              ;;
+            cuda-ort|pro-gpu-cuda)
+              gpu_flags=('-DGGML_CUDA=ON' '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static')
+              if [ "$RUNNER_OS" = Linux ]; then
+                curl -fsSL -o "$RUNNER_TEMP/cuda-keyring.deb" \
+                  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+                sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+                sudo apt-get update -qq
+                sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9 libcublas-dev-12-9
+                gpu_flags+=('-DCUDAToolkit_ROOT=/usr/local/cuda-12.9' "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,\$ORIGIN")
+              elif [ "$RUNNER_OS" = Windows ]; then
+                cuda_installer="$RUNNER_TEMP/cuda_12.9.0_windows_network.exe"
+                curl -fsSL -o "$cuda_installer" \
+                  https://developer.download.nvidia.com/compute/cuda/12.9.0/network_installers/cuda_12.9.0_windows_network.exe
+                "$cuda_installer" -s nvcc_12.9 cudart_12.9 cublas_dev_12.9
+                cuda_root="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9"
+                export PATH="$cuda_root/bin:$PATH"
+                gpu_flags+=("-DCUDAToolkit_ROOT=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9")
+              fi
+              ;;
+            openvino-ort|rocm-ort)
+              gpu_flags=('-DGGML_VULKAN=ON')
+              if [ "$RUNNER_OS" = Linux ]; then
+                curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+                echo "deb https://packages.lunarg.com/vulkan/1.3.296 jammy main" | sudo tee /etc/apt/sources.list.d/lunarg-vulkan-jammy.list >/dev/null
+                sudo apt-get update -qq
+                sudo apt-get install -y --no-install-recommends libvulkan-dev shaderc vulkan-headers
+                gpu_flags+=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,\$ORIGIN")
+              elif [ "$RUNNER_OS" = Windows ]; then
+                vk_installer="$RUNNER_TEMP/VulkanSDK-1.3.296.0-Installer.exe"
+                curl -fsSL -o "$vk_installer" \
+                  https://sdk.lunarg.com/sdk/download/1.3.296.0/windows/VulkanSDK-1.3.296.0-Installer.exe
+                "$vk_installer" --accept-licenses --default-answer --confirm-command install
+                export VULKAN_SDK="C:/VulkanSDK/1.3.296.0"
+                export PATH="/c/VulkanSDK/1.3.296.0/Bin:$PATH"
+              fi
+              ;;
+          esac
           options=(
-            '-DCMAKE_BUILD_TYPE=Release' '-DBUILD_SHARED_LIBS=OFF' '-DGGML_NATIVE=OFF' '-DGGML_METAL=OFF'
+            '-DCMAKE_BUILD_TYPE=Release' '-DBUILD_SHARED_LIBS=OFF' '-DGGML_NATIVE=OFF' "$metal_flag"
             '-DLLAMA_OPENSSL=OFF' '-DLLAMA_CURL=OFF' '-DLLAMA_USE_PREBUILT_UI=OFF' '-DLLAMA_BUILD_NUMBER=11146'
             '-DLLAMA_BUILD_TESTS=OFF' '-DLLAMA_BUILD_EXAMPLES=OFF'
             # Only the executable is staged: no OpenMP runtime beside it, and on Windows the static
             # C runtime (the launcher's PATH is System32 alone).
             '-DGGML_OPENMP=OFF' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
+            "${gpu_flags[@]}"
           )
           "${cmake[@]}" -S "$llama" -B "$llama/build" "${options[@]}"
           "${cmake[@]}" --build "$llama/build" --config Release --target llama-server --parallel 4
@@ -146,6 +190,35 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then name="llama-server.exe"; else name="llama-server"; fi
           built="$(find "$llama/build/bin" -name "$name" -type f | head -n 1)"
           cp "$built" "$out/$name"
+          if [[ "${{ matrix.profile }}" == cuda-ort || "${{ matrix.profile }}" == pro-gpu-cuda ]]; then
+            if [ "$RUNNER_OS" = Linux ]; then
+              for soname in libcublas.so.12 libcublasLt.so.12; do
+                src="/usr/local/cuda-12.9/targets/x86_64-linux/lib/$soname"
+                if [ ! -e "$src" ]; then src="/usr/local/cuda-12.9/lib64/$soname"; fi
+                cp -L "$src" "$out/$soname"
+                chmod 755 "$out/$soname"
+                patchelf --set-rpath "\$ORIGIN" "$out/$soname"
+              done
+              patchelf --set-rpath "\$ORIGIN" "$out/$name"
+            elif [ "$RUNNER_OS" = Windows ]; then
+              cuda_bin="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin"
+              for dll in cublas64_12.dll cublasLt64_12.dll; do
+                cp "$cuda_bin/$dll" "$out/$dll"
+              done
+            fi
+          elif [[ "${{ matrix.profile }}" == openvino-ort || "${{ matrix.profile }}" == rocm-ort ]]; then
+            if [ "$RUNNER_OS" = Linux ]; then
+              vk_src="$(ldconfig -p | awk '/libvulkan\.so\.1/{print $NF; exit}')"
+              if [ -z "$vk_src" ] || [ ! -e "$vk_src" ]; then
+                echo "Missing libvulkan.so.1 for Linux Vulkan llama-server" >&2
+                exit 1
+              fi
+              cp -L "$vk_src" "$out/libvulkan.so.1"
+              chmod 755 "$out/libvulkan.so.1"
+              patchelf --set-rpath "\$ORIGIN" "$out/libvulkan.so.1"
+              patchelf --set-rpath "\$ORIGIN" "$out/$name"
+            fi
+          fi
           cp "$llama/LICENSE" "$out/LICENSE"
           "$out/$name" --version 2>&1 | grep -E 'build 11146, commit 7fe450e19'
           echo "QWEN_RUNTIME=$out" >> "$GITHUB_ENV"
@@ -214,6 +287,39 @@ jobs:
           import tarfile
           with tarfile.open('unsigned-download/runtime-unsigned.tar') as archive:
               archive.extractall('candidate', filter='data')
+      - name: Verify Apple runtime and sign its embedded code before sealing the inventory
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RUNTIME_TARGET: ${{ matrix.target }}
+          RUNTIME_EPOCH: ${{ inputs.epoch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { checkFactoryInputs } from './tools/factory_runtime.mjs';
+          import { verifyUnsignedAccelerated, verifyUnsignedCandidate } from './tools/sign_runtime.mjs';
+          await checkFactoryInputs('candidate', process.env.RUNTIME_TARGET, Number(process.env.RUNTIME_EPOCH));
+          await verifyUnsignedCandidate('candidate');
+          if (!(await verifyUnsignedAccelerated('candidate'))) throw new Error('runtime_accelerated_manifest_missing');
+          JS
+          bash tools/import_apple_certificate.sh
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+          python tools/sign_macos_runtime.py candidate
+      - name: Remove Apple signing material
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/desktop.provisionprofile"
+          if [ -f "$RUNNER_TEMP/desktop-release.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/desktop-release.keychain-db"; fi
+          if [ -f "$RUNNER_TEMP/keychain-search-list" ]; then
+            kept=()
+            while IFS= read -r item; do [ -n "$item" ] && [ -e "$item" ] && kept+=("$item"); done < "$RUNNER_TEMP/keychain-search-list"
+            security list-keychains -d user -s ${kept[@]+"${kept[@]}"}
+            rm -f "$RUNNER_TEMP/keychain-search-list"
+          fi
       - name: Sign the accelerated manifest, cut the pack into release parts and sign its delivery manifest
         env:
           FACTORY_PRIVATE_KEY: ${{ secrets.DESKTOP_RELEASE_ED25519_PRIVATE_KEY }}
@@ -294,9 +400,10 @@ jobs:
           set -euo pipefail
           node --input-type=module <<'JS'
           import { checkFactoryInputs } from './tools/factory_runtime.mjs';
-          import { verifyUnsignedCandidate } from './tools/sign_runtime.mjs';
+          import { verifyUnsignedAccelerated, verifyUnsignedCandidate } from './tools/sign_runtime.mjs';
           await checkFactoryInputs('candidate', process.env.RUNTIME_TARGET, Number(process.env.RUNTIME_EPOCH));
           await verifyUnsignedCandidate('candidate');
+          if (!(await verifyUnsignedAccelerated('candidate'))) throw new Error('runtime_accelerated_manifest_missing');
           JS
           bash tools/import_apple_certificate.sh
           unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
@@ -318,6 +425,7 @@ jobs:
         env:
           FACTORY_PRIVATE_KEY: ${{ secrets.DESKTOP_RELEASE_ED25519_PRIVATE_KEY }}
           RUNTIME_TARGET: ${{ matrix.target }}
+          RUNTIME_PROFILE: ${{ matrix.profile }}
           RUNTIME_EPOCH: ${{ inputs.epoch }}
         shell: bash
         run: |

@@ -137,7 +137,7 @@ function checkedDelivery(raw, signature, trust, approved) {
   }
   if (
     total !== delivery.bytes ||
-    delivery.bytes > 16 * 1024 ** 3 ||
+    delivery.bytes > 32 * 1024 ** 3 ||
     delivery.bytes <= delivery.manifestBytes + 64
   )
     fail("accelerated_pack_manifest_invalid");

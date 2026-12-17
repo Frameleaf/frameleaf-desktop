@@ -37,6 +37,9 @@ ACCELERATED_TARGETS = {
     "CoreMLExecutionProvider": {("macos", "aarch64")},
     "CUDAExecutionProvider": {("windows", "x86_64"), ("linux", "x86_64")},
     "OpenVINOExecutionProvider": {("windows", "x86_64"), ("linux", "x86_64")},
+    "MIGraphXExecutionProvider": {("linux", "x86_64")},
+    "ProGpuCuda": {("windows", "x86_64"), ("linux", "x86_64")},
+    "ProGpuMps": {("macos", "aarch64")},
 }
 # The server's lock takes onnxruntime-gpu from this explicit index (`onnxruntime-cuda12` in its
 # pyproject.toml): the CUDA 12 build, which PyPI no longer carries. Only that one package is
@@ -47,7 +50,10 @@ CUDA_FEED = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onn
 # `desktop-cuda` and `desktop-openvino` extras lock: the versions each provider library was built
 # against. A container has them in its image; a desktop has no installation of them.
 # Packages taken from an index of their own, as the server's lock does.
-FEED_PACKAGES = {"CUDAExecutionProvider": ("onnxruntime-gpu", CUDA_FEED)}
+FEED_PACKAGES = {
+    "CUDAExecutionProvider": ("onnxruntime-gpu", CUDA_FEED),
+    "ProGpuCuda": ("onnxruntime-gpu", CUDA_FEED),
+}
 
 
 
@@ -55,10 +61,9 @@ class BuildError(RuntimeError):
     pass
 
 
-# Server-only features (image description via torch/transformers, Studio captions via Whisper)
-# and the GUI OpenCV that rapidocr drags in beside headless; the desktop runs CLIP/OCR/face on
-# onnxruntime only. Every import of these in the ML package is optional. ~450 MB per platform.
-DESKTOP_UNUSED = ("torch", "torchvision", "transformers", "faster-whisper", "opencv-python")
+# Server-only features (image description via torch/transformers) and the GUI OpenCV that
+# rapidocr drags in beside headless; keep faster-whisper so speech workloads run cleanly.
+DESKTOP_UNUSED = ("torch", "torchvision", "transformers", "opencv-python")
 
 
 def sha256(path: Path) -> str:
@@ -416,13 +421,18 @@ def pinned_requirements(text: str, pins: dict[str, dict[str, str]]) -> str:
     return text
 
 
-def dependency_indexes(system: str, architecture: str) -> list[str]:
-    # Linux CPU wheels use the dedicated feed; keep Windows/macOS on their locked PyPI wheels.
+def dependency_indexes(system: str, architecture: str, provider: str = "") -> list[str]:
+    # Linux wheels use the dedicated PyTorch CPU or CUDA feed; keep Windows/macOS on PyPI.
     indexes = ["--default-index", "https://pypi.org/simple"]
     if system == "linux" and architecture in {"x86_64", "aarch64"}:
+        wheel_index = (
+            "https://download.pytorch.org/whl/cu126"
+            if provider == "ProGpuCuda"
+            else "https://download.pytorch.org/whl/cpu"
+        )
         indexes += [
             "--index",
-            "https://download.pytorch.org/whl/cpu",
+            wheel_index,
             "--index-strategy",
             "unsafe-best-match",
         ]
@@ -468,6 +478,21 @@ def stage_qwen_binary(source: Path, expected: str, site: Path, notices: Path, sy
     if sha256(destination) != expected:
         raise BuildError("runtime_qwen_binary_digest_mismatch")
     destination.chmod(0o755)
+    for entry in sorted(source.iterdir()):
+        if entry.name in {executable, "LICENSE"}:
+            continue
+        is_runtime_lib = (
+            (system == "windows" and entry.name.lower().endswith(".dll"))
+            or (system == "linux" and ".so" in entry.name)
+        )
+        if not is_runtime_lib:
+            continue
+        info = regular(entry)
+        if not stat.S_ISREG(info.st_mode):
+            raise BuildError("runtime_qwen_input_invalid")
+        copied = destination.parent / entry.name
+        shutil.copyfile(entry, copied)
+        copied.chmod(0o755)
     shutil.copyfile(license_file, notices / "llama.cpp-LICENSE.txt")
     return destination
 
@@ -581,7 +606,16 @@ def build(
     }.get(platform.machine(), "unsupported")
     if f"{system}-{architecture}" not in profile["targets"]:
         raise BuildError("runtime_target_unqualified")
-    if qwen is not None and (profile_name != "cpu-ort"):
+    qwen_capable = {
+        "cpu-ort",
+        "coreml-ort",
+        "cuda-ort",
+        "openvino-ort",
+        "rocm-ort",
+        "pro-gpu-cuda",
+        "pro-gpu-mps",
+    }
+    if qwen is not None and profile_name not in qwen_capable:
         raise BuildError("runtime_qwen_target_unqualified")
     # The processor manifest of an accelerated pack is the processor provider of the same
     # payload: the cpu-ort dependency set itself for CoreML, and for CUDA and OpenVINO the
@@ -679,7 +713,7 @@ def build(
             "export",
             "--frozen",
             "--extra",
-            profile["extra"],
+            profile.get("uvExtra", profile["extra"]),
             "--no-dev",
             "--no-emit-project",
             "--no-header",
@@ -687,10 +721,15 @@ def build(
         # The full lock still pins the setuptools that builds ANTLR, even once torch is pruned.
         locked = work / "locked-requirements.txt"
         run([*export, "--output-file", locked], cwd=ml, env=env)
+        pruned = (
+            ()
+            if profile_name in {"pro-gpu-cuda", "pro-gpu-mps"}
+            else DESKTOP_UNUSED
+        )
         run(
             [
                 *export,
-                *(arg for name in DESKTOP_UNUSED for arg in ("--prune", name)),
+                *(arg for name in pruned for arg in ("--prune", name)),
                 "--output-file",
                 requirements,
             ],
@@ -782,7 +821,7 @@ def build(
                     if build_tools.stat().st_size
                     else []
                 ),
-                *dependency_indexes(system, architecture),
+                *dependency_indexes(system, architecture, profile["provider"]),
                 "-r",
                 usual,
             ],
@@ -920,11 +959,29 @@ def build(
                 env=smoke_env,
             )
         )
+        backend_provider = {
+            "ProGpuCuda": "CUDAExecutionProvider",
+            "ProGpuMps": CPU_PROVIDER,
+        }.get(profile["provider"], profile["provider"])
+        providers = set(smoke["providers"])
         if (
             Path(smoke["prefix"]).resolve() != (payload / "python").resolve()
-            or not {profile["provider"], CPU_PROVIDER} <= set(smoke["providers"])
+            or CPU_PROVIDER not in providers
+            or (backend_provider not in providers and profile["provider"] not in providers)
         ):
             raise BuildError("runtime_relocation_failed")
+        if profile["provider"] in {"ProGpuCuda", "ProGpuMps"}:
+            run(
+                [
+                    executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    f"import {module_namespace}.video_restoration",
+                ],
+                cwd=work,
+                env=smoke_env,
+            )
         if ffmpeg_receipt:
             # From its final place, like the interpreter above.
             banner = run([payload / ffmpeg_receipt["entryPoint"], "-version"], cwd=work, env=smoke_env)

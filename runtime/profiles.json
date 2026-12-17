@@ -13,7 +13,7 @@
         "linux-x86_64",
         "linux-aarch64"
       ],
-      "sourceRevision": "ea52acac2cef1bf4e6ba1c8d07f625185ac1194d",
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
       "targetPins": {
         "macos-x86_64": {
           "onnxruntime": {
@@ -45,7 +45,7 @@
       "targets": [
         "macos-aarch64"
       ],
-      "sourceRevision": "172bdf687cba1f0a041a9c6d92497af355d4896c"
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
     },
     "cuda-ort": {
       "python": "3.12.13",
@@ -56,7 +56,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "172bdf687cba1f0a041a9c6d92497af355d4896c"
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
     },
     "openvino-ort": {
       "python": "3.12.13",
@@ -67,7 +67,42 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "172bdf687cba1f0a041a9c6d92497af355d4896c"
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+    },
+    "rocm-ort": {
+      "python": "3.12.13",
+      "uv": "0.11.2",
+      "extra": "rocm",
+      "provider": "MIGraphXExecutionProvider",
+      "optional": true,
+      "targets": [
+        "linux-x86_64"
+      ],
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+    },
+    "pro-gpu-cuda": {
+      "python": "3.12.13",
+      "uv": "0.11.2",
+      "extra": "cuda",
+      "provider": "ProGpuCuda",
+      "optional": true,
+      "targets": [
+        "windows-x86_64",
+        "linux-x86_64"
+      ],
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+    },
+    "pro-gpu-mps": {
+      "python": "3.12.13",
+      "uv": "0.11.2",
+      "extra": "pro-gpu-mps",
+      "uvExtra": "cpu",
+      "provider": "ProGpuMps",
+      "optional": true,
+      "targets": [
+        "macos-aarch64"
+      ],
+      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
     }
   }
 }

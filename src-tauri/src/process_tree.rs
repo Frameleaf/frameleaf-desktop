@@ -148,8 +148,13 @@ impl ProcessIdentity {
 }
 
 pub fn configure(command: &mut Command) {
+    configure_with_flags(command, 0);
+}
+
+fn configure_with_flags(command: &mut Command, extra_windows_flags: u32) {
     #[cfg(unix)]
     {
+        let _ = extra_windows_flags;
         use std::os::unix::process::CommandExt;
         command.process_group(0);
         // A single bounded ML job must yield CPU time to foreground applications.
@@ -169,8 +174,60 @@ pub fn configure(command: &mut Command) {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(
-            0x08000000 | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,
+            0x08000000
+                | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS
+                | extra_windows_flags,
         );
+    }
+}
+
+/// Spawn `command` with process-tree ownership established BEFORE the child executes user code:
+/// Unix places the child in a dedicated process group before `execve`; Windows spawns suspended,
+/// attaches the kill-on-close Job Object, and only then resumes the child process.
+pub(crate) fn spawn_attached(command: &mut Command) -> Result<(Child, ProcessTree), String> {
+    #[cfg(unix)]
+    {
+        configure_with_flags(command, 0);
+        let mut child = command
+            .spawn()
+            .map_err(|_| "runtime_process_launch_failed".to_owned())?;
+        match ProcessTree::attach(&child) {
+            Ok(tree) => Ok((child, tree)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(err)
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtResumeProcess(process_handle: *mut core::ffi::c_void) -> i32;
+        }
+        configure_with_flags(
+            command,
+            windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+        );
+        let mut child = command
+            .spawn()
+            .map_err(|_| "runtime_process_launch_failed".to_owned())?;
+        let tree = match ProcessTree::attach(&child) {
+            Ok(tree) => tree,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        let status = unsafe { NtResumeProcess(child.as_raw_handle()) };
+        if status < 0 {
+            let _ = tree.terminate_and_confirm(&mut child, std::time::Duration::from_secs(2));
+            return Err("runtime_process_owner_failed".into());
+        }
+        Ok((child, tree))
     }
 }
 impl ProcessTree {
@@ -378,6 +435,42 @@ impl ProcessTree {
                     1,
                 );
             }
+        }
+    }
+
+    /// Terminate the owned process tree (leader + every descendant) and wait up to `timeout`
+    /// until no processes remain in the group/job and the leader has been reaped.
+    pub(crate) fn terminate_and_confirm(
+        &self,
+        child: &mut Child,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let deadline = std::time::Instant::now() + timeout;
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            loop {
+                let rc = unsafe { libc::kill(-self.0, 0) };
+                if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("runtime_process_shutdown_unconfirmed".into());
+                }
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let res = self.terminate_confirmed(timeout);
+            let _ = child.wait();
+            res
         }
     }
 }

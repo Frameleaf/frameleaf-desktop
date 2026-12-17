@@ -15,6 +15,55 @@ pub(crate) enum Pass {
     Second,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Mp4,
+    Mov,
+    Webm,
+    Jpg,
+}
+
+impl OutputFormat {
+    pub(crate) fn from_studio(value: Option<&str>, kind: &str) -> Result<Self, String> {
+        if kind == "studio_preview" {
+            return Ok(Self::Jpg);
+        }
+        match value.unwrap_or("mp4") {
+            "mp4" => Ok(Self::Mp4),
+            "mov" | "quicktime" => Ok(Self::Mov),
+            "webm" => Ok(Self::Webm),
+            _ => Err("render_settings_invalid".into()),
+        }
+    }
+
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Jpg => "jpg",
+        }
+    }
+
+    pub(crate) fn ffmpeg_muxer(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Jpg => "mjpeg",
+        }
+    }
+
+    pub(crate) fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::Mov => "video/quicktime",
+            Self::Webm => "video/webm",
+            Self::Jpg => "image/jpeg",
+        }
+    }
+}
+
 fn number(value: &str, low: u32, high: u32) -> bool {
     !value.is_empty()
         && value.len() <= 7
@@ -53,17 +102,40 @@ fn tone_map(value: &str) -> bool {
             )
     })
 }
-/// Only `scale`, `format` and `tonemapx`, each once. None of them can name a file.
+fn valid_vaapi_device(value: &str) -> bool {
+    value.strip_prefix("/dev/dri/renderD").is_some_and(|rest| {
+        rest.len() == 3
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && rest.parse::<u16>().is_ok_and(|n| (120..=199).contains(&n))
+    })
+}
+
+fn safe_vaapi_scale(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'=' | b'-'))
+}
+
+/// Only `scale`, `format`, `hwupload`, `scale_vaapi`, and `tonemapx`, each once. None can name a file.
 fn filters(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
     let mut seen = BTreeSet::new();
     value.split(',').all(|filter| {
+        if filter == "hwupload" {
+            return seen.insert("hwupload");
+        }
         let Some((name, options)) = filter.split_once('=') else {
             return false;
         };
         seen.insert(name)
             && match name {
                 "scale" => scale(options),
-                "format" => options == "yuv420p",
+                "format" => matches!(options, "yuv420p" | "nv12" | "p010"),
+                "scale_vaapi" => safe_vaapi_scale(options),
                 "tonemapx" => tone_map(options),
                 _ => false,
             }
@@ -76,9 +148,58 @@ fn params(value: &str, allowed: impl Fn(&str, &str) -> bool) -> bool {
             .is_some_and(|(key, item)| seen.insert(key) && allowed(key, item))
     })
 }
+pub(crate) fn is_hardware_encoder_args(output_options: &[String]) -> bool {
+    output_options.windows(2).any(|pair| {
+        pair[0] == "-c:v"
+            && (pair[1].ends_with("_videotoolbox")
+                || pair[1].ends_with("_nvenc")
+                || pair[1].ends_with("_qsv")
+                || pair[1].ends_with("_vaapi")
+                || pair[1].ends_with("_amf"))
+    })
+}
+
+fn input_value_allowed(flag: &str, value: &str) -> Option<bool> {
+    Some(match flag {
+        "-hwaccel" => matches!(
+            value,
+            "cuda" | "qsv" | "videotoolbox" | "vaapi" | "d3d11va" | "dxva2" | "auto"
+        ),
+        "-hwaccel_output_format" => {
+            matches!(
+                value,
+                "cuda" | "qsv" | "vaapi" | "videotoolbox_vld" | "nv12" | "p010"
+            )
+        }
+        "-vaapi_device" => valid_vaapi_device(value),
+        _ => return None,
+    })
+}
+
 fn value_allowed(flag: &str, value: &str) -> Option<bool> {
     Some(match flag {
-        "-c:v" => ["libx264", "libx265", "vp9", "libsvtav1", "copy"].contains(&value),
+        "-c:v" => [
+            "libx264",
+            "libx265",
+            "vp9",
+            "libsvtav1",
+            "copy",
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_qsv",
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_vaapi",
+            "hevc_vaapi",
+            "av1_vaapi",
+            "h264_amf",
+            "hevc_amf",
+            "av1_amf",
+        ]
+        .contains(&value),
         "-c:a" => ["aac", "libopus", "mp3", "pcm_s16le", "copy"].contains(&value),
         "-map" => stream(value),
         "-map_metadata" => value == "-1",
@@ -98,12 +219,31 @@ fn value_allowed(flag: &str, value: &str) -> Option<bool> {
                 "veryfast",
                 "superfast",
                 "ultrafast",
+                "p1",
+                "p2",
+                "p3",
+                "p4",
+                "p5",
+                "p6",
+                "p7",
             ]
             .contains(&value)
                 || number(value, 4, 12)
         }
+        "-tune" => ["hq", "ll", "ull"].contains(&value),
+        "-rc" => ["vbr", "cbr", "constqp", "cqp", "vbr_peak"].contains(&value),
+        "-rc_mode" => ["CQP", "CBR", "VBR"].contains(&value),
+        "-quality" => ["speed", "balanced", "quality"].contains(&value),
+        "-profile:v" => ["main", "high", "main10"].contains(&value),
+        "-pix_fmt" => ["yuv420p", "nv12", "p010le"].contains(&value),
+        "-allow_sw" | "-realtime" | "-look_ahead" | "-spatial-aq" | "-temporal-aq" => {
+            matches!(value, "0" | "1")
+        }
+        "-cq" => number(value, 0, 51),
+        "-qp" | "-qp_i" | "-qp_p" => number(value, 0, 52),
+        "-global_quality" => number(value, 1, 51),
         "-cpu-used" => number(value, 0, 5),
-        "-crf" | "-q:v" => number(value, 0, 63),
+        "-crf" | "-q:v" => number(value, 0, 100),
         "-b:v" | "-minrate" | "-maxrate" | "-bufsize" => bitrate(value),
         "-threads" => number(value, 1, 1024),
         "-row-mt" => value == "1",
@@ -133,11 +273,25 @@ fn value_allowed(flag: &str, value: &str) -> Option<bool> {
     })
 }
 
-/// The server's options, checked. A software command has no input options at all.
-pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String>, String> {
+/// Validate input options (strictly whitelisted hwaccel flags) and output options (`SPEC.md` §2.4.B).
+pub(crate) fn validate_split(
+    input: &[String],
+    output: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
     let refused = || "transcode_options_refused".to_string();
-    if !input.is_empty() || output.len() > MAX_OPTIONS || !output.len().is_multiple_of(2) {
+    if input.len() > 12
+        || !input.len().is_multiple_of(2)
+        || output.len() > MAX_OPTIONS
+        || !output.len().is_multiple_of(2)
+    {
         return Err(refused());
+    }
+    let mut seen_input = BTreeSet::new();
+    for pair in input.as_chunks::<2>().0 {
+        let (flag, value) = (pair[0].as_str(), pair[1].as_str());
+        if input_value_allowed(flag, value) != Some(true) || !seen_input.insert(flag) {
+            return Err(refused());
+        }
     }
     let mut seen = BTreeSet::new();
     let mut maps = 0;
@@ -155,16 +309,119 @@ pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String
     if !(1..=2).contains(&maps) || !seen.contains("-c:v") || !seen.contains("-c:a") {
         return Err(refused());
     }
-    Ok(output.to_vec())
+    Ok((input.to_vec(), output.to_vec()))
+}
+
+pub(crate) fn validate_split_for_format(
+    input: &[String],
+    output: &[String],
+    format: OutputFormat,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let refused = || "transcode_options_refused".to_string();
+    if format == OutputFormat::Jpg {
+        if input.len() > 12
+            || !input.len().is_multiple_of(2)
+            || output.len() > MAX_OPTIONS
+            || !output.len().is_multiple_of(2)
+        {
+            return Err(refused());
+        }
+        let mut seen_input = BTreeSet::new();
+        for pair in input.as_chunks::<2>().0 {
+            let (flag, value) = (pair[0].as_str(), pair[1].as_str());
+            if input_value_allowed(flag, value) != Some(true) || !seen_input.insert(flag) {
+                return Err(refused());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut maps = 0;
+        for pair in output.as_chunks::<2>().0 {
+            let (flag, value) = (pair[0].as_str(), pair[1].as_str());
+            let allowed = match flag {
+                "-c:v" => value == "mjpeg",
+                "-frames:v" => value == "1",
+                "-q:v" => number(value, 1, 31),
+                "-pix_fmt" => matches!(value, "yuvj420p" | "yuvj422p" | "yuvj444p" | "yuv420p"),
+                "-vf" => filters(value),
+                "-map" => stream(value),
+                "-map_metadata" => value == "-1",
+                "-fps_mode" => value == "passthrough",
+                "-v" => value == "verbose",
+                "-threads" => number(value, 1, 1024),
+                _ => false,
+            };
+            if !allowed {
+                return Err(refused());
+            }
+            if flag == "-map" {
+                maps += 1;
+            } else if !seen.insert(flag) {
+                return Err(refused());
+            }
+        }
+        if maps > 1 {
+            return Err(refused());
+        }
+        return Ok((input.to_vec(), output.to_vec()));
+    }
+    let (validated_in, validated_out) = validate_split(input, output)?;
+    for pair in validated_out.as_chunks::<2>().0 {
+        let flag = pair[0].as_str();
+        if flag == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            return Err(refused());
+        }
+        if flag == "-tag:v" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            return Err(refused());
+        }
+    }
+    Ok((validated_in, validated_out))
+}
+
+/// The server's options, checked.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String>, String> {
+    validate_split(input, output).map(|(_, out)| out)
 }
 
 /// The whole command line. No shell is involved, and only this function names a path.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ffmpeg_args(
     input: &Path,
     output: &Path,
     pass_log: &Path,
     options: &[String],
     pass: Pass,
+) -> Vec<OsString> {
+    ffmpeg_args_with_input(input, output, pass_log, &[], options, pass)
+}
+
+pub(crate) fn ffmpeg_args_with_input(
+    input: &Path,
+    output: &Path,
+    pass_log: &Path,
+    input_options: &[String],
+    options: &[String],
+    pass: Pass,
+) -> Vec<OsString> {
+    ffmpeg_args_with_format(
+        input,
+        output,
+        pass_log,
+        input_options,
+        options,
+        pass,
+        OutputFormat::Mp4,
+    )
+}
+
+pub(crate) fn ffmpeg_args_with_format(
+    input: &Path,
+    output: &Path,
+    pass_log: &Path,
+    input_options: &[String],
+    options: &[String],
+    pass: Pass,
+    format: OutputFormat,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-nostdin",
@@ -176,12 +433,40 @@ pub(crate) fn ffmpeg_args(
         "file,pipe",
         "-format_whitelist",
         INPUT_FORMATS,
-        "-i",
     ]
     .map(OsString::from)
     .into();
+    args.extend(input_options.iter().map(OsString::from));
+    args.push(OsString::from("-i"));
     args.push(input.into());
-    args.extend(options.iter().map(OsString::from));
+    for pair in options.as_chunks::<2>().0 {
+        if pair[0] == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            continue;
+        }
+        if pair[0] == "-tag:v" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
+            continue;
+        }
+        args.push(OsString::from(&pair[0]));
+        args.push(OsString::from(&pair[1]));
+    }
+    if format == OutputFormat::Jpg {
+        if !options
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == "-c:v")
+        {
+            args.extend(["-c:v", "mjpeg"].map(OsString::from));
+        }
+        if !options
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == "-frames:v")
+        {
+            args.extend(["-frames:v", "1"].map(OsString::from));
+        }
+    }
     let number = match pass {
         Pass::Only => None,
         Pass::First => Some("1"),
@@ -194,7 +479,7 @@ pub(crate) fn ffmpeg_args(
     if pass == Pass::First {
         args.extend(["-f", "null", "-"].map(OsString::from));
     } else {
-        args.extend(["-f", "mp4"].map(OsString::from));
+        args.extend(["-f", format.ffmpeg_muxer()].map(OsString::from));
         args.push(output.as_os_str().to_owned());
     }
     args
@@ -442,7 +727,7 @@ mod tests {
         assert!(!accepted(&["-crf", "20"]), "repeated flag");
         assert!(!accepted(&["-map", "0:2"]), "third map");
         assert!(validate(&[], &swap("-map", "1:0")).is_err());
-        assert!(validate(&[], &swap("-c:v", "h264_nvenc")).is_err());
+        assert!(validate(&[], &swap("-c:v", "rawvideo")).is_err());
         assert!(validate(&[], &swap("-crf", "-1")).is_err());
         assert!(validate(&[], &swap("-crf", "+1")).is_err());
         assert!(validate(&[], &swap("-preset", "placebo")).is_err());
@@ -490,5 +775,138 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["-passlogfile", "/job/pass"]));
         assert_eq!(second.last().unwrap(), "/job/output.mp4");
+    }
+
+    #[test]
+    fn accepts_validated_hardware_encoders_and_input_options_while_rejecting_unsafe_vaapi_and_filters(
+    ) {
+        for codec in [
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_qsv",
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_vaapi",
+            "hevc_vaapi",
+            "av1_vaapi",
+            "h264_amf",
+            "hevc_amf",
+            "av1_amf",
+        ] {
+            let mut opts = base();
+            let pos = opts.iter().position(|f| *f == "-c:v").unwrap();
+            opts[pos + 1] = codec;
+            assert!(validate(&[], &list(&opts)).is_ok(), "{codec}");
+        }
+        assert!(validate_split(
+            &list(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+            &list(&[
+                "-c:v",
+                "h264_nvenc",
+                "-c:a",
+                "aac",
+                "-map",
+                "0:0",
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-cq",
+                "22",
+                "-spatial-aq",
+                "1",
+                "-temporal-aq",
+                "1",
+            ]),
+        )
+        .is_ok());
+        assert!(validate_split(
+            &list(&["-vaapi_device", "/dev/dri/renderD128", "-hwaccel", "vaapi"]),
+            &list(&[
+                "-c:v",
+                "h264_vaapi",
+                "-c:a",
+                "aac",
+                "-map",
+                "0:0",
+                "-qp",
+                "24",
+                "-rc_mode",
+                "CQP",
+                "-vf",
+                "format=nv12,hwupload,scale_vaapi=w=1280:h=-2",
+            ]),
+        )
+        .is_ok());
+        assert!(validate_split(&list(&["-vaapi_device", "/etc/passwd"]), &list(&base()),).is_err());
+        assert!(validate_split(&list(&["-hwaccel", "http://evil"]), &list(&base()),).is_err());
+    }
+
+    #[test]
+    fn studio_formats_select_matching_muxer_and_reject_container_specific_flags() {
+        let webm_opts = list(&[
+            "-c:v", "vp9", "-c:a", "libopus", "-map", "0:0", "-map", "0:1",
+        ]);
+        assert!(validate_split_for_format(&[], &webm_opts, OutputFormat::Webm).is_ok());
+        let args = ffmpeg_args_with_format(
+            Path::new("/in.mov"),
+            Path::new("/out.webm"),
+            Path::new("/pass"),
+            &[],
+            &webm_opts,
+            Pass::Only,
+            OutputFormat::Webm,
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.windows(2).any(|w| w == ["-f", "webm"]));
+
+        let movflags_opts = list(&[
+            "-c:v",
+            "vp9",
+            "-c:a",
+            "libopus",
+            "-map",
+            "0:0",
+            "-movflags",
+            "faststart",
+        ]);
+        assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Webm).is_err());
+        assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Mov).is_ok());
+
+        // JPG validation uses a single-frame MJPEG allowlist and keeps export rules untouched.
+        assert!(validate_split_for_format(
+            &[],
+            &list(&["-c:v", "libx264", "-c:a", "aac", "-map", "0:0"]),
+            OutputFormat::Jpg,
+        )
+        .is_err());
+        assert!(validate(&[], &list(&["-c:v", "mjpeg", "-c:a", "aac", "-map", "0:0"])).is_err());
+
+        let jpg_opts = list(&["-c:v", "mjpeg", "-map", "0:0", "-q:v", "3"]);
+        assert!(validate_split_for_format(&[], &jpg_opts, OutputFormat::Jpg).is_ok());
+        let jpg_args = ffmpeg_args_with_format(
+            Path::new("/in.mov"),
+            Path::new("/out.jpg"),
+            Path::new("/pass"),
+            &[],
+            &jpg_opts,
+            Pass::Only,
+            OutputFormat::Jpg,
+        );
+        let jpg_text: Vec<String> = jpg_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(jpg_text.windows(2).any(|w| w == ["-c:v", "mjpeg"]));
+        assert!(jpg_text.windows(2).any(|w| w == ["-frames:v", "1"]));
+        assert!(jpg_text.windows(2).any(|w| w == ["-f", "mjpeg"]));
     }
 }
