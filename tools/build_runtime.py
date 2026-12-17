@@ -990,9 +990,11 @@ def build(
             ):
                 raise BuildError("runtime_ffmpeg_version_mismatch")
         if qwen_relative is not None:
+            # First execution of a freshly copied Metal-enabled llama-server on macOS runners
+            # can take ~30-40s under syspolicyd/Gatekeeper scanning before printing --version.
             version = subprocess.run(
                 [payload / qwen_relative, "--version"], cwd=work, env=smoke_env,
-                capture_output=True, check=True, timeout=15,
+                capture_output=True, check=True, timeout=90,
             )
             if not re.search(rb"\b" + QWEN_LLAMA_REVISION[:9].encode() + rb"[a-f0-9]*\b", version.stdout + version.stderr):
                 raise BuildError("runtime_qwen_revision_unverified")
