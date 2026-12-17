@@ -2544,7 +2544,17 @@ mod tests {
         assert!(own_scratch(&scratch).is_err());
         assert!(published.try_lock().is_err());
         drop(owner);
-        assert!(published.try_lock().is_ok());
+        // On Unix, parallel tests spawning children via `pre_exec` (`fork` + `exec`) can
+        // transiently hold an open-file-description reference to `owner` until `exec` closes
+        // `O_CLOEXEC` descriptors, delaying `flock` release by a few milliseconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while published.try_lock().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owner lock was not released after drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         drop(published);
         fs::remove_dir_all(scratch).unwrap();
     }
