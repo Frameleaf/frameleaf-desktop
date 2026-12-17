@@ -2691,11 +2691,25 @@ async fn serve(
                 prepared_by_id.insert(cache_key, cache.clone());
                 caches.push(Some(cache));
             }
-            // FD-31: descriptions are optional and their models are large; a model this computer
-            // could not get (download declined, disk or network) leaves the other tasks to run.
-            Err(code) if profile.model_key().starts_with("description:") => {
+            // FD-31: descriptions and optional v3 workloads never block core tasks from starting
+            // when their model cannot be downloaded (e.g. unmirrored/unavailable, disk or network).
+            Err(code)
+                if profile.model_key().starts_with("description:")
+                    || (!matches!(
+                        profile.model_key().split(':').next().unwrap_or(""),
+                        "clip" | "ocr" | "face"
+                    ) && !matches!(
+                        code.as_str(),
+                        "worker_setup_cancelled" | "model_download_permission_required"
+                    )) =>
+            {
                 check_cancel(&progress.cancelled)?;
-                progress.workload("description", "unavailable", Some(code.clone()));
+                let workload = profile
+                    .model_key()
+                    .split(':')
+                    .next()
+                    .unwrap_or("description");
+                progress.workload(workload, "unavailable", Some(code.clone()));
                 unprepared.insert(profile.model_key().to_owned(), code);
                 caches.push(None);
             }
