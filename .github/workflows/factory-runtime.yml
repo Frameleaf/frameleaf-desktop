@@ -151,7 +151,7 @@ jobs:
                 cuda_installer="$RUNNER_TEMP/cuda_12.9.0_windows_network.exe"
                 curl -fsSL -o "$cuda_installer" \
                   https://developer.download.nvidia.com/compute/cuda/12.9.0/network_installers/cuda_12.9.0_windows_network.exe
-                "$cuda_installer" -s nvcc_12.9 cudart_12.9 cublas_dev_12.9 visual_studio_integration_12.9
+                "$cuda_installer" -s nvcc_12.9 cudart_12.9 cublas_12.9 cublas_dev_12.9 visual_studio_integration_12.9
                 cuda_root="/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9"
                 export PATH="$cuda_root/bin:$PATH"
                 gpu_flags+=('-T' 'cuda=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9' "-DCUDAToolkit_ROOT=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9")
