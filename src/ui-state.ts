@@ -230,19 +230,105 @@ export function mergeServers(cloud: readonly CloudServer[] | null | undefined, d
   return entries;
 }
 
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+/** Formats RAM / VRAM sizes using binary gigabytes ("32 GB", "24 GB", "1.5 GB", "512 MB"). */
+export function formatMemoryGb(bytes: unknown): string {
+  const value = typeof bytes === 'bigint' ? Number(bytes) : bytes;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—';
+  if (value >= GIB) return `${trim(value / GIB)} GB`;
+  if (value >= MIB) return `${trim(value / MIB)} MB`;
+  return formatBytes(value);
+}
+
 // ---- AI worker rows -----------------------------------------------------------------------------
-export const workloadNames: Record<string, string> = { clip: 'Smart search', ocr: 'Text recognition', face: 'Face recognition', enrichment: 'Photo descriptions and safety', restoration: 'Photo restoration', video: 'Video restoration', transcription: 'Speech to text', tts: 'Speech', description: 'Photo descriptions' };
+export const workloadNames: Record<string, string> = {
+  clip: 'Smart search',
+  ocr: 'Text recognition',
+  face: 'Face recognition',
+  enrichment: 'Photo descriptions and safety',
+  description: 'Photo descriptions',
+  'face-eye-score': 'Eye contact and sharpness',
+  'animal-detect': 'Pet and animal detection',
+  'animal-embed': 'Pet and animal matching',
+  'nsfw-detection': 'Content safety',
+  inpaint: 'Object removal',
+  'scan-split': 'Scanned photo splitting',
+  'video-moment-captions': 'Video moment captions',
+  'subject-matte': 'Subject cutout',
+  'voice-cleanup': 'Voice cleanup',
+  'music-gen': 'Music generation',
+  'speech-transcribe': 'Speech transcription',
+  'speech-translate': 'Speech translation',
+  'assistant-plan': 'Assistant planning',
+  'restoration-faithful': 'Faithful photo restoration',
+  'restoration-creative': 'Creative photo restoration',
+  'photo-repair': 'Photo repair',
+  colourise: 'Photo colourisation',
+  interpolation: 'Video frame interpolation',
+  'generative-edit': 'Generative photo edit',
+  'semantic-mask': 'Smart selection masks',
+  restoration: 'Photo restoration',
+  video: 'Video restoration',
+  transcription: 'Speech to text',
+  tts: 'Speech',
+};
 export function workloadName(workload: string): string { return workloadNames[workload] ?? workload; }
-export function workloadPill(state: string): { label: string; tone: 'ok' | 'wait' | 'off'; detail: string } {
+
+export type WorkloadPillMeta = {
+  reason?: string | null;
+  requiredMemoryBytes?: number | null;
+  deviceMemoryBytes?: number | null;
+  deviceTotalMemoryBytes?: number | null;
+};
+
+export function workloadMemoryDetail(meta?: WorkloadPillMeta | null): string | null {
+  if (!meta) return null;
+  const req = typeof meta.requiredMemoryBytes === 'number' && Number.isFinite(meta.requiredMemoryBytes) && meta.requiredMemoryBytes > 0
+    ? formatMemoryGb(meta.requiredMemoryBytes)
+    : null;
+  const usable = typeof meta.deviceMemoryBytes === 'number' && Number.isFinite(meta.deviceMemoryBytes) && meta.deviceMemoryBytes > 0
+    ? formatMemoryGb(meta.deviceMemoryBytes)
+    : null;
+  const total = typeof meta.deviceTotalMemoryBytes === 'number' && Number.isFinite(meta.deviceTotalMemoryBytes) && meta.deviceTotalMemoryBytes > 0
+    ? formatMemoryGb(meta.deviceTotalMemoryBytes)
+    : null;
+  if (req && usable) {
+    return total && total !== usable
+      ? `Needs ${req} · this computer has ${usable} usable (${total} total)`
+      : `Needs ${req} · this computer has ${usable} usable`;
+  }
+  if (req) return `Needs ${req}`;
+  if (usable) {
+    return total && total !== usable
+      ? `This computer has ${usable} usable (${total} total)`
+      : `This computer has ${usable} usable`;
+  }
+  return null;
+}
+
+export function workloadPill(state: string, meta?: WorkloadPillMeta | null): { label: string; tone: 'ok' | 'wait' | 'off'; detail: string } {
   switch (state) {
     case 'ready': return { label: 'Ready', tone: 'ok', detail: 'Ready to help' };
     case 'qualifying': return { label: 'Checking', tone: 'wait', detail: 'Checking this computer' };
     case 'eligible': return { label: 'Waiting', tone: 'wait', detail: 'Waiting for qualification' };
     case 'disabled': return { label: 'Off', tone: 'off', detail: 'Disabled on your server' };
-    case 'pinned': return { label: 'Server', tone: 'off', detail: 'Uses your chosen server destination' };
+    case 'pinned': return { label: 'Server', tone: 'off', detail: 'Not set to run on computers' };
     case 'legacy': return { label: 'Server', tone: 'off', detail: 'Uses your existing server destination' };
+    case 'pro-gpu-required': return { label: 'Pro GPU', tone: 'off', detail: 'Requires optional Pro GPU pack' };
     case 'unavailable': return { label: 'Unavailable', tone: 'off', detail: 'Unavailable on this computer; other tasks can continue' };
-    case 'unsupported': return { label: 'Unsupported', tone: 'off', detail: 'Selected model is not supported on this computer yet' };
+    case 'unsupported': {
+      if (meta?.reason === 'insufficient-memory') {
+        const memDetail = workloadMemoryDetail(meta);
+        return {
+          label: 'Needs more memory',
+          tone: 'off',
+          detail: memDetail ?? 'Requires more memory than this computer has available',
+        };
+      }
+      return { label: 'Unsupported', tone: 'off', detail: 'Selected model is not supported on this computer yet' };
+    }
     default: return { label: state, tone: 'off', detail: state };
   }
 }

@@ -28,7 +28,16 @@ export type Connection = { navigationScope?: string | null; server: string; name
 /** connect_server / connect_server_step: signed in, or the step that would complete the sign-in. */
 /** `server`: Sign in with Frameleaf only, the address of the server that asked for the step. */
 export type SignInOutcome = { status: 'done'; connection: Connection } | { status: 'next'; transaction: string; methods: string[]; sentTo: string | null; server?: string };
-export type Workload = { workload: string; state: string; modelNames: string[]; code: string | null };
+export type Workload = {
+  workload: string;
+  state: string;
+  modelNames: string[];
+  code: string | null;
+  reason?: string | null;
+  requiredMemoryBytes?: number | null;
+  deviceMemoryBytes?: number | null;
+  deviceTotalMemoryBytes?: number | null;
+};
 export type ModelProgress = { totalBytes: number; verifiedBytes: number; download: { receivedBytes: number; totalBytes: number } | null };
 export type SetupStatus = { state: string; code: string | null; control: 'running' | 'paused' | 'stopped'; workloads: Workload[]; activeWorkload?: string | null; models?: ModelProgress | null; completedTasks?: number; providers?: import('./ai-processing').WorkloadProvider[]; detail?: string | null; concurrentTasks?: number; concurrentLimit?: string | null; runningTasks?: number; pace?: { tasks: number; seconds: number } | null; lastTaskMs?: number | null };
 

@@ -26,6 +26,124 @@ pub struct DesktopHardwareProfile {
     pub reported_at: String,
 }
 
+impl DesktopHardwareProfile {
+    fn discrete_gpu_vram_for_provider(&self, provider: &str) -> Option<u64> {
+        if provider == "CPUExecutionProvider" {
+            return None;
+        }
+        let target_backend = match provider {
+            "CUDAExecutionProvider" | "ProGpuCuda" | "nv_tensorrt_rtx" => {
+                Some(DesktopGpuBackend::Cuda)
+            }
+            "OpenVINOExecutionProvider" => Some(DesktopGpuBackend::Openvino),
+            "MIGraphXExecutionProvider" => Some(DesktopGpuBackend::Rocm),
+            "DmlExecutionProvider" => Some(DesktopGpuBackend::Directml),
+            "VulkanExecutionProvider" => Some(DesktopGpuBackend::Vulkan),
+            "CoreMLExecutionProvider" | "MetalExecutionProvider" | "ProGpuMps" => {
+                Some(DesktopGpuBackend::Metal)
+            }
+            _ => None,
+        };
+        if let Some(backend) = target_backend {
+            let matching = self
+                .gpus
+                .iter()
+                .filter(|g| !g.integrated && g.backend == backend)
+                .filter_map(|g| g.vram_bytes.filter(|&v| v > 0))
+                .max();
+            if matching.is_some() {
+                return matching;
+            }
+        }
+        if matches!(
+            provider,
+            "CoreMLExecutionProvider" | "MetalExecutionProvider" | "ProGpuMps"
+        ) {
+            return None;
+        }
+        self.gpus
+            .iter()
+            .filter(|g| !g.integrated)
+            .filter_map(|g| g.vram_bytes.filter(|&v| v > 0))
+            .max()
+    }
+
+    fn is_unified_provider(&self, provider: &str, discrete_vram: Option<u64>) -> bool {
+        matches!(
+            provider,
+            "CoreMLExecutionProvider" | "MetalExecutionProvider" | "ProGpuMps"
+        ) || (self.unified_memory_bytes.is_some_and(|b| b > 0) && discrete_vram.is_none())
+    }
+
+    /// Static usable memory budget for a single workload running on `provider`, derived purely
+    /// from hardware specifications (never transient OS free-RAM readings).
+    pub fn usable_memory_bytes(&self, provider: &str) -> Option<u64> {
+        let discrete_vram = self.discrete_gpu_vram_for_provider(provider);
+
+        // Apple Silicon / unified memory.
+        if self.is_unified_provider(provider, discrete_vram) {
+            let total = self
+                .unified_memory_bytes
+                .filter(|&b| b > 0)
+                .unwrap_or(self.system_memory_bytes);
+            if total == 0 {
+                return None;
+            }
+            let budget = ((total as u128 * 3) / 4) as u64;
+            let metal_vram = self
+                .gpus
+                .iter()
+                .filter(|g| g.backend == DesktopGpuBackend::Metal)
+                .filter_map(|g| g.vram_bytes.filter(|&v| v > 0))
+                .max();
+            let usable = match metal_vram {
+                Some(vram) => vram.min(budget),
+                None => budget,
+            };
+            return (usable > 0).then_some(usable);
+        }
+
+        // Discrete GPU.
+        if let Some(vram) = discrete_vram {
+            let usable = if self.system_memory_bytes > 0 {
+                let sys_cap = ((self.system_memory_bytes as u128 * 4) / 5) as u64;
+                vram.min(sys_cap)
+            } else {
+                vram
+            };
+            return (usable > 0).then_some(usable);
+        }
+
+        // CPU / integrated GPU without unified memory.
+        if self.system_memory_bytes > 0 {
+            let usable = ((self.system_memory_bytes as u128 * 3) / 4) as u64;
+            return (usable > 0).then_some(usable);
+        }
+
+        None
+    }
+
+    /// Total static hardware memory backing `provider` (unified memory, discrete GPU VRAM, or
+    /// system RAM).
+    pub fn total_memory_bytes_for_provider(&self, provider: &str) -> Option<u64> {
+        let discrete_vram = self.discrete_gpu_vram_for_provider(provider);
+
+        if self.is_unified_provider(provider, discrete_vram) {
+            let total = self
+                .unified_memory_bytes
+                .filter(|&b| b > 0)
+                .unwrap_or(self.system_memory_bytes);
+            return (total > 0).then_some(total);
+        }
+
+        if let Some(vram) = discrete_vram {
+            return Some(vram);
+        }
+
+        (self.system_memory_bytes > 0).then_some(self.system_memory_bytes)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopGpuInfo {
@@ -1632,5 +1750,166 @@ mod tests {
         assert_eq!(profile.gpus.len(), 2);
         assert_eq!(profile.gpus[0].name, "GPU A");
         assert_eq!(profile.gpus[1].name, "GPU B");
+    }
+
+    #[test]
+    fn static_usable_memory_for_apple_silicon_32gb_m2_mac() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let profile = DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "macos".into(),
+            architecture: "aarch64".into(),
+            cpu_model: Some("Apple M2 Max".into()),
+            cpu_cores: 12,
+            system_memory_bytes: 32 * GIB,
+            unified_memory_bytes: Some(32 * GIB),
+            gpus: vec![DesktopGpuInfo {
+                vendor: DesktopGpuVendor::Apple,
+                name: "Apple M2 Max".into(),
+                vram_bytes: None,
+                integrated: true,
+                driver_version: None,
+                backend: DesktopGpuBackend::Metal,
+                compute_capability: None,
+            }],
+            installed_engines: vec!["CoreMLExecutionProvider".into()],
+            pro_gpu_pack: DesktopProGpuPackStatus::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: "2026-12-18T00:00:00Z".into(),
+        };
+        assert_eq!(
+            profile.usable_memory_bytes("CoreMLExecutionProvider"),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            profile.total_memory_bytes_for_provider("CoreMLExecutionProvider"),
+            Some(32 * GIB)
+        );
+        // CPU workloads on Apple Silicon share the same unified memory pool.
+        assert_eq!(
+            profile.usable_memory_bytes("CPUExecutionProvider"),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            profile.total_memory_bytes_for_provider("CPUExecutionProvider"),
+            Some(32 * GIB)
+        );
+
+        // When Metal reports a smaller recommendedMaxWorkingSetSize, cap by it.
+        let mut capped = profile.clone();
+        capped.gpus[0].vram_bytes = Some(21 * GIB);
+        assert_eq!(
+            capped.usable_memory_bytes("CoreMLExecutionProvider"),
+            Some(21 * GIB)
+        );
+        assert_eq!(
+            capped.total_memory_bytes_for_provider("CoreMLExecutionProvider"),
+            Some(32 * GIB)
+        );
+    }
+
+    #[test]
+    fn static_usable_memory_for_discrete_12gb_nvidia_gpu() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let profile = DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "windows".into(),
+            architecture: "x86_64".into(),
+            cpu_model: Some("AMD Ryzen 9".into()),
+            cpu_cores: 16,
+            system_memory_bytes: 32 * GIB,
+            unified_memory_bytes: None,
+            gpus: vec![DesktopGpuInfo {
+                vendor: DesktopGpuVendor::Nvidia,
+                name: "NVIDIA GeForce RTX 3060".into(),
+                vram_bytes: Some(12 * GIB),
+                integrated: false,
+                driver_version: Some("560.94".into()),
+                backend: DesktopGpuBackend::Cuda,
+                compute_capability: Some("8.6".into()),
+            }],
+            installed_engines: vec!["CUDAExecutionProvider".into()],
+            pro_gpu_pack: DesktopProGpuPackStatus::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: "2026-12-18T00:00:00Z".into(),
+        };
+        assert_eq!(
+            profile.usable_memory_bytes("CUDAExecutionProvider"),
+            Some(12 * GIB)
+        );
+        assert_eq!(
+            profile.total_memory_bytes_for_provider("CUDAExecutionProvider"),
+            Some(12 * GIB)
+        );
+        // CPU provider on the same host uses 75% of system RAM.
+        assert_eq!(
+            profile.usable_memory_bytes("CPUExecutionProvider"),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            profile.total_memory_bytes_for_provider("CPUExecutionProvider"),
+            Some(32 * GIB)
+        );
+
+        // If host RAM is small (8 GB), discrete VRAM is capped at 80% of system RAM (6.4 GiB).
+        let mut small_ram = profile;
+        small_ram.system_memory_bytes = 8 * GIB;
+        assert_eq!(
+            small_ram.usable_memory_bytes("CUDAExecutionProvider"),
+            Some(((8 * GIB as u128 * 4) / 5) as u64)
+        );
+        assert_eq!(
+            small_ram.total_memory_bytes_for_provider("CUDAExecutionProvider"),
+            Some(12 * GIB)
+        );
+    }
+
+    #[test]
+    fn static_usable_memory_for_16gb_cpu_only_and_zero_memory_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cpu_host = DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "linux".into(),
+            architecture: "x86_64".into(),
+            cpu_model: Some("Intel Core i7".into()),
+            cpu_cores: 8,
+            system_memory_bytes: 16 * GIB,
+            unified_memory_bytes: None,
+            gpus: vec![],
+            installed_engines: vec!["CPUExecutionProvider".into()],
+            pro_gpu_pack: DesktopProGpuPackStatus::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: "2026-12-18T00:00:00Z".into(),
+        };
+        assert_eq!(
+            cpu_host.usable_memory_bytes("CPUExecutionProvider"),
+            Some(12 * GIB)
+        );
+        assert_eq!(
+            cpu_host.total_memory_bytes_for_provider("CPUExecutionProvider"),
+            Some(16 * GIB)
+        );
+
+        let mut zero_host = cpu_host;
+        zero_host.system_memory_bytes = 0;
+        assert_eq!(zero_host.usable_memory_bytes("CPUExecutionProvider"), None);
+        assert_eq!(
+            zero_host.total_memory_bytes_for_provider("CPUExecutionProvider"),
+            None
+        );
+        assert_eq!(
+            zero_host.usable_memory_bytes("CoreMLExecutionProvider"),
+            None
+        );
+        assert_eq!(
+            zero_host.total_memory_bytes_for_provider("CoreMLExecutionProvider"),
+            None
+        );
     }
 }

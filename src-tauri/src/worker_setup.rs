@@ -96,6 +96,14 @@ pub(crate) struct WorkloadStatus {
     pub state: String,
     pub model_names: Vec<String>,
     pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_total_memory_bytes: Option<u64>,
 }
 #[derive(Clone)]
 struct Progress {
@@ -272,6 +280,28 @@ impl Progress {
             {
                 item.state = state.into();
                 item.code = code;
+            }
+        });
+    }
+    fn workload_insufficient_memory(
+        &self,
+        workload: &str,
+        required_memory_bytes: u64,
+        device_memory_bytes: u64,
+        device_total_memory_bytes: Option<u64>,
+    ) {
+        self.update(|status| {
+            if let Some(item) = status
+                .workloads
+                .iter_mut()
+                .find(|item| key_workload(&item.workload) == workload)
+            {
+                item.state = "unsupported".into();
+                item.code = Some("workload_hardware_memory_exceeded".into());
+                item.reason = Some("insufficient-memory".into());
+                item.required_memory_bytes = Some(required_memory_bytes);
+                item.device_memory_bytes = Some(device_memory_bytes);
+                item.device_total_memory_bytes = device_total_memory_bytes;
             }
         });
     }
@@ -462,22 +492,6 @@ fn session_saved(saved: &SavedConnection) -> bool {
 const NO_WORK_RECHECK: Duration = Duration::from_secs(5 * 60);
 /// How often a working computer asks the server which models its tasks use now.
 const MODEL_RECHECK: Duration = Duration::from_secs(5 * 60);
-/// Whether a description workload skipped for `workload_memory_low` can now be retried.
-/// Only returns `true` after `MODEL_RECHECK` has elapsed and a fresh resource sample passes the
-/// description memory floor, so other workloads keep serving uninterrupted while memory stays low.
-fn deferred_description_ready(
-    deferred_memory: Option<u64>,
-    elapsed: Duration,
-    sample: impl FnOnce() -> Option<crate::resource_policy::Snapshot>,
-) -> bool {
-    let Some(floor) = deferred_memory else {
-        return false;
-    };
-    if elapsed < MODEL_RECHECK {
-        return false;
-    }
-    sample().is_some_and(|status| status.refusal(floor).is_none())
-}
 /// How long until a task the server refused here (not the model: the library's index, say) is
 /// offered again. While an administrator's change of the search model is still being applied
 /// on the server the wait is short; a library built with another model is a long one.
@@ -1187,20 +1201,20 @@ async fn wait_for_user<F: Future<Output = Result<(), String>>>(
     }
     check_cancel(&progress.cancelled)
 }
-async fn wait_for_capacity<F: Future<Output = Result<(), String>>>(
-    required_memory: u64,
+async fn wait_for_capacity_with<F: Future<Output = Result<(), String>>>(
     progress: &Progress,
     mut maintain: impl FnMut() -> F,
+    sample: fn() -> crate::resource_policy::Snapshot,
 ) -> Result<(), String> {
     loop {
         wait_for_user(progress, &mut maintain).await?;
         check_cancel(&progress.cancelled)?;
         maintain().await?;
-        let status = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
+        let status = tauri::async_runtime::spawn_blocking(sample)
             .await
             .map_err(|_| "resource_status_unavailable")?;
         check_cancel(&progress.cancelled)?;
-        let Some(reason) = status.refusal(required_memory) else {
+        let Some(reason) = status.refusal_while_loaded() else {
             return Ok(());
         };
         progress.set("paused", Some(reason.into()));
@@ -1216,6 +1230,12 @@ async fn wait_for_capacity<F: Future<Output = Result<(), String>>>(
         )
         .await?;
     }
+}
+async fn wait_for_capacity<F: Future<Output = Result<(), String>>>(
+    progress: &Progress,
+    maintain: impl FnMut() -> F,
+) -> Result<(), String> {
+    wait_for_capacity_with(progress, maintain, crate::resource_policy::sample_fast).await
 }
 #[allow(dead_code)]
 pub(crate) fn wake_gap(previous: std::time::SystemTime, current: std::time::SystemTime) -> bool {
@@ -1722,7 +1742,6 @@ struct DirectWatchConfig {
     source: String,
     provider: String,
     signature: Vec<(String, String, Vec<String>)>,
-    deferred_description_memory: Option<u64>,
     model_recheck: Duration,
     sample_fast: fn() -> crate::resource_policy::Snapshot,
 }
@@ -1791,7 +1810,6 @@ impl DirectWatch {
         let watch_source = config.source;
         let watch_provider = config.provider;
         let watch_signature = config.signature;
-        let watch_deferred_description_memory = config.deferred_description_memory;
         let watch_reason = stop_reason.clone();
         let watch_restart = restart_models.clone();
         let model_recheck = config.model_recheck;
@@ -1846,7 +1864,6 @@ impl DirectWatch {
                 if !watch_progress.user_paused.load(Ordering::Acquire)
                     && last_model_check.elapsed() >= model_recheck
                 {
-                    let check_elapsed = last_model_check.elapsed();
                     last_model_check = std::time::Instant::now();
                     // `maintain_session` runs its actual checkpoint inside a detached spawn
                     // (`ensure_current_owned`), so cancelling the await here does not interrupt
@@ -1880,22 +1897,6 @@ impl DirectWatch {
                     };
                     if let Ok(latest) = inventory {
                         if inventory_signature(&latest) != watch_signature {
-                            watch_restart.store(true, Ordering::Release);
-                            let _ = watch_tx.send(true);
-                            break;
-                        }
-                    }
-                    if watch_deferred_description_memory.is_some()
-                        && !watch_progress.user_paused.load(Ordering::Acquire)
-                    {
-                        let sampled = tokio::task::spawn_blocking(crate::resource_policy::sample)
-                            .await
-                            .ok();
-                        if deferred_description_ready(
-                            watch_deferred_description_memory,
-                            check_elapsed,
-                            || sampled,
-                        ) {
                             watch_restart.store(true, Ordering::Release);
                             let _ = watch_tx.send(true);
                             break;
@@ -2107,6 +2108,41 @@ fn first_failure(workloads: &[WorkloadStatus]) -> String {
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HardwareMemoryShortfall {
+    required_memory_bytes: u64,
+    device_memory_bytes: u64,
+    device_total_memory_bytes: Option<u64>,
+}
+
+/// Static hardware-spec defense-in-depth: returns `Some(shortfall)` when any profile in `group`
+/// requires more memory than this computer's static usable hardware spec for that profile's
+/// provider. Never depends on transient OS free-RAM readings.
+fn group_hardware_memory_shortfall(
+    group: &[crate::model_catalogue::ApprovedProfile],
+    hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
+) -> Option<HardwareMemoryShortfall> {
+    let mut worst: Option<HardwareMemoryShortfall> = None;
+    for profile in group {
+        let required = profile.minimum_memory();
+        let Some(usable) = hardware_profile.usable_memory_bytes(profile.provider()) else {
+            continue;
+        };
+        if usable < required {
+            let candidate = HardwareMemoryShortfall {
+                required_memory_bytes: required,
+                device_memory_bytes: usable,
+                device_total_memory_bytes: hardware_profile
+                    .total_memory_bytes_for_provider(profile.provider()),
+            };
+            if worst.is_none_or(|existing| required > existing.required_memory_bytes) {
+                worst = Some(candidate);
+            }
+        }
+    }
+    worst
+}
+
 pub(crate) fn inventory_profiles(
     value: &serde_json::Value,
     source: &str,
@@ -2145,6 +2181,14 @@ pub(crate) fn inventory_profiles(
         /// The server's catalogue profile of each model key, in the same order.
         #[serde(default)]
         profiles: Vec<serde_json::Value>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        required_memory_bytes: Option<u64>,
+        #[serde(default)]
+        device_memory_bytes: Option<u64>,
+        #[serde(default)]
+        device_total_memory_bytes: Option<u64>,
     }
     let invalid = || "worker_model_inventory_invalid".to_string();
     let inventory: Inventory = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
@@ -2246,15 +2290,30 @@ pub(crate) fn inventory_profiles(
         } else if !entry.model_keys.is_empty() || !entry.profiles.is_empty() {
             return Err(invalid());
         }
-        // Routing states come only from servers older than desktop auto-setup, which decide desktop
-        // work by their own routes: updating the server is what makes the task available here.
-        let code = matches!(state.as_str(), "pinned" | "legacy" | "unavailable")
-            .then(|| "server_update_required".to_string());
+        // Legacy v2 routing states ("legacy" / "unavailable" without a structured reason) come
+        // from servers older than desktop auto-setup. "pinned" means the workload runs on the
+        // server rather than on computers, not that the server needs an update.
+        let code = if state == "unsupported"
+            && entry.reason.as_deref() == Some("insufficient-memory")
+        {
+            Some("workload_hardware_memory_exceeded".to_string())
+        } else if !is_v3
+            && entry.reason.is_none()
+            && matches!(state.as_str(), "legacy" | "unavailable")
+        {
+            Some("server_update_required".to_string())
+        } else {
+            None
+        };
         statuses.push(WorkloadStatus {
             workload: entry.workload,
             state,
             model_names: entry.model_names,
             code,
+            reason: entry.reason,
+            required_memory_bytes: entry.required_memory_bytes,
+            device_memory_bytes: entry.device_memory_bytes,
+            device_total_memory_bytes: entry.device_total_memory_bytes,
         });
     }
     Ok((groups, statuses))
@@ -2582,6 +2641,31 @@ async fn serve(
         crate::provider_selection::open(&paths, &installed, &worker, groups.clone()).await?;
     let mut installed =
         crate::provider_selection::Runtimes::new(installed, attestation, accelerated);
+    // FD-95: static hardware-spec defense-in-depth BEFORE downloading models so Desktop never
+    // downloads a model that exceeds this computer's static usable memory spec (even against an
+    // older server that did not filter by hardware profile).
+    let planned_groups = plan.groups();
+    let mut hardware_unsupported_workloads = std::collections::BTreeSet::<String>::new();
+    for group in &planned_groups {
+        let Some(workload) = group
+            .first()
+            .and_then(|profile| profile.model_key().split(':').next())
+        else {
+            continue;
+        };
+        if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
+            hardware_unsupported_workloads.insert(workload.to_owned());
+            progress.workload_insufficient_memory(
+                workload,
+                shortfall.required_memory_bytes,
+                shortfall.device_memory_bytes,
+                shortfall.device_total_memory_bytes,
+            );
+        }
+    }
+    if !planned_groups.is_empty() && hardware_unsupported_workloads.len() == planned_groups.len() {
+        return Err("worker_no_eligible_workloads".into());
+    }
     let profiles: Vec<_> = groups.iter().flatten().cloned().collect();
     let network = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
         .await
@@ -2591,6 +2675,10 @@ async fn serve(
     let mut counted = std::collections::BTreeSet::new();
     let total_bytes = profiles
         .iter()
+        .filter(|profile| {
+            let workload = profile.model_key().split(':').next().unwrap_or("");
+            !hardware_unsupported_workloads.contains(workload)
+        })
         .filter(|profile| counted.insert(profile.cache_identity()))
         .map(|profile| profile.cache_bytes())
         .sum();
@@ -2615,10 +2703,17 @@ async fn serve(
     // FD-31: the description models are large and optional. Where other tasks can start without
     // them they are fetched beside the work (`fetch_later`), not ahead of it.
     let mut later = Vec::new();
-    let others = profiles
-        .iter()
-        .any(|profile| !profile.model_key().starts_with("description:"));
+    let others = profiles.iter().any(|profile| {
+        let workload = profile.model_key().split(':').next().unwrap_or("");
+        !hardware_unsupported_workloads.contains(workload)
+            && !profile.model_key().starts_with("description:")
+    });
     for profile in &profiles {
+        let profile_workload = profile.model_key().split(':').next().unwrap_or("");
+        if hardware_unsupported_workloads.contains(profile_workload) {
+            caches.push(None);
+            continue;
+        }
         let (task, name, rev) = profile.cache_identity();
         let cache_key = (task.to_owned(), name.to_owned(), rev.to_owned());
         if let Some(existing) = prepared_by_id.get(&cache_key) {
@@ -2790,13 +2885,24 @@ async fn serve(
         let mut direct_profiles = Vec::new();
         let mut direct_caches = Vec::new();
         let mut memory_by_cache = std::collections::BTreeMap::new();
-        let mut deferred_description_memory: Option<u64> = None;
         'group: for group in &groups {
             let workload = group[0]
                 .model_key()
                 .split(':')
                 .next()
                 .ok_or("worker_model_inventory_invalid")?;
+            if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
+                progress.workload_insufficient_memory(
+                    workload,
+                    shortfall.required_memory_bytes,
+                    shortfall.device_memory_bytes,
+                    shortfall.device_total_memory_bytes,
+                );
+                continue 'group;
+            }
+            if hardware_unsupported_workloads.contains(workload) {
+                continue 'group;
+            }
             let mut group_caches = Vec::with_capacity(group.len());
             for profile in group {
                 let index = profiles
@@ -2813,31 +2919,6 @@ async fn serve(
                     drop(failed);
                     continue 'group;
                 };
-                // FD-31: a description model's memory floor holds only descriptions when other
-                // workloads can run; a description-only worker falls through to wait_for_capacity.
-                if others && profile.model_key().starts_with("description:") {
-                    let status =
-                        tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
-                            .await
-                            .map_err(|_| "resource_status_unavailable")?;
-                    if matches!(
-                        status.refusal(profile.minimum_memory()),
-                        Some("memory_low" | "memory_unknown")
-                    ) {
-                        refused_at.insert(workload.to_owned(), tokio::time::Instant::now());
-                        deferred_description_memory = Some(
-                            deferred_description_memory.map_or(profile.minimum_memory(), |floor| {
-                                floor.max(profile.minimum_memory())
-                            }),
-                        );
-                        progress.workload(
-                            workload,
-                            "unavailable",
-                            Some("workload_memory_low".into()),
-                        );
-                        continue 'group;
-                    }
-                }
                 group_caches.push(cache);
             }
             for (profile, cache) in group.iter().zip(&group_caches) {
@@ -2908,7 +2989,7 @@ async fn serve(
                 progress.workload(workload, "ready", None);
             }
         }
-        let required_memory: u64 = memory_by_cache.values().sum();
+        let max_model_memory: u64 = memory_by_cache.values().copied().max().unwrap_or(0);
         let ready: std::collections::BTreeSet<String> = direct_profiles
             .iter()
             .filter_map(|profile| profile.model_key().split(':').next().map(str::to_owned))
@@ -2971,7 +3052,7 @@ async fn serve(
         })
         .await;
         loop {
-            wait_for_capacity(required_memory, &progress, || worker.maintain_session()).await?;
+            wait_for_capacity(&progress, || worker.maintain_session()).await?;
             progress.set("starting-worker", None);
             // FD-81: Maximum speed and memory-aware concurrency limits apply in direct mode too.
             let free_memory = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
@@ -2982,7 +3063,7 @@ async fn serve(
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
             } else {
-                local_limit(accelerated, cores, free_memory, required_memory)
+                local_limit(accelerated, cores, free_memory, max_model_memory)
             };
             let local = local_limits.0;
             let at_once = match several_leases {
@@ -3040,7 +3121,6 @@ async fn serve(
                 source: source.clone(),
                 provider: provider.clone(),
                 signature: signature.clone(),
-                deferred_description_memory,
                 model_recheck: MODEL_RECHECK,
                 sample_fast: crate::resource_policy::sample_fast,
             });
@@ -3287,6 +3367,18 @@ async fn serve(
                 .split(':')
                 .next()
                 .ok_or("worker_model_inventory_invalid")?;
+            if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
+                progress.workload_insufficient_memory(
+                    workload,
+                    shortfall.required_memory_bytes,
+                    shortfall.device_memory_bytes,
+                    shortfall.device_total_memory_bytes,
+                );
+                continue 'workload;
+            }
+            if hardware_unsupported_workloads.contains(workload) {
+                continue 'workload;
+            }
             progress.workload(workload, "qualifying", None);
             let mut group_prepared = Vec::new();
             let mut group_caches = Vec::new();
@@ -3316,31 +3408,7 @@ async fn serve(
                 let (qualified, accepted) = 'attempt: loop {
                     let cache = group_caches[group_caches.len() - 1].clone();
                     check_cancel(&progress.cancelled)?;
-                    // FD-31: a description model's memory floor holds only descriptions. On a
-                    // computer that lacks it now, other tasks start and descriptions are offered
-                    // again later; a description-only worker pauses in wait_for_capacity instead.
-                    if others && profile.model_key().starts_with("description:") {
-                        let status =
-                            tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
-                                .await
-                                .map_err(|_| "resource_status_unavailable")?;
-                        if matches!(
-                            status.refusal(profile.minimum_memory()),
-                            Some("memory_low" | "memory_unknown")
-                        ) {
-                            refused_at.insert(workload.to_owned(), tokio::time::Instant::now());
-                            progress.workload(
-                                workload,
-                                "unavailable",
-                                Some("workload_memory_low".into()),
-                            );
-                            continue 'workload;
-                        }
-                    }
-                    wait_for_capacity(profile.minimum_memory(), &progress, || {
-                        worker.maintain_session()
-                    })
-                    .await?;
+                    wait_for_capacity(&progress, || worker.maintain_session()).await?;
                     progress.set("qualifying", None);
                     // What a refusal from the server means for this model, task and provider.
                     macro_rules! refused {
@@ -3643,7 +3711,7 @@ async fn serve(
             let memory = memory_by_cache.entry(cache).or_insert(0u64);
             *memory = (*memory).max(profile.minimum_memory());
         }
-        let required_memory = memory_by_cache.values().sum();
+        let max_model_memory: u64 = memory_by_cache.values().copied().max().unwrap_or(0);
         // For choosing how many tasks to run at once: which tasks are ready, and whether any
         // runs on a graphics card or neural engine.
         let ready: std::collections::BTreeSet<String> = accepted_profiles
@@ -3691,7 +3759,7 @@ async fn serve(
         // How long this pass took, from the first challenge to here.
         let pass_took = pass_started.elapsed();
         loop {
-            wait_for_capacity(required_memory, &progress, || worker.maintain_session()).await?;
+            wait_for_capacity(&progress, || worker.maintain_session()).await?;
             let now = worker.now()?;
             if prepared
                 .iter()
@@ -3710,7 +3778,7 @@ async fn serve(
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
             } else {
-                local_limit(accelerated, cores, free_memory, required_memory)
+                local_limit(accelerated, cores, free_memory, max_model_memory)
             };
             let local = local_limits.0;
             let mut at_once = match several_leases {
@@ -4374,12 +4442,20 @@ mod tests {
                 state: "ready".into(),
                 model_names: vec!["PP-OCRv5_mobile".into()],
                 code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
             },
             WorkloadStatus {
                 workload: "face".into(),
                 state: "eligible".into(),
                 model_names: vec!["buffalo_l".into()],
                 code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
             },
         ]);
         progress.workload(
@@ -4434,9 +4510,24 @@ mod tests {
             inventory_profiles(&value, source, "CPUExecutionProvider").unwrap();
         assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 1]);
         assert_eq!(statuses[2].state, "pinned");
-        // Only an older server sends a routing state: updating it is the fix.
-        assert_eq!(statuses[2].code.as_deref(), Some("server_update_required"));
+        // FD-95: `pinned` means "runs on your server / not set to run on computers", never
+        // `server_update_required`.
+        assert_eq!(statuses[2].code, None);
         assert_eq!(statuses[0].code, None);
+
+        // Legacy v2 `legacy` / `unavailable` without a structured reason still report
+        // `server_update_required`.
+        let mut legacy_v2 = inventory_fixture();
+        legacy_v2["workloads"][2]["state"] = serde_json::json!("legacy");
+        legacy_v2["workloads"][2]["modelKeys"] = serde_json::json!([]);
+        legacy_v2["workloads"][2]["profiles"] = serde_json::json!([]);
+        let (_, legacy_statuses) =
+            inventory_profiles(&legacy_v2, source, "CPUExecutionProvider").unwrap();
+        assert_eq!(
+            legacy_statuses[2].code.as_deref(),
+            Some("server_update_required")
+        );
+
         // A key the server's own profile does not carry, or a profile for another provider, is refused:
         // the desktop runs exactly what the server sent.
         assert!(inventory_profiles(&value, source, "CUDAExecutionProvider").is_err());
@@ -4488,6 +4579,10 @@ mod tests {
             state: "unavailable".into(),
             model_names: vec![],
             code: Some("workload_desktop_qualification_hold".into()),
+            reason: None,
+            required_memory_bytes: None,
+            device_memory_bytes: None,
+            device_total_memory_bytes: None,
         };
         // descriptions refused while text recognition stays ready: the hold still ends for descriptions
         assert_eq!(refused_since(&refused, &row("enrichment")), Some(&at));
@@ -4500,6 +4595,10 @@ mod tests {
             state: state.into(),
             model_names: vec![],
             code: code.map(Into::into),
+            reason: None,
+            required_memory_bytes: None,
+            device_memory_bytes: None,
+            device_total_memory_bytes: None,
         };
         assert_eq!(
             first_failure(&[
@@ -5096,6 +5195,11 @@ mod tests {
     }
     #[tokio::test]
     async fn resource_refusal_prevents_work_and_remains_cancellable() {
+        let on_battery = || crate::resource_policy::Snapshot {
+            external_power: Some(false),
+            unmetered: Some(true),
+            available_memory: Some(32 * 1024 * 1024 * 1024),
+        };
         let setup = WorkerSetup::default();
         let touched = Arc::new(AtomicBool::new(false));
         let proof = touched.clone();
@@ -5108,10 +5212,14 @@ mod tests {
                     let _ = tx.send(status);
                 }),
                 move |progress| async move {
-                    wait_for_capacity(u64::MAX, &progress, || async {
-                        renewed.fetch_add(1, Ordering::AcqRel);
-                        Ok(())
-                    })
+                    wait_for_capacity_with(
+                        &progress,
+                        || async {
+                            renewed.fetch_add(1, Ordering::AcqRel);
+                            Ok(())
+                        },
+                        on_battery,
+                    )
                     .await?;
                     proof.store(true, Ordering::Release);
                     Ok(())
@@ -5123,10 +5231,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(status.state, "paused");
+        assert_eq!(status.code.as_deref(), Some("on_battery"));
         setup.stop().await;
         assert!(!touched.load(Ordering::Acquire));
         assert!(renewals.load(Ordering::Acquire) > 0);
         assert_eq!(setup.status(), SetupStatus::default());
+
+        // FD-95: transient low/unknown free RAM NEVER blocks or pauses wait_for_capacity.
+        for sample in [
+            (|| crate::resource_policy::Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: Some(0),
+            }) as fn() -> crate::resource_policy::Snapshot,
+            (|| crate::resource_policy::Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: None,
+            }) as fn() -> crate::resource_policy::Snapshot,
+        ] {
+            let progress = quiet();
+            let result = wait_for_capacity_with(&progress, || async { Ok(()) }, sample).await;
+            assert_eq!(result, Ok(()));
+            assert_ne!(progress.status.lock().unwrap().state, "paused");
+        }
     }
     #[test]
     fn the_ai_runtime_floor_is_the_declared_one_and_only_an_older_macos_is_refused() {
@@ -5910,6 +6038,10 @@ mod tests {
             state: "unavailable".into(),
             model_names: vec![],
             code: Some(code.into()),
+            reason: None,
+            required_memory_bytes: None,
+            device_memory_bytes: None,
+            device_total_memory_bytes: None,
         };
         // Smart search failed its check here; text recognition is only held back for five
         // minutes. Stopping over the first would never offer the second again.
@@ -7301,72 +7433,133 @@ mod tests {
     }
 
     #[test]
-    fn deferred_description_recheck_only_restarts_when_memory_floor_is_met() {
-        use crate::resource_policy::Snapshot;
-        let floor = 6 * 1024 * 1024 * 1024u64;
-        let sampled = AtomicUsize::new(0);
+    fn fd95_per_workload_static_memory_filter_and_v3_routing_metadata() {
+        use crate::hardware_profile::{
+            DesktopGpuBackend, DesktopGpuInfo, DesktopGpuVendor, DesktopHardwareProfile,
+            DesktopProGpuPackStatus,
+        };
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let source = "25b22c16e47a27a2eb50017d838497abce850d11";
 
-        // Not deferred: never samples.
-        assert!(!deferred_description_ready(None, MODEL_RECHECK, || {
-            sampled.fetch_add(1, Ordering::AcqRel);
-            Some(Snapshot {
-                external_power: Some(true),
-                unmetered: Some(true),
-                available_memory: Some(floor * 2),
-            })
-        }));
-        // Before bounded recheck interval: never samples.
-        assert!(!deferred_description_ready(
-            Some(floor),
-            MODEL_RECHECK - Duration::from_secs(1),
-            || {
-                sampled.fetch_add(1, Ordering::AcqRel);
-                Some(Snapshot {
-                    external_power: Some(true),
-                    unmetered: Some(true),
-                    available_memory: Some(floor * 2),
-                })
+        // 1. Server v3 routing metadata (`reason`, memory byte counts, `pinned`) parses cleanly.
+        let mut v3 = inventory_fixture();
+        v3["protocolVersion"] = serde_json::json!(2);
+        v3["v3ProtocolVersion"] = serde_json::json!(3);
+        v3["v3Workloads"] = v3["workloads"].clone();
+        v3["v3Workloads"][2] = serde_json::json!({
+            "workload": "face",
+            "state": "pinned",
+            "modelNames": ["buffalo_l"],
+            "modelKeys": [],
+            "profiles": []
+        });
+        v3["v3Workloads"][3] = serde_json::json!({
+            "workload": "enrichment",
+            "state": "unsupported",
+            "modelNames": ["Qwen/Qwen2.5-VL-32B-Instruct"],
+            "modelKeys": [],
+            "profiles": [],
+            "reason": "insufficient-memory",
+            "requiredMemoryBytes": 28 * GIB,
+            "deviceMemoryBytes": 24 * GIB,
+            "deviceTotalMemoryBytes": 32 * GIB
+        });
+        let (groups, statuses) =
+            inventory_profiles(&v3, source, "CPUExecutionProvider").unwrap();
+        assert_eq!(groups.len(), 2);
+        // `pinned` must never carry `server_update_required`.
+        assert_eq!(statuses[2].state, "pinned");
+        assert_eq!(statuses[2].code, None);
+        // `unsupported` + `insufficient-memory` carries structured memory metadata and code.
+        assert_eq!(statuses[3].state, "unsupported");
+        assert_eq!(
+            statuses[3].code.as_deref(),
+            Some("workload_hardware_memory_exceeded")
+        );
+        assert_eq!(statuses[3].reason.as_deref(), Some("insufficient-memory"));
+        assert_eq!(statuses[3].required_memory_bytes, Some(28 * GIB));
+        assert_eq!(statuses[3].device_memory_bytes, Some(24 * GIB));
+        assert_eq!(statuses[3].device_total_memory_bytes, Some(32 * GIB));
+
+        // 2. Client-side static hardware-spec defense-in-depth skips only oversized workloads.
+        let mut desc_profile: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/description-profile.json"))
+                .unwrap();
+        desc_profile["runtimeSourceRevision"] = serde_json::json!(source);
+        let desc_min_mem = desc_profile["spec"]["minMemoryBytes"].as_u64().unwrap();
+        let mut all_eligible = inventory_fixture();
+        all_eligible["workloads"][3] = serde_json::json!({
+            "workload": "enrichment",
+            "state": "eligible",
+            "modelNames": ["Qwen/Qwen2.5-VL-7B-Instruct"],
+            "modelKeys": [desc_profile["modelKey"]],
+            "profiles": [desc_profile]
+        });
+        let (eligible_groups, eligible_statuses) =
+            inventory_profiles(&all_eligible, source, "CPUExecutionProvider").unwrap();
+        assert_eq!(eligible_groups.len(), 4);
+
+        // A host whose usable RAM is below description's minimum_memory but above CLIP/OCR/face.
+        let tight_system_ram = ((desc_min_mem - 1) * 4) / 3;
+        let hw = DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "macos".into(),
+            architecture: "aarch64".into(),
+            cpu_model: Some("Apple M2".into()),
+            cpu_cores: 8,
+            system_memory_bytes: tight_system_ram,
+            unified_memory_bytes: Some(tight_system_ram),
+            gpus: vec![DesktopGpuInfo {
+                vendor: DesktopGpuVendor::Apple,
+                name: "Apple M2".into(),
+                vram_bytes: None,
+                integrated: true,
+                driver_version: None,
+                backend: DesktopGpuBackend::Metal,
+                compute_capability: None,
+            }],
+            installed_engines: vec!["CPUExecutionProvider".into()],
+            pro_gpu_pack: DesktopProGpuPackStatus::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: "2026-12-18T00:00:00Z".into(),
+        };
+        let progress = quiet();
+        progress.workloads(eligible_statuses);
+        let mut kept = Vec::new();
+        for group in &eligible_groups {
+            let wl = group[0].model_key().split(':').next().unwrap();
+            if let Some(shortfall) = group_hardware_memory_shortfall(group, &hw) {
+                progress.workload_insufficient_memory(
+                    wl,
+                    shortfall.required_memory_bytes,
+                    shortfall.device_memory_bytes,
+                    shortfall.device_total_memory_bytes,
+                );
+            } else {
+                kept.push(wl);
             }
-        ));
-        assert_eq!(sampled.load(Ordering::Acquire), 0);
-
-        // Still short of memory / unknown / on battery: keep CLIP serving without restarting.
-        for snapshot in [
-            Snapshot {
-                external_power: Some(true),
-                unmetered: Some(true),
-                available_memory: Some(floor - 1),
-            },
-            Snapshot {
-                external_power: Some(true),
-                unmetered: Some(true),
-                available_memory: None,
-            },
-            Snapshot {
-                external_power: Some(false),
-                unmetered: Some(true),
-                available_memory: Some(floor * 2),
-            },
-        ] {
-            assert!(!deferred_description_ready(
-                Some(floor),
-                MODEL_RECHECK,
-                || Some(snapshot)
-            ));
         }
-
-        // Memory recovered and power/network ok: trigger restart to load descriptions.
-        assert!(deferred_description_ready(
-            Some(floor),
-            MODEL_RECHECK,
-            || {
-                Some(Snapshot {
-                    external_power: Some(true),
-                    unmetered: Some(true),
-                    available_memory: Some(floor),
-                })
-            }
-        ));
+        assert_eq!(kept, vec!["clip", "ocr", "face"]);
+        let snapshot = progress.status.lock().unwrap().clone();
+        let desc_row = snapshot
+            .workloads
+            .iter()
+            .find(|w| w.workload == "enrichment")
+            .unwrap();
+        assert_eq!(desc_row.state, "unsupported");
+        assert_eq!(desc_row.reason.as_deref(), Some("insufficient-memory"));
+        assert_eq!(
+            desc_row.code.as_deref(),
+            Some("workload_hardware_memory_exceeded")
+        );
+        assert_eq!(desc_row.required_memory_bytes, Some(desc_min_mem));
+        assert_eq!(
+            desc_row.device_memory_bytes,
+            hw.usable_memory_bytes("CPUExecutionProvider")
+        );
+        assert_eq!(desc_row.device_total_memory_bytes, Some(tight_system_ram));
     }
 
     #[tokio::test]
@@ -7419,7 +7612,6 @@ mod tests {
             source: "a".repeat(40),
             provider: "CPUExecutionProvider".into(),
             signature: Vec::new(),
-            deferred_description_memory: None,
             model_recheck: Duration::ZERO,
             sample_fast: ok_resources,
         });
@@ -7460,7 +7652,6 @@ mod tests {
             source: "a".repeat(40),
             provider: "CPUExecutionProvider".into(),
             signature: Vec::new(),
-            deferred_description_memory: None,
             model_recheck: Duration::from_secs(3600),
             sample_fast: ok_resources,
         });

@@ -15,8 +15,8 @@
   import { workerView, workloadReason } from '../mode-state';
   import { workloadProvider, acceleratedPackView, type AcceleratedPack } from '../ai-processing';
   import { describeError, explainError } from '../errors';
-  import { workloadName, workloadPill, hostOf, connectionTransport, formatBytes, relativeTime, percent, computerWord, platformFromUserAgent, importProgress, importProgressText, type OverallProgress } from '../ui-state';
-  import type { Connection, SetupStatus, ServerSummary, AttentionItem } from '../server-types';
+  import { workloadName, workloadPill, hostOf, connectionTransport, formatBytes, formatMemoryGb, relativeTime, percent, computerWord, platformFromUserAgent, importProgress, importProgressText, type OverallProgress } from '../ui-state';
+  import type { Connection, SetupStatus, ServerSummary, AttentionItem, Workload } from '../server-types';
   import { backupHealth, backupWarning, libraryHeadroom, storageWarning } from '../server-health';
 
   let { connection, setup, summary, native, loading = false, section = 'all', stepUp = null, onstepupclose = () => {}, onsetup, onconnection, onrefresh, onsignout, onopen }: {
@@ -75,15 +75,19 @@
     }
     return providers.length ? 'Processor' : `This ${computer}`;
   });
-  function workloadRing(state: string, active: boolean): { pct: number; color: string; label: string } {
+  function workloadRing(state: string, active: boolean, reason?: string | null): { pct: number; color: string; label: string } {
     if (active) return { pct: 76, color: 'var(--ai)', label: 'Live' };
     switch (state) {
       case 'ready': return { pct: 100, color: 'var(--accent)', label: '100%' };
       case 'downloading': return { pct: 48, color: 'var(--ai)', label: 'Sync' };
       case 'pinned':
       case 'legacy': return { pct: 100, color: 'var(--blue)', label: 'Server' };
-      case 'disabled':
+      case 'pro-gpu-required': return { pct: 24, color: 'var(--warning-dot)', label: 'GPU' };
       case 'unsupported':
+        return reason === 'insufficient-memory'
+          ? { pct: 20, color: 'var(--warning-dot)', label: 'RAM' }
+          : { pct: 14, color: 'var(--off-dot)', label: 'Off' };
+      case 'disabled':
       case 'unavailable': return { pct: 14, color: 'var(--off-dot)', label: 'Off' };
       default: return { pct: 35, color: 'var(--warning-dot)', label: 'Wait' };
     }
@@ -180,20 +184,56 @@
     }
   });
 
-  function inspectWorkload(workload: { workload: string; state: string; modelNames: string[]; code: string | null }) {
-    const pill = workloadPill(workload.state);
+  function inspectWorkload(workload: Workload) {
+    const pill = workloadPill(workload.state, workload);
     const provider = workloadProvider(setup?.providers, workload.workload);
+    const runningHere = workload.state === 'ready' || workload.state === 'qualifying' || workload.state === 'eligible';
+    const insufficientMemory = workload.state === 'unsupported' && workload.reason === 'insufficient-memory';
+    const facts: { label: string; value: string; tone?: 'ok' | 'ai' | 'warn' | 'bad' | 'muted' }[] = [
+      { label: 'State', value: pill.label, tone: pill.tone === 'ok' ? 'ok' : insufficientMemory ? 'warn' : 'muted' },
+      {
+        label: 'Runs on',
+        value: workload.state === 'pinned' || workload.state === 'legacy'
+          ? 'Your server'
+          : runningHere
+            ? `This ${computer}`
+            : 'Not running here',
+      },
+    ];
+    if (runningHere || provider) {
+      facts.push({ label: 'Accelerator', value: provider || 'Processor' });
+    }
+    if (typeof workload.requiredMemoryBytes === 'number' && workload.requiredMemoryBytes > 0) {
+      facts.push({ label: 'Required memory', value: formatMemoryGb(workload.requiredMemoryBytes) });
+    }
+    if (typeof workload.deviceMemoryBytes === 'number' && workload.deviceMemoryBytes > 0) {
+      const usable = formatMemoryGb(workload.deviceMemoryBytes);
+      const total = typeof workload.deviceTotalMemoryBytes === 'number' && workload.deviceTotalMemoryBytes > 0
+        ? formatMemoryGb(workload.deviceTotalMemoryBytes)
+        : null;
+      facts.push({
+        label: 'Computer memory',
+        value: total && total !== usable ? `${usable} usable (${total} total)` : `${usable} usable`,
+        tone: insufficientMemory ? 'warn' : undefined,
+      });
+    }
+    const note = workload.state === 'unavailable' && workloadReason(workload.code)
+      ? workloadReason(workload.code)!
+      : insufficientMemory
+        ? `${pill.detail}. Choose a smaller model on your server or run this task on a computer with more memory.`
+        : workload.state === 'pinned'
+          ? 'Not set to run on computers. Change where this task runs in your server’s machine learning settings.'
+          : workload.state === 'pro-gpu-required'
+            ? 'Requires the optional Pro GPU pack on a supported graphics card or Apple silicon Mac.'
+            : pill.detail;
     studio.inspect({
       id: `workload-${workload.workload}`,
       eyebrow: 'AI workload',
       title: workloadName(workload.workload),
       subtitle: workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail,
       tone: 'ai',
-      facts: [
-        { label: 'State', value: pill.label, tone: pill.tone === 'ok' ? 'ok' : 'muted' },
-        { label: 'Accelerator', value: provider || 'Processor' },
-      ],
-      note: workload.state === 'unavailable' && workloadReason(workload.code) ? workloadReason(workload.code)! : pill.detail,
+      facts,
+      note,
     }, true);
   }
 
@@ -559,11 +599,12 @@
           <div class="group-head"><h2 class="group-title">Workloads on this {computer}</h2></div>
           <div class="wl-grid">
             {#each setup.workloads as workload (workload.workload)}
-              {@const pill = workloadPill(workload.state)}
+              {@const pill = workloadPill(workload.state, workload)}
               {@const normalizedWorkload = workload.workload === 'enrichment' ? 'description' : workload.workload}
               {@const isActive = setup?.activeWorkload === normalizedWorkload}
-              {@const ring = workloadRing(workload.state, isActive)}
+              {@const ring = workloadRing(workload.state, isActive, workload.reason)}
               {@const dashOffset = 125.6 * (1 - ring.pct / 100)}
+              {@const provider = workload.state !== 'unavailable' && workload.state !== 'unsupported' && workload.state !== 'pinned' && workload.state !== 'disabled' && workload.state !== 'pro-gpu-required' ? workloadProvider(setup?.providers, workload.workload) : ''}
               <button type="button" class="wl-card" class:active-wl={isActive} onclick={() => inspectWorkload(workload)}>
                 <div class="wl-ring" aria-hidden="true">
                   <svg viewBox="0 0 48 48">
@@ -578,7 +619,7 @@
                     <span class="pill {pill.tone}"><i aria-hidden="true"></i>{pill.label}</span>
                   </div>
                   <div class="wl-sub">
-                    {workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail}{workload.modelNames?.length && workload.state !== 'ready' ? ` · ${pill.detail}` : ''}{workload.state === 'unavailable' && workloadReason(workload.code) ? ` · ${workloadReason(workload.code)}` : ''}{workload.state !== 'unavailable' && workloadProvider(setup?.providers, workload.workload) ? ` · ${workloadProvider(setup?.providers, workload.workload)}` : ''}
+                    {workload.modelNames?.length ? workload.modelNames.join(' · ') : pill.detail}{workload.modelNames?.length && workload.state !== 'ready' ? ` · ${pill.detail}` : ''}{workload.state === 'unavailable' && workloadReason(workload.code) ? ` · ${workloadReason(workload.code)}` : ''}{provider ? ` · ${provider}` : ''}
                   </div>
                 </div>
               </button>

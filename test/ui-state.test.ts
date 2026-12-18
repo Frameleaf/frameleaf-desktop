@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatUsd, formatUsdShort, formatBytes, percent, relativeTime, formatWhen, countdown, initials, hostOf, connectionTransport, connectionPath, pathIndicator, mergeServers, platformClass, workloadPill, fingerprintShort, signInMethods, nearbySignIn, countryOptions, defaultCountry } from '../src/ui-state.ts';
+import { formatUsd, formatUsdShort, formatBytes, formatMemoryGb, percent, relativeTime, formatWhen, countdown, initials, hostOf, connectionTransport, connectionPath, pathIndicator, mergeServers, platformClass, workloadNames, workloadName, workloadPill, workloadMemoryDetail, fingerprintShort, signInMethods, nearbySignIn, countryOptions, defaultCountry } from '../src/ui-state.ts';
 import type { CloudServer, DiscoveredServer } from '../src/server-types.ts';
 import { offlineExpiry, verifiedImportCount } from '../src/ui-state.ts';
 
@@ -145,7 +145,49 @@ test('platform classes and worker pills are derived from strings only', () => {
   assert.equal(platformClass(''), 'platform-linux');
   assert.deepEqual(workloadPill('ready'), { label: 'Ready', tone: 'ok', detail: 'Ready to help' });
   assert.equal(workloadPill('disabled').label, 'Off');
+  assert.deepEqual(workloadPill('pinned'), { label: 'Server', tone: 'off', detail: 'Not set to run on computers' });
+  assert.deepEqual(workloadPill('pro-gpu-required'), { label: 'Pro GPU', tone: 'off', detail: 'Requires optional Pro GPU pack' });
   assert.equal(workloadPill('mystery').label, 'mystery');
+
+  const GIB = 1024 ** 3;
+  assert.equal(formatMemoryGb(32 * GIB), '32 GB');
+  assert.equal(formatMemoryGb(24 * GIB), '24 GB');
+  assert.equal(formatMemoryGb(1.5 * GIB), '1.5 GB');
+  assert.equal(formatMemoryGb(512 * 1024 ** 2), '512 MB');
+  assert.equal(formatMemoryGb(-1), '—');
+  assert.deepEqual(
+    workloadPill('unsupported', {
+      reason: 'insufficient-memory',
+      requiredMemoryBytes: 28 * GIB,
+      deviceMemoryBytes: 24 * GIB,
+      deviceTotalMemoryBytes: 32 * GIB,
+    }),
+    {
+      label: 'Needs more memory',
+      tone: 'off',
+      detail: 'Needs 28 GB · this computer has 24 GB usable (32 GB total)',
+    },
+  );
+  assert.equal(
+    workloadMemoryDetail({
+      reason: 'insufficient-memory',
+      requiredMemoryBytes: 16 * GIB,
+      deviceMemoryBytes: 12 * GIB,
+      deviceTotalMemoryBytes: 12 * GIB,
+    }),
+    'Needs 16 GB · this computer has 12 GB usable',
+  );
+  for (const key of [
+    'clip', 'ocr', 'face', 'enrichment', 'description',
+    'face-eye-score', 'animal-detect', 'animal-embed', 'nsfw-detection',
+    'inpaint', 'scan-split', 'video-moment-captions', 'subject-matte',
+    'voice-cleanup', 'music-gen', 'speech-transcribe', 'speech-translate',
+    'assistant-plan', 'restoration-faithful', 'restoration-creative',
+    'photo-repair', 'colourise', 'interpolation', 'generative-edit', 'semantic-mask',
+  ]) {
+    assert.ok(Object.hasOwn(workloadNames, key), `missing display name for ${key}`);
+    assert.notEqual(workloadName(key), key, `display name for ${key} should be human-readable`);
+  }
 });
 
 test('connection transport reflects the server URL', () => {
