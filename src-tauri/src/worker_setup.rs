@@ -3028,6 +3028,11 @@ fn resolve_direct_startup_isolation(
     DirectStartupAction::Fail(failure_code.to_owned())
 }
 
+enum DirectIsolationOutcome {
+    Done(crate::provider_selection::Runtimes, IsolationResult),
+    Interrupted(Option<crate::provider_selection::Runtimes>, ProbeInterrupt),
+}
+
 /// Probe subsets on a single failed direct lane to isolate its failing workload(s).
 async fn isolate_failed_direct_lane(
     installed: crate::provider_selection::Runtimes,
@@ -3037,10 +3042,7 @@ async fn isolate_failed_direct_lane(
     initial_code: &str,
     initial_exit_report: Option<&str>,
     progress: &Progress,
-) -> Result<
-    (crate::provider_selection::Runtimes, IsolationResult),
-    (Option<crate::provider_selection::Runtimes>, ProbeInterrupt),
-> {
+) -> DirectIsolationOutcome {
     isolate_failed_direct_lane_with(
         installed,
         lane_groups,
@@ -3070,12 +3072,9 @@ async fn isolate_failed_direct_lane_with(
     probe_deadline_cap: Duration,
     budget: Duration,
     sample_fast: fn() -> crate::resource_policy::Snapshot,
-) -> Result<
-    (crate::provider_selection::Runtimes, IsolationResult),
-    (Option<crate::provider_selection::Runtimes>, ProbeInterrupt),
-> {
+) -> DirectIsolationOutcome {
     if let Some(interrupt) = check_probe_gate(progress, sample_fast).await {
-        return Err((Some(installed), interrupt));
+        return DirectIsolationOutcome::Interrupted(Some(installed), interrupt);
     }
     let installed_slot = Arc::new(tokio::sync::Mutex::new(Some(installed)));
     let result = isolate_failed_groups(
@@ -3203,14 +3202,17 @@ async fn isolate_failed_direct_lane_with(
     .await;
     let remaining = installed_slot.lock().await.take();
     if let Some(interrupt) = check_probe_gate(progress, sample_fast).await {
-        return Err((remaining, interrupt));
+        return DirectIsolationOutcome::Interrupted(remaining, interrupt);
     }
     match result {
         Ok(isolation) => match remaining {
-            Some(rt) => Ok((rt, isolation)),
-            None => Err((None, ProbeInterrupt::Fatal("runtime_start_failed".into()))),
+            Some(rt) => DirectIsolationOutcome::Done(rt, isolation),
+            None => DirectIsolationOutcome::Interrupted(
+                None,
+                ProbeInterrupt::Fatal("runtime_start_failed".into()),
+            ),
         },
-        Err(interrupt) => Err((remaining, interrupt)),
+        Err(interrupt) => DirectIsolationOutcome::Interrupted(remaining, interrupt),
     }
 }
 
@@ -3829,7 +3831,7 @@ async fn serve(
                             )
                             .await
                             {
-                                Ok((rt, isolation)) => {
+                                DirectIsolationOutcome::Done(rt, isolation) => {
                                     installed = rt;
                                     if let Some(interrupt) = check_probe_gate(
                                         &progress,
@@ -3863,7 +3865,7 @@ async fn serve(
                                         DirectStartupAction::Fail(err) => return Err(err),
                                     }
                                 }
-                                Err((Some(rt), interrupt)) => {
+                                DirectIsolationOutcome::Interrupted(Some(rt), interrupt) => {
                                     installed = rt;
                                     match interrupt {
                                         ProbeInterrupt::Cancelled => {
@@ -3876,15 +3878,17 @@ async fn serve(
                                         ProbeInterrupt::Fatal(err) => return Err(err),
                                     }
                                 }
-                                Err((None, interrupt)) => match interrupt {
-                                    ProbeInterrupt::Cancelled => {
-                                        return Err("worker_setup_cancelled".into());
+                                DirectIsolationOutcome::Interrupted(None, interrupt) => {
+                                    match interrupt {
+                                        ProbeInterrupt::Cancelled => {
+                                            return Err("worker_setup_cancelled".into());
+                                        }
+                                        ProbeInterrupt::Paused(_) => {
+                                            return Err("runtime_start_failed".into());
+                                        }
+                                        ProbeInterrupt::Fatal(err) => return Err(err),
                                     }
-                                    ProbeInterrupt::Paused(_) => {
-                                        return Err("runtime_start_failed".into());
-                                    }
-                                    ProbeInterrupt::Fatal(err) => return Err(err),
-                                },
+                                }
                             }
                         }
                     }
@@ -3997,7 +4001,7 @@ async fn serve(
                             )
                             .await
                             {
-                                Ok((rt, isolation)) => {
+                                DirectIsolationOutcome::Done(rt, isolation) => {
                                     installed = rt;
                                     if let Some(interrupt) = check_probe_gate(
                                         &progress,
@@ -4031,7 +4035,7 @@ async fn serve(
                                         DirectStartupAction::Fail(err) => return Err(err),
                                     }
                                 }
-                                Err((Some(rt), interrupt)) => {
+                                DirectIsolationOutcome::Interrupted(Some(rt), interrupt) => {
                                     installed = rt;
                                     match interrupt {
                                         ProbeInterrupt::Cancelled => {
@@ -4044,15 +4048,17 @@ async fn serve(
                                         ProbeInterrupt::Fatal(err) => return Err(err),
                                     }
                                 }
-                                Err((None, interrupt)) => match interrupt {
-                                    ProbeInterrupt::Cancelled => {
-                                        return Err("worker_setup_cancelled".into());
+                                DirectIsolationOutcome::Interrupted(None, interrupt) => {
+                                    match interrupt {
+                                        ProbeInterrupt::Cancelled => {
+                                            return Err("worker_setup_cancelled".into());
+                                        }
+                                        ProbeInterrupt::Paused(_) => {
+                                            return Err("runtime_start_failed".into());
+                                        }
+                                        ProbeInterrupt::Fatal(err) => return Err(err),
                                     }
-                                    ProbeInterrupt::Paused(_) => {
-                                        return Err("runtime_start_failed".into());
-                                    }
-                                    ProbeInterrupt::Fatal(err) => return Err(err),
-                                },
+                                }
                             }
                         }
                     }
@@ -9282,12 +9288,7 @@ mod tests {
             .canonicalize()
             .unwrap()
             .join(format!("frameleaf-fd97-real-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::runtime_store::private_directory(&root).unwrap();
         for dir in [
             "payload",
             "store-cpu",
@@ -9296,13 +9297,7 @@ mod tests {
             "scratch",
             "compiler",
         ] {
-            let p = root.join(dir);
-            fs::create_dir(&p).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
-            }
+            crate::runtime_store::private_directory(&root.join(dir)).unwrap();
         }
 
         // Fake signed sidecar binary: passes start gate, inspects `--spec` files, exits with
@@ -9462,7 +9457,7 @@ fn main() {
         )
         .await
         {
-            Err((Some(rt), interrupt)) => (rt, interrupt),
+            DirectIsolationOutcome::Interrupted(Some(rt), interrupt) => (rt, interrupt),
             _ => panic!("expected battery interruption preserving runtimes"),
         };
         assert_eq!(interrupt, ProbeInterrupt::Paused("on_battery".into()));
@@ -9474,7 +9469,7 @@ fn main() {
             unmetered: Some(true),
             available_memory: None,
         };
-        let (runtimes, isolation) = isolate_failed_direct_lane_with(
+        let (runtimes, isolation) = match isolate_failed_direct_lane_with(
             runtimes,
             &failed_lane_groups,
             &root.join("cache"),
@@ -9488,8 +9483,12 @@ fn main() {
             ac_unmetered,
         )
         .await
-        .ok()
-        .expect("isolation should succeed");
+        {
+            DirectIsolationOutcome::Done(rt, isolation) => (rt, isolation),
+            DirectIsolationOutcome::Interrupted(_, interrupt) => {
+                panic!("isolation unexpectedly interrupted: {interrupt:?}")
+            }
+        };
         assert_eq!(
             isolation.confirmed,
             vec![(

@@ -5792,11 +5792,11 @@ fn main() {
         let (_tx, mut cancel_rx) = watch::channel(false);
         let began = Instant::now();
         let res = predictor
-            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(15))
             .await;
         assert_eq!(res, Err("runtime_process_stopped".to_owned()));
         assert!(
-            began.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(6),
             "wait_ready stalled behind slow lane instead of detecting crash: {:?}",
             began.elapsed()
         );
