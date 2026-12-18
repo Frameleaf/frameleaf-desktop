@@ -5894,8 +5894,15 @@ fn main() {
             in_hand_at_crash: 0,
             ready_checked: false,
         };
-        // Wait briefly for lane 1 to exit so its stderr is drained.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Wait with a bounded handshake for lane 1 to actually exit so its stderr is drained.
+        let exit_wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while predictor3.children[1].child.is_running().unwrap_or(true) {
+            assert!(
+                std::time::Instant::now() < exit_wait_deadline,
+                "lane 1 fixture child did not exit within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(
             predictor3.exit_report(),
             None,
@@ -5911,13 +5918,26 @@ fn main() {
         // Case 4 (Finding 2): Lane 0 passes `/ping`, then exits while Lane 1's `/ping` is in
         // flight -> final post-ping liveness recheck catches Lane 0's exit and blames Lane 0.
         let die_flag = root.join("die-after-ping");
+        let die_port_file = root.join("die-ready-port");
         let die_src = root.join("compiler/die_on_flag.rs");
         fs::write(
             &die_src,
-            r#"use std::{io::{self, Read}, path::PathBuf, thread, time::Duration};
+            r#"use std::{fs, io::{self, Read}, net::TcpListener, path::PathBuf, thread, time::Duration};
 fn main() {
     let mut gate = [0u8; 23];
     let _ = io::stdin().read_exact(&mut gate);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let port_file = PathBuf::from(env!("DIE_PORT_FILE"));
+    let _ = fs::write(&port_file, port.to_string());
+    let _held = thread::spawn(move || {
+        let mut sockets = Vec::new();
+        for conn in listener.incoming() {
+            if let Ok(s) = conn {
+                sockets.push(s);
+            }
+        }
+    });
     let flag = PathBuf::from(env!("DIE_AFTER_PING_FLAG"));
     loop {
         if flag.exists() {
@@ -5934,6 +5954,7 @@ fn main() {
         let die_out = root.join("compiler").join(format!("pack-die-{bin_name}"));
         assert!(std::process::Command::new("rustc")
             .env("DIE_AFTER_PING_FLAG", &die_flag)
+            .env("DIE_PORT_FILE", &die_port_file)
             .arg(&die_src)
             .arg("-o")
             .arg(&die_out)
@@ -5957,15 +5978,36 @@ fn main() {
         let ping1 = TcpListener::bind("127.0.0.1:0").unwrap();
         let ping1_port = ping1.local_addr().unwrap().port();
         let flag_for_ping1 = die_flag.clone();
+        let port_file_for_ping1 = die_port_file.clone();
         std::thread::spawn(move || {
+            use std::io::Read;
             for socket in ping1.incoming() {
                 let Ok(mut stream) = socket else { break };
                 let Some((_, _, _)) = read_http_request(&mut stream) else {
                     continue;
                 };
-                // Kill lane 0 while lane 1's `/ping` is pending, wait briefly for exit, then answer 200.
+                // Wait for lane 0's exit-handshake socket, trigger its exit, then wait for
+                // kernel EOF on the held connection before releasing lane 1's 200 response.
+                let handshake_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut held = None;
+                while std::time::Instant::now() < handshake_deadline {
+                    if let Ok(text) = fs::read_to_string(&port_file_for_ping1) {
+                        if let Ok(p) = text.trim().parse::<u16>() {
+                            if let Ok(conn) = std::net::TcpStream::connect(("127.0.0.1", p)) {
+                                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                                held = Some(conn);
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let _ = fs::write(&flag_for_ping1, b"1");
-                std::thread::sleep(Duration::from_millis(120));
+                if let Some(mut conn) = held {
+                    let mut drained = Vec::new();
+                    let _ = conn.read_to_end(&mut drained);
+                }
+                std::thread::sleep(Duration::from_millis(20));
                 write_json(&mut stream, 200, r#"{"status":"ok"}"#);
             }
         });

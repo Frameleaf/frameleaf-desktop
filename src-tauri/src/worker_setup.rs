@@ -2760,6 +2760,12 @@ async fn check_probe_gate(
             return Some(ProbeInterrupt::Paused(reason.into()));
         }
     }
+    if progress.cancelled.load(Ordering::Acquire) {
+        return Some(ProbeInterrupt::Cancelled);
+    }
+    if progress.user_paused.load(Ordering::Acquire) {
+        return Some(ProbeInterrupt::Paused("user_paused".into()));
+    }
     None
 }
 
@@ -2801,7 +2807,7 @@ async fn isolate_failed_groups<T, F, Fut>(
     mut probe: F,
 ) -> Result<IsolationResult, ProbeInterrupt>
 where
-    F: FnMut(&[usize], Duration) -> Fut,
+    F: FnMut(&[usize], std::time::Instant) -> Fut,
     Fut: Future<Output = StartupProbeOutcome>,
 {
     struct FailedSlice {
@@ -2822,10 +2828,10 @@ where
     let mut outcome = IsolationResult::default();
     let mut probes_used = 0usize;
     let isolation_deadline = std::time::Instant::now() + budget;
-    let remaining_budget = || {
+    let has_budget = || {
         isolation_deadline
             .checked_duration_since(std::time::Instant::now())
-            .filter(|remaining| !remaining.is_zero())
+            .is_some_and(|remaining| !remaining.is_zero())
     };
     let push_workloads = |target: &mut Vec<(String, String)>, indices: &[usize], code: &str| {
         for &idx in indices {
@@ -2840,56 +2846,109 @@ where
         if slice.indices.len() == 1 {
             if slice.verified_failed {
                 push_workloads(&mut outcome.confirmed, &slice.indices, &slice.code);
-            } else if probes_used < max_probes {
-                if let Some(remaining) = remaining_budget() {
-                    // Confirm a singleton lane's failure once before quarantining so a transient
-                    // startup glitch is retried instead of permanently quarantined.
-                    probes_used += 1;
-                    match probe(&slice.indices, remaining).await {
-                        StartupProbeOutcome::Interrupted(reason) => return Err(reason),
-                        StartupProbeOutcome::Healthy => {}
-                        StartupProbeOutcome::Failed { code, .. } => {
-                            push_workloads(&mut outcome.confirmed, &slice.indices, &code);
-                        }
-                        StartupProbeOutcome::Inconclusive { code } => {
-                            push_workloads(&mut outcome.unresolved, &slice.indices, &code);
-                        }
+            } else if probes_used < max_probes && has_budget() {
+                // Confirm a singleton lane's failure once before quarantining so a transient
+                // startup glitch is retried instead of permanently quarantined.
+                probes_used += 1;
+                match probe(&slice.indices, isolation_deadline).await {
+                    StartupProbeOutcome::Interrupted(reason) => return Err(reason),
+                    StartupProbeOutcome::Healthy => {}
+                    StartupProbeOutcome::Failed { code, .. } => {
+                        push_workloads(&mut outcome.confirmed, &slice.indices, &code);
                     }
-                } else {
-                    push_workloads(&mut outcome.unresolved, &slice.indices, &slice.code);
+                    StartupProbeOutcome::Inconclusive { code } => {
+                        push_workloads(&mut outcome.unresolved, &slice.indices, &code);
+                    }
                 }
             } else {
                 push_workloads(&mut outcome.unresolved, &slice.indices, &slice.code);
             }
             continue;
         }
-        let Some(remaining) = (probes_used < max_probes).then(remaining_budget).flatten() else {
+        if probes_used >= max_probes || !has_budget() {
             push_workloads(&mut outcome.unresolved, &slice.indices, &slice.code);
             continue;
-        };
+        }
         let (keep, drop_first) =
             partition_for_isolation(items, &slice.indices, &meta, slice.exit_report.as_deref());
         probes_used += 1;
-        match probe(&keep, remaining).await {
+        match probe(&keep, isolation_deadline).await {
             StartupProbeOutcome::Interrupted(reason) => return Err(reason),
             StartupProbeOutcome::Healthy => {
-                let Some(rem) = (probes_used < max_probes).then(remaining_budget).flatten() else {
+                if probes_used >= max_probes || !has_budget() {
                     push_workloads(&mut outcome.unresolved, &drop_first, &slice.code);
                     continue;
-                };
+                }
                 probes_used += 1;
-                match probe(&drop_first, rem).await {
+                match probe(&drop_first, isolation_deadline).await {
                     StartupProbeOutcome::Interrupted(reason) => return Err(reason),
                     StartupProbeOutcome::Healthy => {
-                        // Both halves start independently but fail together (combination failure).
-                        // `exit_report` hints only ordered probing: retain the side with higher
-                        // core-workload priority and confirm-drop the other side.
-                        let keep_core = core_workload_count(items, &keep, &meta);
-                        let drop_core = core_workload_count(items, &drop_first, &meta);
-                        if drop_core > keep_core {
-                            push_workloads(&mut outcome.confirmed, &keep, &slice.code);
-                        } else {
-                            push_workloads(&mut outcome.confirmed, &drop_first, &slice.code);
+                        // Both halves start independently: re-probe the full failed set once to
+                        // distinguish a transient glitch from a real combination incompatibility.
+                        if probes_used >= max_probes || !has_budget() {
+                            push_workloads(&mut outcome.unresolved, &slice.indices, &slice.code);
+                            continue;
+                        }
+                        probes_used += 1;
+                        match probe(&slice.indices, isolation_deadline).await {
+                            StartupProbeOutcome::Interrupted(reason) => return Err(reason),
+                            StartupProbeOutcome::Healthy => {
+                                // Transient startup glitch: full set now starts cleanly.
+                            }
+                            StartupProbeOutcome::Inconclusive { code } => {
+                                push_workloads(&mut outcome.unresolved, &slice.indices, &code);
+                            }
+                            StartupProbeOutcome::Failed { code, .. } => {
+                                // Confirmed combination failure: retain the higher-priority core
+                                // subset, then greedily test adding each workload from the other
+                                // side so one incompatible workload never drops a whole half.
+                                let keep_core = core_workload_count(items, &keep, &meta);
+                                let drop_core = core_workload_count(items, &drop_first, &meta);
+                                let (mut accepted, others) = if drop_core > keep_core {
+                                    (drop_first, keep)
+                                } else {
+                                    (keep, drop_first)
+                                };
+                                if others.len() == 1 {
+                                    push_workloads(&mut outcome.confirmed, &others, &code);
+                                } else {
+                                    for idx in others {
+                                        if probes_used >= max_probes || !has_budget() {
+                                            push_workloads(&mut outcome.unresolved, &[idx], &code);
+                                            continue;
+                                        }
+                                        let mut candidate = accepted.clone();
+                                        candidate.push(idx);
+                                        probes_used += 1;
+                                        match probe(&candidate, isolation_deadline).await {
+                                            StartupProbeOutcome::Interrupted(reason) => {
+                                                return Err(reason);
+                                            }
+                                            StartupProbeOutcome::Healthy => {
+                                                accepted.push(idx);
+                                            }
+                                            StartupProbeOutcome::Failed {
+                                                code: item_code, ..
+                                            } => {
+                                                push_workloads(
+                                                    &mut outcome.confirmed,
+                                                    &[idx],
+                                                    &item_code,
+                                                );
+                                            }
+                                            StartupProbeOutcome::Inconclusive {
+                                                code: item_code,
+                                            } => {
+                                                push_workloads(
+                                                    &mut outcome.unresolved,
+                                                    &[idx],
+                                                    &item_code,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     StartupProbeOutcome::Failed { code, exit_report } => {
@@ -2911,9 +2970,9 @@ where
                 // rather than quarantining, and still probe `drop_first` so fast-crashing culprits
                 // (e.g. Qwen inventory crashes) are still isolated promptly.
                 push_workloads(&mut outcome.unresolved, &keep, &keep_code);
-                if let Some(rem) = (probes_used < max_probes).then(remaining_budget).flatten() {
+                if probes_used < max_probes && has_budget() {
                     probes_used += 1;
-                    match probe(&drop_first, rem).await {
+                    match probe(&drop_first, isolation_deadline).await {
                         StartupProbeOutcome::Interrupted(reason) => return Err(reason),
                         StartupProbeOutcome::Healthy => {}
                         StartupProbeOutcome::Failed { code, exit_report } => {
@@ -2937,9 +2996,9 @@ where
                 code: keep_code,
                 exit_report: keep_report,
             } => {
-                if let Some(rem) = (probes_used < max_probes).then(remaining_budget).flatten() {
+                if probes_used < max_probes && has_budget() {
                     probes_used += 1;
-                    match probe(&drop_first, rem).await {
+                    match probe(&drop_first, isolation_deadline).await {
                         StartupProbeOutcome::Interrupted(reason) => return Err(reason),
                         StartupProbeOutcome::Healthy => {}
                         StartupProbeOutcome::Failed {
@@ -3002,7 +3061,16 @@ fn resolve_direct_startup_isolation(
             *startup_unresolved_retries += 1;
             return DirectStartupAction::RetryNormal;
         }
-        if has_other_lane {
+        let unresolved_set: std::collections::BTreeSet<&str> = isolation
+            .unresolved
+            .iter()
+            .map(|(workload, _)| workload.as_str())
+            .collect();
+        let has_surviving_workload = has_other_lane
+            || lane_workloads
+                .iter()
+                .any(|workload| !unresolved_set.contains(workload.as_str()));
+        if has_surviving_workload {
             *startup_unresolved_retries = 0;
             for (workload, reason) in isolation.unresolved {
                 progress.workload(&workload, "unavailable", Some(reason.clone()));
@@ -3084,17 +3152,25 @@ async fn isolate_failed_direct_lane_with(
         initial_exit_report,
         max_probes,
         budget,
-        |indices, remaining| {
+        |indices, isolation_deadline| {
             let subset: Vec<Vec<crate::model_catalogue::ApprovedProfile>> =
                 indices.iter().map(|&i| lane_groups[i].clone()).collect();
             let cache_path = cache.to_path_buf();
             let scratch_path = scratch.to_path_buf();
             let progress = progress.clone();
             let slot = installed_slot.clone();
-            let probe_deadline = probe_deadline_cap.min(remaining);
             async move {
                 if let Some(interrupt) = check_probe_gate(&progress, sample_fast).await {
                     return StartupProbeOutcome::Interrupted(interrupt);
+                }
+                if isolation_deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .is_none()
+                {
+                    return StartupProbeOutcome::Inconclusive {
+                        code: "runtime_not_ready".into(),
+                    };
                 }
                 let Some(rt) = slot.lock().await.take() else {
                     return StartupProbeOutcome::Interrupted(ProbeInterrupt::Fatal(
@@ -3138,6 +3214,20 @@ async fn isolate_failed_direct_lane_with(
                         };
                     }
                 };
+                let Some(remaining_after_launch) = isolation_deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _ = probe_predictor.stop();
+                        drop(probe_predictor);
+                    })
+                    .await;
+                    return StartupProbeOutcome::Inconclusive {
+                        code: "runtime_not_ready".into(),
+                    };
+                };
+                let probe_deadline = probe_deadline_cap.min(remaining_after_launch);
                 let (probe_cancel_tx, mut probe_cancel_rx) = tokio::sync::watch::channel(false);
                 let interrupt_reason: Arc<Mutex<Option<ProbeInterrupt>>> =
                     Arc::new(Mutex::new(None));
@@ -4319,6 +4409,10 @@ async fn serve(
                 .split(':')
                 .next()
                 .ok_or("worker_model_inventory_invalid")?;
+            if let Some(code) = startup_quarantined.get(workload) {
+                progress.workload(workload, "unavailable", Some(code.clone()));
+                continue 'workload;
+            }
             if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
                 let accelerated_group = group
                     .iter()
@@ -8719,7 +8813,8 @@ mod tests {
             Some("exit status: 3: ValueError: native_qwen_inventory_invalid"),
             STARTUP_ISOLATION_MAX_PROBES,
             Duration::from_secs(10),
-            |indices, remaining| {
+            |indices, deadline| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 assert!(remaining <= Duration::from_secs(10) && !remaining.is_zero());
                 probes += 1;
                 let has_description = indices
@@ -8966,8 +9061,79 @@ mod tests {
         assert_eq!(failure, "runtime_process_stopped");
         assert!(runtime_crash(&failure));
 
-        // 2) Combination failure (each workload succeeds alone, fails together): keeps core `clip`,
-        // even if `exit_report` hinted at `clip` and put `[clip]` into `drop_first` (Finding 6).
+        // 2a) Transient combination glitch (both halves pass AND full-set retry passes):
+        // must NOT quarantine either half.
+        let transient_combo = isolate_failed_groups(
+            &all_cpu,
+            Clone::clone,
+            "runtime_process_stopped",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |_, _| async { StartupProbeOutcome::Healthy },
+        )
+        .await
+        .unwrap();
+        assert!(transient_combo.confirmed.is_empty());
+        assert!(transient_combo.unresolved.is_empty());
+
+        // 2b) Confirmed 3-workload combination failure (`ocr` + `description` cannot coexist,
+        // while `inpaint` works with either): retries full set, confirms incompatibility, keeps
+        // core `ocr` AND compatible `inpaint`, quarantining ONLY `description`.
+        let three_cpu = vec![
+            StartupGroupMeta {
+                workload: "ocr".into(),
+                model_names: vec!["EN__PP-OCRv5_mobile".into()],
+                engines: vec!["onnx".into()],
+            },
+            StartupGroupMeta {
+                workload: "description".into(),
+                model_names: vec!["Qwen3.5-4B".into()],
+                engines: vec!["qwen-gguf".into()],
+            },
+            StartupGroupMeta {
+                workload: "inpaint".into(),
+                model_names: vec!["frameleaf-inpaint".into()],
+                engines: vec!["onnx".into()],
+            },
+        ];
+        let selective_combo = isolate_failed_groups(
+            &three_cpu,
+            Clone::clone,
+            "runtime_process_stopped",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |indices, _| {
+                let has_ocr = indices.iter().any(|&i| three_cpu[i].workload == "ocr");
+                let has_desc = indices
+                    .iter()
+                    .any(|&i| three_cpu[i].workload == "description");
+                async move {
+                    if has_ocr && has_desc {
+                        StartupProbeOutcome::Failed {
+                            code: "runtime_process_stopped".into(),
+                            exit_report: None,
+                        }
+                    } else {
+                        StartupProbeOutcome::Healthy
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            selective_combo.confirmed,
+            vec![(
+                "description".to_owned(),
+                "runtime_process_stopped".to_owned()
+            )]
+        );
+        assert!(selective_combo.unresolved.is_empty());
+
+        // 2c) Confirmed 2-workload combination failure: keeps core `clip` even if `exit_report`
+        // hinted at `clip` and put `[clip]` into `drop_first` (Finding 6).
         let combo = isolate_failed_groups(
             &all_cpu,
             Clone::clone,
@@ -9202,7 +9368,8 @@ mod tests {
             DirectStartupAction::RetryNormal
         );
         assert!(q3.is_empty());
-        // Second pass on sole lane -> Fail cleanly without falsely quarantining untested workloads.
+        // Second pass on sole lane where ALL workloads are unresolved -> Fail cleanly without
+        // falsely quarantining untested workloads.
         assert_eq!(
             resolve_direct_startup_isolation(
                 budget_res,
@@ -9218,8 +9385,46 @@ mod tests {
         );
         assert!(q3.is_empty());
 
+        // Sole-lane partial unresolved (`ocr` passed while `description` timed out): pass 1
+        // retries normal full deadline; pass 2 starts the verified `ocr` subset instead of failing.
+        let partial_unresolved = IsolationResult {
+            confirmed: Vec::new(),
+            unresolved: vec![("description".into(), "runtime_not_ready".into())],
+        };
+        let mut q4 = std::collections::BTreeMap::new();
+        let (mut tr4, mut ur4) = (0, 0);
+        assert_eq!(
+            resolve_direct_startup_isolation(
+                partial_unresolved.clone(),
+                &["ocr".into(), "description".into()],
+                2,
+                "runtime_not_ready",
+                &mut q4,
+                &mut tr4,
+                &mut ur4,
+                &progress,
+            ),
+            DirectStartupAction::RetryNormal
+        );
+        assert!(q4.is_empty());
+        assert_eq!(
+            resolve_direct_startup_isolation(
+                partial_unresolved,
+                &["ocr".into(), "description".into()],
+                2,
+                "runtime_not_ready",
+                &mut q4,
+                &mut tr4,
+                &mut ur4,
+                &progress,
+            ),
+            DirectStartupAction::RestartDirect
+        );
+        assert!(q4.contains_key("description"));
+        assert!(!q4.contains_key("ocr"));
+
         // Finding 9: Single absolute `isolation_deadline` stops dispatching probes once elapsed and
-        // passes strictly shrinking `remaining` budgets into each probe.
+        // passes the shared absolute deadline into each probe.
         let mut seen_remaining = Vec::new();
         let deadline_res = isolate_failed_groups(
             &mixed,
@@ -9228,8 +9433,8 @@ mod tests {
             None,
             STARTUP_ISOLATION_MAX_PROBES,
             Duration::from_millis(60),
-            |_, remaining| {
-                seen_remaining.push(remaining);
+            |_, deadline| {
+                seen_remaining.push(deadline.saturating_duration_since(std::time::Instant::now()));
                 async {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     StartupProbeOutcome::Inconclusive {
