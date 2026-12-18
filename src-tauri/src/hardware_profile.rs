@@ -102,6 +102,10 @@ impl DesktopHardwareProfile {
                 (false, None) => return None,
             };
             let budget = ((physical as u128 * 3) / 4) as u64;
+            // The processor is not held to the graphics working set (as on the server).
+            if provider == "CPUExecutionProvider" {
+                return (budget > 0).then_some(budget);
+            }
             let working_set_cap = unified.filter(|&u| self.system_memory_bytes > 0 && u < physical);
             let metal_vram = self
                 .gpus
@@ -2001,6 +2005,11 @@ mod tests {
         assert_eq!(
             capped.usable_memory_bytes("CoreMLExecutionProvider"),
             Some(21 * GIB)
+        );
+        // The processor keeps 75% of the memory: the working set only limits the GPU.
+        assert_eq!(
+            capped.usable_memory_bytes("CPUExecutionProvider"),
+            Some(24 * GIB)
         );
         assert_eq!(
             capped.total_memory_bytes_for_provider("CoreMLExecutionProvider"),
