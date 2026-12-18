@@ -9417,7 +9417,7 @@ fn main() {
             .unwrap();
         let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         let ready_err = predictor
-            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(10))
             .await
             .unwrap_err();
         assert_eq!(ready_err, "runtime_process_stopped");
@@ -9451,8 +9451,8 @@ fn main() {
             exit_report.as_deref(),
             &progress,
             STARTUP_ISOLATION_MAX_PROBES,
-            STARTUP_PROBE_DEADLINE,
-            STARTUP_ISOLATION_BUDGET,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
             on_battery,
         )
         .await
@@ -9478,8 +9478,8 @@ fn main() {
             exit_report.as_deref(),
             &progress,
             STARTUP_ISOLATION_MAX_PROBES,
-            STARTUP_PROBE_DEADLINE,
-            STARTUP_ISOLATION_BUDGET,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
             ac_unmetered,
         )
         .await
@@ -9516,7 +9516,7 @@ fn main() {
             )
             .unwrap();
         healthy_predictor
-            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(10))
             .await
             .expect("surviving CoreML + CPU lanes must start cleanly");
         assert_eq!(healthy_predictor.stop(), Ok(()));

@@ -2381,7 +2381,21 @@ impl DirectPredictor {
         let result = race_prediction(wait, std::future::pending(), cancel, deadline).await;
         if result.is_ok() {
             self.ready_checked = true;
-        } else if result
+            return Ok(());
+        }
+        if result
+            .as_ref()
+            .is_err_and(|code| code == "worker_execution_deadline")
+        {
+            // A child may have already exited while `client.health()` was blocked in a
+            // loopback TCP connect refusal (notably ~1-2s per attempt on Windows); prefer
+            // reporting the dead lane over a generic readiness timeout.
+            if let Some((index, dead_code)) = self.dead_lane() {
+                self.failed = Some(index);
+                return Err(dead_code);
+            }
+        }
+        if result
             .as_ref()
             .is_err_and(|code| code != "worker_cancelled")
         {
