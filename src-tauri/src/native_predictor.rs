@@ -1459,6 +1459,14 @@ impl NativePredictor {
                 }
                 waiting.store(unready, Ordering::Release);
                 if unready == NONE {
+                    // Recheck liveness across every lane after all `/ping` checks succeed so a
+                    // lane that exited while a sibling ping was pending is caught and blamed.
+                    for (index, lane) in children.iter_mut().enumerate() {
+                        waiting.store(index, Ordering::Release);
+                        if !lane.child.is_running()? {
+                            return Err("runtime_process_stopped".into());
+                        }
+                    }
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2285,13 +2293,10 @@ impl DirectPredictor {
     }
     pub(crate) fn exit_report(&mut self) -> Option<String> {
         if let Some(index) = self.failed {
-            if let Some(report) = self
+            return self
                 .children
                 .get_mut(index)
-                .and_then(|lane| lane.child.exit_report())
-            {
-                return Some(report);
-            }
+                .and_then(|lane| lane.child.exit_report());
         }
         self.children
             .iter_mut()
@@ -2360,6 +2365,14 @@ impl DirectPredictor {
                 }
                 waiting.store(unready, Ordering::Release);
                 if unready == NONE {
+                    // Recheck liveness across every lane after all `/ping` checks succeed so a
+                    // lane that exited while a sibling ping was pending is caught and blamed.
+                    for (index, lane) in children.iter_mut().enumerate() {
+                        waiting.store(index, Ordering::Release);
+                        if !lane.child.is_running()? {
+                            return Err("runtime_process_stopped".into());
+                        }
+                    }
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5835,6 +5848,151 @@ fn main() {
         assert!(report2.contains("native_qwen_inventory_invalid"));
         assert_eq!(predictor2.stop(), Ok(()));
         drop(predictor2);
+
+        // Case 3 (Finding 1): When `self.failed` points to a still-running lane (whose own
+        // `exit_report()` is `None`), `DirectPredictor::exit_report()` must return `None` rather
+        // than falling back to another lane's stderr.
+        let c0 = slow_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), p0)
+            .unwrap();
+        let c1 = crash_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), p1)
+            .unwrap();
+        let mut predictor3 = DirectPredictor {
+            clients: vec![
+                DirectLaneClient::new(p0, c0.authorization().to_owned()).unwrap(),
+                DirectLaneClient::new(p1, c1.authorization().to_owned()).unwrap(),
+            ],
+            children: vec![
+                Lane {
+                    child: c0,
+                    manifest_sha256: slow_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+                Lane {
+                    child: c1,
+                    manifest_sha256: crash_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+            ],
+            model_to_lane: HashMap::new(),
+            failed: Some(0), // blame still-running lane 0 while lane 1 crashed
+            in_hand_at_crash: 0,
+            ready_checked: false,
+        };
+        // Wait briefly for lane 1 to exit so its stderr is drained.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            predictor3.exit_report(),
+            None,
+            "exit_report must stay strictly paired with failed lane 0"
+        );
+        predictor3.failed = Some(1);
+        assert!(predictor3
+            .exit_report()
+            .is_some_and(|r| r.contains("native_qwen_inventory_invalid")));
+        assert_eq!(predictor3.stop(), Ok(()));
+        drop(predictor3);
+
+        // Case 4 (Finding 2): Lane 0 passes `/ping`, then exits while Lane 1's `/ping` is in
+        // flight -> final post-ping liveness recheck catches Lane 0's exit and blames Lane 0.
+        let die_flag = root.join("die-after-ping");
+        let die_src = root.join("compiler/die_on_flag.rs");
+        fs::write(
+            &die_src,
+            r#"use std::{io::{self, Read}, path::PathBuf, thread, time::Duration};
+fn main() {
+    let mut gate = [0u8; 23];
+    let _ = io::stdin().read_exact(&mut gate);
+    let flag = PathBuf::from(env!("DIE_AFTER_PING_FLAG"));
+    loop {
+        if flag.exists() {
+            eprintln!("lane0_exited_during_sibling_ping");
+            std::process::exit(3);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}"#,
+        )
+        .unwrap();
+        let die_dir = root.join("pack-die");
+        fs::create_dir(&die_dir).unwrap();
+        let die_out = root.join("compiler").join(format!("pack-die-{bin_name}"));
+        assert!(std::process::Command::new("rustc")
+            .env("DIE_AFTER_PING_FLAG", &die_flag)
+            .arg(&die_src)
+            .arg("-o")
+            .arg(&die_out)
+            .status()
+            .unwrap()
+            .success());
+        fs::copy(&die_out, die_dir.join(bin_name)).unwrap();
+        let die_pack = verify_pack("pack-die", "CPUExecutionProvider");
+
+        let ping0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ping0_port = ping0.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in ping0.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, _, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+            }
+        });
+        let ping1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ping1_port = ping1.local_addr().unwrap().port();
+        let flag_for_ping1 = die_flag.clone();
+        std::thread::spawn(move || {
+            for socket in ping1.incoming() {
+                let Ok(mut stream) = socket else { break };
+                let Some((_, _, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                // Kill lane 0 while lane 1's `/ping` is pending, wait briefly for exit, then answer 200.
+                let _ = fs::write(&flag_for_ping1, b"1");
+                std::thread::sleep(Duration::from_millis(120));
+                write_json(&mut stream, 200, r#"{"status":"ok"}"#);
+            }
+        });
+        let c0 = die_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), ping0_port)
+            .unwrap();
+        let c1 = slow_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), ping1_port)
+            .unwrap();
+        let mut predictor4 = DirectPredictor {
+            clients: vec![
+                DirectLaneClient::new(ping0_port, c0.authorization().to_owned()).unwrap(),
+                DirectLaneClient::new(ping1_port, c1.authorization().to_owned()).unwrap(),
+            ],
+            children: vec![
+                Lane {
+                    child: c0,
+                    manifest_sha256: die_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+                Lane {
+                    child: c1,
+                    manifest_sha256: slow_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+            ],
+            model_to_lane: HashMap::new(),
+            failed: None,
+            in_hand_at_crash: 0,
+            ready_checked: false,
+        };
+        let res4 = predictor4
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .await;
+        assert_eq!(res4, Err("runtime_process_stopped".to_owned()));
+        assert_eq!(predictor4.failed_lane(), Some(die_pack.manifest_sha256()));
+        assert!(predictor4
+            .exit_report()
+            .is_some_and(|r| r.contains("lane0_exited_during_sibling_ping")));
+        assert_eq!(predictor4.stop(), Ok(()));
+        drop(predictor4);
 
         let _ = fs::remove_dir_all(&root);
     }
