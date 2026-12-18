@@ -2222,6 +2222,23 @@ pub(crate) struct DirectHooks {
     pub on_dropped: DroppedHook,
 }
 
+/// Asks the server whether tasks wait for models outside the loaded set.
+pub(crate) type OthersWaiting =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// FD-100: a computer that cannot hold every model at once loads them a set at a time. A set
+/// gives way when its work runs out, or when its turn is over and other models have work.
+#[derive(Clone)]
+pub(crate) struct WaveTurn {
+    /// Empty claims in a row, with nothing in hand, before asking about the other models.
+    pub idle_claims: u32,
+    /// How long a set keeps the computer while other models have work.
+    pub slice: Duration,
+    pub others_waiting: OthersWaiting,
+}
+/// How often a set that could give way asks the server again.
+const TURN_CHECK_EVERY: Duration = Duration::from_secs(30);
+
 /// High-throughput direct predictor: skips qualification reports, runs producer-consumer network
 /// prefetching and concurrent result submission, and executes CPU and GPU sidecar lanes in parallel.
 pub(crate) struct DirectPredictor {
@@ -2231,6 +2248,8 @@ pub(crate) struct DirectPredictor {
     failed: Option<usize>,
     in_hand_at_crash: u32,
     ready_checked: bool,
+    turn: Option<WaveTurn>,
+    turn_ended: bool,
 }
 impl DirectPredictor {
     pub(crate) fn start_lanes(
@@ -2279,7 +2298,17 @@ impl DirectPredictor {
             failed: None,
             in_hand_at_crash: 0,
             ready_checked: false,
+            turn: None,
+            turn_ended: false,
         })
+    }
+    /// Work this set of models in turns with the others (FD-100); `None` keeps it loaded.
+    pub(crate) fn set_turn(&mut self, turn: Option<WaveTurn>) {
+        self.turn = turn;
+    }
+    /// The last `run_pipelined` ended because this set gave way to other models.
+    pub(crate) fn turn_ended(&self) -> bool {
+        self.turn_ended
     }
     pub(crate) fn stop(&mut self) -> Result<(), String> {
         let mut result = Ok(());
@@ -2445,6 +2474,7 @@ impl DirectPredictor {
 
         self.failed = None;
         self.in_hand_at_crash = 0;
+        self.turn_ended = false;
         if *cancel.borrow() || *stop_claiming.borrow() {
             return Ok(());
         }
@@ -2850,12 +2880,30 @@ impl DirectPredictor {
         let guard_pause = stop_claiming.clone();
         let mut claim_error: Option<String> = None;
         let mut empty_claims = 0u32;
+        let turn = self.turn.clone();
+        let turn_over =
+            tokio::time::Instant::now() + turn.as_ref().map_or(Duration::ZERO, |t| t.slice);
+        // When to ask whether other models wait: at the end of the turn, or sooner when out of work.
+        let mut turn_check = turn_over;
+        let mut last_turn_check: Option<tokio::time::Instant> = None;
+        let mut turn_ended = false;
         loop {
             if *loop_cancel.borrow_and_update()
                 || *loop_pause.borrow_and_update()
                 || stop_flag.load(Ordering::Acquire)
             {
                 break;
+            }
+            if let Some(turn) = &turn {
+                let now = tokio::time::Instant::now();
+                if now >= turn_check {
+                    last_turn_check = Some(now);
+                    turn_check = turn_over.max(now + TURN_CHECK_EVERY);
+                    if (turn.others_waiting)().await {
+                        turn_ended = true;
+                        break;
+                    }
+                }
             }
             if let Some((_, code)) = self.dead_lane() {
                 crash_in_hand.fetch_max(in_hand.load(Ordering::Acquire), Ordering::AcqRel);
@@ -2987,6 +3035,18 @@ impl DirectPredictor {
                         break;
                     }
                     empty_claims = empty_claims.saturating_add(1);
+                    if let Some(turn) = &turn {
+                        // Out of work: give way now if other models have some, else ask again
+                        // after a while.
+                        if in_hand.load(Ordering::Acquire) == 0
+                            && empty_claims >= turn.idle_claims
+                            && last_turn_check.is_none_or(|at| at.elapsed() >= TURN_CHECK_EVERY)
+                        {
+                            turn_check = tokio::time::Instant::now();
+                            empty_claims = 0;
+                            continue;
+                        }
+                    }
                     if in_hand.load(Ordering::Acquire) == 0 {
                         (hooks.on_activity)(None);
                         (hooks.on_state)("waiting-for-work");
@@ -3445,6 +3505,8 @@ impl DirectPredictor {
                 }
             }
         }
+        // Giving way drains like a pause: what is in hand finishes, nothing new is claimed.
+        self.turn_ended = turn_ended;
 
         // Tear down pipeline cleanly:
         // - On hard cancel / fatal error: wake lanes & submitter so in-flight work stops promptly
@@ -3645,6 +3707,8 @@ pub(crate) mod testing {
                 failed: None,
                 in_hand_at_crash: 0,
                 ready_checked: false,
+                turn: None,
+                turn_ended: false,
             }
         }
     }
@@ -5802,6 +5866,8 @@ fn main() {
             failed: None,
             in_hand_at_crash: 0,
             ready_checked: false,
+            turn: None,
+            turn_ended: false,
         };
         let (_tx, mut cancel_rx) = watch::channel(false);
         let began = Instant::now();
@@ -5852,6 +5918,8 @@ fn main() {
             failed: None,
             in_hand_at_crash: 0,
             ready_checked: false,
+            turn: None,
+            turn_ended: false,
         };
         let res2 = predictor2
             .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
@@ -5893,6 +5961,8 @@ fn main() {
             failed: Some(0), // blame still-running lane 0 while lane 1 crashed
             in_hand_at_crash: 0,
             ready_checked: false,
+            turn: None,
+            turn_ended: false,
         };
         // Wait with a bounded handshake for lane 1 to actually exit so its stderr is drained.
         let exit_wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -6038,6 +6108,8 @@ fn main() {
             failed: None,
             in_hand_at_crash: 0,
             ready_checked: false,
+            turn: None,
+            turn_ended: false,
         };
         let res4 = predictor4
             .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))

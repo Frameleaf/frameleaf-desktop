@@ -656,6 +656,135 @@ fn max_speed_limit(accelerated: bool, cores: usize) -> (u32, &'static str) {
 /// app can read, so running short while working lowers it (`Progress::lower_capacity`).
 ///
 /// Also which of the two sets it: `memory`, or the device (`graphics` or `processor`).
+/// What one workload's models need (FD-100): whether they sit on a graphics card's own memory,
+/// how much they take there (models sharing a download are loaded once), and the most that memory
+/// holds for them.
+fn wave_need(
+    group: &[crate::model_catalogue::ApprovedProfile],
+    hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
+) -> (bool, u64, Option<u64>) {
+    let provider = group
+        .iter()
+        .map(|profile| profile.provider())
+        .find(|provider| *provider != crate::provider_selection::CPU)
+        .unwrap_or(crate::provider_selection::CPU);
+    let mut by_cache = std::collections::BTreeMap::new();
+    for profile in group {
+        let need = by_cache.entry(profile.cache_identity()).or_insert(0u64);
+        *need = (*need).max(profile.minimum_memory());
+    }
+    (
+        hardware_profile
+            .discrete_gpu_vram_for_provider(provider)
+            .is_some(),
+        by_cache.values().sum(),
+        hardware_profile.usable_memory_bytes(provider),
+    )
+}
+
+/// Whether `sets` fit in memory together: on each graphics card's own memory and in the
+/// computer's, what they need adds up to no more than the smallest budget there. An unknown budget
+/// never holds work back.
+fn fits_together(needs: &[(bool, u64, Option<u64>)]) -> bool {
+    [true, false].into_iter().all(|on_card| {
+        let pool: Vec<_> = needs.iter().filter(|need| need.0 == on_card).collect();
+        let total: u64 = pool.iter().map(|need| need.1).sum();
+        pool.iter()
+            .filter_map(|need| need.2)
+            .min()
+            .is_none_or(|budget| total <= budget)
+    })
+}
+
+/// FD-100: which workloads are loaded together, in the order the server offered them. All of
+/// them when they fit; otherwise two at a time where two fit, else one, each set put away before
+/// the next is loaded.
+fn memory_waves(needs: &[(bool, u64, Option<u64>)]) -> Vec<Vec<usize>> {
+    if fits_together(needs) {
+        return vec![(0..needs.len()).collect()];
+    }
+    let mut left: Vec<usize> = (0..needs.len()).collect();
+    let mut waves = Vec::new();
+    while !left.is_empty() {
+        let first = left.remove(0);
+        let partner = left
+            .iter()
+            .position(|&other| fits_together(&[needs[first], needs[other]]));
+        waves.push(match partner {
+            Some(at) => vec![first, left.remove(at)],
+            None => vec![first],
+        });
+    }
+    waves
+}
+
+/// The set to load after `current`: the next one round from it with work waiting, so none waits
+/// forever; the next in turn when no set has any (or the server cannot say).
+fn next_wave(has_work: &[bool], current: usize) -> usize {
+    let count = has_work.len().max(1);
+    (1..=count)
+        .map(|step| (current + step) % count)
+        .find(|&index| has_work.get(index) == Some(&true))
+        .unwrap_or((current + 1) % count)
+}
+
+/// For each set of models, whether the server has tasks waiting for any of them (every set,
+/// when it cannot say).
+fn waves_with_work(
+    waves: &[Vec<usize>],
+    groups: &[Vec<crate::model_catalogue::ApprovedProfile>],
+    pending: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Vec<bool> {
+    waves
+        .iter()
+        .map(|set| {
+            set.iter().flat_map(|&index| &groups[index]).any(|profile| {
+                pending.is_none_or(|pending| {
+                    pending
+                        .get(profile.model_key())
+                        .is_some_and(|&count| count > 0)
+                })
+            })
+        })
+        .collect()
+}
+
+/// How long one set of models keeps the computer while others have work.
+const WAVE_SLICE: Duration = Duration::from_secs(10 * 60);
+
+fn wave_turn(
+    worker: Arc<crate::ml_transport::WorkerTransport>,
+    others: Vec<String>,
+) -> crate::native_predictor::WaveTurn {
+    let others = Arc::new(others);
+    crate::native_predictor::WaveTurn {
+        idle_claims: 3,
+        slice: WAVE_SLICE,
+        others_waiting: Arc::new(move || {
+            let (worker, others) = (worker.clone(), others.clone());
+            Box::pin(async move {
+                match worker.pending(&others).await {
+                    Ok(pending) => pending.values().any(|&count| count > 0),
+                    // A server that cannot say: take turns anyway.
+                    Err(code) => matches!(code.as_str(), "server_http_404" | "server_http_405"),
+                }
+            })
+        }),
+    }
+}
+
+/// Memory the tasks share: on a graphics card with its own memory, no more than the card holds,
+/// however much the computer has free.
+fn task_memory(
+    free_memory: Option<u64>,
+    hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
+    installed: &crate::provider_selection::Runtimes,
+) -> Option<u64> {
+    let vram = installed
+        .accelerated()
+        .and_then(|runtime| hardware_profile.discrete_gpu_vram_for_provider(runtime.provider()));
+    free_memory.map(|free| vram.map_or(free, |vram| free.min(vram)))
+}
 fn local_limit(
     accelerated: bool,
     cores: usize,
@@ -3734,8 +3863,18 @@ async fn serve(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        // The engines these models run on, not only the processor one the setup began with: the
+        // server judges a graphics card's models by them, here and in every later renewal.
+        let ready_profile = crate::hardware_profile::DesktopHardwareProfile {
+            installed_engines: providers.clone(),
+            ..hardware_profile.clone()
+        };
+        crate::hardware_profile::register_active_engines(
+            providers.clone(),
+            hardware_profile.runtime_epoch,
+        );
         match cancellable(
-            worker.register_ready_v3(&model_keys, Some(&providers), Some(&hardware_profile), None),
+            worker.register_ready_v3(&model_keys, Some(&providers), Some(&ready_profile), None),
             &progress.cancelled,
         )
         .await
@@ -3748,9 +3887,7 @@ async fn serve(
             Err(code) => return Err(code),
         }
         if worker.is_protocol_v3().await {
-            let _ = worker
-                .resume(Some(&model_keys), Some(&hardware_profile))
-                .await;
+            let _ = worker.resume(Some(&model_keys), Some(&ready_profile)).await;
         }
         let max_model_memory: u64 = memory_by_cache.values().copied().max().unwrap_or(0);
         let ready: std::collections::BTreeSet<String> = direct_profiles
@@ -3814,14 +3951,39 @@ async fn serve(
             );
         })
         .await;
+        // FD-100: the models this computer cannot hold all at once are loaded a set at a time.
+        let waves = memory_waves(
+            &direct_groups
+                .iter()
+                .map(|group| wave_need(group, &hardware_profile))
+                .collect::<Vec<_>>(),
+        );
+        // The first set loaded is the first the server has work for.
+        let mut wave = 0usize;
+        if waves.len() > 1 {
+            if let Ok(pending) = worker.pending(&model_keys).await {
+                let has_work = waves_with_work(&waves, &direct_groups, Some(&pending));
+                wave = next_wave(&has_work, waves.len() - 1);
+            }
+        }
         loop {
             wait_for_capacity(&progress, || worker.maintain_session()).await?;
             progress.set("starting-worker", None);
+            let wave_groups: Vec<_> = waves[wave]
+                .iter()
+                .map(|&index| direct_groups[index].clone())
+                .collect();
+            let wave_keys: Vec<String> = wave_groups
+                .iter()
+                .flatten()
+                .map(|profile| profile.model_key().to_owned())
+                .collect();
             // FD-81: Maximum speed and memory-aware concurrency limits apply in direct mode too.
             let free_memory = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
                 .await
                 .ok()
                 .and_then(|status| status.available_memory);
+            let free_memory = task_memory(free_memory, &hardware_profile, &installed);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
@@ -3847,7 +4009,7 @@ async fn serve(
             };
             let scratch = paths.data.join("scratch");
             let cache_for_start = cache.clone();
-            let groups_for_start = direct_groups.clone();
+            let groups_for_start = wave_groups.clone();
             let start_began = std::time::Instant::now();
             let started = tauri::async_runtime::spawn_blocking(move || {
                 let res =
@@ -3902,7 +4064,7 @@ async fn serve(
                         continue 'direct;
                     }
                     if let Some(lane) = failed_manifest.as_deref() {
-                        let lane_groups = installed.groups_for_lane(lane, &direct_groups);
+                        let lane_groups = installed.groups_for_lane(lane, &wave_groups);
                         if !lane_groups.is_empty() {
                             let lane_workloads: Vec<String> = lane_groups
                                 .iter()
@@ -4072,7 +4234,7 @@ async fn serve(
                         continue 'direct;
                     }
                     if let Some(lane) = failed_lane.as_deref() {
-                        let lane_groups = installed.groups_for_lane(lane, &direct_groups);
+                        let lane_groups = installed.groups_for_lane(lane, &wave_groups);
                         if !lane_groups.is_empty() {
                             let lane_workloads: Vec<String> = lane_groups
                                 .iter()
@@ -4199,10 +4361,20 @@ async fn serve(
             let dropped_trouble = direct_trouble.clone();
             let dropped_accel = accelerated_models.clone();
             progress.set("working", None);
+            predictor.set_turn((waves.len() > 1).then(|| {
+                wave_turn(
+                    worker.clone(),
+                    model_keys
+                        .iter()
+                        .filter(|key| !wave_keys.contains(key))
+                        .cloned()
+                        .collect(),
+                )
+            }));
             let run_result = predictor
                 .run_pipelined(
                     worker.clone(),
-                    model_keys.clone(),
+                    wave_keys.clone(),
                     live_at_once,
                     watch.cancel_rx.clone(),
                     watch.pause_rx.clone(),
@@ -4262,6 +4434,7 @@ async fn serve(
                 )
                 .await;
             let (stop_reason, restart_models) = watch.finish().await;
+            let turn_ended = predictor.turn_ended();
             let (exit_report, failed_lane, in_hand_at_crash) =
                 tauri::async_runtime::spawn_blocking(move || {
                     let exit_report = predictor.exit_report();
@@ -4347,6 +4520,14 @@ async fn serve(
             }
             match run_result {
                 Ok(()) => {
+                    if turn_ended {
+                        // These models are put away; the next set with work takes their place.
+                        let pending = worker.pending(&model_keys).await.ok();
+                        wave = next_wave(
+                            &waves_with_work(&waves, &direct_groups, pending.as_ref()),
+                            wave,
+                        );
+                    }
                     if let Some(AfterCrash::Again(_) | AfterCrash::Fewer(_)) = crash {
                         progress.crashed(exit_report);
                         if let Some(AfterCrash::Again(crashes)) = crash {
@@ -4831,6 +5012,7 @@ async fn serve(
                 .await
                 .ok()
                 .and_then(|status| status.available_memory);
+            let free_memory = task_memory(free_memory, &hardware_profile, &installed);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
@@ -7471,6 +7653,43 @@ mod tests {
         .expect("the stop waited for the tasks");
         assert_eq!(result, Err("worker_setup_cancelled".into()));
         assert_eq!(server.failures(), ["cancelled", "cancelled", "cancelled"]);
+    }
+
+    #[test]
+    fn models_that_do_not_fit_together_are_loaded_a_set_at_a_time() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let card = |need: u64| (true, need * GB, Some(12 * GB));
+        let ram = |need: u64| (false, need * GB, Some(24 * GB));
+        // Everything fits: one set, as before.
+        assert_eq!(
+            memory_waves(&[card(4), card(2), ram(8)]),
+            vec![vec![0, 1, 2]]
+        );
+        // A 12 GB card: CLIP (4) + faces (2) fit beside each other, the 12 GB describer alone.
+        // Work on the processor's memory pairs with work on the card.
+        assert_eq!(
+            memory_waves(&[card(12), card(4), card(2), card(6)]),
+            vec![vec![0], vec![1, 2], vec![3]]
+        );
+        assert_eq!(
+            memory_waves(&[card(12), ram(16), card(8)]),
+            vec![vec![0, 1], vec![2]]
+        );
+        // Never more than two at once when they do not all fit.
+        assert_eq!(
+            memory_waves(&[card(4), card(4), card(4), card(4)]),
+            vec![vec![0, 1], vec![2, 3]]
+        );
+        // An unknown budget never holds work back.
+        assert_eq!(
+            memory_waves(&[(true, 40 * GB, None), ram(4)]),
+            vec![vec![0, 1]]
+        );
+        // The next set is the next round from this one with work, so none waits forever.
+        assert_eq!(next_wave(&[true, false, true], 0), 2);
+        assert_eq!(next_wave(&[true, false, true], 2), 0);
+        assert_eq!(next_wave(&[false, true, false], 1), 1);
+        assert_eq!(next_wave(&[false, false, false], 1), 2);
     }
 
     #[test]
