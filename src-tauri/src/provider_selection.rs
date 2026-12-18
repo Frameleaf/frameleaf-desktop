@@ -1069,6 +1069,34 @@ impl Runtimes {
         drop(listeners);
         Ok(ports)
     }
+    /// The signed manifest of the direct lane that `start_direct` assigns `group` to.
+    pub(crate) fn direct_lane_manifest(&self, group: &[ApprovedProfile]) -> &str {
+        let accel_provider = self
+            .accelerated
+            .as_ref()
+            .map(|lane| lane.installed.provider());
+        if let Some(accel) = &self.accelerated {
+            if group
+                .iter()
+                .any(|profile| Some(profile.provider()) == accel_provider)
+            {
+                return accel.installed.manifest_sha256();
+            }
+        }
+        self.cpu.installed.manifest_sha256()
+    }
+    /// Filter `groups` to those assigned to the direct lane with `manifest_sha256`.
+    pub(crate) fn groups_for_lane(
+        &self,
+        manifest_sha256: &str,
+        groups: &[Vec<ApprovedProfile>],
+    ) -> Vec<Vec<ApprovedProfile>> {
+        groups
+            .iter()
+            .filter(|group| self.direct_lane_manifest(group) == manifest_sha256)
+            .cloned()
+            .collect()
+    }
     /// Start direct pipelined sidecar lanes straight from approved profiles (no qualification reports).
     pub(crate) fn start_direct(
         &self,

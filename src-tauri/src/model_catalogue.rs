@@ -62,6 +62,9 @@ impl ApprovedProfile {
             .as_str()
             .expect("validated model provider")
     }
+    pub(crate) fn engine(&self) -> Option<&str> {
+        self.0.spec["engine"].as_str()
+    }
     pub fn embedding_dimensions(&self) -> Option<usize> {
         self.0.embedding_dimensions()
     }

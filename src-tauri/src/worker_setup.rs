@@ -2570,6 +2570,387 @@ fn exit_report_requires_qualification(report: Option<&str>) -> bool {
     report.is_some_and(|detail| detail.contains("native_binding_pair_required"))
 }
 
+/// FD-97: Bounds on startup workload isolation probing so a crashing lane never stalls startup.
+const STARTUP_ISOLATION_MAX_PROBES: usize = 16;
+const STARTUP_PROBE_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(45)
+};
+const STARTUP_ISOLATION_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(10)
+} else {
+    Duration::from_secs(120)
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartupGroupMeta {
+    workload: String,
+    model_names: Vec<String>,
+    engines: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StartupProbeOutcome {
+    Healthy,
+    Failed {
+        code: String,
+        exit_report: Option<String>,
+    },
+    Interrupted(String),
+}
+
+fn is_core_workload(workload: &str) -> bool {
+    matches!(workload, "clip" | "ocr" | "face")
+}
+
+fn startup_group_meta(group: &[crate::model_catalogue::ApprovedProfile]) -> StartupGroupMeta {
+    let workload = group
+        .first()
+        .and_then(|profile| profile.model_key().split(':').next())
+        .unwrap_or("")
+        .to_owned();
+    let model_names = group
+        .iter()
+        .map(|profile| profile.model_name().to_owned())
+        .collect();
+    let engines = group
+        .iter()
+        .filter_map(|profile| profile.engine().map(str::to_owned))
+        .collect();
+    StartupGroupMeta {
+        workload,
+        model_names,
+        engines,
+    }
+}
+
+/// Token-bounded ASCII case-insensitive substring check (`qwen` matches `native_qwen_inventory_invalid`,
+/// while `face` does not falsely match `interface`).
+fn contains_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack_lower[offset..].find(needle_lower) {
+        let start = offset + pos;
+        let end = start + needle_lower.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Partition `indices` (len >= 2) into `(keep_first, drop_first)` so suspect/optional groups are
+/// isolated in the fewest probes while core workloads survive combination failures.
+fn partition_for_isolation<T>(
+    items: &[T],
+    indices: &[usize],
+    meta: &impl Fn(&T) -> StartupGroupMeta,
+    exit_report: Option<&str>,
+) -> (Vec<usize>, Vec<usize>) {
+    if let Some(report) = exit_report {
+        let report_lower = report.to_ascii_lowercase();
+        let mut suspects = Vec::new();
+        let mut non_suspects = Vec::new();
+        for &idx in indices {
+            let info = meta(&items[idx]);
+            let engine_hint = (contains_token(&report_lower, "qwen")
+                && (info.engines.iter().any(|e| e == "qwen-gguf")
+                    || info
+                        .model_names
+                        .iter()
+                        .any(|n| n.to_ascii_lowercase().contains("qwen"))))
+                || (contains_token(&report_lower, "whisper")
+                    && info.engines.iter().any(|e| e == "whisper"))
+                || (contains_token(&report_lower, "ctranslate")
+                    && info.engines.iter().any(|e| e == "ctranslate2"))
+                || (contains_token(&report_lower, "torch")
+                    && info.engines.iter().any(|e| e == "torch"));
+            let name_hint = contains_token(&report_lower, &info.workload.to_ascii_lowercase())
+                || info.model_names.iter().any(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.len() >= 4 && contains_token(&report_lower, &lower)
+                });
+            if engine_hint || name_hint {
+                suspects.push(idx);
+            } else {
+                non_suspects.push(idx);
+            }
+        }
+        if !suspects.is_empty() && !non_suspects.is_empty() {
+            return (non_suspects, suspects);
+        }
+    }
+    let mut core = Vec::new();
+    let mut optional = Vec::new();
+    for &idx in indices {
+        if is_core_workload(&meta(&items[idx]).workload) {
+            core.push(idx);
+        } else {
+            optional.push(idx);
+        }
+    }
+    if !core.is_empty() && !optional.is_empty() {
+        return (core, optional);
+    }
+    let mid = indices.len() / 2;
+    (indices[..mid].to_vec(), indices[mid..].to_vec())
+}
+
+/// FD-97: Isolate failing workload group(s) on a lane whose startup just failed.
+/// Always quarantines at least one workload when `Ok` is returned (guaranteeing forward progress)
+/// while keeping every healthy workload on the lane alive. Returns `Err(reason)` only if probing
+/// was interrupted by cancellation or pause.
+async fn isolate_failed_groups<T, F, Fut>(
+    items: &[T],
+    meta: impl Fn(&T) -> StartupGroupMeta,
+    initial_code: &str,
+    initial_exit_report: Option<&str>,
+    max_probes: usize,
+    budget: Duration,
+    mut probe: F,
+) -> Result<Vec<(String, String)>, String>
+where
+    F: FnMut(&[usize]) -> Fut,
+    Fut: Future<Output = StartupProbeOutcome>,
+{
+    struct FailedSlice {
+        indices: Vec<usize>,
+        code: String,
+        exit_report: Option<String>,
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stack = vec![FailedSlice {
+        indices: (0..items.len()).collect(),
+        code: initial_code.to_owned(),
+        exit_report: initial_exit_report.map(str::to_owned),
+    }];
+    let mut quarantined: Vec<(String, String)> = Vec::new();
+    let mut probes_used = 0usize;
+    let started = std::time::Instant::now();
+
+    while let Some(slice) = stack.pop() {
+        if slice.indices.len() == 1 {
+            let workload = meta(&items[slice.indices[0]]).workload;
+            if !workload.is_empty() {
+                quarantined.push((workload, slice.code));
+            }
+            continue;
+        }
+        if probes_used >= max_probes || started.elapsed() >= budget {
+            for idx in slice.indices {
+                let workload = meta(&items[idx]).workload;
+                if !workload.is_empty() {
+                    quarantined.push((workload, slice.code.clone()));
+                }
+            }
+            continue;
+        }
+        let (keep, drop_first) =
+            partition_for_isolation(items, &slice.indices, &meta, slice.exit_report.as_deref());
+        probes_used += 1;
+        match probe(&keep).await {
+            StartupProbeOutcome::Interrupted(reason) => return Err(reason),
+            StartupProbeOutcome::Healthy => {
+                if drop_first.len() == 1 {
+                    let workload = meta(&items[drop_first[0]]).workload;
+                    if !workload.is_empty() {
+                        quarantined.push((workload, slice.code));
+                    }
+                } else if probes_used >= max_probes || started.elapsed() >= budget {
+                    for idx in drop_first {
+                        let workload = meta(&items[idx]).workload;
+                        if !workload.is_empty() {
+                            quarantined.push((workload, slice.code.clone()));
+                        }
+                    }
+                } else {
+                    probes_used += 1;
+                    match probe(&drop_first).await {
+                        StartupProbeOutcome::Interrupted(reason) => return Err(reason),
+                        StartupProbeOutcome::Healthy => {
+                            // Both halves start independently but fail together (e.g. combined
+                            // memory): keep the core/preferred half and quarantine `drop_first`.
+                            for idx in drop_first {
+                                let workload = meta(&items[idx]).workload;
+                                if !workload.is_empty() {
+                                    quarantined.push((workload, slice.code.clone()));
+                                }
+                            }
+                        }
+                        StartupProbeOutcome::Failed { code, exit_report } => {
+                            stack.push(FailedSlice {
+                                indices: drop_first,
+                                code,
+                                exit_report,
+                            });
+                        }
+                    }
+                }
+            }
+            StartupProbeOutcome::Failed {
+                code: keep_code,
+                exit_report: keep_report,
+            } => {
+                if probes_used < max_probes && started.elapsed() < budget {
+                    probes_used += 1;
+                    match probe(&drop_first).await {
+                        StartupProbeOutcome::Interrupted(reason) => return Err(reason),
+                        StartupProbeOutcome::Healthy => {}
+                        StartupProbeOutcome::Failed {
+                            code: drop_code,
+                            exit_report: drop_report,
+                        } => {
+                            stack.push(FailedSlice {
+                                indices: drop_first,
+                                code: drop_code,
+                                exit_report: drop_report,
+                            });
+                        }
+                    }
+                } else {
+                    stack.push(FailedSlice {
+                        indices: drop_first,
+                        code: slice.code.clone(),
+                        exit_report: None,
+                    });
+                }
+                stack.push(FailedSlice {
+                    indices: keep,
+                    code: keep_code,
+                    exit_report: keep_report,
+                });
+            }
+        }
+    }
+    Ok(quarantined)
+}
+
+/// Probe subsets on a single failed direct lane to quarantine only its failing workload(s).
+async fn isolate_failed_direct_lane(
+    installed: crate::provider_selection::Runtimes,
+    lane_groups: &[Vec<crate::model_catalogue::ApprovedProfile>],
+    cache: &Path,
+    scratch: &Path,
+    initial_code: &str,
+    initial_exit_report: Option<&str>,
+    progress: &Progress,
+) -> Result<
+    (crate::provider_selection::Runtimes, Vec<(String, String)>),
+    (Option<crate::provider_selection::Runtimes>, String),
+> {
+    let installed_slot = Arc::new(tokio::sync::Mutex::new(Some(installed)));
+    let result = isolate_failed_groups(
+        lane_groups,
+        |group| startup_group_meta(group),
+        initial_code,
+        initial_exit_report,
+        STARTUP_ISOLATION_MAX_PROBES,
+        STARTUP_ISOLATION_BUDGET,
+        |indices| {
+            let subset: Vec<Vec<crate::model_catalogue::ApprovedProfile>> =
+                indices.iter().map(|&i| lane_groups[i].clone()).collect();
+            let cache_path = cache.to_path_buf();
+            let scratch_path = scratch.to_path_buf();
+            let progress = progress.clone();
+            let slot = installed_slot.clone();
+            async move {
+                if progress.cancelled.load(Ordering::Acquire) {
+                    return StartupProbeOutcome::Interrupted("worker_setup_cancelled".into());
+                }
+                if progress.user_paused.load(Ordering::Acquire) {
+                    return StartupProbeOutcome::Interrupted("user_paused".into());
+                }
+                let Some(rt) = slot.lock().await.take() else {
+                    return StartupProbeOutcome::Interrupted("runtime_start_failed".into());
+                };
+                let started = match tauri::async_runtime::spawn_blocking(move || {
+                    let res = rt.start_direct(&subset, &cache_path, &scratch_path, 1);
+                    (rt, res)
+                })
+                .await
+                {
+                    Ok((rt, res)) => {
+                        *slot.lock().await = Some(rt);
+                        res
+                    }
+                    Err(_) => {
+                        return StartupProbeOutcome::Interrupted("runtime_start_failed".into());
+                    }
+                };
+                let mut probe_predictor = match started {
+                    Ok(predictor) => predictor,
+                    Err((_, probe_code)) => {
+                        return StartupProbeOutcome::Failed {
+                            code: probe_code,
+                            exit_report: None,
+                        };
+                    }
+                };
+                let (probe_cancel_tx, mut probe_cancel_rx) = tokio::sync::watch::channel(false);
+                let cancel_progress = progress.clone();
+                let cancel_task = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = wait_cancelled(&cancel_progress) => {}
+                        _ = flag_set(&cancel_progress.user_paused) => {}
+                    }
+                    let _ = probe_cancel_tx.send(true);
+                });
+                let ready_res = probe_predictor
+                    .wait_ready_with_deadline(&mut probe_cancel_rx, STARTUP_PROBE_DEADLINE)
+                    .await;
+                cancel_task.abort();
+                let ready_failed = ready_res.is_err();
+                let probe_exit_report = tauri::async_runtime::spawn_blocking(move || {
+                    let report = if ready_failed {
+                        probe_predictor.exit_report()
+                    } else {
+                        None
+                    };
+                    let _ = probe_predictor.stop();
+                    drop(probe_predictor);
+                    report
+                })
+                .await
+                .unwrap_or(None);
+                if let Some(ref report) = probe_exit_report {
+                    eprintln!("worker_runtime_probe_exited: {report}");
+                }
+                if progress.cancelled.load(Ordering::Acquire) {
+                    return StartupProbeOutcome::Interrupted("worker_setup_cancelled".into());
+                }
+                if progress.user_paused.load(Ordering::Acquire) {
+                    return StartupProbeOutcome::Interrupted("user_paused".into());
+                }
+                match ready_res {
+                    Ok(()) => StartupProbeOutcome::Healthy,
+                    Err(probe_code) => StartupProbeOutcome::Failed {
+                        code: probe_code,
+                        exit_report: probe_exit_report,
+                    },
+                }
+            }
+        },
+    )
+    .await;
+    let remaining = installed_slot.lock().await.take();
+    match result {
+        Ok(quarantined) => match remaining {
+            Some(rt) => Ok((rt, quarantined)),
+            None => Err((None, "runtime_start_failed".into())),
+        },
+        Err(reason) => Err((remaining, reason)),
+    }
+}
+
 /// The AI work of one setup, from its models to its tasks.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
@@ -2884,6 +3265,10 @@ async fn serve(
     // (not that long after this setup began, which the downloads and checks may outlast).
     let mut refused_at = std::collections::BTreeMap::<String, tokio::time::Instant>::new();
 
+    // FD-97: workloads that failed direct sidecar startup are quarantined for this run so healthy
+    // lanes and workloads keep serving instead of aborting the whole worker.
+    let mut startup_quarantined = std::collections::BTreeMap::<String, String>::new();
+
     // Production direct workflow: register ready models directly on the server and launch
     // pipelined multi-lane sidecar(s) with ZERO qualification challenges, ZERO benchmarks, and
     // ZERO hourly re-verification. Falls back to the legacy qualification loop when the installed
@@ -2902,6 +3287,10 @@ async fn serve(
                 .split(':')
                 .next()
                 .ok_or("worker_model_inventory_invalid")?;
+            if let Some(code) = startup_quarantined.get(workload) {
+                progress.workload(workload, "unavailable", Some(code.clone()));
+                continue 'group;
+            }
             if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
                 let accelerated_group = group
                     .iter()
@@ -3005,11 +3394,6 @@ async fn serve(
             let _ = worker
                 .resume(Some(&model_keys), Some(&hardware_profile))
                 .await;
-        }
-        for group in &direct_groups {
-            if let Some(workload) = group[0].model_key().split(':').next() {
-                progress.workload(workload, "ready", None);
-            }
         }
         let max_model_memory: u64 = memory_by_cache.values().copied().max().unwrap_or(0);
         let ready: std::collections::BTreeSet<String> = direct_profiles
@@ -3125,16 +3509,61 @@ async fn serve(
                     {
                         continue 'direct;
                     }
+                    if let Some(lane) = failed_manifest.as_deref() {
+                        let lane_groups = installed.groups_for_lane(lane, &direct_groups);
+                        if !lane_groups.is_empty() {
+                            match isolate_failed_direct_lane(
+                                installed,
+                                &lane_groups,
+                                &cache,
+                                &paths.data.join("scratch"),
+                                &code,
+                                None,
+                                &progress,
+                            )
+                            .await
+                            {
+                                Ok((rt, quarantined)) => {
+                                    installed = rt;
+                                    if !quarantined.is_empty() {
+                                        for (workload, reason) in quarantined {
+                                            progress.workload(
+                                                &workload,
+                                                "unavailable",
+                                                Some(reason.clone()),
+                                            );
+                                            startup_quarantined.insert(workload, reason);
+                                        }
+                                        continue 'direct;
+                                    }
+                                }
+                                Err((Some(rt), interrupt)) => {
+                                    installed = rt;
+                                    check_cancel(&progress.cancelled)?;
+                                    if interrupt == "user_paused" {
+                                        progress.set("paused", Some(interrupt));
+                                        continue;
+                                    }
+                                    return Err(interrupt);
+                                }
+                                Err((None, interrupt)) => {
+                                    check_cancel(&progress.cancelled)?;
+                                    return Err(interrupt);
+                                }
+                            }
+                        }
+                    }
                     return Err(code);
                 }
             };
-            timing.phase("runtime_start", start_began);
-            let (timing_data, timing_report) =
-                (paths.data.clone(), timing.report(&paths.app_version));
-            tauri::async_runtime::spawn_blocking(move || {
-                crate::startup_timing::save(&timing_data, &timing_report)
-            });
-            check_cancel(&progress.cancelled)?;
+            if let Err(cancelled) = check_cancel(&progress.cancelled) {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = predictor.stop();
+                    drop(predictor);
+                })
+                .await;
+                return Err(cancelled);
+            }
             let watch = DirectWatch::spawn(DirectWatchConfig {
                 progress: progress.clone(),
                 worker: worker.clone(),
@@ -3146,6 +3575,122 @@ async fn serve(
                 model_recheck: MODEL_RECHECK,
                 sample_fast: crate::resource_policy::sample_fast,
             });
+            let mut ready_cancel = watch.cancel_rx.clone();
+            let mut ready_pause = watch.pause_rx.clone();
+            let ready_outcome = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut ready_pause) => Ok(false),
+                res = predictor.wait_ready(&mut ready_cancel) => res.map(|()| true),
+            };
+            match ready_outcome {
+                Ok(true) => {}
+                Ok(false) => {
+                    let (stop_reason, restart_models) = watch.finish().await;
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _ = predictor.stop();
+                        drop(predictor);
+                    })
+                    .await;
+                    check_cancel(&progress.cancelled)?;
+                    if restart_models {
+                        return Err("worker_models_changed".into());
+                    }
+                    if let Some(reason) = stop_reason {
+                        progress.set("paused", Some(reason));
+                    }
+                    continue;
+                }
+                Err(code) => {
+                    let (stop_reason, restart_models) = watch.finish().await;
+                    let (exit_report, failed_lane) =
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let exit_report = predictor.exit_report();
+                            let failed_lane = predictor.failed_lane().map(str::to_owned);
+                            let _ = predictor.stop();
+                            drop(predictor);
+                            (exit_report, failed_lane)
+                        })
+                        .await
+                        .unwrap_or((None, None));
+                    check_cancel(&progress.cancelled)?;
+                    if exit_report_requires_qualification(exit_report.as_deref()) {
+                        break 'direct;
+                    }
+                    if restart_models {
+                        return Err("worker_models_changed".into());
+                    }
+                    if let Some(reason) = stop_reason {
+                        progress.set("paused", Some(reason));
+                        continue;
+                    }
+                    if code == "worker_cancelled" {
+                        continue;
+                    }
+                    progress.crashed(exit_report.clone());
+                    if failed_lane
+                        .as_deref()
+                        .is_some_and(|lane| plan.demote_runtime(lane, &code))
+                    {
+                        continue 'direct;
+                    }
+                    if let Some(lane) = failed_lane.as_deref() {
+                        let lane_groups = installed.groups_for_lane(lane, &direct_groups);
+                        if !lane_groups.is_empty() {
+                            match isolate_failed_direct_lane(
+                                installed,
+                                &lane_groups,
+                                &cache,
+                                &paths.data.join("scratch"),
+                                &code,
+                                exit_report.as_deref(),
+                                &progress,
+                            )
+                            .await
+                            {
+                                Ok((rt, quarantined)) => {
+                                    installed = rt;
+                                    if !quarantined.is_empty() {
+                                        for (workload, reason) in quarantined {
+                                            progress.workload(
+                                                &workload,
+                                                "unavailable",
+                                                Some(reason.clone()),
+                                            );
+                                            startup_quarantined.insert(workload, reason);
+                                        }
+                                        continue 'direct;
+                                    }
+                                }
+                                Err((Some(rt), interrupt)) => {
+                                    installed = rt;
+                                    check_cancel(&progress.cancelled)?;
+                                    if interrupt == "user_paused" {
+                                        progress.set("paused", Some(interrupt));
+                                        continue;
+                                    }
+                                    return Err(interrupt);
+                                }
+                                Err((None, interrupt)) => {
+                                    check_cancel(&progress.cancelled)?;
+                                    return Err(interrupt);
+                                }
+                            }
+                        }
+                    }
+                    return Err(code);
+                }
+            }
+            timing.phase("runtime_start", start_began);
+            let (timing_data, timing_report) =
+                (paths.data.clone(), timing.report(&paths.app_version));
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::startup_timing::save(&timing_data, &timing_report)
+            });
+            for group in &direct_groups {
+                if let Some(workload) = group[0].model_key().split(':').next() {
+                    progress.workload(workload, "ready", None);
+                }
+            }
             struct DirectTroubleState {
                 trouble: RuntimeTrouble,
                 recovered: bool,
@@ -7738,5 +8283,590 @@ mod tests {
             "exit status: 1: RuntimeError: out of memory"
         )));
         assert!(!exit_report_requires_qualification(None));
+    }
+
+    #[tokio::test]
+    async fn fd97_direct_startup_isolates_failing_cpu_workload_and_keeps_healthy_lanes_and_workloads(
+    ) {
+        assert!(contains_token(
+            "valueerror: native_qwen_inventory_invalid",
+            "qwen"
+        ));
+        assert!(!contains_token("network interface error", "face"));
+
+        let cpu_lane = vec![
+            StartupGroupMeta {
+                workload: "description".into(),
+                model_names: vec!["Qwen/Qwen2.5-VL-7B-Instruct".into()],
+                engines: vec!["qwen-gguf".into()],
+            },
+            StartupGroupMeta {
+                workload: "assistant-plan".into(),
+                model_names: vec!["qwen3-8b-q4".into()],
+                engines: vec!["qwen-gguf".into()],
+            },
+            StartupGroupMeta {
+                workload: "inpaint".into(),
+                model_names: vec!["frameleaf-inpaint".into()],
+                engines: vec!["onnx".into()],
+            },
+            StartupGroupMeta {
+                workload: "scan-split".into(),
+                model_names: vec!["scan-split".into()],
+                engines: vec!["onnx".into()],
+            },
+            StartupGroupMeta {
+                workload: "speech-transcribe".into(),
+                model_names: vec!["whisper-small".into()],
+                engines: vec!["whisper".into()],
+            },
+            StartupGroupMeta {
+                workload: "subject-matte".into(),
+                model_names: vec!["frameleaf-florence2-sam2.1".into()],
+                engines: vec!["torch".into()],
+            },
+        ];
+        let mut probes = 0usize;
+        let quarantined = isolate_failed_groups(
+            &cpu_lane,
+            Clone::clone,
+            "runtime_process_stopped",
+            Some("exit status: 3: ValueError: native_qwen_inventory_invalid"),
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |indices| {
+                probes += 1;
+                let has_description = indices
+                    .iter()
+                    .any(|&i| cpu_lane[i].workload == "description");
+                async move {
+                    if has_description {
+                        StartupProbeOutcome::Failed {
+                            code: "runtime_process_stopped".into(),
+                            exit_report: Some(
+                                "exit status: 3: ValueError: native_qwen_inventory_invalid".into(),
+                            ),
+                        }
+                    } else {
+                        StartupProbeOutcome::Healthy
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            quarantined,
+            vec![(
+                "description".to_owned(),
+                "runtime_process_stopped".to_owned()
+            )]
+        );
+        // Suspect partitioning groups `qwen-gguf` together and verifies the 4 non-qwen workloads in
+        // a single probe, then isolates `description` from `assistant-plan` in <= 4 total probes.
+        assert!(
+            probes <= 4,
+            "expected fast suspect-guided isolation, got {probes} probes"
+        );
+
+        // Applying quarantine to `Progress` marks `enrichment` (`description`) unavailable while
+        // CoreML (`clip`, `face`) and surviving CPU workloads remain ready.
+        let progress = quiet();
+        progress.workloads(vec![
+            WorkloadStatus {
+                workload: "clip".into(),
+                state: "eligible".into(),
+                model_names: vec!["ViT-B-16-SigLIP-384__webli".into()],
+                code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
+            },
+            WorkloadStatus {
+                workload: "face".into(),
+                state: "eligible".into(),
+                model_names: vec!["buffalo_l".into()],
+                code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
+            },
+            WorkloadStatus {
+                workload: "enrichment".into(),
+                state: "eligible".into(),
+                model_names: vec!["Qwen/Qwen2.5-VL-7B-Instruct".into()],
+                code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
+            },
+        ]);
+        for (wl, code) in &quarantined {
+            progress.workload(wl, "unavailable", Some(code.clone()));
+        }
+        progress.workload("clip", "ready", None);
+        progress.workload("face", "ready", None);
+        let status = progress.status.lock().unwrap().clone();
+        assert_eq!(status.workloads[0].state, "ready");
+        assert_eq!(status.workloads[1].state, "ready");
+        assert_eq!(status.workloads[2].state, "unavailable");
+        assert_eq!(
+            status.workloads[2].code.as_deref(),
+            Some("runtime_process_stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn fd97_direct_startup_isolates_multiple_failing_workloads_and_whole_broken_lane() {
+        let lane = vec![
+            StartupGroupMeta {
+                workload: "description".into(),
+                model_names: vec!["Qwen3.5-4B".into()],
+                engines: vec!["qwen-gguf".into()],
+            },
+            StartupGroupMeta {
+                workload: "inpaint".into(),
+                model_names: vec!["frameleaf-inpaint".into()],
+                engines: vec!["onnx".into()],
+            },
+            StartupGroupMeta {
+                workload: "speech-transcribe".into(),
+                model_names: vec!["whisper-small".into()],
+                engines: vec!["whisper".into()],
+            },
+        ];
+        // Subcase A: 2 of 3 workloads fail -> both isolated, `speech-transcribe` survives.
+        let mut quarantined_a = isolate_failed_groups(
+            &lane,
+            Clone::clone,
+            "runtime_process_stopped",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |indices| {
+                let bad = indices
+                    .iter()
+                    .any(|&i| matches!(lane[i].workload.as_str(), "description" | "inpaint"));
+                async move {
+                    if bad {
+                        StartupProbeOutcome::Failed {
+                            code: "runtime_process_stopped".into(),
+                            exit_report: None,
+                        }
+                    } else {
+                        StartupProbeOutcome::Healthy
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        quarantined_a.sort();
+        assert_eq!(
+            quarantined_a,
+            vec![
+                (
+                    "description".to_owned(),
+                    "runtime_process_stopped".to_owned()
+                ),
+                ("inpaint".to_owned(), "runtime_process_stopped".to_owned()),
+            ]
+        );
+
+        // Subcase B: whole lane fails -> every workload on that lane is quarantined so any sibling
+        // lane (e.g. CoreML) still starts and serves.
+        let mut quarantined_b = isolate_failed_groups(
+            &lane,
+            Clone::clone,
+            "runtime_process_stopped",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |_| async {
+                StartupProbeOutcome::Failed {
+                    code: "runtime_process_stopped".into(),
+                    exit_report: None,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        quarantined_b.sort();
+        assert_eq!(
+            quarantined_b,
+            vec![
+                (
+                    "description".to_owned(),
+                    "runtime_process_stopped".to_owned()
+                ),
+                ("inpaint".to_owned(), "runtime_process_stopped".to_owned()),
+                (
+                    "speech-transcribe".to_owned(),
+                    "runtime_process_stopped".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fd97_direct_startup_surfaces_error_when_all_workloads_fail_and_handles_combination_and_cancel(
+    ) {
+        let all_cpu = vec![
+            StartupGroupMeta {
+                workload: "clip".into(),
+                model_names: vec!["ViT-B-16-SigLIP-384__webli".into()],
+                engines: vec![],
+            },
+            StartupGroupMeta {
+                workload: "description".into(),
+                model_names: vec!["Qwen3.5-4B".into()],
+                engines: vec!["qwen-gguf".into()],
+            },
+        ];
+
+        // 1) All workloads fail -> all marked unavailable -> `first_failure` surfaces the runtime
+        // crash cleanly (which reconnect escalates to `runtime_crash_loop` after CRASH_LIMIT).
+        let quarantined = isolate_failed_groups(
+            &all_cpu,
+            Clone::clone,
+            "runtime_process_stopped",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |_| async {
+                StartupProbeOutcome::Failed {
+                    code: "runtime_process_stopped".into(),
+                    exit_report: None,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(quarantined.len(), 2);
+        let progress = quiet();
+        progress.workloads(vec![
+            WorkloadStatus {
+                workload: "clip".into(),
+                state: "eligible".into(),
+                model_names: vec!["ViT-B-16-SigLIP-384__webli".into()],
+                code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
+            },
+            WorkloadStatus {
+                workload: "enrichment".into(),
+                state: "eligible".into(),
+                model_names: vec!["Qwen3.5-4B".into()],
+                code: None,
+                reason: None,
+                required_memory_bytes: None,
+                device_memory_bytes: None,
+                device_total_memory_bytes: None,
+            },
+        ]);
+        for (wl, code) in &quarantined {
+            progress.workload(wl, "unavailable", Some(code.clone()));
+        }
+        let failure = first_failure(&progress.status.lock().unwrap().workloads);
+        assert_eq!(failure, "runtime_process_stopped");
+        assert!(runtime_crash(&failure));
+
+        // 2) Combination failure (each workload succeeds alone, fails together): keeps core `clip`,
+        // quarantines optional `description` to guarantee forward progress.
+        let combo = isolate_failed_groups(
+            &all_cpu,
+            Clone::clone,
+            "runtime_not_ready",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |indices| {
+                let single = indices.len() == 1;
+                async move {
+                    if single {
+                        StartupProbeOutcome::Healthy
+                    } else {
+                        StartupProbeOutcome::Failed {
+                            code: "runtime_not_ready".into(),
+                            exit_report: None,
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            combo,
+            vec![("description".to_owned(), "runtime_not_ready".to_owned())]
+        );
+
+        // 3) Cancellation during probing aborts immediately without quarantining workloads.
+        let interrupted = isolate_failed_groups(
+            &all_cpu,
+            Clone::clone,
+            "runtime_process_stopped",
+            None,
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            |_| async { StartupProbeOutcome::Interrupted("worker_setup_cancelled".into()) },
+        )
+        .await;
+        assert_eq!(interrupted, Err("worker_setup_cancelled".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn fd97_real_sidecar_lane_isolation_drops_crashing_qwen_and_serves_healthy_lane() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        let source = "64eae8b8b2d8ef62db65f75bcc863f36667dd598";
+        let catalogue = crate::model_catalogue::hydrate_catalogue_json(include_str!(
+            "../../runtime/model-catalogue.json"
+        ))
+        .unwrap();
+        let find_group =
+            |workload: &str, provider: &str| -> Vec<crate::model_catalogue::ApprovedProfile> {
+                let matching: Vec<&serde_json::Value> = catalogue["profiles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| {
+                        p["runtimeSourceRevision"] == source
+                            && p["workload"] == workload
+                            && p["spec"]["provider"] == provider
+                    })
+                    .collect();
+                let first_name = matching.first().unwrap()["modelName"].clone();
+                matching
+                    .into_iter()
+                    .filter(|p| p["modelName"] == first_name)
+                    .map(|p| crate::model_catalogue::ApprovedProfile::from_served(p).unwrap())
+                    .collect()
+            };
+
+        // CoreML lane: `clip` + `face`. CPU lane: `ocr` (healthy) + `description` (qwen-gguf, crashes!).
+        let clip_coreml = find_group("clip", "CoreMLExecutionProvider");
+        let face_coreml = find_group("face", "CoreMLExecutionProvider");
+        let ocr_cpu = find_group("ocr", "CPUExecutionProvider");
+        let desc_cpu = find_group("description", "CPUExecutionProvider");
+        assert_eq!(desc_cpu[0].engine(), Some("qwen-gguf"));
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-fd97-real-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for dir in [
+            "payload",
+            "store-cpu",
+            "store-accel",
+            "cache",
+            "scratch",
+            "compiler",
+        ] {
+            let p = root.join(dir);
+            fs::create_dir(&p).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+
+        // Fake signed sidecar binary: passes start gate, inspects `--spec` files, exits with
+        // status 3 + `ValueError: native_qwen_inventory_invalid` if any spec uses `qwen-gguf`,
+        // otherwise binds `--port` and answers `GET /ping` with 200 OK.
+        let bin_name = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        };
+        let src = root.join("compiler/sidecar.rs");
+        fs::write(
+            &src,
+            r#"use std::{
+    env, fs,
+    io::{self, Read, Write},
+    net::TcpListener,
+};
+fn main() {
+    let mut gate = [0u8; 23];
+    if io::stdin().read_exact(&mut gate).is_err() {
+        std::process::exit(1);
+    }
+    let args: Vec<String> = env::args().collect();
+    let mut port: u16 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--spec" && i + 1 < args.len() {
+            let content = fs::read_to_string(&args[i + 1]).unwrap_or_default();
+            if content.contains("qwen-gguf") {
+                eprintln!("ValueError: native_qwen_inventory_invalid");
+                std::process::exit(3);
+            }
+            i += 2;
+        } else if args[i] == "--port" && i + 1 < args.len() {
+            port = args[i + 1].parse().unwrap_or(0);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\npong");
+    }
+}"#,
+        )
+        .unwrap();
+        let compiled = root.join("compiler").join(bin_name);
+        assert!(std::process::Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&compiled)
+            .status()
+            .unwrap()
+            .success());
+        fs::copy(&compiled, root.join("payload").join(bin_name)).unwrap();
+        let bytes = fs::read(root.join("payload").join(bin_name)).unwrap();
+
+        let key = SigningKey::from_bytes(&[91; 32]);
+        let install_lane = |store_dir: &str, provider: &str| {
+            let store = crate::runtime_store::RuntimeStore::new(
+                &root.join(store_dir),
+                vec![key.verifying_key()],
+                1,
+            )
+            .unwrap();
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "protocolVersion": 1,
+                "epoch": 1,
+                "platform": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "provider": provider,
+                "python": bin_name,
+                "sourceRevision": source,
+                "files": {
+                    bin_name: {
+                        "sha256": format!("{:x}", Sha256::digest(&bytes)),
+                        "bytes": bytes.len()
+                    }
+                }
+            }))
+            .unwrap();
+            let sig = key.sign(&raw).to_bytes();
+            store
+                .install_and_activate(&root.join("payload"), &raw, &sig)
+                .unwrap();
+            let installed = store.load_active_fast().unwrap().unwrap();
+            let attestation = store.attestation_fast(&installed).unwrap();
+            (installed, attestation)
+        };
+        let (cpu_rt, cpu_att) = install_lane("store-cpu", "CPUExecutionProvider");
+        let (accel_rt, accel_att) = install_lane("store-accel", "CoreMLExecutionProvider");
+        let cpu_manifest = cpu_rt.manifest_sha256().to_owned();
+        let runtimes = crate::provider_selection::Runtimes::new(
+            cpu_rt,
+            cpu_att,
+            Some(crate::provider_selection::Lane {
+                installed: accel_rt,
+                attestation: accel_att,
+            }),
+        );
+
+        let all_groups = vec![
+            clip_coreml.clone(),
+            face_coreml.clone(),
+            ocr_cpu.clone(),
+            desc_cpu.clone(),
+        ];
+        // 1) Initial startup fails on CPU lane due to `description` (`qwen-gguf`), while CoreML is fine.
+        let mut predictor = runtimes
+            .start_direct(&all_groups, &root.join("cache"), &root.join("scratch"), 1)
+            .unwrap();
+        let (_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let ready_err = predictor
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(ready_err, "runtime_process_stopped");
+        assert_eq!(predictor.failed_lane(), Some(cpu_manifest.as_str()));
+        let exit_report = predictor.exit_report();
+        assert!(
+            exit_report
+                .as_deref()
+                .is_some_and(|r| r.contains("native_qwen_inventory_invalid")),
+            "unexpected exit_report: {exit_report:?}"
+        );
+        assert_eq!(predictor.stop(), Ok(()));
+        drop(predictor);
+
+        // 2) Startup isolation probes ONLY the failed CPU lane (`ocr` + `description`), isolates
+        // ONLY `description`, and keeps healthy `ocr` + CoreML (`clip`, `face`).
+        let failed_lane_groups = runtimes.groups_for_lane(&cpu_manifest, &all_groups);
+        assert_eq!(failed_lane_groups.len(), 2);
+        let progress = quiet();
+        let (runtimes, quarantined) = isolate_failed_direct_lane(
+            runtimes,
+            &failed_lane_groups,
+            &root.join("cache"),
+            &root.join("scratch"),
+            &ready_err,
+            exit_report.as_deref(),
+            &progress,
+        )
+        .await
+        .ok()
+        .expect("isolation should succeed");
+        assert_eq!(
+            quarantined,
+            vec![(
+                "description".to_owned(),
+                "runtime_process_stopped".to_owned()
+            )]
+        );
+
+        // 3) Restarting without quarantined `description` succeeds on BOTH CoreML (`clip`, `face`)
+        // AND CPU (`ocr`)!
+        let quarantined_set: std::collections::BTreeSet<String> =
+            quarantined.into_iter().map(|(w, _)| w).collect();
+        let surviving_groups: Vec<Vec<crate::model_catalogue::ApprovedProfile>> = all_groups
+            .into_iter()
+            .filter(|g| !quarantined_set.contains(g[0].model_key().split(':').next().unwrap()))
+            .collect();
+        assert_eq!(surviving_groups.len(), 3);
+        let mut healthy_predictor = runtimes
+            .start_direct(
+                &surviving_groups,
+                &root.join("cache"),
+                &root.join("scratch"),
+                1,
+            )
+            .unwrap();
+        healthy_predictor
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .await
+            .expect("surviving CoreML + CPU lanes must start cleanly");
+        assert_eq!(healthy_predictor.stop(), Ok(()));
+        drop(healthy_predictor);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

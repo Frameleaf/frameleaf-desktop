@@ -2284,6 +2284,15 @@ impl DirectPredictor {
         result
     }
     pub(crate) fn exit_report(&mut self) -> Option<String> {
+        if let Some(index) = self.failed {
+            if let Some(report) = self
+                .children
+                .get_mut(index)
+                .and_then(|lane| lane.child.exit_report())
+            {
+                return Some(report);
+            }
+        }
         self.children
             .iter_mut()
             .find_map(|lane| lane.child.exit_report())
@@ -2298,6 +2307,13 @@ impl DirectPredictor {
     pub(crate) async fn wait_ready(
         &mut self,
         cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        self.wait_ready_with_deadline(cancel, READY_DEADLINE).await
+    }
+    pub(crate) async fn wait_ready_with_deadline(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Duration,
     ) -> Result<(), String> {
         if self.ready_checked {
             for (index, lane) in self.children.iter_mut().enumerate() {
@@ -2323,13 +2339,20 @@ impl DirectPredictor {
         let (children, clients) = (&mut self.children, &self.clients);
         let wait = async {
             loop {
-                let mut unready = NONE;
-                for (index, (lane, client)) in children.iter_mut().zip(clients.iter()).enumerate() {
+                // Check liveness of every lane first so a lane that crashes immediately on
+                // startup is noticed right away even while another lane is still loading.
+                for (index, lane) in children.iter_mut().enumerate() {
+                    waiting.store(index, Ordering::Release);
                     if !lane.child.is_running()? {
-                        waiting.store(index, Ordering::Release);
                         return Err("runtime_process_stopped".into());
                     }
+                }
+                let mut unready = NONE;
+                for (index, (lane, client)) in children.iter_mut().zip(clients.iter()).enumerate() {
                     waiting.store(index, Ordering::Release);
+                    if !lane.child.is_running()? {
+                        return Err("runtime_process_stopped".into());
+                    }
                     if !client.health().await.unwrap_or(false) {
                         unready = index;
                         break;
@@ -2342,13 +2365,13 @@ impl DirectPredictor {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let result = race_prediction(wait, std::future::pending(), cancel, READY_DEADLINE).await;
+        let result = race_prediction(wait, std::future::pending(), cancel, deadline).await;
         if result.is_ok() {
             self.ready_checked = true;
-        } else if matches!(
-            result.as_ref().map_err(String::as_str),
-            Err("runtime_process_stopped" | "worker_execution_deadline")
-        ) {
+        } else if result
+            .as_ref()
+            .is_err_and(|code| code != "worker_cancelled")
+        {
             self.failed = Some(waiting.load(Ordering::Acquire)).filter(|index| *index != NONE);
         }
         result.map_err(|code| match code.as_str() {
@@ -5624,5 +5647,195 @@ mod direct_tests {
             .unwrap();
         assert_eq!(res2, Ok(()));
         assert_eq!(*esc_fails.lock().unwrap(), vec!["cancelled".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn fd97_wait_ready_detects_crashing_lane_immediately_while_sibling_lane_is_loading() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::fs;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-fd97-lanes-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        for dir in ["pack-crash", "pack-slow", "cache", "work", "compiler"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let bin_name = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        };
+        let crash_src = root.join("compiler/crash.rs");
+        fs::write(
+            &crash_src,
+            r#"use std::io::{self, Read};
+fn main() {
+    let mut gate = [0u8; 23];
+    let _ = io::stdin().read_exact(&mut gate);
+    eprintln!("ValueError: native_qwen_inventory_invalid");
+    std::process::exit(3);
+}"#,
+        )
+        .unwrap();
+        let slow_src = root.join("compiler/slow.rs");
+        fs::write(
+            &slow_src,
+            r#"use std::{io::{self, Read}, thread, time::Duration};
+fn main() {
+    let mut gate = [0u8; 23];
+    let _ = io::stdin().read_exact(&mut gate);
+    loop {
+        thread::sleep(Duration::from_millis(50));
+    }
+}"#,
+        )
+        .unwrap();
+        let compile = |src: &Path, dst_dir: &str| {
+            let out = root.join("compiler").join(format!("{dst_dir}-{bin_name}"));
+            assert!(std::process::Command::new("rustc")
+                .arg(src)
+                .arg("-o")
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success());
+            fs::copy(&out, root.join(dst_dir).join(bin_name)).unwrap();
+        };
+        compile(&crash_src, "pack-crash");
+        compile(&slow_src, "pack-slow");
+
+        let key = SigningKey::from_bytes(&[77; 32]);
+        let verify_pack = |dir: &str, provider: &str| {
+            let bytes = fs::read(root.join(dir).join(bin_name)).unwrap();
+            let raw = serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "protocolVersion": 1,
+                "epoch": 1,
+                "platform": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "provider": provider,
+                "python": bin_name,
+                "sourceRevision": "dddddddddddddddddddddddddddddddddddddddd",
+                "files": {
+                    bin_name: {
+                        "sha256": format!("{:x}", Sha256::digest(&bytes)),
+                        "bytes": bytes.len()
+                    }
+                }
+            }))
+            .unwrap();
+            crate::native_runtime::VerifiedRuntime::verify(
+                &root.join(dir),
+                &raw,
+                &key.sign(&raw).to_bytes(),
+                &[key.verifying_key()],
+                1,
+            )
+            .unwrap()
+        };
+        let crash_pack = verify_pack("pack-crash", "CPUExecutionProvider");
+        let slow_pack = verify_pack("pack-slow", "CoreMLExecutionProvider");
+
+        // Reserve two distinct unbound loopback ports (nothing listens on either, so slow lane
+        // remains "still loading" while crash lane exits immediately with status 3).
+        let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (p0, p1) = (
+            l0.local_addr().unwrap().port(),
+            l1.local_addr().unwrap().port(),
+        );
+        drop((l0, l1));
+
+        // Case 1: Lane 0 is still loading, Lane 1 crashes immediately -> caught promptly, Lane 1 blamed.
+        let c0 = slow_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), p0)
+            .unwrap();
+        let c1 = crash_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), p1)
+            .unwrap();
+        let mut predictor = DirectPredictor {
+            clients: vec![
+                DirectLaneClient::new(p0, c0.authorization().to_owned()).unwrap(),
+                DirectLaneClient::new(p1, c1.authorization().to_owned()).unwrap(),
+            ],
+            children: vec![
+                Lane {
+                    child: c0,
+                    manifest_sha256: slow_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+                Lane {
+                    child: c1,
+                    manifest_sha256: crash_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+            ],
+            model_to_lane: HashMap::new(),
+            failed: None,
+            in_hand_at_crash: 0,
+            ready_checked: false,
+        };
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let began = Instant::now();
+        let res = predictor
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .await;
+        assert_eq!(res, Err("runtime_process_stopped".to_owned()));
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "wait_ready stalled behind slow lane instead of detecting crash: {:?}",
+            began.elapsed()
+        );
+        assert_eq!(predictor.failed_lane(), Some(crash_pack.manifest_sha256()));
+        let report = predictor.exit_report().expect("missing crash exit_report");
+        assert!(report.contains("3"), "unexpected exit status: {report}");
+        assert!(
+            report.contains("native_qwen_inventory_invalid"),
+            "missing stderr detail: {report}"
+        );
+        assert_eq!(predictor.stop(), Ok(()));
+        drop(predictor);
+
+        // Case 2: Lane 0 crashes immediately while Lane 1 is still loading -> blames Lane 0 cleanly.
+        let c0 = crash_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), p0)
+            .unwrap();
+        let c1 = slow_pack
+            .start_sidecar(&root.join("cache"), &root.join("work"), p1)
+            .unwrap();
+        let mut predictor2 = DirectPredictor {
+            clients: vec![
+                DirectLaneClient::new(p0, c0.authorization().to_owned()).unwrap(),
+                DirectLaneClient::new(p1, c1.authorization().to_owned()).unwrap(),
+            ],
+            children: vec![
+                Lane {
+                    child: c0,
+                    manifest_sha256: crash_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+                Lane {
+                    child: c1,
+                    manifest_sha256: slow_pack.manifest_sha256().to_owned(),
+                    at_once: 1,
+                },
+            ],
+            model_to_lane: HashMap::new(),
+            failed: None,
+            in_hand_at_crash: 0,
+            ready_checked: false,
+        };
+        let res2 = predictor2
+            .wait_ready_with_deadline(&mut cancel_rx, Duration::from_secs(5))
+            .await;
+        assert_eq!(res2, Err("runtime_process_stopped".to_owned()));
+        assert_eq!(predictor2.failed_lane(), Some(crash_pack.manifest_sha256()));
+        let report2 = predictor2.exit_report().expect("missing crash exit_report");
+        assert!(report2.contains("native_qwen_inventory_invalid"));
+        assert_eq!(predictor2.stop(), Ok(()));
+        drop(predictor2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
