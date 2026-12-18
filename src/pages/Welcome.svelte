@@ -162,7 +162,8 @@
     if (!native || busy || !entry.instanceId) return;
     busy = true; connectingKey = entry.key; failure = ''; notice = '';
     try {
-      const outcome = await invoke<SignInOutcome>('connect_cloud_server', { instanceId: entry.instanceId, deviceName, server: null, addLibrary });
+      // Found on this network: connect to that address, so Cloud need not list one for the home network.
+      const outcome = await invoke<SignInOutcome>('connect_cloud_server', { instanceId: entry.instanceId, deviceName, server: entry.nearby?.url ?? null, addLibrary });
       if (outcome.status === 'done') onconnected(outcome.connection);
       // The server wants its own Password or authenticator first: its sign-in screen asks for it.
       else { resumeFrameleaf = true; await openServer(outcome.server ?? entry.nearby?.url ?? entry.cloud?.connections?.[0]?.uri ?? '', true); }
