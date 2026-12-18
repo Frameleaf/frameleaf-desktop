@@ -45,14 +45,23 @@ impl DesktopHardwareProfile {
             _ => None,
         };
         if let Some(backend) = target_backend {
-            let matching = self
+            let matching_discrete = self
                 .gpus
                 .iter()
                 .filter(|g| !g.integrated && g.backend == backend)
                 .filter_map(|g| g.vram_bytes.filter(|&v| v > 0))
                 .max();
-            if matching.is_some() {
-                return matching;
+            if matching_discrete.is_some() {
+                return matching_discrete;
+            }
+            // If the matching backend runs on an integrated GPU (e.g. Intel UHD via OpenVINO),
+            // use its shared system-memory budget rather than borrowing an unrelated discrete GPU's VRAM.
+            if self
+                .gpus
+                .iter()
+                .any(|g| g.integrated && g.backend == backend)
+            {
+                return None;
             }
         }
         if matches!(
@@ -80,26 +89,31 @@ impl DesktopHardwareProfile {
     pub fn usable_memory_bytes(&self, provider: &str) -> Option<u64> {
         let discrete_vram = self.discrete_gpu_vram_for_provider(provider);
 
-        // Apple Silicon / unified memory.
+        // Apple Silicon / unified memory: `probe_with` stores Metal's `recommendedMaxWorkingSetSize`
+        // in `unified_memory_bytes` while `system_memory_bytes` holds physical RAM. Compute the 75%
+        // budget from physical RAM, then apply any lower Metal working-set / VRAM cap without
+        // double-discounting.
         if self.is_unified_provider(provider, discrete_vram) {
-            let total = self
-                .unified_memory_bytes
-                .filter(|&b| b > 0)
-                .unwrap_or(self.system_memory_bytes);
-            if total == 0 {
-                return None;
-            }
-            let budget = ((total as u128 * 3) / 4) as u64;
+            let unified = self.unified_memory_bytes.filter(|&b| b > 0);
+            let physical = match (self.system_memory_bytes > 0, unified) {
+                (true, Some(u)) => self.system_memory_bytes.max(u),
+                (true, None) => self.system_memory_bytes,
+                (false, Some(u)) => u,
+                (false, None) => return None,
+            };
+            let budget = ((physical as u128 * 3) / 4) as u64;
+            let working_set_cap = unified.filter(|&u| self.system_memory_bytes > 0 && u < physical);
             let metal_vram = self
                 .gpus
                 .iter()
                 .filter(|g| g.backend == DesktopGpuBackend::Metal)
                 .filter_map(|g| g.vram_bytes.filter(|&v| v > 0))
                 .max();
-            let usable = match metal_vram {
-                Some(vram) => vram.min(budget),
-                None => budget,
-            };
+            let usable = [Some(budget), working_set_cap, metal_vram]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(budget);
             return (usable > 0).then_some(usable);
         }
 
@@ -123,17 +137,20 @@ impl DesktopHardwareProfile {
         None
     }
 
-    /// Total static hardware memory backing `provider` (unified memory, discrete GPU VRAM, or
+    /// Total static hardware memory backing `provider` (physical unified RAM, discrete GPU VRAM, or
     /// system RAM).
     pub fn total_memory_bytes_for_provider(&self, provider: &str) -> Option<u64> {
         let discrete_vram = self.discrete_gpu_vram_for_provider(provider);
 
         if self.is_unified_provider(provider, discrete_vram) {
-            let total = self
-                .unified_memory_bytes
-                .filter(|&b| b > 0)
-                .unwrap_or(self.system_memory_bytes);
-            return (total > 0).then_some(total);
+            let unified = self.unified_memory_bytes.filter(|&b| b > 0);
+            let physical = match (self.system_memory_bytes > 0, unified) {
+                (true, Some(u)) => self.system_memory_bytes.max(u),
+                (true, None) => self.system_memory_bytes,
+                (false, Some(u)) => u,
+                (false, None) => return None,
+            };
+            return (physical > 0).then_some(physical);
         }
 
         if let Some(vram) = discrete_vram {
@@ -1910,6 +1927,78 @@ mod tests {
         assert_eq!(
             zero_host.total_memory_bytes_for_provider("CoreMLExecutionProvider"),
             None
+        );
+    }
+
+    #[test]
+    fn probe_with_36gb_mac_and_24gb_metal_working_set_does_not_double_discount() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut probe = FakeProbe::new("macos", "aarch64");
+        probe.cpu_cores = 14;
+        probe.cpu_model = Some("Apple M3 Pro".into());
+        probe.system_memory_bytes = 36 * GIB;
+        probe.metal = Some(MacMetalDevice {
+            name: "Apple M3 Pro".into(),
+            recommended_max_working_set_bytes: Some(24 * GIB),
+            has_unified_memory: true,
+            videotoolbox_available: true,
+        });
+        let profile = probe_with(&probe, HardwareContext::default());
+        assert_eq!(
+            profile.usable_memory_bytes("CoreMLExecutionProvider"),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            profile.total_memory_bytes_for_provider("CoreMLExecutionProvider"),
+            Some(36 * GIB)
+        );
+    }
+
+    #[test]
+    fn integrated_openvino_provider_uses_shared_ram_not_unrelated_discrete_vram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let profile = DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "windows".into(),
+            architecture: "x86_64".into(),
+            cpu_model: Some("Intel Core i7".into()),
+            cpu_cores: 12,
+            system_memory_bytes: 32 * GIB,
+            unified_memory_bytes: None,
+            gpus: vec![
+                DesktopGpuInfo {
+                    vendor: DesktopGpuVendor::Intel,
+                    name: "Intel UHD Graphics 770".into(),
+                    vram_bytes: None,
+                    integrated: true,
+                    driver_version: None,
+                    backend: DesktopGpuBackend::Openvino,
+                    compute_capability: None,
+                },
+                DesktopGpuInfo {
+                    vendor: DesktopGpuVendor::Amd,
+                    name: "Radeon RX 550".into(),
+                    vram_bytes: Some(2 * GIB),
+                    integrated: false,
+                    driver_version: None,
+                    backend: DesktopGpuBackend::Vulkan,
+                    compute_capability: None,
+                },
+            ],
+            installed_engines: vec!["OpenVINOExecutionProvider".into()],
+            pro_gpu_pack: DesktopProGpuPackStatus::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: "2026-12-18T00:00:00Z".into(),
+        };
+        assert_eq!(
+            profile.usable_memory_bytes("OpenVINOExecutionProvider"),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            profile.total_memory_bytes_for_provider("OpenVINOExecutionProvider"),
+            Some(32 * GIB)
         );
     }
 }

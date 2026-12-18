@@ -2293,18 +2293,17 @@ pub(crate) fn inventory_profiles(
         // Legacy v2 routing states ("legacy" / "unavailable" without a structured reason) come
         // from servers older than desktop auto-setup. "pinned" means the workload runs on the
         // server rather than on computers, not that the server needs an update.
-        let code = if state == "unsupported"
-            && entry.reason.as_deref() == Some("insufficient-memory")
-        {
-            Some("workload_hardware_memory_exceeded".to_string())
-        } else if !is_v3
-            && entry.reason.is_none()
-            && matches!(state.as_str(), "legacy" | "unavailable")
-        {
-            Some("server_update_required".to_string())
-        } else {
-            None
-        };
+        let code =
+            if state == "unsupported" && entry.reason.as_deref() == Some("insufficient-memory") {
+                Some("workload_hardware_memory_exceeded".to_string())
+            } else if !is_v3
+                && entry.reason.is_none()
+                && matches!(state.as_str(), "legacy" | "unavailable")
+            {
+                Some("server_update_required".to_string())
+            } else {
+                None
+            };
         statuses.push(WorkloadStatus {
             workload: entry.workload,
             state,
@@ -2643,7 +2642,8 @@ async fn serve(
         crate::provider_selection::Runtimes::new(installed, attestation, accelerated);
     // FD-95: static hardware-spec defense-in-depth BEFORE downloading models so Desktop never
     // downloads a model that exceeds this computer's static usable memory spec (even against an
-    // older server that did not filter by hardware profile).
+    // older server that did not filter by hardware profile). When an accelerated GPU twin exceeds
+    // VRAM but the CPU twin fits system RAM, demote to CPU rather than dropping the workload.
     let planned_groups = plan.groups();
     let mut hardware_unsupported_workloads = std::collections::BTreeSet::<String>::new();
     for group in &planned_groups {
@@ -2654,6 +2654,17 @@ async fn serve(
             continue;
         };
         if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
+            let accelerated_group = group
+                .iter()
+                .any(|profile| profile.provider() != crate::provider_selection::CPU);
+            if accelerated_group
+                && plan.cpu_group(workload).is_some_and(|cpu_group| {
+                    group_hardware_memory_shortfall(cpu_group, &hardware_profile).is_none()
+                })
+            {
+                plan.demote(workload, "workload_hardware_memory_exceeded", false);
+                continue;
+            }
             hardware_unsupported_workloads.insert(workload.to_owned());
             progress.workload_insufficient_memory(
                 workload,
@@ -2892,6 +2903,17 @@ async fn serve(
                 .next()
                 .ok_or("worker_model_inventory_invalid")?;
             if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
+                let accelerated_group = group
+                    .iter()
+                    .any(|profile| profile.provider() != crate::provider_selection::CPU);
+                if accelerated_group
+                    && plan.cpu_group(workload).is_some_and(|cpu_group| {
+                        group_hardware_memory_shortfall(cpu_group, &hardware_profile).is_none()
+                    })
+                    && plan.demote(workload, "workload_hardware_memory_exceeded", false)
+                {
+                    continue 'direct;
+                }
                 progress.workload_insufficient_memory(
                     workload,
                     shortfall.required_memory_bytes,
@@ -3368,6 +3390,17 @@ async fn serve(
                 .next()
                 .ok_or("worker_model_inventory_invalid")?;
             if let Some(shortfall) = group_hardware_memory_shortfall(group, &hardware_profile) {
+                let accelerated_group = group
+                    .iter()
+                    .any(|profile| profile.provider() != crate::provider_selection::CPU);
+                if accelerated_group
+                    && plan.cpu_group(workload).is_some_and(|cpu_group| {
+                        group_hardware_memory_shortfall(cpu_group, &hardware_profile).is_none()
+                    })
+                    && plan.demote(workload, "workload_hardware_memory_exceeded", false)
+                {
+                    continue 'qualification;
+                }
                 progress.workload_insufficient_memory(
                     workload,
                     shortfall.required_memory_bytes,
@@ -7464,8 +7497,7 @@ mod tests {
             "deviceMemoryBytes": 24 * GIB,
             "deviceTotalMemoryBytes": 32 * GIB
         });
-        let (groups, statuses) =
-            inventory_profiles(&v3, source, "CPUExecutionProvider").unwrap();
+        let (groups, statuses) = inventory_profiles(&v3, source, "CPUExecutionProvider").unwrap();
         assert_eq!(groups.len(), 2);
         // `pinned` must never carry `server_update_required`.
         assert_eq!(statuses[2].state, "pinned");
