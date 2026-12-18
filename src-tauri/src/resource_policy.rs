@@ -22,8 +22,9 @@ impl Snapshot {
             Some(_) => None,
         }
     }
-    /// While the worker's own models are loaded, available memory already excludes them, so the
-    /// memory floor is an admission check only: re-applying it would evict the worker it admitted.
+    /// Power and network gate only (`on_battery` / `metered_network`). AI worker admission and
+    /// serving use this exclusively (FD-95): transient free-RAM readings never block or pause the
+    /// AI worker because per-workload eligibility is decided by static hardware specs.
     pub fn refusal_while_loaded(&self) -> Option<&'static str> {
         if self.external_power == Some(false) {
             return Some("on_battery");
@@ -559,5 +560,10 @@ mod tests {
             ..loaded
         };
         assert_eq!(unreadable.refusal_while_loaded(), None);
+        let zero_free = Snapshot {
+            available_memory: Some(0),
+            ..loaded
+        };
+        assert_eq!(zero_free.refusal_while_loaded(), None);
     }
 }

@@ -184,6 +184,7 @@ test('automatic setup names the exact reason it stopped, never the general model
   assert.equal(update.attention, 'waiting');
   for (const code of ['workload_server_update_required', 'workload_desktop_nas_producer_unavailable'])
     assert.match(workloadReason(code)!, /server needs an update/, code);
+  assert.match(workloadReason('workload_hardware_memory_exceeded')!, /more memory than this computer has available/);
 });
 
 test('each worker failure family shows its own reason and the action that fixes it', async () => {
