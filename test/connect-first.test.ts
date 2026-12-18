@@ -43,6 +43,8 @@ test('a server’s sign-in screen leads with Sign in with Frameleaf and keeps it
   // Typed or found, the server's address goes with the request, so a local http address works here too.
   assert.match(screen, /invoke<SignInOutcome>\('connect_cloud_server', \{ instanceId: options\.id, deviceName, server: options\.server \}\)/);
   assert.match(screen, /invoke<SignInOutcome>\('connect_server', \{ server: options\.server, email, password: secret, deviceName \}\)/);
+  // A Cloud server found on this network connects to the found address: Cloud may list no address for it.
+  assert.match(read('pages/Welcome.svelte'), /invoke<SignInOutcome>\('connect_cloud_server', \{ instanceId: entry\.instanceId, deviceName, server: entry\.nearby\?\.url \?\? null, addLibrary \}\)/);
   // The Password form shows at once only where Frameleaf sign-in is not offered; otherwise a button opens it.
   assert.match(screen, /const passwordShown = \$derived\(methods\.password && \(!methods\.frameleaf \|\| ownPassword\)\);/);
   assert.match(html, new RegExp(`\\{#if methods\\.password && !passwordShown\\}\\s*<button class="btn quiet" type="button" aria-expanded="false" disabled=\\{busy\\} onclick=\\{showPassword\\}>${secondaryLabel}</button>`));
