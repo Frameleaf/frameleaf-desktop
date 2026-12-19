@@ -3900,10 +3900,6 @@ async fn serve(
         if worker.is_protocol_v3().await {
             let _ = worker.resume(Some(&model_keys), Some(&ready_profile)).await;
         }
-        let ready: std::collections::BTreeSet<String> = direct_profiles
-            .iter()
-            .filter_map(|profile| profile.model_key().split(':').next().map(str::to_owned))
-            .collect();
         let combined = paths.data.join("model-sets");
         let cancelled = progress.cancelled.clone();
         let cache = tauri::async_runtime::spawn_blocking(move || {
@@ -3986,6 +3982,10 @@ async fn serve(
                 .map(|profile| profile.model_key().to_owned())
                 .collect();
             // Only the loaded models count towards how many tasks run at once.
+            let ready: std::collections::BTreeSet<String> = wave_keys
+                .iter()
+                .filter_map(|key| key.split(':').next().map(str::to_owned))
+                .collect();
             let max_model_memory = wave_groups
                 .iter()
                 .flatten()
@@ -8832,6 +8832,7 @@ mod tests {
             runtime_epoch: None,
             catalogue_epoch: None,
             reported_at: "2026-12-18T00:00:00Z".into(),
+            nvidia_card: None,
         };
         let progress = quiet();
         progress.workloads(eligible_statuses);

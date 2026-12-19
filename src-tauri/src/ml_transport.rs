@@ -1452,6 +1452,8 @@ impl WorkerTransport {
         }
         let payload = serde_json::json!({ "modelKeys": model_keys, "protocolVersion": 3 });
         // Only advice, on the connection that renews and hands back leases: never hold it long.
+        // So no session renewal either, which keeps the connection after the caller gave up;
+        // the claims around this call renew it.
         let payload = payload.to_string();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let response = self
@@ -1461,7 +1463,7 @@ impl WorkerTransport {
                     "pending",
                     &payload,
                     false,
-                    true,
+                    false,
                 )
                 .await?;
             Ok(worker_json::<Pending>(response, 65_536).await?.pending)
@@ -2858,6 +2860,32 @@ mod renewal_tests {
         // With workerConcurrentLeases: include `slots` and requested `maxTasks`.
         assert_eq!(payloads[1]["slots"], 4);
         assert_eq!(payloads[1]["maxTasks"], 4);
+    }
+
+    #[tokio::test]
+    async fn asking_what_waits_never_keeps_the_connection_once_given_up() {
+        // Takes connections and never answers; the session is due for renewal.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut worker = worker();
+        worker.expires_at = (OffsetDateTime::now_utc() + time::Duration::minutes(5))
+            .format(&Rfc3339)
+            .unwrap();
+        let transport = WorkerTransport::over(Connection {
+            client: transport::client().unwrap(),
+            streaming_client: None,
+            base: Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap(),
+            reserved: worker.next_sequence,
+            worker,
+            identity: DeviceIdentity::generate(),
+            checkpoint: |_, _| Ok(()),
+            clock: Arc::default(),
+            report_withdrawn: false,
+            concurrent_leases: false,
+        });
+        assert!(transport.pending(&["clip:test".to_owned()]).await.is_err());
+        // A lease can be handed back at once.
+        let free = tokio::time::timeout(std::time::Duration::from_millis(500), transport.0.lock());
+        assert!(free.await.is_ok());
     }
 
     #[tokio::test]
