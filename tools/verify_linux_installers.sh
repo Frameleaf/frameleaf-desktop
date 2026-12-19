@@ -30,10 +30,14 @@ import stat
 import sys
 from pathlib import Path
 root = Path(sys.argv[1])
-interpreter = root / 'payload' / json.loads((root / 'manifest.json').read_text())['python']
+executables = {root / 'payload' / json.loads((root / 'manifest.json').read_text())['python']}
+studio = root / 'studio-renderer'
+if studio.is_dir():
+    points = json.loads((studio / 'manifest.json').read_text())['entryPoints']
+    executables |= {studio / 'payload' / name for point, name in points.items() if point != 'worker'}
 for path in [root, *root.rglob('*')]:
     mode = path.stat().st_mode
-    required = 0o555 if stat.S_ISDIR(mode) or path == interpreter else 0o444
+    required = 0o555 if stat.S_ISDIR(mode) or path in executables else 0o444
     if mode & required != required or mode & 0o022:
         relative = path.relative_to(root).as_posix()
         raise SystemExit(f'Installed runtime mode invalid: {relative} has {stat.S_IMODE(mode):04o}, requires {required:04o}, forbids group/world writes')

@@ -348,6 +348,18 @@ jobs:
           codesign --verify --deep --strict "$install/Frameleaf.app"
           open -n -g -a "$install/Frameleaf.app"
           xcrun swift tools/qualify_macos_app_launch.swift "$install/Frameleaf.app"
+      # FD-107: signing changed the browser and Node the factory rendered with, so render once more.
+      - name: Make a test render with the signed Studio renderer in the app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          renderer=src-tauri/target/release/bundle/macos/Frameleaf.app/Contents/Resources/native-runtime/studio-renderer
+          if [ -d "$renderer" ]; then
+            node tools/qualify_studio_renderer.mjs "$renderer"
+          else
+            echo '::warning::This app has no Studio renderer, so computers that install it make no Studio exports.'
+          fi
       - name: Exercise the production Keychain entitlements on a disposable macOS user
         if: runner.os == 'macOS'
         env:

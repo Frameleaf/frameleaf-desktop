@@ -1,0 +1,123 @@
+name: Studio renderer
+# FD-107: builds what renders Studio exports in the app, from the same pins as the factory, and makes
+# one real test render with it on every installer target.
+on:
+  pull_request:
+    paths:
+      - 'tools/build_studio_renderer.py'
+      - 'tools/test_build_studio_renderer.py'
+      - 'tools/qualify_studio_renderer.mjs'
+      - 'tools/studio_renderer.mjs'
+      - 'tools/build_host_studio.py'
+      - 'tools/build_host_ffmpeg.py'
+      - 'tools/build_host_windows_support.py'
+      - 'tools/stage_*host_browser.py'
+      - 'tools/sign_macos_*.py'
+      - 'runtime/studio-*'
+      - 'packaging/linux/**'
+      - 'src-tauri/src/studio_renderer.rs'
+      - '.github/workflows/studio-renderer.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: studio-renderer-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # `sourceRevision` in runtime/profiles.json, which the factory builds.
+  SOURCE_REVISION: 64eae8b8b2d8ef62db65f75bcc863f36667dd598
+jobs:
+  render:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The factory's images (tools/release_inputs.mjs).
+        os: [macos-15, macos-15-intel, windows-2022, ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: desktop
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Frameleaf/frameleaf-app
+          github-server-url: https://github.com
+          token: ${{ secrets.GH_PUBLISH_TOKEN || github.token }}
+          ref: ${{ env.SOURCE_REVISION }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      # The Node the Studio engine is built with; the renderer carries its own.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.23.4'
+      - name: Check the renderer's tools
+        shell: bash
+        run: python -m unittest discover -s desktop/tools -p 'test_build_studio_renderer.py'
+      - name: Build the renderer
+        shell: bash
+        run: python desktop/tools/build_studio_renderer.py --source source --revision "$SOURCE_REVISION" --work "$RUNNER_TEMP/fl" --output renderer | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check no Linux binary needs a newer C library than Ubuntu 22.04 has
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python desktop/tools/check_linux_glibc.py --max 2.35 renderer/payload | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Make a real test render with it
+        shell: bash
+        run: node desktop/tools/qualify_studio_renderer.mjs renderer
+      - name: Keep the Linux renderer for the newer Ubuntu
+        if: matrix.os == 'ubuntu-22.04'
+        run: tar -cf renderer.tar -C renderer manifest.json payload
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: matrix.os == 'ubuntu-22.04'
+        with:
+          name: studio-renderer-linux-x86_64
+          path: renderer.tar
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retain private failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: studio-renderer-failure-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/fl/studio/command-error.log
+            ${{ runner.temp }}/fl/studio/build.log
+            ${{ runner.temp }}/fl/media/command-error.log
+          retention-days: 3
+          if-no-files-found: ignore
+  # Ubuntu 23.10 and later refuse the browser its sandbox without the profile the .deb installs.
+  ubuntu-sandbox:
+    needs: render
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: studio-renderer-linux-x86_64
+      - name: Render where the package installs it, under its AppArmor profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder=/usr/share/Frameleaf/native-runtime/studio-renderer
+          sudo mkdir -p "$folder" /usr/share/Frameleaf/apparmor
+          sudo tar --no-same-owner -xf renderer.tar -C "$folder"
+          sudo cp packaging/linux/frameleaf-studio-renderer /usr/share/Frameleaf/apparmor/
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          sudo sh packaging/linux/postinst configure
+          sudo aa-status --json | jq -e '.profiles | has("frameleaf-studio-renderer")' > /dev/null
+          node tools/qualify_studio_renderer.mjs "$folder"
+          sudo sh packaging/linux/postrm remove
+          test ! -e /etc/apparmor.d/frameleaf-studio-renderer

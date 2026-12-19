@@ -18,6 +18,7 @@ import {
   factorySourceRevisionFor,
   signFactoryRuntime,
 } from "./factory_runtime.mjs";
+import { packageConfiguration } from "./package_desktop.mjs";
 
 async function fixture(t, changes = {}) {
   const root = await mkdtemp(
@@ -328,4 +329,103 @@ test("factory signs both manifests of an accelerated pack and refuses a foreign 
     Object.defineProperty(process, "platform", platform);
     Object.defineProperty(process, "arch", arch);
   }
+});
+
+// FD-107: the renderer is a folder of its own beside the runtime, with its own signed manifest.
+async function addRenderer(f, changes = {}) {
+  const [platform, architecture] = f.target.split("-");
+  const folder = join(f.root, "studio-renderer");
+  await mkdir(join(folder, "payload"), { recursive: true });
+  const names = ["worker", "node", "browser", "ffmpeg", "ffprobe"];
+  if (platform !== "windows") names.push("guard");
+  const files = {};
+  for (const name of names) {
+    await writeFile(join(folder, "payload", name), name);
+    files[name] = {
+      bytes: name.length,
+      sha256: createHash("sha256").update(name).digest("hex"),
+    };
+  }
+  await writeFile(
+    join(folder, "manifest.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      component: "studio-renderer",
+      platform,
+      architecture,
+      sourceRevision: "a".repeat(40),
+      studioEngine: "b".repeat(40),
+      entryPoints: Object.fromEntries(names.map((name) => [name, name])),
+      files,
+      ...changes,
+    }),
+  );
+  return folder;
+}
+
+test("the Studio renderer is signed with the runtime and packaged beside it", async (t) => {
+  const f = await fixture(t);
+  const folder = await addRenderer(f);
+  const receipt = await signFactoryRuntime(f.root, f.target, 2, f.privatePem, f.policy);
+  assert.equal(receipt.studioRenderer.studioEngine, "b".repeat(40));
+  const { bundle } = await packageConfiguration(f.root, f.policy);
+  const names = ["manifest.json", "manifest.sig", "payload"];
+  if (process.platform === "linux") {
+    for (const kind of ["deb", "appimage"])
+      for (const name of names)
+        assert.equal(
+          bundle.linux[kind].files[`/usr/share/Frameleaf/native-runtime/studio-renderer/${name}`],
+          join(folder, name),
+        );
+    // Only a package can install the profile the browser's sandbox needs on Ubuntu.
+    assert.ok(bundle.linux.deb.files["/usr/share/Frameleaf/apparmor/frameleaf-studio-renderer"]);
+    assert.match(await readFile(bundle.linux.deb.postInstallScript, "utf8"), /^#!\/bin\/sh\n/);
+    assert.match(await readFile(bundle.linux.deb.postRemoveScript, "utf8"), /^#!\/bin\/sh\n/);
+    assert.equal(bundle.linux.appimage.postInstallScript, undefined);
+  } else {
+    for (const name of names)
+      assert.equal(bundle.resources[join(folder, name)], `native-runtime/studio-renderer/${name}`);
+  }
+  await writeFile(join(folder, "payload", "browser"), "browseR");
+  await assert.rejects(packageConfiguration(f.root, f.policy), /runtime_artifact_changed/);
+  await writeFile(join(folder, "payload", "browser"), "browser");
+  await writeFile(join(folder, "manifest.sig"), Buffer.alloc(64));
+  await assert.rejects(packageConfiguration(f.root, f.policy), /runtime_signature_invalid/);
+  await rm(join(folder, "manifest.sig"));
+  await assert.rejects(packageConfiguration(f.root, f.policy), { code: "ENOENT" });
+});
+
+test("an installer without a Studio renderer is packaged as before", async (t) => {
+  const f = await fixture(t);
+  const receipt = await signFactoryRuntime(f.root, f.target, 2, f.privatePem, f.policy);
+  assert.equal(receipt.studioRenderer, undefined);
+  const config = JSON.stringify(await packageConfiguration(f.root, f.policy));
+  assert.doesNotMatch(config, /studio-renderer|postInstallScript/);
+});
+
+for (const [label, changes] of [
+  ["another platform", { platform: "plan9" }],
+  ["no engine", { studioEngine: undefined }],
+  ["an entry point outside its list", { files: {} }],
+]) {
+  test(`a Studio renderer with ${label} is not signed`, async (t) => {
+    const f = await fixture(t);
+    const folder = await addRenderer(f, changes);
+    await assert.rejects(
+      signFactoryRuntime(f.root, f.target, 2, f.privatePem, f.policy),
+      /runtime_studio_manifest_invalid/,
+    );
+    await assert.rejects(readFile(join(folder, "manifest.sig")), { code: "ENOENT" });
+  });
+}
+
+test("the AppArmor profile names the browser the package installs", async () => {
+  const profile = await readFile(
+    new URL("../packaging/linux/frameleaf-studio-renderer", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    profile,
+    /^profile frameleaf-studio-renderer \/usr\/share\/Frameleaf\/native-runtime\/studio-renderer\/payload\/browser\/chromium-headless-shell flags=\(unconfined\) \{$/m,
+  );
 });

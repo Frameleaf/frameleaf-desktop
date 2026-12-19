@@ -56,6 +56,26 @@ def sign(path: Path, identity: str, *, runtime: bool = True, entitlements: Path 
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], check=True)
 
 
+def sign_browser(app: Path, identity: str, jit: Path) -> None:
+    """Signs the app inside out: leaf code, helpers, framework, then the app itself."""
+    framework = app / "Contents/Frameworks/Chromium Framework.framework"
+    if not framework.is_dir() or framework.is_symlink():
+        raise ValueError("Missing Chromium framework")
+    helpers = sorted(framework.rglob("*.app"), key=lambda path: len(path.parts), reverse=True)
+    if not helpers:
+        raise ValueError("Missing Chromium helpers")
+    for leaf in framework.rglob("*"):
+        if not leaf.is_symlink() and leaf.is_file() and not any(parent in helpers for parent in leaf.parents):
+            if native_code(leaf) and leaf.name != "Chromium Framework":
+                sign(leaf, identity)
+    for helper in helpers:
+        entitlements = jit if "Renderer" in helper.name or "GPU" in helper.name else None
+        sign(helper, identity, entitlements=entitlements)
+    sign(framework, identity, runtime=False)
+    sign(app, identity)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", app], check=True)
+
+
 def prepare(candidate: Path, controller: Path, work: Path, identity: str) -> None:
     payload = candidate / "payload"
     manifest = json.loads((candidate / "manifest.json").read_bytes())
@@ -70,13 +90,6 @@ def prepare(candidate: Path, controller: Path, work: Path, identity: str) -> Non
     # Chromium's renderer and GPU helpers and the bundled Node interpreter use JIT.
     jit = work / "jit.plist"
     jit.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-jit": True}))
-    app = work / "Chromium.app"
-    framework = app / "Contents/Frameworks/Chromium Framework.framework"
-    if not framework.is_dir() or framework.is_symlink():
-        raise ValueError("Missing Chromium framework")
-    helpers = sorted(framework.rglob("*.app"), key=lambda path: len(path.parts), reverse=True)
-    if not helpers:
-        raise ValueError("Missing Chromium helpers")
 
     # The nested ML inventory already carries its own release signature.
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -84,16 +97,7 @@ def prepare(candidate: Path, controller: Path, work: Path, identity: str) -> Non
         list(pool.map(lambda path: sign(path, identity, entitlements=jit if path == payload / "node" else None),
                       (path for path in code if native_code(path))))
     sign(controller, identity)
-    for leaf in framework.rglob("*"):
-        if not leaf.is_symlink() and leaf.is_file() and not any(parent in helpers for parent in leaf.parents):
-            if native_code(leaf) and leaf.name != "Chromium Framework":
-                sign(leaf, identity)
-    for helper in helpers:
-        entitlements = jit if "Renderer" in helper.name or "GPU" in helper.name else None
-        sign(helper, identity, entitlements=entitlements)
-    sign(framework, identity, runtime=False)
-    sign(app, identity)
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", app], check=True)
+    sign_browser(work / "Chromium.app", identity, jit)
 
 
 def finish(candidate: Path, work: Path) -> None:

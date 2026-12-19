@@ -30,6 +30,16 @@ for name in ['manifest.json', 'manifest.sig', 'payload/python']:
     path.write_text('{"python":"python"}' if name == 'manifest.json' else 'fixture')
     path.chmod(0o755 if name == 'payload/python' else 0o644)
 for path in [root, root / 'payload']: path.chmod(0o755)
+if case.endswith('-renderer') or case.endswith('-renderer-nonexecutable'):
+    studio = root / 'studio-renderer'
+    (studio / 'payload').mkdir(parents=True)
+    (studio / 'manifest.json').write_text('{"entryPoints":{"worker":"worker.mjs","node":"node"}}')
+    for name, mode in [('worker.mjs', 0o644), ('node', 0o755)]:
+        (studio / 'payload' / name).write_text('fixture')
+        (studio / 'payload' / name).chmod(mode)
+    for path in [studio, studio / 'payload']: path.chmod(0o755)
+    (studio / 'manifest.json').chmod(0o644)
+    if case == ROLE + '-renderer-nonexecutable': (studio / 'payload/node').chmod(0o644)
 if case == ROLE + '-private-directory': root.chmod(0o700)
 if case == ROLE + '-private-signature': (root / 'manifest.sig').chmod(0o600)
 if case == ROLE + '-nonexecutable': (root / 'payload/python').chmod(0o644)
@@ -38,7 +48,9 @@ if case == ROLE + '-writable': (root / 'manifest.sig').chmod(0o666)
         cases = ['valid', 'missing', 'duplicate', 'invalid-offset', 'deb-extract-fail',
                  'image-extract-fail', 'crypto-fail']
         cases += [role + '-' + failure for role in ['deb', 'image']
-                  for failure in ['private-directory', 'private-signature', 'nonexecutable', 'writable']]
+                  for failure in ['private-directory', 'private-signature', 'nonexecutable', 'writable',
+                                  'renderer', 'renderer-nonexecutable']]
+        valid = {'valid', 'real-valid', 'deb-renderer', 'image-renderer'}
         if sys.platform == 'linux':
             for tool in ['mksquashfs', 'unsquashfs']:
                 self.assertIsNotNone(shutil.which(tool), tool + ' is required on Linux')
@@ -92,14 +104,16 @@ if [ "$CHECK_CASE" = invalid-offset ]; then echo invalid; else echo 4096; fi
                 result = subprocess.run(['bash', str(root / 'tools/verify_linux_installers.sh')], cwd=root,
                                         env={**os.environ, 'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
                                              'CHECK_CASE': case, 'CHECK_ROOT': str(root)}, capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode == 0, case in {'valid', 'real-valid'}, result.stdout + result.stderr)
+                self.assertEqual(result.returncode == 0, case in valid, result.stdout + result.stderr)
                 self.assertFalse((root / 'scratch').exists())
-                if case in {'valid', 'real-valid'}:
+                if case in valid:
                     self.assertEqual(len((root / 'verified.txt').read_text().splitlines()), 2)
                 elif case.endswith('private-directory'):
                     self.assertIn('. has 0700', result.stderr)
                 elif case.endswith('private-signature'):
                     self.assertIn('manifest.sig has 0600', result.stderr)
+                elif case.endswith('renderer-nonexecutable'):
+                    self.assertIn('studio-renderer/payload/node has 0644', result.stderr)
                 elif case.endswith('nonexecutable'):
                     self.assertIn('payload/python has 0644', result.stderr)
                 elif case.endswith('writable'):

@@ -1,0 +1,7 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Lets the private browser that renders Studio exports make its own sandbox (user namespaces).
+profile frameleaf-studio-renderer /usr/share/Frameleaf/native-runtime/studio-renderer/payload/browser/chromium-headless-shell flags=(unconfined) {
+    userns,
+}
