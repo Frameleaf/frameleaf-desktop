@@ -109,6 +109,105 @@ async fn an_identified_sign_in_is_saved_with_the_identity() {
         .any(|line| line.contains("logout")));
 }
 
+/// The path and body of each request a fake server was sent.
+type Requests = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+/// A server that refuses, as the real one does, any field its version does not know. Answers the
+/// bodies it was sent to enroll and to issue a worker session.
+fn strict_server(v3: bool) -> (String, Requests) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+            let newer = ["hardwareProfile", "capabilities"]
+                .iter()
+                .any(|field| body.get(field).is_some())
+                || path.ends_with("/session") && body.get("protocolVersion").is_some();
+            let (status, reply) = match path.as_str() {
+                "/api/desktop/capabilities" => {
+                    let mut features = serde_json::json!({
+                        "enrollment":true,"worker":false,"workerSession":true,
+                        "sources":false,"nativeHost":false
+                    });
+                    if v3 {
+                        features["workerProtocolV3"] = true.into();
+                    }
+                    (
+                        200,
+                        serde_json::json!({"protocolVersion":1,"serverId":"known-server","features":features}),
+                    )
+                }
+                _ if newer && !v3 => (400, serde_json::json!({"message":"Validation failed"})),
+                "/api/desktop/devices/enroll" => (
+                    201,
+                    serde_json::json!({"id":"device-1","state":"preparing"}),
+                ),
+                _ => (503, serde_json::json!({})),
+            };
+            if path.starts_with("/api/desktop/devices/") {
+                log.lock().unwrap().push((path, body));
+            }
+            let reply = reply.to_string();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (url, seen)
+}
+
+/// frameleaf-app#2051: an older server refused the fields it does not know, so the computer was
+/// never registered and no folder or catalog could be backed up.
+#[tokio::test]
+async fn a_computer_registers_with_a_server_older_than_the_hardware_profile() {
+    for v3 in [false, true] {
+        credentials::use_test_store();
+        let (url, seen) = strict_server(v3);
+        let mut connection = saved(url, "");
+        let view = crate::prepare_with_client(&reqwest::Client::new(), &mut connection).await;
+        assert_eq!(view.state, "preparing", "v3: {v3}");
+        assert_eq!(connection.device_id.as_deref(), Some("device-1"));
+        let seen = seen.lock().unwrap();
+        let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/api/desktop/devices/enroll",
+                "/api/desktop/devices/session"
+            ]
+        );
+        // A server that knows them is still told.
+        assert_eq!(seen[0].1.get("capabilities").is_some(), v3);
+        assert_eq!(seen[1].1.get("protocolVersion").is_some(), v3);
+        if !v3 {
+            assert!(seen
+                .iter()
+                .all(|(_, body)| body.get("hardwareProfile").is_none()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_sign_in_saved_without_an_identity_recovers_once_the_server_says_who_it_is() {
     credentials::use_test_store();
