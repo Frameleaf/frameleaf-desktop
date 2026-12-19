@@ -455,7 +455,9 @@ const MOST_REST: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 6
 struct Rest {
     runtime: String,
     device: String,
-    code: String,
+    /// The workloads the processor has meanwhile, each with its reason: all of them when the
+    /// runtime crashed out, or only those it crashed with as it started.
+    codes: BTreeMap<String, String>,
     wait: std::time::Duration,
     until: std::time::Instant,
 }
@@ -682,6 +684,9 @@ pub(crate) struct Offer {
 /// The provider chosen for every workload of this run.
 pub(crate) struct Plan {
     cpu: Vec<Vec<ApprovedProfile>>,
+    /// Every workload offered, on the processor or only on the accelerated runtime, in the
+    /// order the server offered them.
+    workloads: Vec<String>,
     offer: Option<Offer>,
     /// Why a bundled accelerated runtime is not usable at all on this computer.
     unavailable: Option<String>,
@@ -702,10 +707,13 @@ impl Plan {
     ) -> Self {
         // An accelerated group stands in for the processor group of the same workload only when
         // it is the same models (the catalogue's provider twins share their model keys), so the
-        // model files already prepared and the processor fallback both apply to it.
+        // model files already prepared and the processor fallback both apply to it. One the
+        // processor is not offered at all (too big for it, or never made for it) runs on the
+        // accelerated runtime or not at all.
+        let cpu_group = |workload: &str| cpu.iter().find(|base| workload_of(base) == workload);
         let offer = offer.map(|mut offer| {
             offer.groups.retain(|group| {
-                cpu.iter().any(|base| {
+                cpu_group(workload_of(group)).is_none_or(|base| {
                     base.len() == group.len()
                         && group.iter().all(|profile| {
                             base.iter()
@@ -715,6 +723,19 @@ impl Plan {
             });
             offer
         });
+        let mut workloads: Vec<String> = cpu.iter().map(|g| workload_of(g).to_owned()).collect();
+        // One the processor is not offered goes after the one it followed in the offer.
+        let mut after = 0;
+        for group in offer.iter().flat_map(|offer| &offer.groups) {
+            let workload = workload_of(group);
+            match workloads.iter().position(|item| item == workload) {
+                Some(at) => after = at + 1,
+                None => {
+                    workloads.insert(after, workload.to_owned());
+                    after += 1;
+                }
+            }
+        }
         let remembered = failures.to_path_buf();
         let failures = offer
             .as_ref()
@@ -726,13 +747,12 @@ impl Plan {
             let same = rest.runtime == offer.manifest_sha256 && rest.device == offer.device;
             if same && rest.until > std::time::Instant::now() {
                 resting = Some(rest.until);
-                for group in &offer.groups {
-                    refused.insert(workload_of(group).to_owned(), rest.code.clone());
-                }
+                refused = rest.codes.clone();
             }
         }
         Self {
             cpu,
+            workloads,
             offer,
             unavailable,
             failures,
@@ -800,35 +820,42 @@ impl Plan {
         self.offer
             .as_ref()
             .is_some_and(|offer| offer.manifest_sha256 == manifest_sha256)
-            && self
-                .cpu
-                .iter()
-                .any(|group| self.choice(workload_of(group)).0 != CPU)
+            && !self.accelerated_models().is_empty()
     }
     /// The models this plan runs on the accelerated runtime.
     pub(crate) fn accelerated_models(&self) -> BTreeSet<String> {
-        self.cpu
+        self.workloads
             .iter()
-            .filter(|group| self.choice(workload_of(group)).0 != CPU)
-            .flat_map(|group| group.iter().map(|profile| profile.model_key().to_owned()))
+            .filter(|workload| self.choice(workload).0 != CPU)
+            .flat_map(|workload| self.accelerated_keys(workload))
             .collect()
     }
     /// Start a rest after the runtime crashed out: twice as long as its last one, if it has
-    /// not worked well since.
-    fn rest(&mut self, code: &str) {
+    /// not worked well since. What was resting already goes on to the end of this one.
+    fn rest(&mut self, mut codes: BTreeMap<String, String>) {
         let Some(offer) = &self.offer else { return };
         let mut rests = RESTS.lock().unwrap();
-        let wait = rests
+        let now = std::time::Instant::now();
+        let wait = match rests
             .get(&self.remembered)
             .filter(|rest| rest.runtime == offer.manifest_sha256 && rest.device == offer.device)
-            .map_or(FIRST_REST, |rest| (rest.wait * 2).min(MOST_REST));
-        let until = std::time::Instant::now() + wait;
+        {
+            None => FIRST_REST,
+            Some(rest) if rest.until > now => {
+                for (workload, code) in &rest.codes {
+                    codes.entry(workload.clone()).or_insert(code.clone());
+                }
+                rest.wait
+            }
+            Some(rest) => (rest.wait * 2).min(MOST_REST),
+        };
+        let until = now + wait;
         rests.insert(
             self.remembered.clone(),
             Rest {
                 runtime: offer.manifest_sha256.clone(),
                 device: offer.device.clone(),
-                code: code.into(),
+                codes,
                 wait,
                 until,
             },
@@ -855,39 +882,66 @@ impl Plan {
         );
         (provider, fallback.or_else(|| self.unavailable.clone()))
     }
-    /// One profile group per workload the processor runtime can serve, each for the provider
-    /// chosen. A workload only the accelerated runtime is offered is left out: nothing could
-    /// stand in for it.
+    /// One profile group per workload, each for the provider chosen. A workload only the
+    /// accelerated runtime is offered is left out once that failed for it (`stranded`): nothing
+    /// can stand in for it.
     pub(crate) fn groups(&self) -> Vec<Vec<ApprovedProfile>> {
-        self.cpu
+        self.workloads
             .iter()
-            .map(|group| {
-                let workload = workload_of(group);
-                match self.accelerated_group(workload) {
-                    Some(accelerated) if self.choice(workload).0 != CPU => accelerated.clone(),
-                    _ => group.clone(),
-                }
+            .filter_map(|workload| match self.accelerated_group(workload) {
+                Some(accelerated) if self.choice(workload).0 != CPU => Some(accelerated),
+                _ => self.cpu_group(workload),
             })
+            .cloned()
             .collect()
     }
     pub(crate) fn providers(&self) -> Vec<WorkloadProvider> {
-        self.cpu
+        self.workloads
             .iter()
-            .map(|group| {
-                let workload = workload_of(group);
+            .filter_map(|workload| {
                 let (provider, fallback) = self.choice(workload);
-                WorkloadProvider {
-                    workload: workload.into(),
+                (provider != CPU || self.cpu_group(workload).is_some()).then(|| WorkloadProvider {
+                    workload: workload.clone(),
                     provider,
                     fallback,
-                }
+                })
             })
             .collect()
+    }
+    /// The workloads only the accelerated runtime is offered, and it failed for them.
+    pub(crate) fn stranded(&self) -> impl Iterator<Item = &str> {
+        self.workloads
+            .iter()
+            .filter(|workload| self.cpu_group(workload).is_none() && self.choice(workload).0 == CPU)
+            .map(String::as_str)
+    }
+    /// One profile group per workload, for its model files, which are the same on any provider.
+    /// Not for one that is known not to run here: it would be downloaded for nothing.
+    pub(crate) fn sources(&self) -> Vec<Vec<ApprovedProfile>> {
+        let failed = |workload: &str| {
+            let failures = self.failures.as_ref();
+            failures.is_some_and(|failures| failures.get(workload).is_some())
+        };
+        self.workloads
+            .iter()
+            .filter_map(|workload| {
+                self.cpu_group(workload).or_else(|| {
+                    self.accelerated_group(workload)
+                        .filter(|_| !failed(workload))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+    /// Whether the server offered this computer no work at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.workloads.is_empty()
     }
     /// FD-56: the accelerated provider is chosen for this workload but has not yet been measured
     /// against the processor with this runtime, so the caller measures before serving with it.
     pub(crate) fn unmeasured(&self, workload: &str) -> bool {
         self.choice(workload).0 != CPU
+            && self.cpu_group(workload).is_some()
             && !self.failures.as_ref().is_some_and(|failures| {
                 failures.is_faster(workload, &self.accelerated_keys(workload))
             })
@@ -962,26 +1016,39 @@ impl Plan {
     /// Stopping the worker, signing out or a pause for power or network is never the provider's
     /// fault, whatever process happened to be starting at that moment.
     pub(crate) fn demote_runtime(&mut self, manifest_sha256: &str, code: &str) -> bool {
-        if code.ends_with("_cancelled")
-            || code.starts_with("resource_")
-            || self
-                .offer
-                .as_ref()
-                .is_none_or(|offer| offer.manifest_sha256 != manifest_sha256)
+        let all = self.workloads.iter();
+        let failed = all.map(|workload| (workload.clone(), code.to_owned()));
+        self.demote_workloads(manifest_sha256, failed.collect())
+    }
+    /// The same for only these workloads, each with its reason: the runtime did not start with
+    /// them and does without.
+    pub(crate) fn demote_workloads(
+        &mut self,
+        manifest_sha256: &str,
+        failed: Vec<(String, String)>,
+    ) -> bool {
+        if self
+            .offer
+            .as_ref()
+            .is_none_or(|offer| offer.manifest_sha256 != manifest_sha256)
         {
             return false;
         }
-        let workloads: Vec<String> = self
-            .cpu
-            .iter()
-            .map(|group| workload_of(group).to_owned())
-            .collect();
         let mut changed = false;
-        for workload in workloads {
-            changed |= self.demote(&workload, code, !passing(code) && !crashed(code));
+        let mut crashes = BTreeMap::new();
+        for (workload, code) in failed {
+            if code.ends_with("_cancelled") || code.starts_with("resource_") {
+                continue;
+            }
+            if self.demote(&workload, &code, !passing(&code) && !crashed(&code)) {
+                changed = true;
+                if crashed(&code) {
+                    crashes.insert(workload, code);
+                }
+            }
         }
-        if changed && crashed(code) {
-            self.rest(code);
+        if !crashes.is_empty() {
+            self.rest(crashes);
         }
         changed
     }
@@ -1020,7 +1087,10 @@ impl Runtimes {
     fn lane(&self, provider: &str) -> Result<&Lane, String> {
         std::iter::once(&self.cpu)
             .chain(&self.accelerated)
-            .find(|lane| lane.installed.provider() == provider)
+            .find(|lane| {
+                let own = lane.installed.provider();
+                own == provider || crate::native_runtime::llama_provider(own) == Some(provider)
+            })
             .ok_or_else(|| "worker_provider_unavailable".into())
     }
     /// The installed runtime that serves `provider`.
@@ -1069,21 +1139,26 @@ impl Runtimes {
         drop(listeners);
         Ok(ports)
     }
+    /// The direct lane `profile` runs on.
+    fn direct_lane(&self, profile: &ApprovedProfile) -> &Lane {
+        self.accelerated
+            .as_ref()
+            .filter(|lane| {
+                crate::native_runtime::provider_matches_runtime(
+                    lane.installed.provider(),
+                    profile.engine().unwrap_or("onnx"),
+                    profile.provider(),
+                )
+            })
+            .unwrap_or(&self.cpu)
+    }
     /// The signed manifest of the direct lane that `start_direct` assigns `group` to.
     pub(crate) fn direct_lane_manifest(&self, group: &[ApprovedProfile]) -> &str {
-        let accel_provider = self
-            .accelerated
-            .as_ref()
-            .map(|lane| lane.installed.provider());
-        if let Some(accel) = &self.accelerated {
-            if group
-                .iter()
-                .any(|profile| Some(profile.provider()) == accel_provider)
-            {
-                return accel.installed.manifest_sha256();
-            }
-        }
-        self.cpu.installed.manifest_sha256()
+        group
+            .iter()
+            .map(|profile| self.direct_lane(profile).installed.manifest_sha256())
+            .find(|manifest| *manifest != self.cpu.installed.manifest_sha256())
+            .unwrap_or_else(|| self.cpu.installed.manifest_sha256())
     }
     /// Filter `groups` to those assigned to the direct lane with `manifest_sha256`.
     pub(crate) fn groups_for_lane(
@@ -1107,22 +1182,15 @@ impl Runtimes {
     ) -> Result<crate::native_predictor::DirectPredictor, (Option<String>, String)> {
         let mut cpu_models: Vec<(String, Vec<u8>)> = Vec::new();
         let mut accel_models: Vec<(String, Vec<u8>)> = Vec::new();
-        let accel_provider = self
-            .accelerated
-            .as_ref()
-            .map(|lane| lane.installed.provider());
-        for group in groups {
-            for profile in group {
-                let pair = (
-                    profile.model_key().to_owned(),
-                    profile.spec_json().map_err(|code| (None, code))?,
-                );
-                if Some(profile.provider()) == accel_provider {
-                    accel_models.push(pair);
-                } else {
-                    cpu_models.push(pair);
-                }
-            }
+        for profile in groups.iter().flatten() {
+            let lane = self.direct_lane(profile);
+            let (models, provider) = match std::ptr::eq(lane, &self.cpu) {
+                // As it is: a graphics model must never be started on the processor.
+                true => (&mut cpu_models, profile.provider()),
+                false => (&mut accel_models, lane.installed.provider()),
+            };
+            let spec = profile.spec_json(provider).map_err(|code| (None, code))?;
+            models.push((profile.model_key().to_owned(), spec));
         }
         let lane_count =
             usize::from(!cpu_models.is_empty()) + usize::from(!accel_models.is_empty());
@@ -1326,6 +1394,99 @@ fn install_from(
     })
 }
 
+/// Whether llama.cpp's Vulkan runs on a graphics processor this app knows the memory of. The
+/// runtime gives it no way to be told which card to use: it takes every card there is, and the
+/// processor, silently, when it finds none. So: one card with known memory, or built-in graphics
+/// and no card, and that maker's Vulkan driver installed.
+// ponytail: two cards stay on the processor until the runtime passes GGML_VK_VISIBLE_DEVICES on
+pub(crate) fn vulkan_usable(
+    hardware: &crate::hardware_profile::DesktopHardwareProfile,
+    os: &str,
+    probe: &dyn Probe,
+) -> bool {
+    use crate::hardware_profile::DesktopGpuVendor::{Amd, Intel, Nvidia};
+    let cards: Vec<_> = hardware.cards().collect();
+    let used = match cards[..] {
+        [] => hardware.gpus.iter().collect(),
+        [card] if card.vram_bytes.is_some() => cards,
+        _ => return false,
+    };
+    match os {
+        // Comes with every graphics driver that has Vulkan.
+        "windows" => {
+            !used.is_empty()
+                && probe
+                    .variable("SystemRoot")
+                    .is_some_and(|root| probe.exists(&format!("{root}\\System32\\vulkan-1.dll")))
+        }
+        "linux" => [
+            "/etc/vulkan/icd.d",
+            "/usr/share/vulkan/icd.d",
+            "/usr/local/share/vulkan/icd.d",
+        ]
+        .iter()
+        .flat_map(|directory| probe.list(directory))
+        .any(|driver| {
+            used.iter().any(|gpu| match gpu.vendor {
+                Intel => driver.starts_with("intel_"),
+                Nvidia => driver.starts_with("nvidia_"),
+                Amd => driver.starts_with("radeon_") || driver.starts_with("amd_"),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// What the server offers one provider: a profile group per workload it can run, what it says of
+/// every workload, and how many tasks of each it lets this computer run at once.
+pub(crate) struct Offered {
+    groups: Vec<Vec<ApprovedProfile>>,
+    pub rows: Vec<crate::worker_setup::WorkloadStatus>,
+    pub limits: BTreeMap<String, u32>,
+}
+impl Offered {
+    fn read(inventory: &serde_json::Value, source: &str, provider: &str) -> Result<Self, String> {
+        let (groups, rows) = crate::worker_setup::inventory_profiles(inventory, source, provider)?;
+        let limits = crate::worker_setup::inventory_concurrency(inventory);
+        Ok(Self {
+            groups,
+            rows,
+            limits,
+        })
+    }
+    /// Add the llama.cpp models offered to the same runtime under their own provider's name, in
+    /// the order the server lists its workloads.
+    fn add_llama(&mut self, llama: Self) {
+        for group in llama.groups {
+            let workload = workload_of(&group).to_owned();
+            if group.iter().any(|item| item.engine() != Some("qwen-gguf"))
+                || self.groups.iter().any(|own| workload_of(own) == workload)
+            {
+                continue;
+            }
+            if let Some(limit) = llama.limits.get(&workload) {
+                self.limits.insert(workload.clone(), *limit);
+            }
+            for row in &llama.rows {
+                if crate::worker_setup::key_workload(&row.workload) == workload {
+                    self.rows
+                        .iter_mut()
+                        .filter(|own| own.workload == row.workload)
+                        .for_each(|own| *own = row.clone());
+                }
+            }
+            self.groups.push(group);
+        }
+        let place = |group: &Vec<ApprovedProfile>| {
+            self.rows.iter().position(|row| {
+                crate::worker_setup::key_workload(&row.workload) == workload_of(group)
+            })
+        };
+        self.groups.sort_by_key(place);
+    }
+}
+
 /// Open the accelerated runtime (if the app ships one this computer can use), ask the server
 /// which workloads it offers that provider, and plan each workload's provider.
 pub(crate) async fn open(
@@ -1333,7 +1494,7 @@ pub(crate) async fn open(
     cpu: &InstalledRuntime,
     worker: &WorkerTransport,
     cpu_groups: Vec<Vec<ApprovedProfile>>,
-) -> Result<(Option<Lane>, Plan), String> {
+) -> Result<(Option<Lane>, Plan, Option<Offered>), String> {
     let (bundle, data, release, epoch) = (
         paths.bundle.clone(),
         paths.data.clone(),
@@ -1345,39 +1506,60 @@ pub(crate) async fn open(
             lane.map(|lane| {
                 let device =
                     device_identity(lane.installed.provider(), std::env::consts::OS, &Host);
-                (lane, device)
+                let pro_gpu_status = crate::accelerated_pack::pro_gpu_status(
+                    &bundle,
+                    &data,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    &Host,
+                );
+                let hardware =
+                    crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext {
+                        installed_engines: vec![lane.installed.provider().to_owned()],
+                        pro_gpu_pack: Some(pro_gpu_status),
+                        runtime_epoch: u32::try_from(lane.installed.epoch()).ok(),
+                        catalogue_epoch: None,
+                    });
+                // A runtime from before direct starts checks its models by its own name only.
+                let llama = crate::native_runtime::llama_provider(lane.installed.provider())
+                    .filter(|provider| {
+                        lane.installed.supports_direct_mode()
+                            && (*provider != "VulkanExecutionProvider"
+                                || vulkan_usable(&hardware, std::env::consts::OS, &Host))
+                    });
+                (lane, device, hardware, llama)
             })
         })
     })
     .await
     .unwrap_or_else(|_| Err("runtime_preparation_failed".into()));
     let offered = match opened {
-        Ok(Some((lane, device))) => {
-            let (source, provider) = (
-                lane.installed.source_revision().to_owned(),
-                lane.installed.provider().to_owned(),
-            );
-            let pro_gpu_status = crate::accelerated_pack::pro_gpu_status(
-                &paths.bundle,
-                &paths.data,
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                &Host,
-            );
-            let hardware_profile =
-                crate::hardware_profile::probe_live(crate::hardware_profile::HardwareContext {
-                    installed_engines: vec![provider.clone()],
-                    pro_gpu_pack: Some(pro_gpu_status),
-                    runtime_epoch: u32::try_from(lane.installed.epoch()).ok(),
-                    catalogue_epoch: None,
-                });
-            match worker
-                .model_inventory_v3(&source, &provider, Some(&hardware_profile))
-                .await
-                .and_then(|inventory| {
-                    crate::worker_setup::inventory_profiles(&inventory, &source, &provider)
-                }) {
-                Ok((groups, _)) => Ok(Some((lane, device, groups))),
+        Ok(Some((lane, device, hardware, llama))) => {
+            let source = lane.installed.source_revision().to_owned();
+            let ask = |provider: String| {
+                let (source, hardware) = (&source, &hardware);
+                async move {
+                    let inventory = worker
+                        .model_inventory_v3(source, &provider, Some(hardware))
+                        .await?;
+                    Offered::read(&inventory, source, &provider)
+                }
+            };
+            match ask(lane.installed.provider().to_owned()).await {
+                Ok(mut offered) => {
+                    if let Some(provider) = llama {
+                        match ask(provider.to_owned()).await {
+                            Ok(models) => offered.add_llama(models),
+                            // A server that does not know this provider: those models run on
+                            // the processor, as they did.
+                            Err(code) => {
+                                let code = inventory_failure(code)?;
+                                eprintln!("worker_llama_offer_unavailable: {provider} {code}");
+                            }
+                        }
+                    }
+                    Ok(Some((lane, device, offered)))
+                }
                 Err(code) => Err(inventory_failure(code)?),
             }
         }
@@ -1386,20 +1568,25 @@ pub(crate) async fn open(
     };
     let failures = paths.data.join(REMEMBERED);
     Ok(match offered {
-        Ok(Some((lane, device, groups))) => {
+        Ok(Some((lane, device, mut offered))) => {
             let offer = Offer {
                 provider: lane.installed.provider().into(),
                 manifest_sha256: lane.installed.manifest_sha256().into(),
                 device,
-                groups,
+                groups: std::mem::take(&mut offered.groups),
             };
             (
                 Some(lane),
                 Plan::new(cpu_groups, Some(offer), None, &failures),
+                Some(offered),
             )
         }
-        Ok(None) => (None, Plan::new(cpu_groups, None, None, &failures)),
-        Err(code) => (None, Plan::new(cpu_groups, None, Some(code), &failures)),
+        Ok(None) => (None, Plan::new(cpu_groups, None, None, &failures), None),
+        Err(code) => (
+            None,
+            Plan::new(cpu_groups, None, Some(code), &failures),
+            None,
+        ),
     })
 }
 
@@ -1829,6 +2016,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_model_that_crashes_the_graphics_runtime_as_it_starts_rests_alone() {
+        let (root, manifest) = (directory(), "a".repeat(64));
+        let wait = || RESTS.lock().unwrap()[&root.join(REMEMBERED)].wait;
+        let face = vec![("face".to_owned(), "runtime_process_stopped".to_owned())];
+        let mut first = plan(&root, &manifest);
+        assert!(!first.demote_workloads(&"b".repeat(64), face.clone()));
+        assert!(first.demote_workloads(&manifest, face.clone()));
+        let kept = [
+            row("clip", COREML, None),
+            row("ocr", CPU, None),
+            row("face", CPU, Some("runtime_process_stopped")),
+        ];
+        assert_eq!(chosen(&first), kept);
+        assert!(first.accelerates(&manifest) && first.rest_ends().is_some());
+        // The same in the setups that follow, until its rest is over.
+        let mut next = plan(&root, &manifest);
+        assert_eq!(chosen(&next), kept);
+        // Another that crashes out meanwhile joins it: not a second crash of the same.
+        assert!(next.demote_runtime(&manifest, "runtime_prediction_interrupted"));
+        assert_eq!(wait(), FIRST_REST);
+        assert_eq!(
+            chosen(&plan(&root, &manifest)),
+            [
+                row("clip", CPU, Some("runtime_prediction_interrupted")),
+                row("ocr", CPU, None),
+                row("face", CPU, Some("runtime_process_stopped")),
+            ]
+        );
+        // Tried again after the rest, it crashes again: it alone, for twice as long.
+        end_rest(&root);
+        assert!(plan(&root, &manifest).demote_workloads(&manifest, face));
+        assert_eq!(chosen(&plan(&root, &manifest)), kept);
+        assert_eq!(wait(), FIRST_REST * 2);
+        forget(&root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_dropped_connection_while_asking_for_the_accelerated_offer_is_retried() {
         // What the worker reconnects after ends the preparation, so the offer is asked again.
         for code in [
@@ -1988,6 +2213,195 @@ pub(crate) mod tests {
             provider.into(),
             fallback.map(str::to_owned),
         )
+    }
+
+    /// A description model on llama.cpp for `provider`.
+    fn description(provider: &str) -> Vec<ApprovedProfile> {
+        let source = "64eae8b8b2d8ef62db65f75bcc863f36667dd598";
+        crate::model_catalogue::setup_profiles("Qwen3.5-4B", source, CPU)
+            .unwrap()
+            .iter()
+            .map(|profile| profile.twin(provider, 16 << 30))
+            .collect()
+    }
+
+    #[test]
+    fn a_model_the_processor_is_not_offered_runs_on_the_graphics_card_or_not_at_all() {
+        const METAL: &str = "MetalExecutionProvider";
+        let (root, manifest) = (directory(), "a".repeat(64));
+        let offered = |groups| Offer {
+            provider: COREML.into(),
+            manifest_sha256: manifest.clone(),
+            device: String::new(),
+            groups,
+        };
+        let record = root.join(REMEMBERED);
+        let mut plan = Plan::new(
+            vec![
+                group("ViT-B-32__openai", CPU),
+                group("PP-OCRv5_mobile", CPU),
+            ],
+            Some(offered(vec![
+                group("ViT-B-32__openai", COREML),
+                description(METAL),
+            ])),
+            None,
+            &record,
+        );
+        let running = |plan: &Plan| -> Vec<(String, String)> {
+            plan.groups()
+                .iter()
+                .map(|group| (workload_of(group).into(), group[0].provider().into()))
+                .collect()
+        };
+        let pair = |workload: &str, provider: &str| (workload.to_owned(), provider.to_owned());
+        // In the order the server offers them, for the turns models take when memory is short.
+        assert_eq!(
+            running(&plan),
+            [
+                pair("clip", COREML),
+                pair("description", METAL),
+                pair("ocr", CPU)
+            ]
+        );
+        let key = description(METAL)[0].model_key().to_owned();
+        assert!(plan.accelerated_models().contains(&key));
+        // There is no processor to measure it against.
+        assert!(plan.unmeasured("clip") && !plan.unmeasured("description"));
+        assert_eq!(plan.stranded().count(), 0);
+        // The card fails: it is not started on the processor, and the others go on.
+        assert!(plan.demote("description", "runtime_provider_unavailable", false));
+        assert_eq!(running(&plan), [pair("clip", COREML), pair("ocr", CPU)]);
+        assert_eq!(plan.stranded().collect::<Vec<_>>(), ["description"]);
+        assert_eq!(plan.providers().len(), 2);
+        // Its files are kept for the next try, unless the failure is a lasting one.
+        assert_eq!(plan.sources().len(), 3);
+        plan.refused.clear();
+        assert!(plan.demote("description", "runtime_output_mismatch", true));
+        assert_eq!(plan.sources().len(), 2);
+        // The only task there is, and the processor has none at all.
+        let only = Plan::new(
+            Vec::new(),
+            Some(offered(vec![description(METAL)])),
+            None,
+            &root.join("other.json"),
+        );
+        assert!(!only.is_empty());
+        assert_eq!(running(&only), [pair("description", METAL)]);
+        assert!(Plan::new(Vec::new(), None, None, &record).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn llama_models_offered_for_metal_or_vulkan_join_what_their_runtime_is_offered() {
+        let status = |workload: &str, state: &str| crate::worker_setup::WorkloadStatus {
+            workload: workload.into(),
+            state: state.into(),
+            model_names: Vec::new(),
+            code: None,
+            reason: None,
+            required_memory_bytes: None,
+            device_memory_bytes: None,
+            device_total_memory_bytes: None,
+        };
+        let mut offered = Offered {
+            groups: vec![group("ViT-B-32__openai", OPENVINO)],
+            rows: vec![
+                status("description", "unsupported"),
+                status("clip", "eligible"),
+            ],
+            limits: [("clip".to_owned(), 3)].into(),
+        };
+        offered.add_llama(Offered {
+            groups: vec![
+                description("VulkanExecutionProvider"),
+                // Not llama.cpp's: that runtime has these under its own name or not at all.
+                group("buffalo_s", CPU),
+            ],
+            rows: vec![
+                status("description", "eligible"),
+                status("clip", "unsupported"),
+            ],
+            limits: [("description".to_owned(), 2), ("clip".to_owned(), 9)].into(),
+        });
+        let workloads: Vec<_> = offered.groups.iter().map(|g| workload_of(g)).collect();
+        assert_eq!(workloads, ["description", "clip"]);
+        assert!(offered.rows.iter().all(|row| row.state == "eligible"));
+        assert_eq!(
+            offered.limits,
+            [("clip".to_owned(), 3), ("description".to_owned(), 2)].into()
+        );
+    }
+
+    #[test]
+    fn vulkan_runs_only_on_a_graphics_processor_whose_memory_is_known() {
+        use crate::hardware_profile::{
+            DesktopGpuBackend, DesktopGpuInfo, DesktopGpuVendor, DesktopHardwareProfile,
+        };
+        const GB: u64 = 1 << 30;
+        let gpu = |vendor, vram_bytes: Option<u64>, integrated| DesktopGpuInfo {
+            vendor,
+            name: "test".into(),
+            vram_bytes,
+            integrated,
+            driver_version: None,
+            backend: DesktopGpuBackend::Vulkan,
+            compute_capability: None,
+        };
+        let computer = |gpus| DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "windows".into(),
+            architecture: "x86_64".into(),
+            cpu_model: None,
+            cpu_cores: 8,
+            system_memory_bytes: 32 * GB,
+            unified_memory_bytes: None,
+            gpus,
+            installed_engines: vec![OPENVINO.into()],
+            pro_gpu_pack: Default::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: String::new(),
+            nvidia_card: None,
+        };
+        let mut windows = Fixture::default().file("C:\\Windows\\System32\\vulkan-1.dll", "");
+        windows
+            .variables
+            .insert("SystemRoot".into(), "C:\\Windows".into());
+        let usable =
+            |computer: &DesktopHardwareProfile| vulkan_usable(computer, "windows", &windows);
+        let vulkan = "VulkanExecutionProvider";
+        // Built-in Intel graphics alone share the computer's memory.
+        let built_in = computer(vec![gpu(DesktopGpuVendor::Intel, None, true)]);
+        assert!(usable(&built_in));
+        assert_eq!(built_in.discrete_gpu_vram_for_provider(vulkan), None);
+        assert!(!vulkan_usable(&built_in, "windows", &Fixture::default()));
+        // llama.cpp takes a card, of any make, before built-in graphics: its memory is the limit.
+        let with_card = computer(vec![
+            gpu(DesktopGpuVendor::Intel, None, true),
+            gpu(DesktopGpuVendor::Amd, Some(8 * GB), false),
+        ]);
+        assert!(usable(&with_card));
+        assert_eq!(
+            with_card.discrete_gpu_vram_for_provider(vulkan),
+            Some(8 * GB)
+        );
+        // Two cards, or one whose memory is not known: the processor.
+        let arc = gpu(DesktopGpuVendor::Intel, Some(16 * GB), false);
+        let other = gpu(DesktopGpuVendor::Nvidia, Some(8 * GB), false);
+        assert!(usable(&computer(vec![arc.clone()])));
+        assert!(!usable(&computer(vec![arc.clone(), other])));
+        let unknown = gpu(DesktopGpuVendor::Intel, None, false);
+        assert!(!usable(&computer(vec![unknown])));
+        assert!(!usable(&computer(vec![])));
+        // On Linux the driver of that graphics processor's maker has to be there.
+        let linux = |driver: &str| {
+            let probe = Fixture::default().file(&format!("/usr/share/vulkan/icd.d/{driver}"), "");
+            vulkan_usable(&computer(vec![arc.clone()]), "linux", &probe)
+        };
+        assert!(linux("intel_icd.x86_64.json"));
+        assert!(!linux("lvp_icd.x86_64.json") && !linux("nvidia_icd.json"));
     }
 
     #[test]

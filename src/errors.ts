@@ -458,6 +458,7 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['', 'This computer ran out of memory running the selected model. Close other apps, then try again. A smaller model on your server needs less memory.', 'runtime_out_of_memory'],
   ['', 'The selected model’s files on this computer are missing or changed. Try again to download and check them again.', 'runtime_model_missing'],
   ['', 'The graphics card could not run the selected model, so this computer uses its processor instead.', 'runtime_provider_unavailable'],
+  ['', 'The graphics card could not run this model, and this computer’s processor can’t run it either. Other AI tasks continue.', 'runtime_gpu_model_failed'],
   ['', 'The AI runtime in this copy of Frameleaf is not signed by Frameleaf, so your server won’t use it. Install Frameleaf from frameleaf.com, then try again.', 'worker_runtime_unsigned'],
   ['', 'Your server did not accept this computer’s model check. Update Frameleaf on this computer and on your server, then try again.', 'worker_qualification_report_refused'],
   ['storage', 'There isn’t enough free disk space for the selected AI models. Free up disk space, then try again. Photos remain available.', 'model_disk_space_insufficient'],

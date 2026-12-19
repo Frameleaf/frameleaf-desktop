@@ -686,10 +686,11 @@ fn pro_gpu_pack_enforces_ed25519_signature_and_isolates_pro_gpu_root() {
     )
     .unwrap();
 
-    let err = crate::accelerated_pack::verified_pro_gpu_ready(
+    let err = crate::accelerated_pack::with_verified_pro_gpu_lock(
         &data,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        |_, _| Ok(()),
     )
     .unwrap_err();
     assert!(
