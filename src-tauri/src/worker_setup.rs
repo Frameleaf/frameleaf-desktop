@@ -568,7 +568,7 @@ pub(crate) fn valid_v3_inventory_workload(workload: &str) -> bool {
     )
 }
 
-fn key_workload(inventory: &str) -> &str {
+pub(crate) fn key_workload(inventory: &str) -> &str {
     if inventory == "enrichment" {
         "description"
     } else {
@@ -594,7 +594,9 @@ fn inventory_workload_entries(inventory: &serde_json::Value) -> Option<&Vec<serd
 }
 /// How many tasks of each kind the server lets one computer run at once (`concurrency` in the
 /// `/models` reply, from the administrator's Jobs setting). One where the reply does not say.
-fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+pub(crate) fn inventory_concurrency(
+    inventory: &serde_json::Value,
+) -> std::collections::BTreeMap<String, u32> {
     inventory_workload_entries(inventory)
         .into_iter()
         .flatten()
@@ -603,6 +605,63 @@ fn inventory_concurrency(inventory: &serde_json::Value) -> std::collections::BTr
             Some((key_workload(entry["workload"].as_str()?).to_owned(), limit))
         })
         .collect()
+}
+/// The workloads offered only to the graphics side of this computer, and how to ask about them:
+/// the question about the processor's models does not say their limits.
+#[derive(Clone)]
+struct GpuOnly {
+    source: String,
+    provider: String,
+    workloads: std::collections::BTreeSet<String>,
+}
+impl GpuOnly {
+    /// From the plan's groups: one for each provider with workloads the processor has not.
+    fn of(plan: &crate::provider_selection::Plan) -> Vec<Self> {
+        let mut found: Vec<Self> = Vec::new();
+        for group in plan.sources() {
+            let first = &group[0];
+            let workload = first.model_key().split(':').next().unwrap_or_default();
+            if plan.cpu_group(workload).is_some() {
+                continue;
+            }
+            match found.iter_mut().find(|at| at.provider == first.provider()) {
+                Some(at) => at.workloads.insert(workload.to_owned()),
+                None => {
+                    found.push(Self {
+                        source: first.runtime_source_revision().to_owned(),
+                        provider: first.provider().to_owned(),
+                        workloads: [workload.to_owned()].into(),
+                    });
+                    true
+                }
+            };
+        }
+        found
+    }
+}
+/// The limits in `latest`, the reply about the processor's models, with those of the graphics-only
+/// workloads asked for as well. A question that fails leaves what was known (`before`).
+async fn current_limits(
+    worker: &crate::ml_transport::WorkerTransport,
+    hardware_profile: Option<&crate::hardware_profile::DesktopHardwareProfile>,
+    gpu_only: &[GpuOnly],
+    latest: &serde_json::Value,
+    before: &std::collections::BTreeMap<String, u32>,
+) -> std::collections::BTreeMap<String, u32> {
+    let mut limits = inventory_concurrency(latest);
+    for only in gpu_only {
+        let asked = worker
+            .model_inventory_v3(&only.source, &only.provider, hardware_profile)
+            .await
+            .map(|inventory| inventory_concurrency(&inventory))
+            .unwrap_or_default();
+        for workload in &only.workloads {
+            if let Some(limit) = asked.get(workload).or_else(|| before.get(workload)) {
+                limits.insert(workload.clone(), *limit);
+            }
+        }
+    }
+    limits
 }
 /// Maximum speed (the switch on the AI processing page): set by the person, who would rather
 /// finish sooner than keep this computer responsive.
@@ -799,6 +858,23 @@ fn others_waiting(
         }
     }
 }
+
+/// llama.cpp loads its model with the first task, not when the runtime starts, so one the graphics
+/// card cannot run is only noticed by the tasks it refuses. `refusals` counts those in a row for
+/// each model, until it finishes one (`LLAMA_WORKS`). Whether it is to leave the graphics card.
+fn llama_cannot_run(
+    refusals: &mut std::collections::BTreeMap<String, u32>,
+    model_key: &str,
+    code: &str,
+) -> bool {
+    let count = refusals.entry(model_key.to_owned()).or_default();
+    if *count == LLAMA_WORKS || code != "runtime_prediction_refused" {
+        return false;
+    }
+    *count += 1;
+    *count >= 3
+}
+const LLAMA_WORKS: u32 = u32::MAX;
 
 /// Memory the tasks share: on a graphics card with its own memory, no more than the card holds,
 /// however much the computer has free. `accelerated`: whether any of the work runs there.
@@ -1935,6 +2011,7 @@ struct DirectWatchConfig {
     hardware_profile: Option<crate::hardware_profile::DesktopHardwareProfile>,
     model_recheck: Duration,
     server_limits: Arc<Mutex<ServerLimits>>,
+    gpu_only: Vec<GpuOnly>,
     /// Follow the limits just stored in `server_limits`.
     on_limits: Arc<dyn Fn() + Send + Sync>,
     sample_fast: fn() -> crate::resource_policy::Snapshot,
@@ -2009,6 +2086,7 @@ impl DirectWatch {
         let watch_restart = restart_models.clone();
         let model_recheck = config.model_recheck;
         let server_limits = config.server_limits;
+        let gpu_only = config.gpu_only;
         let on_limits = config.on_limits;
         let sample_fast = config.sample_fast;
         let mut watch_stop_rx = watcher_stop_rx;
@@ -2089,17 +2167,25 @@ impl DirectWatch {
                             let _ = watch_tx.send(true);
                             break;
                         }
-                        res = watch_worker.model_inventory_v3(
-                            &watch_source, &watch_provider, watch_hardware.as_ref(),
-                        ) => res,
+                        res = async {
+                            let hardware = watch_hardware.as_ref();
+                            let latest = watch_worker
+                                .model_inventory_v3(&watch_source, &watch_provider, hardware)
+                                .await?;
+                            let before = server_limits.lock().unwrap().limits.clone();
+                            let limits =
+                                current_limits(&watch_worker, hardware, &gpu_only, &latest, &before)
+                                    .await;
+                            Ok::<_, String>((latest, limits))
+                        } => res,
                     };
-                    if let Ok(latest) = inventory {
+                    if let Ok((latest, limits)) = inventory {
                         if inventory_signature(&latest) != watch_signature {
                             watch_restart.store(true, Ordering::Release);
                             let _ = watch_tx.send(true);
                             break;
                         }
-                        server_limits.lock().unwrap().limits = inventory_concurrency(&latest);
+                        server_limits.lock().unwrap().limits = limits;
                         on_limits();
                     }
                 }
@@ -2167,19 +2253,24 @@ async fn returning_lease<T>(
         }
     }
 }
-/// What `/models` says each task runs: its state and model keys. Two replies with the same
-/// signature need the same models on this computer.
+/// What `/models` says each task runs: its state and model keys, or the names of models the
+/// processor cannot run, which the graphics card may. Two replies with the same signature need
+/// the same models on this computer.
 fn inventory_signature(inventory: &serde_json::Value) -> Vec<(String, String, Vec<String>)> {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
     let mut signature: Vec<_> = inventory_workload_entries(inventory)
         .into_iter()
         .flatten()
         .map(|entry| {
-            let keys = entry["modelKeys"].as_array().into_iter().flatten();
+            let models = match entry["state"] == "unsupported" {
+                true => &entry["modelNames"],
+                false => &entry["modelKeys"],
+            };
+            let models = models.as_array().into_iter().flatten();
             (
                 text(&entry["workload"]),
                 text(&entry["state"]),
-                keys.map(text).collect(),
+                models.map(text).collect(),
             )
         })
         .collect();
@@ -3302,6 +3393,134 @@ fn resolve_direct_startup_isolation(
     DirectStartupAction::Fail(failure_code.to_owned())
 }
 
+/// The same for the graphics card's or neural engine's runtime: the models it does not start with
+/// move to the processor, if that can run them, and the others stay where they are. When it
+/// started with none of them the runtime itself is at fault, and they all move.
+fn resolve_accelerated_start(
+    isolation: IsolationResult,
+    lane_workloads: &[String],
+    plan: &mut crate::provider_selection::Plan,
+    lane: &str,
+    failure_code: &str,
+    startup_transient_retries: &mut u32,
+    startup_unresolved_retries: &mut u32,
+) -> DirectStartupAction {
+    let mut failed = isolation.confirmed;
+    if failed.is_empty() {
+        let (retries, limit) = match isolation.unresolved.is_empty() {
+            true => (
+                &mut *startup_transient_retries,
+                STARTUP_TRANSIENT_RETRY_LIMIT,
+            ),
+            false => (
+                &mut *startup_unresolved_retries,
+                STARTUP_UNRESOLVED_RETRY_LIMIT,
+            ),
+        };
+        if *retries < limit {
+            *retries += 1;
+            return DirectStartupAction::RetryNormal;
+        }
+        failed = match isolation.unresolved.is_empty() {
+            true => lane_workloads
+                .iter()
+                .map(|workload| (workload.clone(), failure_code.to_owned()))
+                .collect(),
+            false => isolation.unresolved,
+        };
+    } else if failed.len() + isolation.unresolved.len() >= lane_workloads.len() {
+        failed.extend(isolation.unresolved);
+    }
+    *startup_transient_retries = 0;
+    *startup_unresolved_retries = 0;
+    match plan.demote_workloads(lane, failed) {
+        true => DirectStartupAction::RestartDirect,
+        false => DirectStartupAction::Fail(failure_code.to_owned()),
+    }
+}
+
+/// A runtime did not start: find the models at fault and go on without them.
+#[allow(clippy::too_many_arguments)]
+async fn after_failed_start(
+    installed: crate::provider_selection::Runtimes,
+    plan: &mut crate::provider_selection::Plan,
+    lane: &str,
+    wave_groups: &[Vec<crate::model_catalogue::ApprovedProfile>],
+    total_direct_groups: usize,
+    cache: &Path,
+    scratch: &Path,
+    code: &str,
+    exit_report: Option<&str>,
+    startup_quarantined: &mut std::collections::BTreeMap<String, String>,
+    startup_transient_retries: &mut u32,
+    startup_unresolved_retries: &mut u32,
+    progress: &Progress,
+) -> Result<(crate::provider_selection::Runtimes, DirectStartupAction), String> {
+    let lane_groups = installed.groups_for_lane(lane, wave_groups);
+    if lane_groups.is_empty() {
+        return Err(code.to_owned());
+    }
+    let lane_workloads: Vec<String> = lane_groups
+        .iter()
+        .filter_map(|group| group[0].model_key().split(':').next().map(str::to_owned))
+        .collect();
+    let accelerated = installed
+        .accelerated()
+        .is_some_and(|runtime| runtime.manifest_sha256() == lane);
+    let isolated = isolate_failed_direct_lane(
+        installed,
+        &lane_groups,
+        cache,
+        scratch,
+        code,
+        exit_report,
+        progress,
+    )
+    .await;
+    let (installed, interrupt) = match isolated {
+        DirectIsolationOutcome::Done(installed, isolation) => {
+            match check_probe_gate(progress, crate::resource_policy::sample_fast).await {
+                Some(interrupt) => (Some(installed), interrupt),
+                None if accelerated => {
+                    let action = resolve_accelerated_start(
+                        isolation,
+                        &lane_workloads,
+                        plan,
+                        lane,
+                        code,
+                        startup_transient_retries,
+                        startup_unresolved_retries,
+                    );
+                    return Ok((installed, action));
+                }
+                None => {
+                    let action = resolve_direct_startup_isolation(
+                        isolation,
+                        &lane_workloads,
+                        total_direct_groups,
+                        code,
+                        startup_quarantined,
+                        startup_transient_retries,
+                        startup_unresolved_retries,
+                        progress,
+                    );
+                    return Ok((installed, action));
+                }
+            }
+        }
+        DirectIsolationOutcome::Interrupted(installed, interrupt) => (installed, interrupt),
+    };
+    match (interrupt, installed) {
+        (ProbeInterrupt::Cancelled, _) => Err("worker_setup_cancelled".into()),
+        (ProbeInterrupt::Paused(reason), Some(installed)) => {
+            progress.set("paused", Some(reason));
+            Ok((installed, DirectStartupAction::RetryNormal))
+        }
+        (ProbeInterrupt::Paused(_), None) => Err("runtime_start_failed".into()),
+        (ProbeInterrupt::Fatal(code), _) => Err(code),
+    }
+}
+
 enum DirectIsolationOutcome {
     Done(crate::provider_selection::Runtimes, IsolationResult),
     Interrupted(Option<crate::provider_selection::Runtimes>, ProbeInterrupt),
@@ -3572,14 +3791,31 @@ async fn serve(
         installed.provider(),
     )?;
     progress.workloads(statuses);
-    if groups.is_empty() {
+    // FD-52: an accelerated runtime beside the processor one, where the app ships one this
+    // computer can use. Any fault on that side leaves every workload on the processor.
+    let (accelerated, mut plan, offered) =
+        crate::provider_selection::open(&paths, &installed, &worker, groups).await?;
+    if plan.is_empty() {
         // The server offers every enabled task it can: none means none is turned on for computers.
         return Err("worker_no_eligible_workloads".into());
     }
-    // FD-52: an accelerated runtime beside the processor one, where the app ships one this
-    // computer can use. Any fault on that side leaves every workload on the processor.
-    let (accelerated, mut plan) =
-        crate::provider_selection::open(&paths, &installed, &worker, groups.clone()).await?;
+    // Models too big for the processor, or never made for it, that the graphics card can run.
+    let gpu_only = GpuOnly::of(&plan);
+    if let Some(offered) = offered {
+        for workload in gpu_only.iter().flat_map(|only| &only.workloads) {
+            if let Some(limit) = offered.limits.get(workload) {
+                limits.insert(workload.clone(), *limit);
+            }
+            progress.update(|status| {
+                let same = |row: &WorkloadStatus| key_workload(&row.workload) == workload;
+                let shown = status.workloads.iter_mut().find(|row| same(row));
+                if let (Some(shown), Some(row)) = (shown, offered.rows.iter().find(|row| same(row)))
+                {
+                    *shown = row.clone();
+                }
+            });
+        }
+    }
     let mut installed =
         crate::provider_selection::Runtimes::new(installed, attestation, accelerated);
     // FD-95: static hardware-spec defense-in-depth BEFORE downloading models so Desktop never
@@ -3619,7 +3855,7 @@ async fn serve(
     if !planned_groups.is_empty() && hardware_unsupported_workloads.len() == planned_groups.len() {
         return Err("worker_no_eligible_workloads".into());
     }
-    let profiles: Vec<_> = groups.iter().flatten().cloned().collect();
+    let profiles: Vec<_> = plan.sources().into_iter().flatten().collect();
     let network = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
         .await
         .map_err(|_| "resource_status_unavailable")?;
@@ -3829,6 +4065,7 @@ async fn serve(
     let mut startup_quarantined = std::collections::BTreeMap::<String, String>::new();
     let mut startup_transient_retries = 0u32;
     let mut startup_unresolved_retries = 0u32;
+    let llama_refusals = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
 
     // Production direct workflow: register ready models directly on the server and launch
     // pipelined multi-lane sidecar(s) with ZERO qualification challenges, ZERO benchmarks, and
@@ -3838,6 +4075,13 @@ async fn serve(
     'direct: while installed.supports_direct_mode() {
         let groups = plan.groups();
         progress.update(|status| status.providers = plan.providers());
+        for workload in plan.stranded() {
+            progress.workload(
+                workload,
+                "unavailable",
+                Some("runtime_gpu_model_failed".into()),
+            );
+        }
         let mut direct_groups = Vec::new();
         let mut direct_profiles = Vec::new();
         let mut direct_caches = Vec::new();
@@ -4157,94 +4401,31 @@ async fn serve(
                             ProbeInterrupt::Fatal(err) => return Err(err),
                         }
                     }
-                    if failed_manifest
-                        .as_deref()
-                        .is_some_and(|lane| plan.demote_runtime(lane, &code))
-                    {
-                        continue 'direct;
+                    let Some(lane) = failed_manifest.as_deref() else {
+                        return Err(code);
+                    };
+                    let (runtimes, action) = after_failed_start(
+                        installed,
+                        &mut plan,
+                        lane,
+                        &wave_groups,
+                        direct_groups.len(),
+                        &cache,
+                        &paths.data.join("scratch"),
+                        &code,
+                        None,
+                        &mut startup_quarantined,
+                        &mut startup_transient_retries,
+                        &mut startup_unresolved_retries,
+                        &progress,
+                    )
+                    .await?;
+                    installed = runtimes;
+                    match action {
+                        DirectStartupAction::RestartDirect => continue 'direct,
+                        DirectStartupAction::RetryNormal => continue,
+                        DirectStartupAction::Fail(code) => return Err(code),
                     }
-                    if let Some(lane) = failed_manifest.as_deref() {
-                        let lane_groups = installed.groups_for_lane(lane, &wave_groups);
-                        if !lane_groups.is_empty() {
-                            let lane_workloads: Vec<String> = lane_groups
-                                .iter()
-                                .filter_map(|group| {
-                                    group[0].model_key().split(':').next().map(str::to_owned)
-                                })
-                                .collect();
-                            match isolate_failed_direct_lane(
-                                installed,
-                                &lane_groups,
-                                &cache,
-                                &paths.data.join("scratch"),
-                                &code,
-                                None,
-                                &progress,
-                            )
-                            .await
-                            {
-                                DirectIsolationOutcome::Done(rt, isolation) => {
-                                    installed = rt;
-                                    if let Some(interrupt) = check_probe_gate(
-                                        &progress,
-                                        crate::resource_policy::sample_fast,
-                                    )
-                                    .await
-                                    {
-                                        match interrupt {
-                                            ProbeInterrupt::Cancelled => {
-                                                return Err("worker_setup_cancelled".into());
-                                            }
-                                            ProbeInterrupt::Paused(reason) => {
-                                                progress.set("paused", Some(reason));
-                                                continue;
-                                            }
-                                            ProbeInterrupt::Fatal(err) => return Err(err),
-                                        }
-                                    }
-                                    match resolve_direct_startup_isolation(
-                                        isolation,
-                                        &lane_workloads,
-                                        direct_groups.len(),
-                                        &code,
-                                        &mut startup_quarantined,
-                                        &mut startup_transient_retries,
-                                        &mut startup_unresolved_retries,
-                                        &progress,
-                                    ) {
-                                        DirectStartupAction::RestartDirect => continue 'direct,
-                                        DirectStartupAction::RetryNormal => continue,
-                                        DirectStartupAction::Fail(err) => return Err(err),
-                                    }
-                                }
-                                DirectIsolationOutcome::Interrupted(Some(rt), interrupt) => {
-                                    installed = rt;
-                                    match interrupt {
-                                        ProbeInterrupt::Cancelled => {
-                                            return Err("worker_setup_cancelled".into());
-                                        }
-                                        ProbeInterrupt::Paused(reason) => {
-                                            progress.set("paused", Some(reason));
-                                            continue;
-                                        }
-                                        ProbeInterrupt::Fatal(err) => return Err(err),
-                                    }
-                                }
-                                DirectIsolationOutcome::Interrupted(None, interrupt) => {
-                                    match interrupt {
-                                        ProbeInterrupt::Cancelled => {
-                                            return Err("worker_setup_cancelled".into());
-                                        }
-                                        ProbeInterrupt::Paused(_) => {
-                                            return Err("runtime_start_failed".into());
-                                        }
-                                        ProbeInterrupt::Fatal(err) => return Err(err),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Err(code);
                 }
             };
             let watch = DirectWatch::spawn(DirectWatchConfig {
@@ -4258,6 +4439,7 @@ async fn serve(
                 hardware_profile: Some(hardware_profile.clone()),
                 model_recheck: MODEL_RECHECK,
                 server_limits: server_limits.clone(),
+                gpu_only: gpu_only.clone(),
                 on_limits: follow_limits.clone(),
                 sample_fast: crate::resource_policy::sample_fast,
             });
@@ -4330,94 +4512,31 @@ async fn serve(
                         }
                     }
                     progress.crashed(exit_report.clone());
-                    if failed_lane
-                        .as_deref()
-                        .is_some_and(|lane| plan.demote_runtime(lane, &code))
-                    {
-                        continue 'direct;
+                    let Some(lane) = failed_lane.as_deref() else {
+                        return Err(code);
+                    };
+                    let (runtimes, action) = after_failed_start(
+                        installed,
+                        &mut plan,
+                        lane,
+                        &wave_groups,
+                        direct_groups.len(),
+                        &cache,
+                        &paths.data.join("scratch"),
+                        &code,
+                        exit_report.as_deref(),
+                        &mut startup_quarantined,
+                        &mut startup_transient_retries,
+                        &mut startup_unresolved_retries,
+                        &progress,
+                    )
+                    .await?;
+                    installed = runtimes;
+                    match action {
+                        DirectStartupAction::RestartDirect => continue 'direct,
+                        DirectStartupAction::RetryNormal => continue,
+                        DirectStartupAction::Fail(code) => return Err(code),
                     }
-                    if let Some(lane) = failed_lane.as_deref() {
-                        let lane_groups = installed.groups_for_lane(lane, &wave_groups);
-                        if !lane_groups.is_empty() {
-                            let lane_workloads: Vec<String> = lane_groups
-                                .iter()
-                                .filter_map(|group| {
-                                    group[0].model_key().split(':').next().map(str::to_owned)
-                                })
-                                .collect();
-                            match isolate_failed_direct_lane(
-                                installed,
-                                &lane_groups,
-                                &cache,
-                                &paths.data.join("scratch"),
-                                &code,
-                                exit_report.as_deref(),
-                                &progress,
-                            )
-                            .await
-                            {
-                                DirectIsolationOutcome::Done(rt, isolation) => {
-                                    installed = rt;
-                                    if let Some(interrupt) = check_probe_gate(
-                                        &progress,
-                                        crate::resource_policy::sample_fast,
-                                    )
-                                    .await
-                                    {
-                                        match interrupt {
-                                            ProbeInterrupt::Cancelled => {
-                                                return Err("worker_setup_cancelled".into());
-                                            }
-                                            ProbeInterrupt::Paused(reason) => {
-                                                progress.set("paused", Some(reason));
-                                                continue;
-                                            }
-                                            ProbeInterrupt::Fatal(err) => return Err(err),
-                                        }
-                                    }
-                                    match resolve_direct_startup_isolation(
-                                        isolation,
-                                        &lane_workloads,
-                                        direct_groups.len(),
-                                        &code,
-                                        &mut startup_quarantined,
-                                        &mut startup_transient_retries,
-                                        &mut startup_unresolved_retries,
-                                        &progress,
-                                    ) {
-                                        DirectStartupAction::RestartDirect => continue 'direct,
-                                        DirectStartupAction::RetryNormal => continue,
-                                        DirectStartupAction::Fail(err) => return Err(err),
-                                    }
-                                }
-                                DirectIsolationOutcome::Interrupted(Some(rt), interrupt) => {
-                                    installed = rt;
-                                    match interrupt {
-                                        ProbeInterrupt::Cancelled => {
-                                            return Err("worker_setup_cancelled".into());
-                                        }
-                                        ProbeInterrupt::Paused(reason) => {
-                                            progress.set("paused", Some(reason));
-                                            continue;
-                                        }
-                                        ProbeInterrupt::Fatal(err) => return Err(err),
-                                    }
-                                }
-                                DirectIsolationOutcome::Interrupted(None, interrupt) => {
-                                    match interrupt {
-                                        ProbeInterrupt::Cancelled => {
-                                            return Err("worker_setup_cancelled".into());
-                                        }
-                                        ProbeInterrupt::Paused(_) => {
-                                            return Err("runtime_start_failed".into());
-                                        }
-                                        ProbeInterrupt::Fatal(err) => return Err(err),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Err(code);
                 }
             }
             timing.phase("runtime_start", start_began);
@@ -4436,6 +4555,8 @@ async fn serve(
                 recovered: bool,
                 dropped: Option<String>,
                 refused_in_a_row: u32,
+                /// The workload of a model its graphics card cannot run (`llama_cannot_run`).
+                unusable: Option<String>,
             }
             let state_progress = progress.clone();
             let activity_progress = progress.clone();
@@ -4453,7 +4574,21 @@ async fn serve(
                 recovered: false,
                 dropped: None,
                 refused_in_a_row: 0,
+                unusable: None,
             }));
+            let llama_on_card: std::collections::BTreeSet<String> = wave_groups
+                .iter()
+                .flatten()
+                .filter(|profile| {
+                    profile.engine() == Some("qwen-gguf")
+                        && profile.provider() != crate::provider_selection::CPU
+                })
+                .map(|profile| profile.model_key().to_owned())
+                .collect();
+            let (completed_llama, dropped_llama) = (llama_on_card.clone(), llama_on_card);
+            let (completed_refusals, dropped_refusals) =
+                (llama_refusals.clone(), llama_refusals.clone());
+            let give_up = watch.cancel_tx.clone();
             let dropped_at_once = live_at_once.clone();
             let dropped_limits = server_limits.clone();
             let completed_trouble = direct_trouble.clone();
@@ -4486,6 +4621,12 @@ async fn serve(
                         on_running: Arc::new(move |count| running_progress.running(count)),
                         on_completed: Arc::new(move |model_key, took| {
                             completed_progress.completed(Some(took));
+                            if completed_llama.contains(model_key) {
+                                completed_refusals
+                                    .lock()
+                                    .unwrap()
+                                    .insert(model_key.to_owned(), LLAMA_WORKS);
+                            }
                             let on_accel = completed_accel.contains(model_key);
                             let mut state = completed_trouble.lock().unwrap();
                             state.refused_in_a_row = 0;
@@ -4501,6 +4642,16 @@ async fn serve(
                             let mut state = dropped_trouble.lock().unwrap();
                             state.trouble.refused(on_accel);
                             state.dropped = Some(code.to_owned());
+                            if dropped_llama.contains(model_key)
+                                && llama_cannot_run(
+                                    &mut dropped_refusals.lock().unwrap(),
+                                    model_key,
+                                    code,
+                                )
+                            {
+                                state.unusable = model_key.split(':').next().map(str::to_owned);
+                                let _ = give_up.send(true);
+                            }
                             state.refused_in_a_row = match code {
                                 "runtime_prediction_refused" => state.refused_in_a_row + 1,
                                 _ => 0,
@@ -4535,13 +4686,14 @@ async fn serve(
             if exit_report_requires_qualification(exit_report.as_deref()) {
                 break 'direct;
             }
-            let (recovered, last_dropped) = {
+            let (recovered, last_dropped, unusable) = {
                 let mut state = direct_trouble.lock().unwrap();
                 trouble.at_one = state.trouble.at_one;
                 trouble.processor_at_one = state.trouble.processor_at_one;
                 trouble.clean = state.trouble.clean;
                 trouble.clean_accelerated = state.trouble.clean_accelerated;
-                (state.recovered, state.dropped.take())
+                let unusable = state.unusable.take();
+                (state.recovered, state.dropped.take(), unusable)
             };
             let accelerated_ended = failed_lane
                 .as_deref()
@@ -4603,9 +4755,18 @@ async fn serve(
             if restart_models {
                 return Err("worker_models_changed".into());
             }
+            let unusable = unusable.is_some_and(|workload| {
+                plan.demote(&workload, "runtime_provider_unavailable", false)
+            });
             if let Some(reason) = stop_reason {
                 progress.set("paused", Some(reason));
+                if unusable {
+                    continue 'direct;
+                }
                 continue;
+            }
+            if unusable {
+                continue 'direct;
             }
             match run_result {
                 Ok(()) => {
@@ -4664,12 +4825,30 @@ async fn serve(
         }
     }
 
+    // Checked one by one, a runtime takes models under its own provider's name only.
+    for group in plan.groups() {
+        let own = |runtime: &crate::runtime_store::InstalledRuntime| {
+            runtime.provider() == group[0].provider()
+        };
+        if !own(installed.cpu()) && !installed.accelerated().is_some_and(own) {
+            let workload = group[0].model_key().split(':').next().unwrap_or_default();
+            plan.demote(workload, "runtime_provider_unavailable", false);
+        }
+    }
+
     'qualification: loop {
         refused_at.clear();
         let pass_started = tokio::time::Instant::now();
         // The provider chosen for each workload; a failed provider is demoted and this restarts.
         let groups = plan.groups();
         progress.update(|status| status.providers = plan.providers());
+        for workload in plan.stranded() {
+            progress.workload(
+                workload,
+                "unavailable",
+                Some("runtime_gpu_model_failed".into()),
+            );
+        }
         let mut prepared = Vec::new();
         let mut accepted_profiles = Vec::new();
         let mut accepted_caches = Vec::new();
@@ -4769,11 +4948,15 @@ async fn serve(
                                 Refusal::Models if models_changed().await => {
                                     return Err("worker_models_changed".into());
                                 }
-                                Refusal::Again
+                                // A task only the graphics card can do has no processor to
+                                // go to: what passes by itself is waited out below.
+                                refusal @ (Refusal::Again
                                 | Refusal::Models
                                 | Refusal::Task
-                                | Refusal::Processor
+                                | Refusal::Processor)
                                     if !provider_independent(&code)
+                                        && (refusal == Refusal::Processor
+                                            || plan.cpu_group(workload).is_some())
                                         && plan.demote(workload, &code, false) =>
                                 {
                                     continue 'qualification;
@@ -5281,7 +5464,14 @@ async fn serve(
                         }
                         // The administrator's Jobs setting is followed without setting up
                         // again: the next claim asks for what it allows now.
-                        limits = inventory_concurrency(&latest);
+                        limits = current_limits(
+                            &worker,
+                            Some(&hardware_profile),
+                            &gpu_only,
+                            &latest,
+                            &limits,
+                        )
+                        .await;
                         if several_leases {
                             at_once = concurrent_tasks(
                                 &limits,
@@ -5443,7 +5633,14 @@ async fn serve(
                         if inventory_signature(&latest) != signature {
                             break;
                         }
-                        let allowed = inventory_concurrency(&latest);
+                        let allowed = current_limits(
+                            &worker,
+                            Some(&hardware_profile),
+                            &gpu_only,
+                            &latest,
+                            limits_now,
+                        )
+                        .await;
                         if several_leases {
                             let tasks = concurrent_tasks(
                                 &allowed,
@@ -7819,6 +8016,21 @@ mod tests {
     }
 
     #[test]
+    fn a_description_model_the_graphics_card_cannot_run_is_taken_off_it_after_three_tasks() {
+        let mut refusals = std::collections::BTreeMap::new();
+        let refused = "runtime_prediction_refused";
+        assert!(!llama_cannot_run(&mut refusals, "a", refused));
+        // What the server or the network did says nothing about the card.
+        assert!(!llama_cannot_run(&mut refusals, "a", "worker_lease_lost"));
+        assert!(!llama_cannot_run(&mut refusals, "a", refused));
+        assert!(!llama_cannot_run(&mut refusals, "b", refused));
+        assert!(llama_cannot_run(&mut refusals, "a", refused));
+        // One that has worked stays: the inputs are at fault.
+        refusals.insert("b".into(), LLAMA_WORKS);
+        assert!((0..9).all(|_| !llama_cannot_run(&mut refusals, "b", refused)));
+    }
+
+    #[test]
     fn an_idle_computer_stays_on_one_set_once_every_set_found_no_work() {
         // Three sets: each is tried once, quickly, and then the one loaded is kept a while.
         let tried: Vec<_> = (0..5).map(|idle| idle_claims(idle, 3)).collect();
@@ -8461,6 +8673,18 @@ mod tests {
             inventory_signature(&current),
             inventory_signature(&disabled)
         );
+        // One model too big for the processor changed for another: it may run on the graphics
+        // card, so it counts too.
+        let too_big = |name: &str| {
+            serde_json::json!({"workloads": [{
+                "workload": "description", "state": "unsupported",
+                "modelNames": [name], "modelKeys": [],
+            }]})
+        };
+        assert_ne!(
+            inventory_signature(&too_big("Qwen3.5-4B")),
+            inventory_signature(&too_big("Qwen2.5-VL-7B-Instruct"))
+        );
     }
 
     #[test]
@@ -9027,15 +9251,22 @@ mod tests {
         let signature = inventory_signature(&inventory);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        // Descriptions are offered to the graphics side only, so their limit is asked for there.
+        let on_graphics = serde_json::json!({"protocolVersion": 2, "workloads": [
+            {"workload": "description", "state": "eligible", "modelKeys": ["description:a"], "concurrency": 2},
+            {"workload": "clip", "state": "eligible", "modelKeys": ["clip:a"], "concurrency": 7}
+        ]});
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0u8; 4096]);
-            let reply = inventory.to_string();
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            );
+            for reply in [inventory, on_graphics] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                let reply = reply.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
         });
         let limits = server_limits();
         // Last asked during an earlier set of models: due at once, not a full wait later.
@@ -9058,6 +9289,11 @@ mod tests {
             hardware_profile: None,
             model_recheck: Duration::from_secs(60),
             server_limits: limits.clone(),
+            gpu_only: vec![GpuOnly {
+                source: "a".repeat(40),
+                provider: "MetalExecutionProvider".into(),
+                workloads: ["description".to_owned()].into(),
+            }],
             on_limits: Arc::new(move || follow.notify_one()),
             sample_fast: || crate::resource_policy::Snapshot {
                 external_power: Some(true),
@@ -9069,6 +9305,7 @@ mod tests {
             .await
             .expect("the new limits were not followed");
         assert_eq!(limits.lock().unwrap().limits["clip"], 5);
+        assert_eq!(limits.lock().unwrap().limits["description"], 2);
         assert!(limits.lock().unwrap().checked.elapsed() < Duration::from_secs(30));
         // The models stay loaded.
         let (reason, restart) = watch.finish().await;
@@ -9127,6 +9364,7 @@ mod tests {
             signature: Vec::new(),
             hardware_profile: None,
             server_limits: server_limits(),
+            gpu_only: Vec::new(),
             on_limits: Arc::new(|| {}),
             model_recheck: Duration::ZERO,
             sample_fast: ok_resources,
@@ -9170,6 +9408,7 @@ mod tests {
             signature: Vec::new(),
             hardware_profile: None,
             server_limits: server_limits(),
+            gpu_only: Vec::new(),
             on_limits: Arc::new(|| {}),
             model_recheck: Duration::from_secs(3600),
             sample_fast: ok_resources,
@@ -9914,6 +10153,62 @@ mod tests {
         assert_eq!(deadline_res.unresolved.len(), 2);
     }
 
+    #[test]
+    fn only_the_models_the_graphics_runtime_does_not_start_with_leave_it() {
+        use crate::provider_selection::tests::{directory, plan_on};
+        let manifest = "a".repeat(64);
+        let lane = ["clip".to_owned(), "face".to_owned()];
+        let code = "runtime_process_stopped";
+        let at = |workload: &str| (workload.to_owned(), code.to_owned());
+        let resolve = |confirmed: Vec<_>, unresolved: Vec<_>| {
+            let root = directory();
+            let mut plan = plan_on(&root, &manifest, "");
+            let (mut transient, mut unsure) = (0, 0);
+            let mut tries = 0;
+            // As often as it takes: it must settle, not go round for ever.
+            let action = loop {
+                tries += 1;
+                let isolation = IsolationResult {
+                    confirmed: confirmed.clone(),
+                    unresolved: unresolved.clone(),
+                };
+                match resolve_accelerated_start(
+                    isolation,
+                    &lane,
+                    &mut plan,
+                    &manifest,
+                    code,
+                    &mut transient,
+                    &mut unsure,
+                ) {
+                    DirectStartupAction::RetryNormal => assert!(tries < 3),
+                    action => break action,
+                }
+            };
+            assert_eq!(action, DirectStartupAction::RestartDirect);
+            std::fs::remove_dir_all(root).unwrap();
+            let accelerated: Vec<String> = plan
+                .providers()
+                .into_iter()
+                .filter(|item| item.provider != crate::provider_selection::CPU)
+                .map(|item| item.workload)
+                .collect();
+            (tries, accelerated)
+        };
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        // One model at fault: the other stays, at once.
+        assert_eq!(resolve(vec![at("face")], vec![]), (1, names(&["clip"])));
+        // Started with neither: the runtime is at fault, and is not started a third time.
+        assert_eq!(resolve(vec![at("clip")], vec![at("face")]), (1, names(&[])));
+        assert_eq!(
+            resolve(vec![at("clip"), at("face")], vec![]),
+            (1, names(&[]))
+        );
+        // Not known which: once more with all the time it needs, then without.
+        assert_eq!(resolve(vec![], vec![at("face")]), (2, names(&["clip"])));
+        assert_eq!(resolve(vec![], vec![]), (2, names(&[])));
+    }
+
     #[tokio::test]
     async fn fd97_real_sidecar_lane_isolation_drops_crashing_qwen_and_serves_healthy_lane() {
         use ed25519_dalek::{Signer, SigningKey};
@@ -10072,6 +10367,43 @@ fn main() {
                 attestation: accel_att,
             }),
         );
+
+        // A Metal description model runs on the CoreML runtime, under the name that one takes.
+        let desc_metal = vec![desc_cpu[0].twin("MetalExecutionProvider", 1)];
+        let accelerated = runtimes.accelerated().unwrap().manifest_sha256();
+        assert_eq!(runtimes.direct_lane_manifest(&desc_metal), accelerated);
+        assert_eq!(runtimes.direct_lane_manifest(&desc_cpu), cpu_manifest);
+        let spec = desc_metal[0].spec_json("CoreMLExecutionProvider").unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&spec).unwrap();
+        assert_eq!(spec["provider"], "CoreMLExecutionProvider");
+
+        // It does not start there: only it leaves, and search stays on the neural engine.
+        let on_card = [clip_coreml.clone(), desc_metal.clone()];
+        let plugged_in = || crate::resource_policy::Snapshot {
+            external_power: Some(true),
+            unmetered: Some(true),
+            available_memory: None,
+        };
+        let DirectIsolationOutcome::Done(runtimes, isolation) = isolate_failed_direct_lane_with(
+            runtimes,
+            &on_card,
+            &root.join("cache"),
+            &root.join("scratch"),
+            "runtime_process_stopped",
+            None,
+            &quiet(),
+            STARTUP_ISOLATION_MAX_PROBES,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            plugged_in,
+        )
+        .await
+        else {
+            panic!("isolation was interrupted")
+        };
+        let stopped = |workload: &str| (workload.to_owned(), "runtime_process_stopped".to_owned());
+        assert_eq!(isolation.confirmed, [stopped("description")]);
+        assert!(isolation.unresolved.is_empty());
 
         let all_groups = vec![
             clip_coreml.clone(),

@@ -64,16 +64,27 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
 
-fn provider_matches_runtime(runtime_provider: &str, engine: &str, spec_provider: &str) -> bool {
+/// What the catalogue calls the graphics side of llama.cpp in a runtime that names its provider
+/// after ONNX Runtime: the CoreML pack's is built with Metal, the OpenVINO pack's with Vulkan.
+pub(crate) fn llama_provider(runtime_provider: &str) -> Option<&'static str> {
+    match runtime_provider {
+        "CoreMLExecutionProvider" => Some("MetalExecutionProvider"),
+        "OpenVINOExecutionProvider" => Some("VulkanExecutionProvider"),
+        _ => None,
+    }
+}
+
+pub(crate) fn provider_matches_runtime(
+    runtime_provider: &str,
+    engine: &str,
+    spec_provider: &str,
+) -> bool {
     if !valid_runtime_provider(spec_provider) {
         return false;
     }
     if engine == "qwen-gguf" {
         spec_provider == runtime_provider
-            || (runtime_provider == "CoreMLExecutionProvider"
-                && spec_provider == "MetalExecutionProvider")
-            || (runtime_provider == "OpenVINOExecutionProvider"
-                && spec_provider == "VulkanExecutionProvider")
+            || llama_provider(runtime_provider) == Some(spec_provider)
             || (runtime_provider == "ProGpuMps"
                 && matches!(spec_provider, "MetalExecutionProvider" | "ProGpuMps"))
             || (runtime_provider == "ProGpuCuda"

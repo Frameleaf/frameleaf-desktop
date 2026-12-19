@@ -30,9 +30,18 @@ pub struct DesktopHardwareProfile {
 }
 
 impl DesktopHardwareProfile {
+    /// Graphics cards with memory of their own.
+    pub(crate) fn cards(&self) -> impl Iterator<Item = &DesktopGpuInfo> {
+        self.gpus.iter().filter(|gpu| !gpu.integrated)
+    }
     pub(crate) fn discrete_gpu_vram_for_provider(&self, provider: &str) -> Option<u64> {
         if provider == "CPUExecutionProvider" {
             return None;
+        }
+        // llama.cpp's Vulkan takes a graphics card of any make before built-in graphics.
+        // `provider_selection::vulkan_usable` allows it only where there is one card at most.
+        if provider == "VulkanExecutionProvider" {
+            return self.cards().filter_map(|gpu| gpu.vram_bytes).max();
         }
         let target_backend = match provider {
             "CUDAExecutionProvider" | "ProGpuCuda" | "nv_tensorrt_rtx" => {
@@ -41,7 +50,6 @@ impl DesktopHardwareProfile {
             "OpenVINOExecutionProvider" => Some(DesktopGpuBackend::Openvino),
             "MIGraphXExecutionProvider" => Some(DesktopGpuBackend::Rocm),
             "DmlExecutionProvider" => Some(DesktopGpuBackend::Directml),
-            "VulkanExecutionProvider" => Some(DesktopGpuBackend::Vulkan),
             "CoreMLExecutionProvider" | "MetalExecutionProvider" | "ProGpuMps" => {
                 Some(DesktopGpuBackend::Metal)
             }
