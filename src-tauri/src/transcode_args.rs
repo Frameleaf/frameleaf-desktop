@@ -1,6 +1,8 @@
 //! FL-1760: the FFmpeg options a server may ask a desktop to run. They are untrusted, so each flag
 //! and the shape of its value is listed here, from what the server's `utils/media.ts` emits for a
-//! software encode. Anything else refuses the whole command. Paths are only ever chosen here.
+//! software encode and `utils/desktop-hardware-encode.ts` for this computer's own encoder. Anything
+//! else refuses the whole command. The server checks the same list (`utils/desktop-transcode.ts`)
+//! before sending: change both together. Paths are only ever chosen here.
 use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
 const MAX_OPTIONS: usize = 96;
@@ -148,15 +150,52 @@ fn params(value: &str, allowed: impl Fn(&str, &str) -> bool) -> bool {
             .is_some_and(|(key, item)| seen.insert(key) && allowed(key, item))
     })
 }
+fn option<'a>(options: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut pairs = options.as_chunks::<2>().0.iter();
+    pairs
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+fn hardware_family(output_options: &[String]) -> Option<&str> {
+    let (_, family) = option(output_options, "-c:v")?.split_once('_')?;
+    ["videotoolbox", "nvenc", "qsv", "vaapi", "amf"]
+        .contains(&family)
+        .then_some(family)
+}
 pub(crate) fn is_hardware_encoder_args(output_options: &[String]) -> bool {
-    output_options.windows(2).any(|pair| {
-        pair[0] == "-c:v"
-            && (pair[1].ends_with("_videotoolbox")
-                || pair[1].ends_with("_nvenc")
-                || pair[1].ends_with("_qsv")
-                || pair[1].ends_with("_vaapi")
-                || pair[1].ends_with("_amf"))
-    })
+    hardware_family(output_options).is_some()
+}
+
+/// FD-106: a hardware encoder must be given its own preset names and a quality or bitrate of its
+/// own. Servers before 1.3.22 put its name in a software command, which makes it fail, or ignore
+/// the quality the person chose: that is refused before the original is downloaded.
+fn hardware_options_fit(input: &[String], output: &[String]) -> bool {
+    let Some(family) = hardware_family(output) else {
+        return true;
+    };
+    let has = |flags: &[&str]| flags.iter().any(|flag| option(output, flag).is_some());
+    if has(&["-crf", "-x264-params", "-x265-params", "-svtav1-params"]) {
+        return false;
+    }
+    let preset = option(output, "-preset");
+    match family {
+        "nvenc" => preset.is_none_or(|name| name.starts_with('p')) && has(&["-cq", "-qp", "-b:v"]),
+        "qsv" => {
+            preset.is_none_or(|name| {
+                name.bytes().all(|byte| byte.is_ascii_alphabetic())
+                    && !["superfast", "ultrafast"].contains(&name)
+            }) && has(&["-global_quality", "-q:v", "-b:v"])
+        }
+        "videotoolbox" => preset.is_none() && has(&["-q:v", "-b:v"]),
+        "vaapi" => {
+            preset.is_none()
+                && has(&["-qp", "-b:v"])
+                && option(input, "-vaapi_device").is_some()
+                && option(output, "-vf")
+                    .is_some_and(|chain| chain.split(',').any(|filter| filter == "hwupload"))
+        }
+        _ => preset.is_none() && has(&["-qp_i", "-b:v"]),
+    }
 }
 
 fn input_value_allowed(flag: &str, value: &str) -> Option<bool> {
@@ -306,7 +345,11 @@ pub(crate) fn validate_split(
             return Err(refused());
         }
     }
-    if !(1..=2).contains(&maps) || !seen.contains("-c:v") || !seen.contains("-c:a") {
+    if !(1..=2).contains(&maps)
+        || !seen.contains("-c:v")
+        || !seen.contains("-c:a")
+        || !hardware_options_fit(input, output)
+    {
         return Err(refused());
     }
     Ok((input.to_vec(), output.to_vec()))
@@ -780,27 +823,6 @@ mod tests {
     #[test]
     fn accepts_validated_hardware_encoders_and_input_options_while_rejecting_unsafe_vaapi_and_filters(
     ) {
-        for codec in [
-            "h264_videotoolbox",
-            "hevc_videotoolbox",
-            "h264_nvenc",
-            "hevc_nvenc",
-            "av1_nvenc",
-            "h264_qsv",
-            "hevc_qsv",
-            "av1_qsv",
-            "h264_vaapi",
-            "hevc_vaapi",
-            "av1_vaapi",
-            "h264_amf",
-            "hevc_amf",
-            "av1_amf",
-        ] {
-            let mut opts = base();
-            let pos = opts.iter().position(|f| *f == "-c:v").unwrap();
-            opts[pos + 1] = codec;
-            assert!(validate(&[], &list(&opts)).is_ok(), "{codec}");
-        }
         assert!(validate_split(
             &list(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
             &list(&[
@@ -845,6 +867,101 @@ mod tests {
         .is_ok());
         assert!(validate_split(&list(&["-vaapi_device", "/etc/passwd"]), &list(&base()),).is_err());
         assert!(validate_split(&list(&["-hwaccel", "http://evil"]), &list(&base()),).is_err());
+    }
+
+    /// What the server sends for each encoder (`desktop-transcode-commands.spec.ts` there).
+    #[test]
+    fn each_hardware_encoder_runs_with_its_own_options_and_never_with_the_software_ones() {
+        let vaapi = ["-vaapi_device", "/dev/dri/renderD128"];
+        for (family, input, own) in [
+            ("videotoolbox", &[][..], &["-q:v", "65"][..]),
+            ("videotoolbox", &[], &["-b:v", "2765k"]),
+            (
+                "nvenc",
+                &[],
+                &[
+                    "-preset", "p1", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-tune", "hq",
+                ],
+            ),
+            (
+                "qsv",
+                &[],
+                &[
+                    "-bf",
+                    "7",
+                    "-refs",
+                    "5",
+                    "-preset",
+                    "veryfast",
+                    "-global_quality",
+                    "23",
+                    "-pix_fmt",
+                    "nv12",
+                ],
+            ),
+            (
+                "vaapi",
+                &vaapi,
+                &[
+                    "-rc_mode",
+                    "CQP",
+                    "-qp",
+                    "23",
+                    "-vf",
+                    "scale=-2:720,format=nv12,hwupload",
+                ],
+            ),
+            (
+                "amf",
+                &[],
+                &[
+                    "-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23", "-pix_fmt",
+                    "nv12",
+                ],
+            ),
+        ] {
+            for codec in ["h264", "hevc", "av1"] {
+                if (codec, family) == ("av1", "videotoolbox") {
+                    continue;
+                }
+                let encoder = format!("{codec}_{family}");
+                let base = ["-c:v", &encoder, "-c:a", "aac", "-map", "0:0", "-g", "256"];
+                let fits = |extra: &[&str], input: &[&str]| {
+                    validate_split(&list(input), &list(&[&base[..], extra].concat())).is_ok()
+                };
+                assert!(fits(own, input), "{encoder}");
+                assert!(!fits(&[], input), "{encoder}: no quality");
+                assert!(
+                    !fits(&[own, &["-crf", "23"]].concat(), input),
+                    "{encoder}: a quality it ignores"
+                );
+                let swapped = swap("-c:v", "h264_nvenc")
+                    .into_iter()
+                    .map(|item| {
+                        if item == "h264_nvenc" {
+                            encoder.clone()
+                        } else {
+                            item
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                assert!(validate_split(&list(input), &swapped).is_err(), "{encoder}");
+            }
+        }
+        // VAAPI takes only frames already on the card.
+        let not_uploaded = list(&[
+            "-c:v",
+            "h264_vaapi",
+            "-c:a",
+            "aac",
+            "-map",
+            "0:0",
+            "-qp",
+            "23",
+            "-vf",
+            "scale=-2:720",
+        ]);
+        assert!(validate_split(&list(&vaapi), &not_uploaded).is_err());
     }
 
     #[test]
