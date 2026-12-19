@@ -2899,7 +2899,17 @@ impl DirectPredictor {
                 if now >= turn_check {
                     last_turn_check = Some(now);
                     turn_check = turn_over.max(now + TURN_CHECK_EVERY);
-                    if (turn.others_waiting)().await {
+                    let others_waiting = tokio::select! {
+                        biased;
+                        _ = wait_stop_or_pause(
+                            &mut loop_cancel,
+                            &mut loop_pause,
+                            &stop_flag,
+                            &stop_notify,
+                        ) => break,
+                        waiting = (turn.others_waiting)() => waiting,
+                    };
+                    if others_waiting {
                         turn_ended = true;
                         break;
                     }

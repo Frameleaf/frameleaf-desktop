@@ -73,7 +73,7 @@ pub(crate) trait Probe {
     fn adapters(&self) -> Vec<(String, String)> {
         Vec::new()
     }
-    /// Maximum NVIDIA CUDA compute capability (major, minor) when CUDA is present.
+    /// CUDA compute capability (major, minor) of the NVIDIA card the runtimes use, when present.
     fn nvidia_compute_capability(&self) -> Option<(u32, u32)> {
         None
     }
@@ -149,7 +149,7 @@ impl Probe for Host {
     }
     fn nvidia_compute_capability(&self) -> Option<(u32, u32)> {
         let profile = crate::hardware_profile::probe_live(Default::default());
-        crate::hardware_profile::max_nvidia_compute_capability(&profile)
+        crate::hardware_profile::nvidia_compute_capability(&profile)
     }
 }
 

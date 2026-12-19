@@ -757,31 +757,47 @@ fn wave_turn(
     others: Vec<String>,
 ) -> crate::native_predictor::WaveTurn {
     let others = Arc::new(others);
+    let failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
     crate::native_predictor::WaveTurn {
         idle_claims: 3,
         slice: WAVE_SLICE,
         others_waiting: Arc::new(move || {
-            let (worker, others) = (worker.clone(), others.clone());
-            Box::pin(async move {
-                match worker.pending(&others).await {
-                    Ok(pending) => pending.values().any(|&count| count > 0),
-                    // A server that cannot say: take turns anyway.
-                    Err(code) => matches!(code.as_str(), "server_http_404" | "server_http_405"),
-                }
-            })
+            let (worker, others, failures) = (worker.clone(), others.clone(), failures.clone());
+            Box::pin(async move { others_waiting(worker.pending(&others).await, &failures) })
         }),
     }
 }
 
+/// Whether other models have work. A server without the answer (404, 405) means take turns
+/// anyway, and so do three failures in a row: one alone is not worth loading models again for.
+fn others_waiting(
+    answer: Result<std::collections::BTreeMap<String, u64>, String>,
+    failures: &std::sync::atomic::AtomicU32,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match answer {
+        Ok(pending) => {
+            failures.store(0, Relaxed);
+            pending.values().any(|&count| count > 0)
+        }
+        Err(code) => {
+            matches!(code.as_str(), "server_http_404" | "server_http_405")
+                || failures.fetch_add(1, Relaxed) >= 2
+        }
+    }
+}
+
 /// Memory the tasks share: on a graphics card with its own memory, no more than the card holds,
-/// however much the computer has free.
+/// however much the computer has free. `accelerated`: whether any of the work runs there.
 fn task_memory(
+    accelerated: bool,
     free_memory: Option<u64>,
     hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
     installed: &crate::provider_selection::Runtimes,
 ) -> Option<u64> {
     let vram = installed
         .accelerated()
+        .filter(|_| accelerated)
         .and_then(|runtime| hardware_profile.discrete_gpu_vram_for_provider(runtime.provider()));
     free_memory.map(|free| vram.map_or(free, |vram| free.min(vram)))
 }
@@ -3766,7 +3782,6 @@ async fn serve(
         let mut direct_groups = Vec::new();
         let mut direct_profiles = Vec::new();
         let mut direct_caches = Vec::new();
-        let mut memory_by_cache = std::collections::BTreeMap::new();
         'group: for group in &groups {
             let workload = group[0]
                 .model_key()
@@ -3817,10 +3832,6 @@ async fn serve(
                     continue 'group;
                 };
                 group_caches.push(cache);
-            }
-            for (profile, cache) in group.iter().zip(&group_caches) {
-                let memory = memory_by_cache.entry(cache.clone()).or_insert(0u64);
-                *memory = (*memory).max(profile.minimum_memory());
             }
             direct_groups.push(group.clone());
             direct_profiles.extend(group.iter().cloned());
@@ -3889,14 +3900,10 @@ async fn serve(
         if worker.is_protocol_v3().await {
             let _ = worker.resume(Some(&model_keys), Some(&ready_profile)).await;
         }
-        let max_model_memory: u64 = memory_by_cache.values().copied().max().unwrap_or(0);
         let ready: std::collections::BTreeSet<String> = direct_profiles
             .iter()
             .filter_map(|profile| profile.model_key().split(':').next().map(str::to_owned))
             .collect();
-        let accelerated = direct_profiles
-            .iter()
-            .any(|profile| profile.provider() != crate::provider_selection::CPU);
         let combined = paths.data.join("model-sets");
         let cancelled = progress.cancelled.clone();
         let cache = tauri::async_runtime::spawn_blocking(move || {
@@ -3978,12 +3985,23 @@ async fn serve(
                 .flatten()
                 .map(|profile| profile.model_key().to_owned())
                 .collect();
+            // Only the loaded models count towards how many tasks run at once.
+            let max_model_memory = wave_groups
+                .iter()
+                .flatten()
+                .map(|profile| profile.minimum_memory())
+                .max()
+                .unwrap_or(0);
+            let accelerated = wave_groups
+                .iter()
+                .flatten()
+                .any(|profile| profile.provider() != crate::provider_selection::CPU);
             // FD-81: Maximum speed and memory-aware concurrency limits apply in direct mode too.
             let free_memory = tauri::async_runtime::spawn_blocking(crate::resource_policy::sample)
                 .await
                 .ok()
                 .and_then(|status| status.available_memory);
-            let free_memory = task_memory(free_memory, &hardware_profile, &installed);
+            let free_memory = task_memory(accelerated, free_memory, &hardware_profile, &installed);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
@@ -5012,7 +5030,7 @@ async fn serve(
                 .await
                 .ok()
                 .and_then(|status| status.available_memory);
-            let free_memory = task_memory(free_memory, &hardware_profile, &installed);
+            let free_memory = task_memory(accelerated, free_memory, &hardware_profile, &installed);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
@@ -7653,6 +7671,21 @@ mod tests {
         .expect("the stop waited for the tasks");
         assert_eq!(result, Err("worker_setup_cancelled".into()));
         assert_eq!(server.failures(), ["cancelled", "cancelled", "cancelled"]);
+    }
+
+    #[test]
+    fn a_failing_count_of_waiting_work_still_lets_the_other_models_have_a_turn() {
+        let failures = std::sync::atomic::AtomicU32::new(0);
+        let failed = || Err("server_http_500".to_owned());
+        let count = |count| Ok(std::collections::BTreeMap::from([("m".to_owned(), count)]));
+        assert!(others_waiting(Err("server_http_404".into()), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(!others_waiting(count(0), &failures)); // an answer starts the count again
+        assert!(others_waiting(count(1), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(others_waiting(failed(), &failures));
     }
 
     #[test]

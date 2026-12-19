@@ -1451,17 +1451,23 @@ impl WorkerTransport {
             pending: std::collections::BTreeMap<String, u64>,
         }
         let payload = serde_json::json!({ "modelKeys": model_keys, "protocolVersion": 3 });
-        let response = self
-            .send_serialized(
-                Method::POST,
-                "api/desktop/worker/pending",
-                "pending",
-                &payload.to_string(),
-                false,
-                true,
-            )
-            .await?;
-        Ok(worker_json::<Pending>(response, 65_536).await?.pending)
+        // Only advice, on the connection that renews and hands back leases: never hold it long.
+        let payload = payload.to_string();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let response = self
+                .send_serialized(
+                    Method::POST,
+                    "api/desktop/worker/pending",
+                    "pending",
+                    &payload,
+                    false,
+                    true,
+                )
+                .await?;
+            Ok(worker_json::<Pending>(response, 65_536).await?.pending)
+        })
+        .await
+        .unwrap_or_else(|_| Err("worker_request_interrupted".to_owned()))
     }
 
     pub(crate) async fn resume(
