@@ -1,4 +1,7 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, OnceLock,
+};
 use std::time::{Duration, Instant};
 
 const POWER_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -34,6 +37,29 @@ impl Snapshot {
         }
         None
     }
+    /// `refusal_while_loaded`, and for the AI models also a Studio export they don't fit beside.
+    pub fn refusal_for_models(&self) -> Option<&'static str> {
+        self.refusal_beside_export(
+            EXPORT_RUNNING.load(Ordering::Acquire),
+            MODELS_FIT_BESIDE.load(Ordering::Acquire),
+        )
+    }
+    fn refusal_beside_export(&self, running: bool, models_fit: bool) -> Option<&'static str> {
+        self.refusal_while_loaded()
+            .or((running && !models_fit).then_some("studio_export_running"))
+    }
+}
+
+/// FD-107: a Studio export and AI models run together only where both fit in memory; otherwise the
+/// models are put away until the export is done.
+static EXPORT_RUNNING: AtomicBool = AtomicBool::new(false);
+static MODELS_FIT_BESIDE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn studio_export(running: bool) {
+    EXPORT_RUNNING.store(running, Ordering::Release);
+}
+/// Set with each set of models about to be loaded; until then they are taken not to fit.
+pub(crate) fn models_fit_beside_export(fit: bool) {
+    MODELS_FIT_BESIDE.store(fit, Ordering::Release);
 }
 
 /// Fast hot-path check for an already-loaded worker: reuses cached power/network state
@@ -463,6 +489,18 @@ mod tests {
     #[ignore = "reads this Mac's live memory pressure"]
     fn live_macos_memory_pressure_reading() {
         assert!(macos_memory_free_by_pressure().is_some_and(|bytes| bytes > 0));
+    }
+    #[test]
+    fn models_wait_for_an_export_only_when_they_do_not_fit_beside_it() {
+        let ready = Snapshot::default();
+        assert_eq!(ready.refusal_beside_export(false, false), None);
+        assert_eq!(ready.refusal_beside_export(true, true), None);
+        assert_eq!(
+            ready.refusal_beside_export(true, false),
+            Some("studio_export_running")
+        );
+        // Video conversions and the export itself are not held by it.
+        assert_eq!(ready.refusal_while_loaded(), None);
     }
     #[test]
     fn the_battery_reading_is_a_percentage_or_nothing() {

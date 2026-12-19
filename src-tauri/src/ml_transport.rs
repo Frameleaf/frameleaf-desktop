@@ -1266,6 +1266,65 @@ fn refusals_are_named_by_message_whatever_the_status() {
         );
     }
 }
+/// What `render-admission` is sent. `studio_engine` names the engine of the Studio renderer in this
+/// app (FD-107) and is there only when the app has one.
+fn render_admission_payload(
+    gpu_memory_bytes: Option<u64>,
+    max_concurrent_operations: Option<u32>,
+    engine_digest: Option<&str>,
+    kinds: &[&str],
+    studio_engine: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "capabilities": ["render"],
+    });
+    if let Some(vram) = gpu_memory_bytes {
+        // A decimal string, the only form the server takes for a number of bytes.
+        payload["gpuMemoryBytes"] = vram.to_string().into();
+    }
+    if let Some(conc) = max_concurrent_operations {
+        payload["maxConcurrentOperations"] = conc.into();
+    }
+    if let Some(digest) = engine_digest {
+        payload["engineDigest"] = digest.into();
+    }
+    if !kinds.is_empty() {
+        payload["kinds"] = serde_json::json!(kinds);
+    }
+    if let Some(engine) = studio_engine {
+        payload["studioEngine"] = engine.into();
+    }
+    payload
+}
+#[cfg(test)]
+#[test]
+fn render_admission_names_the_studio_engine_only_when_there_is_one() {
+    assert_eq!(
+        render_admission_payload(
+            Some(8_589_934_592),
+            Some(2),
+            Some("engine"),
+            &["quick_edit"],
+            None
+        ),
+        serde_json::json!({
+            "capabilities": ["render"],
+            "gpuMemoryBytes": "8589934592",
+            "maxConcurrentOperations": 2,
+            "engineDigest": "engine",
+            "kinds": ["quick_edit"],
+        })
+    );
+    let engine = "4d62e8082c5eb387a96275bcbd323d28f6e41a62";
+    assert_eq!(
+        render_admission_payload(None, None, None, &["studio_export"], Some(engine)),
+        serde_json::json!({
+            "capabilities": ["render"],
+            "kinds": ["studio_export"],
+            "studioEngine": engine,
+        })
+    );
+}
 use transport::refused;
 async fn worker_json<T: serde::de::DeserializeOwned>(
     response: Response,
@@ -1498,29 +1557,21 @@ impl WorkerTransport {
         Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn render_admission(
         &self,
         gpu_memory_bytes: Option<u64>,
         max_concurrent_operations: Option<u32>,
         engine_digest: Option<&str>,
         kinds: &[&str],
+        studio_engine: Option<&str>,
     ) -> Result<RenderAdmissionResponse, String> {
-        let mut payload = serde_json::json!({
-            "capabilities": ["render"],
-        });
-        if let Some(vram) = gpu_memory_bytes {
-            payload["gpuMemoryBytes"] = vram.into();
-        }
-        if let Some(conc) = max_concurrent_operations {
-            payload["maxConcurrentOperations"] = conc.into();
-        }
-        if let Some(digest) = engine_digest {
-            payload["engineDigest"] = digest.into();
-        }
-        if !kinds.is_empty() {
-            payload["kinds"] = serde_json::json!(kinds);
-        }
+        let payload = render_admission_payload(
+            gpu_memory_bytes,
+            max_concurrent_operations,
+            engine_digest,
+            kinds,
+            studio_engine,
+        );
         let response = self
             .send_serialized(
                 Method::POST,

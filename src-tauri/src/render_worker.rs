@@ -25,11 +25,11 @@ const REFUSED_RETRY_LIMIT: Duration = Duration::from_secs(6 * 60 * 60);
 /// One that could not be asked may be back any minute.
 const UNREACHABLE_RETRY_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// While waiting, how often to look for a change here that makes asking again worthwhile.
-const CHANGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const CHANGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const HEADER_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const ACK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const CONTROL_WAIT_LIMIT: Duration = Duration::from_secs(30);
-const STOP_POLL: Duration = Duration::from_millis(100);
+pub(crate) const STOP_POLL: Duration = Duration::from_millis(100);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
 const STALL_LIMIT: Duration = Duration::from_secs(60);
 const MAX_RENDER_INPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -41,6 +41,7 @@ fn canonical_sha256(value: &serde_json::Value) -> String {
     format!("{:x}", Sha256::digest(&bytes))
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct RenderSignals<'a> {
     pub cancelled: &'a AtomicBool,
     pub paused: &'a AtomicBool,
@@ -48,11 +49,11 @@ pub(crate) struct RenderSignals<'a> {
 }
 
 impl<'a> RenderSignals<'a> {
-    fn over(&self) -> bool {
+    pub(crate) fn over(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.ended.load(Ordering::Acquire)
     }
 
-    fn stop_work(&self) -> bool {
+    pub(crate) fn stop_work(&self) -> bool {
         self.over() || self.paused.load(Ordering::Acquire)
     }
 }
@@ -229,7 +230,8 @@ struct RenderWorkerAdmissionRequest<'a> {
     engine_digest: &'a str,
     conformance_reported_at: String,
     software_renderer: bool,
-    gpu_memory_bytes: Option<u64>,
+    /// Bytes as a decimal string, the only form the server takes.
+    gpu_memory_bytes: Option<String>,
     codecs: Vec<String>,
 }
 
@@ -243,11 +245,11 @@ pub(crate) struct RenderWorkerClient {
 
 /// The server's origin, by the rule every other connection follows: HTTPS anywhere, or plain
 /// HTTP on the home network.
-fn server_origin(base: Url) -> Result<Url, String> {
+pub(crate) fn server_origin(base: Url) -> Result<Url, String> {
     crate::connection::normalize_server(normalize_origin(base).as_str())
 }
 
-async fn unless_stopped_render<T>(
+pub(crate) async fn unless_stopped_render<T>(
     signals: &RenderSignals<'_>,
     work: impl std::future::Future<Output = T>,
 ) -> Option<T> {
@@ -380,7 +382,8 @@ impl RenderWorkerClient {
             .iter()
             .filter_map(|gpu| gpu.vram_bytes)
             .max()
-            .or(profile.unified_memory_bytes);
+            .or(profile.unified_memory_bytes)
+            .map(|bytes| bytes.to_string());
         let software_renderer = profile.gpus.is_empty();
         let codecs: Vec<String> = profile
             .hardware_encoders
@@ -909,90 +912,6 @@ async fn monitor_spawned_command(
     }
 }
 
-async fn run_monitored_command(
-    mut cmd: std::process::Command,
-    signals: OpSignals<'_>,
-) -> Result<(), String> {
-    if signals.stop_work() {
-        return Err("worker_cancelled".into());
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let (child, tree) = crate::process_tree::spawn_attached(&mut cmd)
-        .map_err(|_| "render_execution_failed".to_owned())?;
-    monitor_spawned_command(child, tree, signals).await
-}
-
-async fn execute_studio_render(
-    claim: &RenderClaim,
-    workspace: &Path,
-    ffmpeg_path: &Path,
-    input_path: &Path,
-    signals: OpSignals<'_>,
-) -> Result<(std::path::PathBuf, String), String> {
-    let input_opts: Vec<String> = claim
-        .settings
-        .get("inputOptions")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let output_opts: Vec<String> = claim
-        .settings
-        .get("outputOptions")
-        .or_else(|| claim.settings.get("ffmpegArgs"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .ok_or("render_settings_invalid")?;
-    if output_opts.is_empty() {
-        return Err("render_settings_invalid".into());
-    }
-    let format = crate::transcode_args::OutputFormat::from_studio(
-        claim.settings.get("format").and_then(|v| v.as_str()),
-        &claim.kind,
-    )?;
-    let (validated_in, validated_out) =
-        crate::transcode_args::validate_split_for_format(&input_opts, &output_opts, format)
-            .map_err(|_| "render_settings_invalid".to_owned())?;
-    let output_path = workspace.join(format!("output.{}", format.extension()));
-    let pass_log = workspace.join("pass");
-    let args = crate::transcode_args::ffmpeg_args_with_format(
-        input_path,
-        &output_path,
-        &pass_log,
-        &validated_in,
-        &validated_out,
-        crate::transcode_args::Pass::Only,
-        format,
-    );
-    let mut cmd = std::process::Command::new(ffmpeg_path);
-    cmd.args(&args)
-        .current_dir(workspace)
-        .env_clear()
-        .env("LANG", "C")
-        .env("TMPDIR", workspace)
-        .env("TMP", workspace)
-        .env("TEMP", workspace);
-    if let Some(tools) = ffmpeg_path.parent() {
-        cmd.env("PATH", tools);
-    }
-    #[cfg(windows)]
-    cmd.env(
-        "SystemRoot",
-        crate::windows_protection::system_root().map_err(|_| "render_execution_failed")?,
-    );
-    run_monitored_command(cmd, signals).await?;
-    Ok((output_path, format.content_type().into()))
-}
-
 async fn execute_pro_gpu_operation(
     claim: &RenderClaim,
     data: &Path,
@@ -1178,13 +1097,11 @@ async fn execute_pro_gpu_operation(
     Ok((output_path, content_type.into()))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_operation(
     client: &RenderWorkerClient,
     claim: &RenderClaim,
     data: &Path,
     workspace: &Path,
-    pack_ffmpeg: Option<&Path>,
     profile: &DesktopHardwareProfile,
     admitted_generation: Option<&str>,
     signals: &RenderSignals<'_>,
@@ -1235,7 +1152,6 @@ async fn execute_operation(
         claim,
         data,
         workspace,
-        pack_ffmpeg,
         profile,
         admitted_generation,
         op_signals,
@@ -1253,13 +1169,11 @@ async fn execute_operation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_operation_body(
     client: &RenderWorkerClient,
     claim: &RenderClaim,
     data: &Path,
     workspace: &Path,
-    pack_ffmpeg: Option<&Path>,
     profile: &DesktopHardwareProfile,
     admitted_generation: Option<&str>,
     op_signals: OpSignals<'_>,
@@ -1359,32 +1273,6 @@ async fn execute_operation_body(
     };
 
     let rendered = match claim.kind.as_str() {
-        "studio_export" | "studio_preview" => {
-            if op_signals.stop_work() {
-                return;
-            }
-            let _lease_guard;
-            let ffmpeg_path = if let Some(path) = pack_ffmpeg {
-                path.to_path_buf()
-            } else if let Some(leased) = crate::transcode_runner::locate_host_ffmpeg_leased() {
-                let path = leased.path.clone();
-                _lease_guard = leased;
-                path
-            } else {
-                let _ = control_wait(
-                    op_signals,
-                    client.fail(
-                        &claim.operation_id,
-                        &claim.claim_token,
-                        "render_ffmpeg_unavailable",
-                        Some("No verified FFmpeg binary is available on this desktop"),
-                    ),
-                )
-                .await;
-                return;
-            };
-            execute_studio_render(claim, workspace, &ffmpeg_path, &input_path, op_signals).await
-        }
         "restoration" | "restoration_preview" | "quick_edit" => {
             execute_pro_gpu_operation(
                 claim,
@@ -1419,14 +1307,10 @@ async fn execute_operation_body(
         .first()
         .and_then(|cp| cp.get("chunkKey"))
         .and_then(|v| v.as_str())
-        .unwrap_or(if claim.kind == "studio_export" {
-            "whole-export"
-        } else {
-            "chunk-0"
-        })
+        .unwrap_or("chunk-0")
         .to_owned();
 
-    if claim.kind != "studio_export" && !claim.checkpoints.is_empty() {
+    if !claim.checkpoints.is_empty() {
         for (idx, cp) in claim.checkpoints.iter().enumerate() {
             if op_signals.stop_work() {
                 return;
@@ -1498,7 +1382,7 @@ async fn execute_operation_body(
     if op_signals.stop_work() {
         return;
     }
-    if claim.kind != "studio_export" && !claim.checkpoints.is_empty() {
+    if !claim.checkpoints.is_empty() {
         if let Some(cp) = claim.checkpoints.first() {
             let seq = cp.get("sequence").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let chunk_key = cp
@@ -1590,7 +1474,7 @@ async fn execute_operation_body(
 }
 
 /// The pause after the `failures`th failure in a row to be admitted or to claim: it doubles each time.
-fn retry_after(failures: u32, refused: bool) -> Duration {
+pub(crate) fn retry_after(failures: u32, refused: bool) -> Duration {
     let limit = if refused {
         REFUSED_RETRY_LIMIT
     } else {
@@ -1602,7 +1486,7 @@ fn retry_after(failures: u32, refused: bool) -> Duration {
 }
 
 /// Whether someone said no, rather than the server not answering or being busy.
-fn is_refusal(code: &str) -> bool {
+pub(crate) fn is_refusal(code: &str) -> bool {
     !(code.ends_with("_interrupted")
         || code.starts_with("server_http_5")
         || matches!(
@@ -1620,7 +1504,7 @@ fn shared_kinds(own: &[String], offered: &[String], scopes: &[String]) -> Vec<St
 }
 
 /// Waits out `pause`, ending early when the worker stops or `changed` says something new is here.
-async fn wait_to_retry(
+pub(crate) async fn wait_to_retry(
     pause: Duration,
     check_every: Duration,
     signals: &RenderSignals<'_>,
@@ -1644,15 +1528,10 @@ async fn wait_to_retry(
     false
 }
 
-/// The job kinds this computer can run now, and the engine it names itself by.
-fn render_kinds_and_digest(
-    profile: &DesktopHardwareProfile,
-    has_ffmpeg: bool,
-) -> (Vec<String>, String) {
+/// The Pro GPU job kinds this computer can run now, and the engine it names itself by. Studio
+/// exports are `studio_renderer`'s.
+fn render_kinds_and_digest(profile: &DesktopHardwareProfile) -> (Vec<String>, String) {
     let mut kinds: Vec<String> = Vec::new();
-    if has_ffmpeg {
-        kinds.extend(["studio_export", "studio_preview"].map(str::to_owned));
-    }
     if profile.pro_gpu_pack.installed {
         kinds.extend(
             ["restoration", "restoration_preview", "quick_edit"]
@@ -1678,14 +1557,11 @@ fn render_kinds_and_digest(
 async fn admit(
     worker: &WorkerTransport,
     profile: &DesktopHardwareProfile,
-    has_pack_ffmpeg: bool,
 ) -> Result<(RenderWorkerClient, Vec<String>), String> {
     const NOTHING: &str = "render_worker_nothing_to_claim";
     let (http, base) = worker.transcode_upload_target("").await?;
     let base = server_origin(base)?;
-    let has_ffmpeg =
-        has_pack_ffmpeg || crate::transcode_runner::locate_host_ffmpeg_leased().is_some();
-    let (own, engine_digest) = render_kinds_and_digest(profile, has_ffmpeg);
+    let (own, engine_digest) = render_kinds_and_digest(profile);
     if own.is_empty() {
         return Err(NOTHING.into());
     }
@@ -1697,7 +1573,7 @@ async fn admit(
         .or(profile.unified_memory_bytes);
     let own_refs: Vec<&str> = own.iter().map(String::as_str).collect();
     let admission = worker
-        .render_admission(vram, Some(2), Some(&engine_digest), &own_refs)
+        .render_admission(vram, Some(2), Some(&engine_digest), &own_refs, None)
         .await?;
     if shared_kinds(&own, &admission.kinds, &[]).is_empty() {
         return Err(NOTHING.into());
@@ -1714,12 +1590,15 @@ async fn admit(
 }
 
 /// Admits Desktop as a `render-worker` when `renderAdmission` is advertised by the server, and
-/// claims/executes queued `MediaOperation` jobs until cancelled or ended.
+/// claims/executes queued Pro GPU `MediaOperation` jobs until cancelled or ended.
+///
+/// `turn` is held from each request for a session until that session is given up: the server knows
+/// this computer as one render worker, so a second session would end the first (`studio_renderer`).
 pub(crate) async fn run(
     worker: &WorkerTransport,
     data: &Path,
     mut profile: DesktopHardwareProfile,
-    pack_ffmpeg: Option<std::path::PathBuf>,
+    turn: &tokio::sync::Mutex<()>,
     signals: RenderSignals<'_>,
 ) {
     let generation = |profile: &DesktopHardwareProfile| {
@@ -1729,7 +1608,7 @@ pub(crate) async fn run(
             &profile.architecture,
         )
     };
-    let mut client: Option<RenderWorkerClient> = None;
+    let mut client: Option<(RenderWorkerClient, tokio::sync::MutexGuard<'_, ()>)> = None;
     let mut admitted_generation = generation(&profile);
     let mut kinds: Vec<String> = Vec::new();
     let mut failures = 0u32;
@@ -1749,12 +1628,16 @@ pub(crate) async fn run(
             if let Some(updated) = crate::hardware_profile::probe_live_installed() {
                 profile = updated;
             }
-            match admit(worker, &profile, pack_ffmpeg.is_some()).await {
+            let Some(held) = unless_stopped_render(&signals, turn.lock()).await else {
+                continue;
+            };
+            match admit(worker, &profile).await {
                 Ok((admitted, shared)) => {
-                    client = Some(admitted);
+                    client = Some((admitted, held));
                     kinds = shared;
                 }
                 Err(code) => {
+                    drop(held);
                     failures = failures.saturating_add(1);
                     let pause = retry_after(failures, is_refusal(&code));
                     let changed = || generation(&profile) != admitted_generation;
@@ -1765,7 +1648,7 @@ pub(crate) async fn run(
                 }
             }
         }
-        let Some(active) = client.as_ref() else {
+        let Some((active, _)) = client.as_ref() else {
             continue;
         };
 
@@ -1817,7 +1700,6 @@ pub(crate) async fn run(
                     &claim,
                     data,
                     &workspace,
-                    pack_ffmpeg.as_deref(),
                     &profile,
                     admitted_generation.as_deref(),
                     &signals,
@@ -2237,13 +2119,12 @@ mod tests {
             "quick_edit",
             "studio_export",
         ]);
-        let (own, _) = render_kinds_and_digest(&test_profile(), true);
-        assert_eq!(shared_kinds(&own, &offered, &[]), ["studio_export"]);
-        assert!(shared_kinds(&own, &offered, &list(&["restoration"])).is_empty());
-        assert!(render_kinds_and_digest(&test_profile(), false).0.is_empty());
+        // Exports are never this loop's, whatever the server offers.
+        assert!(render_kinds_and_digest(&test_profile()).0.is_empty());
         let mut with_pack = test_profile();
         with_pack.pro_gpu_pack.installed = true;
-        let (own, _) = render_kinds_and_digest(&with_pack, false);
+        let (own, _) = render_kinds_and_digest(&with_pack);
+        assert!(shared_kinds(&own, &offered, &list(&["studio_export"])).is_empty());
         assert_eq!(
             shared_kinds(&own, &offered, &list(&["restoration", "quick_edit"])),
             ["restoration", "quick_edit"]

@@ -212,6 +212,7 @@ pub(crate) fn labels(status: &SetupStatus, connected: bool) -> Labels {
                 Some("metered_network") => "waiting for unmetered network",
                 Some("network_unknown") => "checking network",
                 Some("memory_low") => "waiting for memory",
+                Some("studio_export_running") => "waiting for a Studio export",
                 Some("memory_unknown") => "checking memory",
                 Some("system_resumed") => "rechecking after sleep",
                 Some("worker_policy_required") => "turned off on your server",

@@ -696,6 +696,20 @@ fn fits_together(needs: &[(bool, u64, Option<u64>)]) -> bool {
     })
 }
 
+/// FD-107: whether a Studio export here fits in memory beside the models that need `needs`.
+fn fits_beside_export(
+    mut needs: Vec<(bool, u64, Option<u64>)>,
+    hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
+) -> bool {
+    // ponytail: an export's own use of a graphics card's memory is not counted; nothing reports it.
+    needs.push((
+        false,
+        crate::studio_renderer::working_memory(hardware_profile.system_memory_bytes).unwrap_or(0),
+        hardware_profile.usable_memory_bytes(crate::provider_selection::CPU),
+    ));
+    fits_together(&needs)
+}
+
 /// FD-100: which workloads are loaded together, in the order the server offered them. All of
 /// them when they fit; otherwise two at a time where two fit, else one, each set put away before
 /// the next is loaded.
@@ -1359,7 +1373,7 @@ async fn wait_for_capacity_with<F: Future<Output = Result<(), String>>>(
             .await
             .map_err(|_| "resource_status_unavailable")?;
         check_cancel(&progress.cancelled)?;
-        let Some(reason) = status.refusal_while_loaded() else {
+        let Some(reason) = status.refusal_for_models() else {
             return Ok(());
         };
         progress.set("paused", Some(reason.into()));
@@ -1573,7 +1587,7 @@ async fn resource_loss(clock: &WakeClock) -> String {
         }
         match tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast).await {
             Ok(status) => {
-                if let Some(reason) = status.refusal_while_loaded() {
+                if let Some(reason) = status.refusal_for_models() {
                     return reason.into();
                 }
             }
@@ -2002,7 +2016,7 @@ impl DirectWatch {
                     break;
                 }
                 if let Ok(status) = tokio::task::spawn_blocking(sample_fast).await {
-                    if let Some(reason) = status.refusal_while_loaded() {
+                    if let Some(reason) = status.refusal_for_models() {
                         watch_reason
                             .lock()
                             .unwrap()
@@ -2692,8 +2706,26 @@ async fn prepare_on(
         });
     let render_admission_enabled = caps.render_admission;
     let pack_ffmpeg = installed.ffmpeg();
-    let render_pack_ffmpeg = pack_ffmpeg.as_ref().and_then(|f| f.check().ok());
-    let (outcome, (), ()) = tokio::join!(
+    crate::resource_policy::models_fit_beside_export(false);
+    // FD-107: in the app itself, whichever runtime pack is in use. Without it, or on a computer
+    // with too little memory for an export, the server is never asked for one.
+    let studio_memory =
+        crate::studio_renderer::working_memory(render_hw_profile.system_memory_bytes);
+    let studio_renderer = match studio_memory.filter(|_| render_admission_enabled) {
+        Some(memory) => {
+            let bundle = paths.bundle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::studio_renderer::Renderer::locate(&bundle)
+            })
+            .await
+            .ok()
+            .flatten()
+            .map(|renderer| (renderer, memory))
+        }
+        None => None,
+    };
+    let render_turn = tokio::sync::Mutex::new(());
+    let (outcome, (), (), ()) = tokio::join!(
         async {
             let outcome = serve(
                 worker.clone(),
@@ -2716,7 +2748,20 @@ async fn prepare_on(
                     &worker,
                     &paths.data,
                     render_hw_profile,
-                    render_pack_ffmpeg,
+                    &render_turn,
+                    render_signals,
+                )
+                .await;
+            }
+        },
+        async {
+            if let Some((renderer, memory)) = studio_renderer {
+                crate::studio_renderer::run(
+                    &worker,
+                    &paths.data,
+                    renderer,
+                    memory,
+                    &render_turn,
                     render_signals,
                 )
                 .await;
@@ -2918,7 +2963,7 @@ async fn check_probe_gate(
         return Some(ProbeInterrupt::Paused("user_paused".into()));
     }
     if let Ok(status) = tauri::async_runtime::spawn_blocking(sample_fast).await {
-        if let Some(reason) = status.refusal_while_loaded() {
+        if let Some(reason) = status.refusal_for_models() {
             return Some(ProbeInterrupt::Paused(reason.into()));
         }
     }
@@ -2936,7 +2981,7 @@ async fn wait_resource_refusal(
 ) -> &'static str {
     loop {
         if let Ok(status) = tauri::async_runtime::spawn_blocking(sample_fast).await {
-            if let Some(reason) = status.refusal_while_loaded() {
+            if let Some(reason) = status.refusal_for_models() {
                 return reason;
             }
         }
@@ -3991,6 +4036,13 @@ async fn serve(
             }
         }
         loop {
+            crate::resource_policy::models_fit_beside_export(fits_beside_export(
+                waves[wave]
+                    .iter()
+                    .map(|&index| wave_need(&direct_groups[index], &hardware_profile))
+                    .collect(),
+                &hardware_profile,
+            ));
             wait_for_capacity(&progress, || worker.maintain_session()).await?;
             progress.set("starting-worker", None);
             let wave_groups: Vec<_> = waves[wave]
@@ -5138,7 +5190,7 @@ async fn serve(
                 }
                 // The models are loaded: only power and network can refuse now. Memory was checked
                 // at admission, and this process's own models must not count against its floor.
-                if let Some(reason) = resources.refusal_while_loaded() {
+                if let Some(reason) = resources.refusal_for_models() {
                     // Release model memory before waiting, otherwise the warm process can prevent recovery.
                     predictor.stop()?;
                     progress.set("paused", Some(reason.into()));
