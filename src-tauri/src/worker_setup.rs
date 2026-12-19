@@ -876,28 +876,45 @@ fn llama_cannot_run(
 }
 const LLAMA_WORKS: u32 = u32::MAX;
 
-/// Memory the tasks share: on a graphics card with its own memory, no more than the card holds,
-/// however much the computer has free. `accelerated`: whether any of the work runs there.
-fn task_memory(
-    accelerated: bool,
+/// Memory left for the tasks once these models are loaded, and what the largest of them takes.
+/// Those on a graphics card with its own memory fill that, the others the computer's; there is
+/// only as much for a task as where there is least.
+fn task_memory<'a>(
+    models: impl Iterator<Item = &'a crate::model_catalogue::ApprovedProfile>,
     free_memory: Option<u64>,
     hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
-    installed: &crate::provider_selection::Runtimes,
-) -> Option<u64> {
-    let vram = installed
-        .accelerated()
-        .filter(|_| accelerated)
-        .and_then(|runtime| hardware_profile.discrete_gpu_vram_for_provider(runtime.provider()));
-    free_memory.map(|free| vram.map_or(free, |vram| free.min(vram)))
+) -> (Option<u64>, u64) {
+    // Profiles that share a cache are one model.
+    let mut needs = std::collections::BTreeMap::new();
+    for profile in models {
+        let card = hardware_profile.discrete_gpu_vram_for_provider(profile.provider());
+        let need = needs.entry(profile.cache_identity()).or_insert((card, 0));
+        need.1 = need.1.max(profile.minimum_memory());
+    }
+    let (mut card, mut on_card, mut beside) = (None, 0u64, 0u64);
+    for (vram, need) in needs.values() {
+        match vram {
+            Some(vram) => {
+                card = Some(*vram);
+                on_card += need;
+            }
+            None => beside += need,
+        }
+    }
+    let left = free_memory.map(|free| {
+        let left = free.saturating_sub(beside);
+        card.map_or(left, |vram| left.min(vram.saturating_sub(on_card)))
+    });
+    (left, needs.values().map(|need| need.1).max().unwrap_or(0))
 }
 fn local_limit(
     accelerated: bool,
     cores: usize,
-    available_memory: Option<u64>,
+    memory_left: Option<u64>,
     model_memory: u64,
 ) -> (u32, &'static str) {
     let per_task = (model_memory / 4).max(256 * 1024 * 1024);
-    let by_memory = available_memory.map_or(1, |free| free.saturating_sub(model_memory) / per_task);
+    let by_memory = memory_left.map_or(1, |left| left / per_task);
     let (by_device, device) = if accelerated {
         (8, "graphics")
     } else {
@@ -4294,12 +4311,6 @@ async fn serve(
                 .iter()
                 .filter_map(|key| key.split(':').next().map(str::to_owned))
                 .collect();
-            let max_model_memory = wave_groups
-                .iter()
-                .flatten()
-                .map(|profile| profile.minimum_memory())
-                .max()
-                .unwrap_or(0);
             let accelerated = wave_groups
                 .iter()
                 .flatten()
@@ -4309,12 +4320,13 @@ async fn serve(
                 .await
                 .ok()
                 .and_then(|status| status.available_memory);
-            let free_memory = task_memory(accelerated, free_memory, &hardware_profile, &installed);
+            let (memory_left, max_model_memory) =
+                task_memory(wave_groups.iter().flatten(), free_memory, &hardware_profile);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
             } else {
-                local_limit(accelerated, cores, free_memory, max_model_memory)
+                local_limit(accelerated, cores, memory_left, max_model_memory)
             };
             let local = local_limits.0;
             let live_at_once = Arc::new(AtomicUsize::new(1));
@@ -5216,12 +5228,6 @@ async fn serve(
             }
             return Err(failure);
         }
-        let mut memory_by_cache = std::collections::BTreeMap::new();
-        for (profile, cache) in accepted_profiles.iter().zip(&accepted_caches) {
-            let memory = memory_by_cache.entry(cache).or_insert(0u64);
-            *memory = (*memory).max(profile.minimum_memory());
-        }
-        let max_model_memory: u64 = memory_by_cache.values().copied().max().unwrap_or(0);
         // For choosing how many tasks to run at once: which tasks are ready, and whether any
         // runs on a graphics card or neural engine.
         let ready: std::collections::BTreeSet<String> = accepted_profiles
@@ -5235,6 +5241,7 @@ async fn serve(
         let cancelled = progress.cancelled.clone();
         // For qualifying again later with the models still loaded (`renew_loaded`).
         let (loaded_profiles, loaded_caches) = (accepted_profiles.clone(), accepted_caches.clone());
+        let models = accepted_profiles.clone();
         let cache = tauri::async_runtime::spawn_blocking(move || {
             crate::model_catalogue::shared_cache(
                 &accepted_profiles,
@@ -5284,12 +5291,13 @@ async fn serve(
                 .await
                 .ok()
                 .and_then(|status| status.available_memory);
-            let free_memory = task_memory(accelerated, free_memory, &hardware_profile, &installed);
+            let (memory_left, max_model_memory) =
+                task_memory(models.iter(), free_memory, &hardware_profile);
             let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
             let local_limits = if max_speed_file(&paths.data).exists() {
                 max_speed_limit(accelerated, cores)
             } else {
-                local_limit(accelerated, cores, free_memory, max_model_memory)
+                local_limit(accelerated, cores, memory_left, max_model_memory)
             };
             let local = local_limits.0;
             let mut at_once = match several_leases {
@@ -8078,14 +8086,14 @@ mod tests {
     fn the_number_of_tasks_at_once_follows_the_server_and_this_computers_limits() {
         const GB: u64 = 1024 * 1024 * 1024;
         // The processor: one task, or two with eight cores, memory allowing.
-        assert_eq!(local_limit(false, 4, Some(32 * GB), 2 * GB).0, 1);
-        assert_eq!(local_limit(false, 8, Some(32 * GB), 2 * GB).0, 2);
-        assert_eq!(local_limit(false, 16, Some(32 * GB), 2 * GB).0, 2);
+        assert_eq!(local_limit(false, 4, Some(30 * GB), 2 * GB).0, 1);
+        assert_eq!(local_limit(false, 8, Some(30 * GB), 2 * GB).0, 2);
+        assert_eq!(local_limit(false, 16, Some(30 * GB), 2 * GB).0, 2);
         // A graphics card or neural engine: up to eight, by the memory that is free beside
         // the models (2 GB of models: half a gigabyte of working memory for each task).
-        assert_eq!(local_limit(true, 8, Some(32 * GB), 2 * GB).0, 8);
-        assert_eq!(local_limit(true, 8, Some(3 * GB), 2 * GB).0, 2);
-        assert_eq!(local_limit(true, 8, Some(GB), 2 * GB).0, 1);
+        assert_eq!(local_limit(true, 8, Some(30 * GB), 2 * GB).0, 8);
+        assert_eq!(local_limit(true, 8, Some(GB), 2 * GB).0, 2);
+        assert_eq!(local_limit(true, 8, Some(0), 2 * GB).0, 1);
         // Free memory that can't be read is one task.
         assert_eq!(local_limit(true, 8, None, 2 * GB).0, 1);
 
@@ -8144,14 +8152,73 @@ mod tests {
     }
 
     #[test]
+    fn every_loaded_model_counts_towards_the_memory_left_for_tasks() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        const CUDA: &str = "CUDAExecutionProvider";
+        let source = "f2c451a6bf71ca3f3aec986e07f0852937268e2f";
+        let model = |name: &str, provider: &str, need: u64| {
+            let cpu = crate::provider_selection::CPU;
+            let found = crate::model_catalogue::setup_profiles(name, source, cpu).unwrap();
+            found[0].twin(provider, need * GB)
+        };
+        let mut computer = crate::hardware_profile::DesktopHardwareProfile {
+            schema_version: 1,
+            platform: "linux".into(),
+            architecture: "x86_64".into(),
+            cpu_model: None,
+            cpu_cores: 8,
+            system_memory_bytes: 64 * GB,
+            unified_memory_bytes: None,
+            gpus: vec![crate::hardware_profile::DesktopGpuInfo {
+                vendor: crate::hardware_profile::DesktopGpuVendor::Nvidia,
+                name: "test".into(),
+                vram_bytes: Some(12 * GB),
+                integrated: false,
+                driver_version: None,
+                backend: crate::hardware_profile::DesktopGpuBackend::Cuda,
+                compute_capability: None,
+            }],
+            installed_engines: vec![CUDA.into()],
+            pro_gpu_pack: Default::default(),
+            hardware_encoders: vec![],
+            runtime_epoch: None,
+            catalogue_epoch: None,
+            reported_at: String::new(),
+            nvidia_card: None,
+        };
+        let three = |provider| {
+            ["ViT-B-32__openai", "PP-OCRv5_mobile", "buffalo_s"]
+                .map(|name| model(name, provider, 4))
+        };
+        // Three 4 GB models fill a 12 GB card, however much the computer has free: one task.
+        let full = task_memory(three(CUDA).iter(), Some(32 * GB), &computer);
+        assert_eq!(full, (Some(0), 4 * GB));
+        assert_eq!(local_limit(true, 8, full.0, full.1), (1, "memory"));
+        // One of them leaves the card room for eight.
+        let one = task_memory(three(CUDA)[..1].iter(), Some(32 * GB), &computer);
+        assert_eq!(one, (Some(8 * GB), 4 * GB));
+        assert_eq!(local_limit(true, 8, one.0, one.1), (8, "graphics"));
+        // A model on the processor takes nothing from the card, but must leave its tasks room.
+        let mut mixed = three(CUDA).to_vec();
+        mixed[2] = model("buffalo_s", crate::provider_selection::CPU, 4);
+        let left = |free| task_memory(mixed.iter(), Some(free), &computer).0;
+        assert_eq!(left(32 * GB), Some(4 * GB));
+        assert_eq!(left(5 * GB), Some(GB));
+        // Without a card of its own everything shares the computer's memory.
+        computer.gpus.clear();
+        let shared = task_memory(three(CUDA).iter(), Some(16 * GB), &computer);
+        assert_eq!(shared, (Some(4 * GB), 4 * GB));
+    }
+
+    #[test]
     fn the_status_names_what_sets_the_number_of_tasks_at_once() {
         const GB: u64 = 1024 * 1024 * 1024;
         // The device, or free memory when that allows fewer.
-        assert_eq!(local_limit(true, 8, Some(32 * GB), 2 * GB), (8, "graphics"));
-        assert_eq!(local_limit(true, 8, Some(3 * GB), 2 * GB), (2, "memory"));
+        assert_eq!(local_limit(true, 8, Some(30 * GB), 2 * GB), (8, "graphics"));
+        assert_eq!(local_limit(true, 8, Some(GB), 2 * GB), (2, "memory"));
         assert_eq!(local_limit(true, 8, None, 2 * GB), (1, "memory"));
         assert_eq!(
-            local_limit(false, 8, Some(32 * GB), 2 * GB),
+            local_limit(false, 8, Some(30 * GB), 2 * GB),
             (2, "processor")
         );
         let limits =
