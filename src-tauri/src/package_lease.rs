@@ -51,7 +51,7 @@ fn metadata(candidate: &Path, name: &str, file: &File) -> Result<(), String> {
     Ok(())
 }
 fn open(candidate: &Path, name: &str, initialize: bool) -> Result<File, String> {
-    crate::native_runtime::absolute_directory(candidate)?;
+    crate::native_runtime::unlinked_directory(candidate)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

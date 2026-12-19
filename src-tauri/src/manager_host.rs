@@ -327,7 +327,7 @@ fn protect_profile_parents(config: &Configuration) -> Result<Vec<fs::File>, Stri
 }
 pub(crate) fn validate_paths(candidate: &Path, state: &Path, data: &Path) -> Result<(), String> {
     for path in [state, data] {
-        crate::native_runtime::absolute_directory(
+        crate::native_runtime::unlinked_directory(
             path.parent().ok_or("native_manager_config_invalid")?,
         )?;
         if path.file_name().is_none()
@@ -340,7 +340,7 @@ pub(crate) fn validate_paths(candidate: &Path, state: &Path, data: &Path) -> Res
             return Err("native_manager_config_invalid".into());
         }
         if path.exists() {
-            crate::native_runtime::absolute_directory(path)?;
+            crate::native_runtime::unlinked_directory(path)?;
         }
     }
     if data.starts_with(state) || state.starts_with(data) {

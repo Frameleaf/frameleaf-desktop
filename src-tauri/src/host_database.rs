@@ -37,7 +37,7 @@ impl Reference {
     fn identities(paths: &[PathBuf; 5]) -> Result<[String; 5], String> {
         let mut result = Vec::new();
         for path in paths {
-            crate::native_runtime::absolute_directory(path)?;
+            crate::native_runtime::unlinked_directory(path)?;
             let directory = Dir::from_std_file(crate::host_storage::directory(path)?);
             #[cfg(unix)]
             {

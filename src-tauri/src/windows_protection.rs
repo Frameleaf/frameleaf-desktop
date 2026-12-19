@@ -122,88 +122,6 @@ fn safe_acl(owner: &[u8], acl: &[u8], trusted: &[Vec<u8>], ancestor: bool) -> bo
     true
 }
 
-/// Private state rejects foreign read grants too, including grants inherited by descendants.
-fn private_acl(owner: &[u8], acl: &[u8], expected_owner: &[u8], trusted: &[Vec<u8>]) -> bool {
-    if owner != expected_owner || !safe_acl(owner, acl, trusted, false) {
-        return false;
-    }
-    let count = usize::from(u16::from_le_bytes([acl[4], acl[5]]));
-    let mut cursor = 8;
-    for _ in 0..count {
-        let size = usize::from(u16::from_le_bytes([acl[cursor + 2], acl[cursor + 3]]));
-        let ace = &acl[cursor..cursor + size];
-        // Foreign inherit-only read grants would expose newly created descendants too.
-        if ace[0] == 0
-            && u32::from_le_bytes(ace[4..8].try_into().unwrap()) != 0
-            && !trusted.iter().any(|sid| sid == &ace[8..])
-        {
-            return false;
-        }
-        cursor += size;
-    }
-    true
-}
-/// The host's state directory, as admission meets it: the admitted directory itself, or the
-/// one directly inside an admitted profile root. Nowhere deeper.
-fn state_directory(depth: usize, name: Option<&std::ffi::OsStr>) -> bool {
-    depth <= 1
-        && name
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("state"))
-}
-/// The photo library: originals, thumbnails and encoded video, several files per photo, so its
-/// size has no bound. It is the `media` directory directly inside the state directory, and
-/// only that one: a `media` anywhere else is state like any other.
-fn library_directory(parent_is_state: bool, name: Option<&std::ffi::OsStr>) -> bool {
-    parent_is_state
-        && name
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("media"))
-}
-/// How many entries admission opens and inspects in full: everything outside the library,
-/// and separately the library's first entries.
-const INVENTORY_LIMIT: usize = 100_000;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Walk {
-    /// Open this entry and inspect its owner and ACL; anything but private refuses.
-    Inspect,
-    /// A library entry past the limit: decide from its directory listing. See `listed_entry`.
-    Listed,
-    /// More state outside the library than this app writes: refuse, as before.
-    Refuse,
-}
-/// What admission does with the `count`th entry (from one) of its kind. Enumeration never
-/// stops and does not depend on the clock or the disk: a library's size alone must never
-/// leave it unstartable, and no part of it is skipped.
-fn walk_step(library: bool, count: usize) -> Walk {
-    if count <= INVENTORY_LIMIT {
-        Walk::Inspect
-    } else if library {
-        Walk::Listed
-    } else {
-        Walk::Refuse
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Listed {
-    /// A reparse point, or neither file nor directory: refuse, without opening it.
-    Refuse,
-    /// Open and inspect it like any entry, then look inside: a loose directory would expose
-    /// everything in it and let another account replace what is inside.
-    Directory,
-    /// An ordinary file: its own ACL is the one thing left unread past the limit.
-    File,
-}
-/// A library entry past the limit, from the attributes its directory listing already holds.
-fn listed_entry(reparse: bool, directory: bool, file: bool) -> Listed {
-    if reparse || directory == file {
-        Listed::Refuse
-    } else if directory {
-        Listed::Directory
-    } else {
-        Listed::File
-    }
-}
 #[cfg(windows)]
 mod user;
 #[cfg(windows)]
@@ -328,7 +246,6 @@ mod native {
         }
         Ok((owner, acl.to_vec(), control))
     }
-    /// Reuse the machine-code mutation policy; private user state applies a stricter read policy.
     fn descriptor(file: &File, ancestor: bool) -> Result<bool, String> {
         let (owner, acl, _) = security(file)?;
         let trusted = trusted_sids()?;
@@ -927,39 +844,6 @@ mod tests {
         value
     }
     #[test]
-    fn private_acl_requires_the_user_owner_and_refuses_even_readonly_foreign_grants() {
-        let user = sid(&[21, 1, 2, 3, 1001]);
-        let system = sid(&[18]);
-        let admins = sid(&[32, 544]);
-        let users = sid(&[32, 545]);
-        let trusted = vec![user.clone(), system.clone(), admins.clone()];
-        let entries = vec![
-            (0, 3, 0x001f01ff, user.clone()),
-            (0, 3, 0x001f01ff, system.clone()),
-            (0, 3, 0x001f01ff, admins),
-        ];
-        let good = acl(&entries);
-        assert!(private_acl(&user, &good, &user, &trusted));
-        assert!(!private_acl(&system, &good, &user, &trusted));
-        for mask in [1, 0x001200a9, 0x10000000] {
-            for flags in [0, 3, 8, 11, 16] {
-                let mut bad = entries.clone();
-                bad.push((0, flags, mask, users.clone()));
-                assert!(!private_acl(&user, &acl(&bad), &user, &trusted));
-            }
-        }
-        assert!(!private_acl(
-            &user,
-            &good[..good.len() - 1],
-            &user,
-            &trusted
-        ));
-        assert!(
-            safe_acl(&user, &acl(&[(0, 0, 0x001200a9, users)]), &trusted, false),
-            "machine code may remain publicly readable"
-        );
-    }
-    #[test]
     fn acl_allows_privileged_writers_and_public_readers_only() {
         let system = sid(&[18]);
         let admins = sid(&[32, 544]);
@@ -1047,62 +931,5 @@ mod tests {
             bad[offset] = value;
             assert!(!safe_acl(&system, &bad, &trusted, false), "offset {offset}");
         }
-    }
-    #[test]
-    fn only_media_directly_inside_the_state_directory_is_the_library() {
-        use std::ffi::OsStr;
-        let name = |name: &'static str| Some(OsStr::new(name));
-        // The admitted directory itself, or the one directly inside an admitted profile root.
-        for depth in [0, 1] {
-            for spelling in ["state", "State", "STATE"] {
-                assert!(state_directory(depth, name(spelling)));
-            }
-            for other in ["manager", "media", "state2", "home", ""] {
-                assert!(!state_directory(depth, name(other)), "{other}");
-            }
-            assert!(!state_directory(depth, None));
-        }
-        for depth in [2, 3, 40] {
-            assert!(!state_directory(depth, name("state")));
-        }
-        for spelling in ["media", "Media", "MEDIA"] {
-            assert!(library_directory(true, name(spelling)));
-            // Under `home`, `studio-work`, `database`, a restore target or Manager's folder.
-            assert!(!library_directory(false, name(spelling)));
-        }
-        for other in [
-            "database",
-            "checkpoints",
-            "secrets",
-            "home",
-            "media2",
-            "medi",
-            "media.json",
-            "",
-        ] {
-            assert!(!library_directory(true, name(other)), "{other}");
-        }
-        assert!(!library_directory(true, None));
-    }
-    #[test]
-    fn size_refuses_only_outside_the_library_and_nothing_in_it_is_skipped() {
-        for library in [false, true] {
-            for count in [1, 2, INVENTORY_LIMIT - 1, INVENTORY_LIMIT] {
-                assert_eq!(walk_step(library, count), Walk::Inspect);
-            }
-        }
-        for count in [INVENTORY_LIMIT + 1, INVENTORY_LIMIT * 50, usize::MAX] {
-            assert_eq!(walk_step(false, count), Walk::Refuse);
-            assert_eq!(walk_step(true, count), Walk::Listed);
-        }
-        // Past the limit: a junction or link always refuses, a directory is always opened
-        // and inspected, and only an ordinary file's own ACL goes unread.
-        for (directory, file) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(listed_entry(true, directory, file), Listed::Refuse);
-        }
-        assert_eq!(listed_entry(false, false, false), Listed::Refuse);
-        assert_eq!(listed_entry(false, true, true), Listed::Refuse);
-        assert_eq!(listed_entry(false, true, false), Listed::Directory);
-        assert_eq!(listed_entry(false, false, true), Listed::File);
     }
 }

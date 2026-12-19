@@ -134,7 +134,7 @@ pub(crate) fn verify_candidate(
     candidate: &Path,
     expected: &str,
 ) -> Result<crate::host_runtime::VerifiedHostRuntime, String> {
-    native_runtime::absolute_directory(candidate)?;
+    native_runtime::unlinked_directory(candidate)?;
     let raw = candidate_file(&candidate.join("manifest.json"), 16 * 1024 * 1024)?;
     let signature: [u8; 64] = candidate_file(&candidate.join("manifest.sig"), 64)?
         .try_into()
@@ -216,7 +216,7 @@ pub fn media_move_owner() -> Result<(), String> {
     {
         return Err("host_media_move_invalid".into());
     }
-    native_runtime::absolute_directory(&request.state)?;
+    native_runtime::unlinked_directory(&request.state)?;
     if request.decision.is_some() && request.reviewed_backup.is_some() {
         return Err("host_media_move_invalid".into());
     }

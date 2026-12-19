@@ -25,25 +25,13 @@ pub(crate) fn verify_file(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     crate::native_runtime::absolute_directory(path.parent().ok_or("model_path_invalid")?)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| "model_file_unavailable")?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != bytes {
+    // Links are followed: a model reached through a symlink or junction is still the model.
+    // Type and size are read from the opened file, so they describe the bytes that are hashed.
+    let mut file = fs::File::open(path).map_err(|_| "model_file_unavailable")?;
+    let meta = file.metadata().map_err(|_| "model_file_unavailable")?;
+    if !meta.is_file() || meta.len() != bytes {
         return Err("model_file_changed".into());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("model_link_forbidden".into());
-        }
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path).map_err(|_| "model_file_unavailable")?;
     let mut hash = Sha256::new();
     let mut count = 0u64;
     let mut buffer = [0; 65536];
@@ -70,16 +58,9 @@ pub(crate) fn verify_file(
 /// was downloaded (`verify_file`); a launch does not read them again (owner, 2026-11-23).
 pub(crate) fn check_file(path: &Path, bytes: u64) -> Result<(), String> {
     crate::native_runtime::absolute_directory(path.parent().ok_or("model_path_invalid")?)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| "model_file_unavailable")?;
+    let meta = fs::metadata(path).map_err(|_| "model_file_unavailable")?;
     if !meta.is_file() || meta.len() != bytes {
         return Err("model_file_changed".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("model_link_forbidden".into());
-        }
     }
     Ok(())
 }
@@ -88,14 +69,12 @@ fn partial_path(path: &Path, sha256: &str) -> PathBuf {
 }
 /// Open the kept partial for appending, or create it, and report how much it already holds.
 fn open_partial(partial: &Path) -> Result<(fs::File, u64), String> {
-    let existing = match fs::symlink_metadata(partial) {
-        Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
-            return Err("model_partial_invalid".into())
-        }
-        #[cfg(windows)]
-        Ok(meta) if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 => {
-            return Err("model_link_forbidden".into())
-        }
+    // A partial that is a link is replaced by a fresh file: the download never writes through it.
+    if fs::symlink_metadata(partial).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(partial).map_err(|_| "model_partial_invalid")?;
+    }
+    let existing = match fs::metadata(partial) {
+        Ok(meta) if !meta.is_file() => return Err("model_partial_invalid".into()),
         Ok(meta) => Some(meta),
         Err(_) => None,
     };
@@ -143,7 +122,7 @@ fn write_pinned(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), St
     }
     let temporary = partial_path(path, &digest);
     if let Ok(meta) = fs::symlink_metadata(&temporary) {
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if meta.is_dir() {
             return Err("model_partial_invalid".into());
         }
         fs::remove_file(&temporary).map_err(|_| "model_partial_invalid")?;
@@ -1043,6 +1022,20 @@ pub(crate) fn stored(name: &str, runtime: &str) -> bool {
 pub(crate) fn decisive(runtime: &str) -> bool {
     DECISIVE_RUNTIMES.contains(&runtime)
 }
+/// A directory that is not a symlink, junction or other reparse point.
+fn plain_directory(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
+        return false;
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+/// Every directory below `base`, down to and including `path`, is a plain directory.
+fn plain_between(base: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|directory| *directory != base)
+        .all(|directory| fs::symlink_metadata(directory).is_ok_and(|meta| plain_directory(&meta)))
+}
 /// A read-me file or a dotfile: never loaded, so it cannot change a model's output.
 fn non_deciding(name: &str) -> bool {
     crate::native_runtime::relative(name).is_ok()
@@ -1059,6 +1052,15 @@ fn drop_non_deciding_files(
     hashes: &serde_json::Map<String, serde_json::Value>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    // Migration deletes files, and nothing is deleted through a link: not through the model
+    // directory, nor its task or revision directory. The cache root may itself be relocated.
+    if !model
+        .ancestors()
+        .nth(3)
+        .is_some_and(|root| plain_between(root, model))
+    {
+        return Ok(());
+    }
     let receipt_path = model.join(".frameleaf-staged.json");
     let Ok(meta) = fs::symlink_metadata(&receipt_path) else {
         return Ok(());
@@ -1088,6 +1090,15 @@ fn drop_non_deciding_files(
             .iter()
             .all(|(name, hash)| old.get(name) == Some(hash))
     {
+        return Ok(());
+    }
+    // Nor through a link inside the model: checked for every file before any is removed.
+    if !extra.iter().all(|name| {
+        crate::native_runtime::relative(name)
+            .ok()
+            .and_then(|relative| model.join(relative).parent().map(Path::to_path_buf))
+            .is_some_and(|parent| plain_between(model, &parent))
+    }) {
         return Ok(());
     }
     let resolved_model = fs::canonicalize(model).map_err(|_| "model_path_invalid")?;
@@ -1363,7 +1374,8 @@ fn check_inventory(
             }
             let entry = entry.map_err(|_| "model_inventory_invalid")?;
             let path = entry.path();
-            let meta = entry.file_type().map_err(|_| "model_inventory_invalid")?;
+            // Follows links, as `check_file` does; the entry limit above bounds a link loop.
+            let meta = fs::metadata(&path).map_err(|_| "model_inventory_invalid")?;
             if meta.is_dir() {
                 absolute_directory(&path)?;
                 pending.push(path);
@@ -1537,18 +1549,8 @@ async fn prepare_once_multi(
     if complete {
         absolute_directory(&active)?;
         absolute_directory(&active.join(plan.task))?;
-        let active_meta = fs::symlink_metadata(&active_model)
-            .map_err(|_| "runtime_file_unavailable".to_owned())?;
-        if active_meta.file_type().is_symlink() {
-            return Err("runtime_root_invalid".into());
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if active_meta.file_attributes() & 0x400 != 0 {
-                return Err("runtime_root_invalid".into());
-            }
-        }
+        let active_meta =
+            fs::metadata(&active_model).map_err(|_| "runtime_file_unavailable".to_owned())?;
         if !active_meta.is_dir() {
             return Err("runtime_file_unavailable".into());
         }
@@ -2003,7 +2005,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn linked_model_or_parent_is_never_read_or_replaced() {
+    async fn a_linked_model_or_parent_is_used_and_never_replaced() {
         let root = Root::new();
         let original = root.0.join("original");
         fs::write(&original, b"weights").unwrap();
@@ -2020,8 +2022,25 @@ mod tests {
             &AtomicBool::new(false)
         )
         .await
-        .is_err());
+        .is_ok());
         assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Verification hashes the file the link reaches, and the inventory counts it.
+        verify_file(&link, 7, &hash, &AtomicBool::new(false)).unwrap();
+        let listed = root.0.join("listed");
+        fs::create_dir(&listed).unwrap();
+        fs::write(listed.join(".frameleaf-staged.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(&original, listed.join("weights")).unwrap();
+        let sizes = std::collections::BTreeMap::from([("weights".to_owned(), 7)]);
+        check_inventory(&listed, &sizes, &AtomicBool::new(false)).unwrap();
+        // A linked partial is replaced by a fresh file; its target is left alone.
+        let partial = root.0.join(".download-partial");
+        std::os::unix::fs::symlink(&original, &partial).unwrap();
+        let (_, held) = open_partial(&partial).unwrap();
+        assert_eq!(held, 0);
+        assert!(!fs::symlink_metadata(&partial)
             .unwrap()
             .file_type()
             .is_symlink());
@@ -2036,7 +2055,7 @@ mod tests {
             &AtomicBool::new(false)
         )
         .await
-        .is_err());
+        .is_ok());
         assert_eq!(fs::read(&original).unwrap(), b"weights");
     }
 
@@ -2840,7 +2859,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn prepare_fast_rejects_symlinked_artifact_parent_directory() {
+    async fn prepare_fast_uses_a_linked_artifact_directory() {
         let root = Root::new();
         let staged = Staged::new(&root.0);
         let client = crate::transport::client().unwrap();
@@ -2855,12 +2874,87 @@ mod tests {
         fs::remove_dir_all(&visual).unwrap();
         std::os::unix::fs::symlink(&outside, &visual).unwrap();
 
-        let err = prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+        // The linked folder holds the verified weights: it is used, with no download.
+        prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
             .await
-            .unwrap_err();
-        assert_ne!(err, "");
-        // Ensure it did not take the fast path and did not return Ok.
-        assert!(err.starts_with("runtime_") || err.starts_with("model_"));
+            .unwrap();
+        assert_eq!(fs::read(outside.join("model.onnx")).unwrap(), b"weights");
+        // The full preparation path accepts it too, and a linked weight in a plain folder.
+        prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        fs::remove_file(&visual).unwrap();
+        fs::create_dir(&visual).unwrap();
+        std::os::unix::fs::symlink(outside.join("model.onnx"), visual.join("model.onnx")).unwrap();
+        for _ in 0..2 {
+            prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+                .await
+                .unwrap();
+        }
+        prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        assert!(cache.join("clip/test").is_dir());
+        assert_eq!(fs::read(outside.join("model.onnx")).unwrap(), b"weights");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receipt_migration_deletes_nothing_through_a_link() {
+        // `linked` names what is replaced by a link: the task directory, or the obsolete
+        // file's own parent, pointed back inside the model.
+        for linked in ["task", "parent"] {
+            let root = Root::new();
+            let revision = "1".repeat(40);
+            let model = root.0.join(&revision).join("clip/test");
+            for directory in ["visual", "models--frameleaf--test/refs"] {
+                fs::create_dir_all(model.join(directory)).unwrap();
+            }
+            fs::write(model.join("visual/model.onnx"), b"weights").unwrap();
+            fs::write(model.join("models--frameleaf--test/refs/main"), &revision).unwrap();
+            let card = if linked == "parent" {
+                fs::write(model.join("visual/README.md"), b"card").unwrap();
+                std::os::unix::fs::symlink(model.join("visual"), model.join("docs")).unwrap();
+                "docs/README.md"
+            } else {
+                fs::write(model.join("README.md"), b"card").unwrap();
+                "README.md"
+            };
+            let reference = format!("{:x}", Sha256::digest(revision.as_bytes()));
+            let mut full = serde_json::json!({
+                "visual/model.onnx": weights_hash(),
+                "models--frameleaf--test/refs/main": reference,
+            });
+            full[card] = format!("{:x}", Sha256::digest(b"card")).into();
+            let receipt = serde_json::to_vec(&full).unwrap();
+            fs::write(model.join(".frameleaf-staged.json"), &receipt).unwrap();
+            let kept = if linked == "task" {
+                let task = root.0.join(&revision).join("clip");
+                let elsewhere = root.0.join("elsewhere");
+                fs::rename(&task, &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &task).unwrap();
+                elsewhere.join("test")
+            } else {
+                model.clone()
+            };
+            let hashes = serde_json::json!({
+                "visual/model.onnx": weights_hash(),
+                "models--frameleaf--test/refs/main": reference,
+            });
+            drop_non_deciding_files(&model, hashes.as_object().unwrap(), &AtomicBool::new(false))
+                .unwrap();
+            let card = if linked == "parent" {
+                "visual/README.md"
+            } else {
+                "README.md"
+            };
+            assert_eq!(fs::read(kept.join(card)).unwrap(), b"card", "{linked}");
+            assert_eq!(
+                fs::read(kept.join(".frameleaf-staged.json")).unwrap(),
+                receipt,
+                "{linked}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3002,7 +3096,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_directory_active_model_entry_is_repaired_while_symlink_stays_rejected() {
+    async fn non_directory_active_model_entry_is_repaired_and_a_linked_one_is_never_deleted() {
         let root = Root::new();
         let staged = Staged::new(&root.0);
         let plan = staged.plan();
@@ -3025,7 +3119,7 @@ mod tests {
             "repair should have removed non-directory entry"
         );
 
-        // Re-create directory for symlink test.
+        // A linked model directory is followed like any other, and its target is kept.
         #[cfg(unix)]
         {
             fs::create_dir_all(&task_dir).unwrap();
@@ -3035,8 +3129,9 @@ mod tests {
             let err = prepare_fast(plan, &root.0, &client, &cancel, false, |_| {})
                 .await
                 .unwrap_err();
-            assert_eq!(err, "runtime_root_invalid");
-            assert!(fs::symlink_metadata(&model_entry).is_ok());
+            // Followed, found empty, and reported: repair never deletes through a link.
+            assert_eq!(err, "runtime_file_unavailable");
+            assert!(target.is_dir());
         }
     }
 }

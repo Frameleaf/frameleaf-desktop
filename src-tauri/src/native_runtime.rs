@@ -158,7 +158,22 @@ fn no_link(path: &Path) -> Result<fs::Metadata, String> {
     }
     Ok(meta)
 }
+/// An absolute path to a directory. Links are followed: a data folder reached through a
+/// symlink or junction is still the data folder.
 pub(crate) fn absolute_directory(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("runtime_root_invalid".into());
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err("runtime_root_invalid".into()),
+        Err(_) => Err("runtime_file_unavailable".into()),
+    }
+}
+/// A directory with no link or cloud placeholder anywhere in its path. Photo source roots use
+/// it so the import can say a folder is still syncing rather than read through it; the local
+/// server (Manager, host state and its database) keeps it unchanged.
+pub(crate) fn unlinked_directory(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("runtime_root_invalid".into());
     }

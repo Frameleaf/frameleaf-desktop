@@ -814,7 +814,7 @@ impl Owner {
         for database in databases {
             match std::fs::symlink_metadata(&database) {
                 Ok(_) => {
-                    crate::native_runtime::absolute_directory(&database)?;
+                    crate::native_runtime::unlinked_directory(&database)?;
                     match std::fs::symlink_metadata(database.join("postmaster.pid")) {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         _ => return Err("host_process_state_requires_review".into()),
