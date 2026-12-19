@@ -20,6 +20,12 @@ use url::Url;
 
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15);
+/// A server that answered no says the same until a person changes something there.
+const REFUSED_RETRY_LIMIT: Duration = Duration::from_secs(6 * 60 * 60);
+/// One that could not be asked may be back any minute.
+const UNREACHABLE_RETRY_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// While waiting, how often to look for a change here that makes asking again worthwhile.
+const CHANGE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const HEADER_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const ACK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const CONTROL_WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -235,16 +241,10 @@ pub(crate) struct RenderWorkerClient {
     pub session: RenderWorkerSession,
 }
 
-fn require_https_origin(base: &Url) -> Result<(), String> {
-    if base.scheme() == "https" {
-        return Ok(());
-    }
-    #[cfg(test)]
-    if base.scheme() == "http" && matches!(base.host_str(), Some("127.0.0.1" | "::1" | "localhost"))
-    {
-        return Ok(());
-    }
-    Err("server_requires_https_origin".into())
+/// The server's origin, by the rule every other connection follows: HTTPS anywhere, or plain
+/// HTTP on the home network.
+fn server_origin(base: Url) -> Result<Url, String> {
+    crate::connection::normalize_server(normalize_origin(base).as_str())
 }
 
 async fn unless_stopped_render<T>(
@@ -370,8 +370,7 @@ impl RenderWorkerClient {
         profile: &DesktopHardwareProfile,
         engine_digest: &str,
     ) -> Result<Self, String> {
-        let base = normalize_origin(base);
-        require_https_origin(&base)?;
+        let base = server_origin(base)?;
         let transfer_http = crate::transport::streaming_client_builder()
             .timeout(TRANSFER_LIMIT)
             .build()
@@ -1590,11 +1589,70 @@ async fn execute_operation_body(
     }
 }
 
-fn render_kinds_and_digest(profile: &DesktopHardwareProfile) -> (Vec<String>, String) {
-    let mut kinds: Vec<String> = ["studio_export", "studio_preview"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+/// The pause after the `failures`th failure in a row to be admitted or to claim: it doubles each time.
+fn retry_after(failures: u32, refused: bool) -> Duration {
+    let limit = if refused {
+        REFUSED_RETRY_LIMIT
+    } else {
+        UNREACHABLE_RETRY_LIMIT
+    };
+    RETRY_INTERVAL
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+        .min(limit)
+}
+
+/// Whether someone said no, rather than the server not answering or being busy.
+fn is_refusal(code: &str) -> bool {
+    !(code.ends_with("_interrupted")
+        || code.starts_with("server_http_5")
+        || matches!(
+            code,
+            "server_http_408" | "server_http_429" | "clock_invalid"
+        ))
+}
+
+/// The kinds to ask for: what this computer can run, the server offers it, and its session allows.
+fn shared_kinds(own: &[String], offered: &[String], scopes: &[String]) -> Vec<String> {
+    own.iter()
+        .filter(|kind| offered.contains(kind) && (scopes.is_empty() || scopes.contains(kind)))
+        .cloned()
+        .collect()
+}
+
+/// Waits out `pause`, ending early when the worker stops or `changed` says something new is here.
+async fn wait_to_retry(
+    pause: Duration,
+    check_every: Duration,
+    signals: &RenderSignals<'_>,
+    changed: impl Fn() -> bool,
+) -> bool {
+    let until = tokio::time::Instant::now() + pause;
+    let mut next_check = tokio::time::Instant::now() + check_every;
+    while !signals.over() {
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        if now >= next_check {
+            if changed() {
+                return true;
+            }
+            next_check = tokio::time::Instant::now() + check_every;
+        }
+        tokio::time::sleep(STOP_POLL.min(until - now)).await;
+    }
+    false
+}
+
+/// The job kinds this computer can run now, and the engine it names itself by.
+fn render_kinds_and_digest(
+    profile: &DesktopHardwareProfile,
+    has_ffmpeg: bool,
+) -> (Vec<String>, String) {
+    let mut kinds: Vec<String> = Vec::new();
+    if has_ffmpeg {
+        kinds.extend(["studio_export", "studio_preview"].map(str::to_owned));
+    }
     if profile.pro_gpu_pack.installed {
         kinds.extend(
             ["restoration", "restoration_preview", "quick_edit"]
@@ -1615,6 +1673,46 @@ fn render_kinds_and_digest(profile: &DesktopHardwareProfile) -> (Vec<String>, St
     (kinds, engine_digest)
 }
 
+/// Asks the server for a render session. Nothing is asked of a server this computer may not use, or
+/// when there is no kind of job it could run: each request replaces the server's enrolment secret.
+async fn admit(
+    worker: &WorkerTransport,
+    profile: &DesktopHardwareProfile,
+    has_pack_ffmpeg: bool,
+) -> Result<(RenderWorkerClient, Vec<String>), String> {
+    const NOTHING: &str = "render_worker_nothing_to_claim";
+    let (http, base) = worker.transcode_upload_target("").await?;
+    let base = server_origin(base)?;
+    let has_ffmpeg =
+        has_pack_ffmpeg || crate::transcode_runner::locate_host_ffmpeg_leased().is_some();
+    let (own, engine_digest) = render_kinds_and_digest(profile, has_ffmpeg);
+    if own.is_empty() {
+        return Err(NOTHING.into());
+    }
+    let vram = profile
+        .gpus
+        .iter()
+        .filter_map(|g| g.vram_bytes)
+        .max()
+        .or(profile.unified_memory_bytes);
+    let own_refs: Vec<&str> = own.iter().map(String::as_str).collect();
+    let admission = worker
+        .render_admission(vram, Some(2), Some(&engine_digest), &own_refs)
+        .await?;
+    if shared_kinds(&own, &admission.kinds, &[]).is_empty() {
+        return Err(NOTHING.into());
+    }
+    let client =
+        RenderWorkerClient::admit_with_secret(http, base, &admission, profile, &engine_digest)
+            .await?;
+    // An empty list would ask the server for every kind.
+    let kinds = shared_kinds(&own, &admission.kinds, &client.session.scopes);
+    if kinds.is_empty() {
+        return Err(NOTHING.into());
+    }
+    Ok((client, kinds))
+}
+
 /// Admits Desktop as a `render-worker` when `renderAdmission` is advertised by the server, and
 /// claims/executes queued `MediaOperation` jobs until cancelled or ended.
 pub(crate) async fn run(
@@ -1624,86 +1722,59 @@ pub(crate) async fn run(
     pack_ffmpeg: Option<std::path::PathBuf>,
     signals: RenderSignals<'_>,
 ) {
+    let generation = |profile: &DesktopHardwareProfile| {
+        crate::accelerated_pack::current_pro_gpu_generation(
+            data,
+            &profile.platform,
+            &profile.architecture,
+        )
+    };
     let mut client: Option<RenderWorkerClient> = None;
-    let mut admitted_generation = crate::accelerated_pack::current_pro_gpu_generation(
-        data,
-        &profile.platform,
-        &profile.architecture,
-    );
+    let mut admitted_generation = generation(&profile);
     let mut kinds: Vec<String> = Vec::new();
-    #[allow(unused_assignments)]
-    let mut engine_digest = String::new();
+    let mut failures = 0u32;
 
     while !signals.over() {
         if signals.stop_work() {
             tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
             continue;
         }
-        let current_generation = crate::accelerated_pack::current_pro_gpu_generation(
-            data,
-            &profile.platform,
-            &profile.architecture,
-        );
-        if client.is_some() && current_generation != admitted_generation {
+        if client.is_some() && generation(&profile) != admitted_generation {
             // Pro GPU pack generation changed after admission; re-probe and re-admit before
             // claiming work against the new generation.
             client = None;
         }
         if client.is_none() {
-            admitted_generation = crate::accelerated_pack::current_pro_gpu_generation(
-                data,
-                &profile.platform,
-                &profile.architecture,
-            );
+            admitted_generation = generation(&profile);
             if let Some(updated) = crate::hardware_profile::probe_live_installed() {
                 profile = updated;
             }
-            (kinds, engine_digest) = render_kinds_and_digest(&profile);
-            let vram = profile
-                .gpus
-                .iter()
-                .filter_map(|g| g.vram_bytes)
-                .max()
-                .or(profile.unified_memory_bytes);
-            let kind_refs: Vec<&str> = kinds.iter().map(String::as_str).collect();
-            match worker
-                .render_admission(vram, Some(2), Some(&engine_digest), &kind_refs)
-                .await
-            {
-                Ok(admission) => {
-                    kinds = admission.kinds.clone();
-                    if let Ok((http, base)) = worker.transcode_upload_target("").await {
-                        match RenderWorkerClient::admit_with_secret(
-                            http,
-                            base,
-                            &admission,
-                            &profile,
-                            &engine_digest,
-                        )
-                        .await
-                        {
-                            Ok(admitted) => client = Some(admitted),
-                            Err(_) => {
-                                tokio::time::sleep(RETRY_INTERVAL).await;
-                                continue;
-                            }
-                        }
-                    }
+            match admit(worker, &profile, pack_ffmpeg.is_some()).await {
+                Ok((admitted, shared)) => {
+                    client = Some(admitted);
+                    kinds = shared;
                 }
-                Err(_) => {
-                    tokio::time::sleep(RETRY_INTERVAL).await;
+                Err(code) => {
+                    failures = failures.saturating_add(1);
+                    let pause = retry_after(failures, is_refusal(&code));
+                    let changed = || generation(&profile) != admitted_generation;
+                    if wait_to_retry(pause, CHANGE_CHECK_INTERVAL, &signals, changed).await {
+                        failures = 0;
+                    }
                     continue;
                 }
             }
         }
-
         let Some(active) = client.as_ref() else {
-            tokio::time::sleep(RETRY_INTERVAL).await;
             continue;
         };
 
         let kind_refs: Vec<&str> = kinds.iter().map(String::as_str).collect();
-        match active.claim(Some(&kind_refs)).await {
+        let claimed = active.claim(Some(&kind_refs)).await;
+        if claimed.is_ok() {
+            failures = 0;
+        }
+        match claimed {
             Ok(Some(claim)) => {
                 if signals.stop_work() {
                     continue;
@@ -1756,12 +1827,16 @@ pub(crate) async fn run(
             Ok(None) => {
                 tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
             }
-            Err(code) if code == "server_http_401" || code == "server_http_403" => {
-                client = None;
-                tokio::time::sleep(RETRY_INTERVAL).await;
-            }
-            Err(_) => {
-                tokio::time::sleep(RETRY_INTERVAL).await;
+            Err(code) => {
+                if code == "server_http_401" || code == "server_http_403" {
+                    client = None;
+                }
+                failures = failures.saturating_add(1);
+                let pause = retry_after(failures, is_refusal(&code));
+                let changed = || generation(&profile) != admitted_generation;
+                if wait_to_retry(pause, CHANGE_CHECK_INTERVAL, &signals, changed).await {
+                    failures = 0;
+                }
             }
         }
     }
@@ -2068,8 +2143,27 @@ mod tests {
         assert_ne!(digest, "0");
     }
 
+    #[test]
+    fn plain_http_is_for_the_home_network_and_https_for_anywhere() {
+        for (typed, kept) in [
+            ("http://192.168.1.50:2283/", "http://192.168.1.50:2283/"),
+            ("http://tower.local:2283/api", "http://tower.local:2283/"),
+            (
+                "http://100.101.102.103:2283/",
+                "http://100.101.102.103:2283/",
+            ),
+            (
+                "https://photos.example.com/api",
+                "https://photos.example.com/",
+            ),
+        ] {
+            let origin = server_origin(Url::parse(typed).unwrap()).unwrap();
+            assert_eq!(origin.as_str(), kept);
+        }
+    }
+
     #[tokio::test]
-    async fn admit_with_secret_rejects_non_https_remote_origin() {
+    async fn admit_with_secret_rejects_plain_http_to_a_public_address() {
         let admission = RenderAdmissionResponse {
             render_worker_id: "01950000-0000-7000-8000-000000000001".into(),
             enrollment_secret: "secret-at-least-16-chars".into(),
@@ -2078,7 +2172,7 @@ mod tests {
         };
         let err = match RenderWorkerClient::admit_with_secret(
             crate::transport::client().unwrap(),
-            Url::parse("http://192.168.1.50:2283/").unwrap(),
+            Url::parse("http://203.0.113.50:2283/").unwrap(),
             &admission,
             &test_profile(),
             "digest-http",
@@ -2089,6 +2183,71 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err, "server_requires_https_origin");
+    }
+
+    #[test]
+    fn a_refusal_is_asked_again_after_hours_and_an_unreachable_server_after_minutes() {
+        assert!(is_refusal("server_http_401") && is_refusal("server_http_403"));
+        assert!(is_refusal("server_requires_https_origin"));
+        assert!(!is_refusal("server_http_502"));
+        assert!(!is_refusal("render_worker_admission_interrupted"));
+        assert_eq!(retry_after(1, true), RETRY_INTERVAL);
+        assert_eq!(retry_after(2, true), RETRY_INTERVAL * 2);
+        assert_eq!(retry_after(40, true), REFUSED_RETRY_LIMIT);
+        assert_eq!(retry_after(40, false), UNREACHABLE_RETRY_LIMIT);
+        // It was one every 15 seconds: 5,760 a day.
+        let mut asked = 0;
+        let mut elapsed = Duration::ZERO;
+        while elapsed < Duration::from_secs(24 * 60 * 60) {
+            asked += 1;
+            elapsed += retry_after(asked, true);
+        }
+        assert!(asked < 20, "{asked}");
+    }
+
+    #[tokio::test]
+    async fn waiting_to_retry_ends_when_something_changes_here() {
+        let off = AtomicBool::new(false);
+        let signals = RenderSignals {
+            cancelled: &off,
+            paused: &off,
+            ended: &off,
+        };
+        let hour = Duration::from_secs(3600);
+        let tick = Duration::from_millis(1);
+        let wait = wait_to_retry(hour, tick, &signals, || true);
+        assert!(tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap());
+        let stopped = AtomicBool::new(true);
+        let signals = RenderSignals {
+            cancelled: &stopped,
+            paused: &off,
+            ended: &off,
+        };
+        assert!(!wait_to_retry(hour, tick, &signals, || true).await);
+    }
+
+    #[test]
+    fn only_kinds_both_sides_support_are_claimed() {
+        let list = |kinds: &[&str]| kinds.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let offered = list(&[
+            "restoration",
+            "restoration_preview",
+            "quick_edit",
+            "studio_export",
+        ]);
+        let (own, _) = render_kinds_and_digest(&test_profile(), true);
+        assert_eq!(shared_kinds(&own, &offered, &[]), ["studio_export"]);
+        assert!(shared_kinds(&own, &offered, &list(&["restoration"])).is_empty());
+        assert!(render_kinds_and_digest(&test_profile(), false).0.is_empty());
+        let mut with_pack = test_profile();
+        with_pack.pro_gpu_pack.installed = true;
+        let (own, _) = render_kinds_and_digest(&with_pack, false);
+        assert_eq!(
+            shared_kinds(&own, &offered, &list(&["restoration", "quick_edit"])),
+            ["restoration", "quick_edit"]
+        );
     }
 
     #[tokio::test]

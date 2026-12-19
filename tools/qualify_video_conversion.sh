@@ -18,9 +18,14 @@ cp "$ffmpeg_dir/ffmpeg$suffix" "$ffmpeg_dir/ffprobe$suffix" "$media/"
 (cd "$app/server" && FRAMELEAF_PINNED_MEDIA="$media" pnpm exec vitest run --config test/vitest.config.mjs \
   src/utils/desktop-transcode-commands.spec.ts)
 test -s "$media/commands.json"
+test -s "$media/hardware-commands.json"
 
 FRAMELEAF_PINNED_MEDIA="$media" cargo test --manifest-path "$desktop/src-tauri/Cargo.toml" --lib \
   the_pinned_ffmpeg_runs_the_servers_commands_and_keeps_to_its_whitelists -- --ignored
+
+# The hardware encoders named in FRAMELEAF_HARDWARE_ENCODERS, or VideoToolbox on a Mac.
+FRAMELEAF_PINNED_MEDIA="$media" cargo test --manifest-path "$desktop/src-tauri/Cargo.toml" --lib \
+  the_hardware_encoders_here_run_the_servers_commands_and_follow_the_quality -- --ignored --nocapture
 
 case "$(uname -s)" in
   Darwin) cpu=$(sysctl -n machdep.cpu.brand_string) ;;

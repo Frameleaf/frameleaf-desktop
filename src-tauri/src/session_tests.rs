@@ -552,7 +552,7 @@ fn transcode_args_validate_all_14_hardware_encoders_and_reject_unsafe_flags() {
         "av1_amf",
     ];
     for encoder in hw_encoders {
-        let output: Vec<String> = vec![
+        let mut output: Vec<String> = vec![
             "-map".into(),
             "0:0".into(),
             "-c:v".into(),
@@ -562,8 +562,14 @@ fn transcode_args_validate_all_14_hardware_encoders_and_reject_unsafe_flags() {
             "-b:v".into(),
             "4M".into(),
         ];
+        // VAAPI encodes only frames uploaded to its card.
+        let mut input: Vec<String> = vec![];
+        if encoder.ends_with("_vaapi") {
+            input.extend(["-vaapi_device", "/dev/dri/renderD128"].map(String::from));
+            output.extend(["-vf", "format=nv12,hwupload"].map(String::from));
+        }
         assert!(crate::transcode_args::is_hardware_encoder_args(&output));
-        assert!(crate::transcode_args::validate_split(&[], &output).is_ok());
+        assert!(crate::transcode_args::validate_split(&input, &output).is_ok());
     }
 
     let vaapi_input: Vec<String> = vec![

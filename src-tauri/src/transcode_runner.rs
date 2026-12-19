@@ -99,6 +99,16 @@ struct Task {
     frame_count: u64,
     source_bytes: u64,
     max_output_bytes: u64,
+    /// FD-106: the same copy made in software, sent beside a hardware command since server 1.3.22.
+    #[serde(default)]
+    software_fallback: Option<SoftwareFallback>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SoftwareFallback {
+    input_options: Vec<String>,
+    output_options: Vec<String>,
+    two_pass: bool,
 }
 #[derive(Deserialize)]
 struct Ack {
@@ -120,6 +130,13 @@ struct Job {
     frame_count: u64,
     source_bytes: u64,
     max_output_bytes: u64,
+    /// What to run instead when the hardware encoder fails, from the source already downloaded.
+    software: Option<Box<Job>>,
+}
+impl Job {
+    fn has_two_passes(&self) -> bool {
+        self.two_pass || self.software.as_ref().is_some_and(|job| job.two_pass)
+    }
 }
 fn heartbeat_payload(claim_token: &str, progress: Option<u8>) -> String {
     match progress {
@@ -204,9 +221,35 @@ fn admit(task: Task) -> Result<Job, (String, String, &'static str)> {
     let (input_options, options) =
         match transcode_args::validate_split(&task.input_options, &task.output_options) {
             Ok(pair) => pair,
+            // Before anything is downloaded: the server answers this one with software.
+            Err(_) if transcode_args::is_hardware_encoder_args(&task.output_options) => {
+                return refuse(&task, HARDWARE_FAILED)
+            }
             Err(_) => return refuse(&task, "encode-failed"),
         };
     let is_hardware = transcode_args::is_hardware_encoder_args(&options);
+    let software = task
+        .software_fallback
+        .filter(|_| is_hardware)
+        .and_then(|fallback| {
+            let (input_options, options) =
+                transcode_args::validate_split(&fallback.input_options, &fallback.output_options)
+                    .ok()?;
+            (!transcode_args::is_hardware_encoder_args(&options)).then(|| {
+                Box::new(Job {
+                    id: task.id.clone(),
+                    claim_token: task.claim_token.clone(),
+                    input_options,
+                    options,
+                    is_hardware: false,
+                    two_pass: fallback.two_pass,
+                    frame_count: task.frame_count,
+                    source_bytes: task.source_bytes,
+                    max_output_bytes: task.max_output_bytes,
+                    software: None,
+                })
+            })
+        });
     Ok(Job {
         id: task.id,
         claim_token: task.claim_token,
@@ -217,6 +260,7 @@ fn admit(task: Task) -> Result<Job, (String, String, &'static str)> {
         frame_count: task.frame_count,
         source_bytes: task.source_bytes,
         max_output_bytes: task.max_output_bytes,
+        software,
     })
 }
 
@@ -380,6 +424,7 @@ async fn wait(period: Duration, signals: Signals<'_>) {
 }
 
 const HW_ENCODE_COOLDOWN: Duration = Duration::from_secs(300);
+const HARDWARE_FAILED: &str = "hardware_encode_failed";
 
 pub(crate) async fn run(
     worker: &WorkerTransport,
@@ -452,7 +497,7 @@ async fn turn(
     if !canonical_uuid(&task.id) || !canonical_uuid(&task.claim_token) {
         return AFTER_ERROR;
     }
-    let job = match admit(task) {
+    let mut job = match admit(task) {
         Ok(job) => job,
         Err((id, claim_token, code)) => {
             hand_back(worker, &id, &claim_token, code).await;
@@ -460,8 +505,11 @@ async fn turn(
         }
     };
     if job.is_hardware && hw_cooldown_until.is_some_and(|until| Instant::now() < until) {
-        hand_back(worker, &job.id, &job.claim_token, "hardware_encode_failed").await;
-        return AFTER_ERROR;
+        let Some(software) = job.software.take() else {
+            hand_back(worker, &job.id, &job.claim_token, HARDWARE_FAILED).await;
+            return AFTER_ERROR;
+        };
+        job = *software;
     }
     let package = ready.clone();
     let Some(Ok((lease, ffmpeg))) = blocking(move || package.ready()).await else {
@@ -473,8 +521,19 @@ async fn turn(
         hand_back(worker, &job.id, &job.claim_token, "cancelled").await;
         return AFTER_ERROR;
     };
-    let end = convert(worker, root, &job, &ffmpeg, asked + LEASE, signals).await;
-    if end == End::HandBack("hardware_encode_failed") {
+    let hardware_failed = AtomicBool::new(false);
+    let lease_ends = asked + LEASE;
+    let end = convert(
+        worker,
+        root,
+        &job,
+        &ffmpeg,
+        lease_ends,
+        signals,
+        &hardware_failed,
+    )
+    .await;
+    if hardware_failed.into_inner() {
         *hw_cooldown_until = Some(Instant::now() + HW_ENCODE_COOLDOWN);
     } else if job.is_hardware && end == End::Uploaded {
         *hw_cooldown_until = None;
@@ -490,6 +549,7 @@ async fn convert(
     ffmpeg: &Ffmpeg,
     lease_ends: Instant,
     signals: Signals<'_>,
+    hardware_failed: &AtomicBool,
 ) -> End {
     let (folder, id) = (root.to_path_buf(), job.id.clone());
     let Some(Ok(workspace)) = blocking(move || Workspace::create(&folder, &id)).await else {
@@ -500,7 +560,7 @@ async fn convert(
     let progress = Arc::new(EncodeProgress::new());
     let launches = Arc::new(LaunchGate::new());
     let end = tokio::select! {
-        end = work(worker, job, &workspace.0, ffmpeg, &progress, &launches) => end,
+        end = work(worker, job, &workspace.0, ffmpeg, &progress, &launches, hardware_failed) => end,
         end = watch(worker, job, &progress, lease_ends, signals) => end,
     };
     // A launch still under way finishes and is killed before the folder or package is let go.
@@ -631,19 +691,56 @@ async fn work(
     ffmpeg: &Ffmpeg,
     progress: &Arc<EncodeProgress>,
     launches: &Arc<LaunchGate<RunningEncoder>>,
+    hardware_failed: &AtomicBool,
 ) -> End {
     let steps = async {
         check_disk(folder, job).await?;
         download(worker, job, &folder.join(INPUT)).await?;
-        for pass in passes(job.two_pass) {
-            encode(job, folder, ffmpeg, *pass, progress, launches).await?;
-        }
+        make_copy(job, folder, ffmpeg, progress, launches, hardware_failed).await?;
         progress.clear();
         upload(worker, job, &folder.join(OUTPUT)).await
     };
     match steps.await {
         Ok(()) => End::Uploaded,
         Err(end) => end,
+    }
+}
+
+/// Encodes the downloaded source. When this computer's own encoder fails, the software command it
+/// came with is run on the same file, instead of handing the video back to be downloaded again.
+async fn make_copy(
+    job: &Job,
+    folder: &Path,
+    ffmpeg: &Ffmpeg,
+    progress: &Arc<EncodeProgress>,
+    launches: &Arc<LaunchGate<RunningEncoder>>,
+    hardware_failed: &AtomicBool,
+) -> Result<(), End> {
+    let mut job = job;
+    loop {
+        let mut made = Ok(());
+        for pass in passes(job.two_pass) {
+            made = encode(job, folder, ffmpeg, *pass, progress, launches).await;
+            if made.is_err() {
+                break;
+            }
+        }
+        if made != Err(End::HandBack(HARDWARE_FAILED)) {
+            return made;
+        }
+        hardware_failed.store(true, Ordering::Release);
+        let Some(software) = job.software.as_deref() else {
+            return made;
+        };
+        progress.clear();
+        let partial = folder.join(OUTPUT);
+        let removed = blocking(move || fs::remove_file(partial)).await;
+        if removed.is_none_or(
+            |removed| matches!(removed, Err(error) if error.kind() != std::io::ErrorKind::NotFound),
+        ) {
+            return Err(End::HandBack("cancelled"));
+        }
+        job = software;
     }
 }
 
@@ -670,7 +767,12 @@ async fn check_disk(folder: &Path, job: &Job) -> Result<(), End> {
     let available = blocking(move || crate::host_storage::available_bytes(&path)).await;
     match available {
         Some(Ok(bytes))
-            if enough_room(bytes, job.source_bytes, job.max_output_bytes, job.two_pass) =>
+            if enough_room(
+                bytes,
+                job.source_bytes,
+                job.max_output_bytes,
+                job.has_two_passes(),
+            ) =>
         {
             Ok(())
         }
@@ -900,7 +1002,7 @@ async fn encode(
     launches: &Arc<LaunchGate<RunningEncoder>>,
 ) -> Result<(), End> {
     let failed = if job.is_hardware {
-        End::HandBack("hardware_encode_failed")
+        End::HandBack(HARDWARE_FAILED)
     } else {
         End::HandBack("encode-failed")
     };
@@ -1142,6 +1244,7 @@ mod tests {
             frame_count: 100,
             source_bytes: 2048,
             max_output_bytes: MIN_OUTPUT_ALLOWANCE,
+            software_fallback: None,
         }
     }
 
@@ -1264,6 +1367,7 @@ mod tests {
                 frame_count: 48,
                 source_bytes: fs::metadata(source).unwrap().len(),
                 max_output_bytes: MIN_OUTPUT_ALLOWANCE,
+                software: None,
             };
             let workspace = Workspace::create(&jobs.join("jobs"), &job.id).unwrap();
             fs::copy(source, workspace.0.join(INPUT)).unwrap();
@@ -1400,6 +1504,217 @@ mod tests {
         }
         fs::remove_dir_all(plain).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// FD-106: the commands the server sends for this computer's own encoders, from
+    /// `hardware-commands.json` beside `commands.json`. Without `FRAMELEAF_HARDWARE_ENCODERS`
+    /// (`h264_nvenc,hevc_nvenc`) a Mac tests VideoToolbox and any other computer tests nothing.
+    #[tokio::test]
+    #[ignore = "needs the pinned FFmpeg in FRAMELEAF_PINNED_MEDIA and the hardware itself"]
+    async fn the_hardware_encoders_here_run_the_servers_commands_and_follow_the_quality() {
+        let media = PathBuf::from(std::env::var("FRAMELEAF_PINNED_MEDIA").unwrap());
+        let tool = |name: &str| media.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let commands: serde_json::Value =
+            serde_json::from_slice(&fs::read(media.join("hardware-commands.json")).unwrap())
+                .unwrap();
+        let encoders = std::env::var("FRAMELEAF_HARDWARE_ENCODERS").unwrap_or_else(|_| {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                "h264_videotoolbox,hevc_videotoolbox".into()
+            } else if cfg!(target_os = "macos") {
+                "h264_videotoolbox:intel,hevc_videotoolbox:intel".into()
+            } else {
+                String::new()
+            }
+        });
+        let root = scratch();
+        let source = |name: &str, picture: &[&str]| {
+            let path = root.join(name);
+            let status = Command::new(tool("ffmpeg"))
+                .args(["-hide_banner", "-v", "error", "-nostdin", "-f", "lavfi"])
+                .args(["-i", "testsrc2=size=1920x1080:rate=24:duration=2"])
+                .args(["-f", "lavfi", "-i", "sine=frequency=1000:duration=2"])
+                .args(["-c:a", "aac", "-ac", "2"])
+                .args(picture)
+                .arg(&path)
+                .status();
+            assert!(status.unwrap().success());
+            path
+        };
+        let sdr = source(
+            "sdr.mp4",
+            &[
+                "-vf",
+                "noise=alls=12:allf=t",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        );
+        let hdr = source(
+            "hdr.mp4",
+            &[
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+            ],
+        );
+        for encoder in encoders.split(',').filter(|name| !name.is_empty()) {
+            let mut sizes = std::collections::BTreeMap::new();
+            for setting in [
+                "better",
+                "smaller",
+                "betterCapped",
+                "smallerCapped",
+                "tonemap",
+            ] {
+                let mut offered = task();
+                let command = &commands[setting][encoder];
+                offered.input_options =
+                    serde_json::from_value(command["inputOptions"].clone()).unwrap();
+                offered.output_options =
+                    serde_json::from_value(command["outputOptions"].clone()).unwrap();
+                offered.frame_count = 48;
+                let Ok(job) = admit(offered) else {
+                    panic!("{encoder} {setting} refused")
+                };
+                assert!(job.is_hardware);
+                let workspace = Workspace::create(&root.join("jobs"), &job.id).unwrap();
+                let from = if setting == "tonemap" { &hdr } else { &sdr };
+                fs::copy(from, workspace.0.join(INPUT)).unwrap();
+                let ffmpeg = Ffmpeg {
+                    path: tool("ffmpeg"),
+                    _pack: None,
+                };
+                let (progress, launches) =
+                    (Arc::new(EncodeProgress::new()), Arc::new(LaunchGate::new()));
+                let failed = AtomicBool::new(false);
+                let made = make_copy(&job, &workspace.0, &ffmpeg, &progress, &launches, &failed);
+                assert_eq!(made.await, Ok(()), "{encoder} {setting}");
+                let output = workspace.0.join(OUTPUT);
+                let probed = Command::new(tool("ffprobe"))
+                    .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+                    .args(["stream=codec_name,width,height", "-of", "csv=p=0"])
+                    .arg(&output)
+                    .output()
+                    .unwrap();
+                let codec = encoder.split('_').next().unwrap();
+                let said = String::from_utf8_lossy(&probed.stdout).trim().to_string();
+                assert_eq!(said, format!("{codec},1280,720"), "{encoder} {setting}");
+                sizes.insert(setting, fs::metadata(&output).unwrap().len());
+            }
+            println!("{encoder}: {sizes:?}");
+            assert!(sizes["better"] > sizes["smaller"] * 3 / 2, "{encoder}");
+            assert!(
+                sizes["betterCapped"] > sizes["smallerCapped"] * 3 / 2,
+                "{encoder}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A stand-in for FFmpeg that fails for any hardware encoder and works otherwise.
+    #[cfg(unix)]
+    fn without_hardware(dir: &Path) -> Ffmpeg {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("ffmpeg");
+        let body = "#!/bin/sh\nfor last; do :; done\ncase \"$*\" in\n*_videotoolbox*) echo half > \"$last\"; exit 1;;\nesac\necho software > \"$last\"\n";
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Ffmpeg { path, _pack: None }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_hardware_encoder_is_followed_by_software_on_the_same_download() {
+        let dir = scratch();
+        let ffmpeg = without_hardware(&dir);
+        let offer = |fallback: bool| {
+            let mut offered = task();
+            let software = offered.output_options.clone();
+            offered.output_options[1] = "h264_videotoolbox".into();
+            offered
+                .output_options
+                .extend(["-q:v", "65"].map(String::from));
+            offered.software_fallback = fallback.then_some(SoftwareFallback {
+                input_options: vec![],
+                output_options: software,
+                two_pass: false,
+            });
+            admit(offered).ok().unwrap()
+        };
+        for (fallback, expected) in [
+            (true, Ok(())),
+            // A server from before the fallback gets the video back, and answers with software.
+            (false, Err(End::HandBack(HARDWARE_FAILED))),
+        ] {
+            let job = offer(fallback);
+            let workspace = Workspace::create(&dir.join("jobs"), &job.id).unwrap();
+            let failed = AtomicBool::new(false);
+            let made = make_copy(
+                &job,
+                &workspace.0,
+                &ffmpeg,
+                &Arc::new(EncodeProgress::new()),
+                &Arc::new(LaunchGate::new()),
+                &failed,
+            )
+            .await;
+            assert_eq!(made, expected);
+            assert!(failed.into_inner(), "the encoder rests either way");
+            if fallback {
+                let output = fs::read_to_string(workspace.0.join(OUTPUT)).unwrap();
+                assert_eq!(output, "software\n");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_software_command_with_a_hardware_encoder_in_it_is_handed_back_before_the_download() {
+        let mut old_server = task();
+        old_server.output_options[1] = "h264_nvenc".into();
+        old_server
+            .output_options
+            .extend(["-preset", "ultrafast", "-crf", "23"].map(String::from));
+        assert_eq!(admit(old_server).err().unwrap().2, HARDWARE_FAILED);
+        // A fallback that is not software, or is refused, is not one.
+        for options in [
+            ["-c:v", "h264_nvenc", "-c:a", "aac", "-map", "0:0"],
+            ["-c:v", "libx264", "-c:a", "aac", "-i", "/etc/passwd"],
+        ] {
+            let mut offered = task();
+            offered.output_options[1] = "h264_videotoolbox".into();
+            offered
+                .output_options
+                .extend(["-q:v", "65"].map(String::from));
+            offered.software_fallback = Some(SoftwareFallback {
+                input_options: vec![],
+                output_options: options.map(String::from).into(),
+                two_pass: false,
+            });
+            assert!(admit(offered).ok().unwrap().software.is_none());
+        }
+    }
+
+    #[test]
+    fn a_task_from_a_server_without_a_fallback_is_still_read() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "a", "claimToken": "b", "inputOptions": [], "outputOptions": [],
+            "twoPass": false, "frameCount": 1, "sourceBytes": 1, "maxOutputBytes": 1,
+            "expiresAt": "2026-12-19T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(task.software_fallback.is_none());
     }
 
     #[test]
@@ -1730,6 +2045,7 @@ mod tests {
             source_bytes: 16,
             is_hardware: true,
             max_output_bytes: 16,
+            software: None,
         };
         let ffmpeg = Ffmpeg {
             path: script,
