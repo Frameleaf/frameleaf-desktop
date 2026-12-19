@@ -1129,6 +1129,7 @@ impl VerifiedRuntime {
             Invocation::ServeDirect { threads, .. } => (*threads).clamp(4, 16).to_string(),
             Invocation::Qualify { .. } => "1".into(),
         };
+        let hardware = crate::hardware_profile::probe_live(Default::default());
         let mut command = Command::new(self.root.join(relative(&self.manifest.python)?));
         command.env_clear().arg("-I");
         // Compiled Python is kept beside the scratch directory, per runtime, so only the first
@@ -1171,7 +1172,7 @@ impl VerifiedRuntime {
                     .then_some(("MACHINE_LEARNING_MAX_BATCH_SIZE__FACIAL_RECOGNITION", "1")),
             )
             .envs(
-                crate::hardware_profile::largest_cuda_card()
+                crate::hardware_profile::cuda_card(&hardware)
                     .map(|card| ("CUDA_VISIBLE_DEVICES", card)),
             )
             .stdin(Stdio::piped())

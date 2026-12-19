@@ -1807,6 +1807,7 @@ mod tests {
             runtime_epoch: Some(21),
             catalogue_epoch: Some(32),
             reported_at: "2026-12-16T00:00:00Z".into(),
+            nvidia_card: None,
         }
     }
 

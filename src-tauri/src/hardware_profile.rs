@@ -24,6 +24,9 @@ pub struct DesktopHardwareProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalogue_epoch: Option<u32>,
     pub reported_at: String,
+    /// The NVIDIA card the AI runtimes use (`largest_card`), as its driver described it.
+    #[serde(skip)]
+    pub(crate) nvidia_card: Option<ProbedNvidiaGpu>,
 }
 
 impl DesktopHardwareProfile {
@@ -425,43 +428,35 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
     }
 }
 
-/// Whether the NVIDIA driver told all about every NVIDIA card: the fallbacks know no compute
-/// capability, and not always the memory.
-fn nvidia_answered(hardware: &DesktopHardwareProfile) -> bool {
+fn nvidia_gpus(hardware: &DesktopHardwareProfile) -> impl Iterator<Item = &DesktopGpuInfo> {
     hardware
         .gpus
         .iter()
         .filter(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia)
-        .all(|gpu| gpu.vram_bytes.is_some() && gpu.compute_capability.is_some())
 }
 
-/// The NVIDIA card an AI runtime must use when the computer has several: the one with the most
-/// memory, which the memory budget counts here and on the server. CUDA's own first card is the
-/// fastest one, which may hold less. `None` with one card, or when a card gives no id.
+/// Whether the NVIDIA driver told all about every NVIDIA card: the fallbacks know no compute
+/// capability, and not always the memory. Of several cards, the one to use needs its id too.
+fn nvidia_answered(hardware: &DesktopHardwareProfile) -> bool {
+    nvidia_gpus(hardware).all(|gpu| gpu.vram_bytes.is_some() && gpu.compute_capability.is_some())
+        && (nvidia_gpus(hardware).count() < 2 || cuda_card(hardware).is_some())
+}
+
+/// The id of the NVIDIA card an AI runtime must use when the computer has several: CUDA's own
+/// first card is the fastest one, which may hold less than the memory budget counts here and on
+/// the server. `None` with one card, or when the card gave no id.
 // ponytail: NVIDIA only; DirectML and ROCm still take their own first card, pin them if two-card PCs show up
-pub(crate) fn largest_cuda_card() -> Option<&'static str> {
-    static CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    if let Some(card) = CARD.get() {
-        return card.as_deref();
-    }
-    let gpus = LiveHardwareProbe.nvidia_gpus();
-    if gpus.is_empty() {
-        // No card, or a driver that did not answer: ask again next time.
+pub(crate) fn cuda_card(hardware: &DesktopHardwareProfile) -> Option<&str> {
+    if nvidia_gpus(hardware).count() < 2 {
         return None;
     }
-    CARD.get_or_init(|| largest_card(&gpus)).as_deref()
+    hardware.nvidia_card.as_ref()?.uuid.as_deref()
 }
 
-fn largest_card(gpus: &[ProbedNvidiaGpu]) -> Option<String> {
-    if gpus.len() < 2 {
-        return None;
-    }
-    // The first of equals, as `max_by_key` alone would take the last.
-    gpus.iter()
-        .rev()
-        .max_by_key(|gpu| gpu.vram_bytes)?
-        .uuid
-        .clone()
+/// The card with the most memory, as the driver states it: rounded, two cards can look equal.
+/// The first of equals, as `max_by_key` alone would take the last.
+fn largest_card(gpus: &[ProbedNvidiaGpu]) -> Option<ProbedNvidiaGpu> {
+    gpus.iter().rev().max_by_key(|gpu| gpu.vram_bytes).cloned()
 }
 
 static WORKER_HARDWARE_PATHS: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> =
@@ -512,6 +507,7 @@ pub(crate) fn probe_with(
     let system_memory_bytes = probe.system_memory_bytes();
     let mut unified_memory_bytes = None;
     let mut gpus = Vec::new();
+    let mut nvidia_card = None;
     let mut encoders = BTreeSet::new();
 
     match platform.as_str() {
@@ -572,6 +568,7 @@ pub(crate) fn probe_with(
         "windows" => {
             let adapters = probe.windows_adapters();
             let nvml_gpus = probe.nvidia_gpus();
+            nvidia_card = largest_card(&nvml_gpus);
             let mut matched_nvidia_drivers: Vec<String> = Vec::new();
             for adapter in &adapters {
                 if adapter.hardware_id.starts_with("PCI\\VEN_10DE")
@@ -669,6 +666,7 @@ pub(crate) fn probe_with(
         }
         "linux" => {
             let nvml_gpus = probe.nvidia_gpus();
+            nvidia_card = largest_card(&nvml_gpus);
             let nvidia_driver_present = probe.exists("/proc/driver/nvidia/version");
             let rocm_kfd_present = probe.exists("/dev/kfd");
             let has_render_node = probe
@@ -839,6 +837,7 @@ pub(crate) fn probe_with(
         runtime_epoch: ctx.runtime_epoch,
         catalogue_epoch: ctx.catalogue_epoch,
         reported_at: probe.now_rfc3339(),
+        nvidia_card,
     }
 }
 
@@ -982,15 +981,9 @@ pub(crate) fn compute_capability_at_least(cap: &str, min_major: u32, min_minor: 
     (major, minor) >= (min_major, min_minor)
 }
 
-/// The compute capability of the NVIDIA card the AI runtimes use: the one with the most memory
-/// (`largest_cuda_card`).
+/// The compute capability of the NVIDIA card the AI runtimes use.
 pub(crate) fn nvidia_compute_capability(profile: &DesktopHardwareProfile) -> Option<(u32, u32)> {
-    let card = profile
-        .gpus
-        .iter()
-        .rev()
-        .filter(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia)
-        .max_by_key(|gpu| gpu.vram_bytes)?;
+    let card = profile.nvidia_card.as_ref()?;
     let mut parts = card.compute_capability.as_deref()?.trim().split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts
@@ -1479,6 +1472,7 @@ where
     let name_sym = load(b"cuDeviceGetName\0");
     let mem_sym = load(b"cuDeviceTotalMem_v2\0");
     let attr_sym = load(b"cuDeviceGetAttribute\0");
+    let uuid_sym = load(b"cuDeviceGetUuid\0");
 
     let mut count: c_int = 0;
     let mut gpus = Vec::new();
@@ -1521,12 +1515,21 @@ where
             } else {
                 None
             };
+            let uuid = if !uuid_sym.is_null() {
+                let f: unsafe extern "C" fn(*mut [u8; 16], c_int) -> c_int =
+                    std::mem::transmute(uuid_sym);
+                let mut id = [0u8; 16];
+                // Written as NVML and `CUDA_VISIBLE_DEVICES` do.
+                (f(&raw mut id, dev) == 0).then(|| format!("GPU-{}", uuid::Uuid::from_bytes(id)))
+            } else {
+                None
+            };
             gpus.push(ProbedNvidiaGpu {
                 name,
                 vram_bytes,
                 compute_capability,
                 driver_version: None,
-                uuid: None,
+                uuid,
             });
         }
     }
@@ -1878,17 +1881,39 @@ mod tests {
 
     #[test]
     fn several_nvidia_cards_run_models_on_the_one_with_the_most_memory() {
-        let card = |id: &str, gib: u64| ProbedNvidiaGpu {
+        let card = |id: &str, mib: Option<u64>, capability: &str| ProbedNvidiaGpu {
             name: id.into(),
-            vram_bytes: Some(gib << 30),
-            compute_capability: None,
+            vram_bytes: mib.map(|mib| mib << 20),
+            compute_capability: Some(capability.into()),
             driver_version: None,
             uuid: Some(id.into()),
         };
-        let pick = |gpus: &[ProbedNvidiaGpu]| largest_card(gpus);
-        assert_eq!(pick(&[card("a", 12)]), None);
-        assert_eq!(pick(&[card("a", 12), card("b", 24)]).as_deref(), Some("b"));
-        assert_eq!(pick(&[card("a", 24), card("b", 24)]).as_deref(), Some("a"));
+        let profile = |cards: &[ProbedNvidiaGpu]| {
+            let mut probe = FakeProbe::new("linux", "x86_64");
+            probe.nvidia = cards.to_vec();
+            probe_with(&probe, HardwareContext::default())
+        };
+        let one = profile(&[card("a", Some(12288), "8.6")]);
+        assert_eq!(cuda_card(&one), None);
+        assert!(nvidia_answered(&one));
+        let same = profile(&[card("a", Some(24576), "8.6"), card("b", Some(24576), "8.9")]);
+        assert_eq!(cuda_card(&same), Some("a"));
+        // Both read as 12 GiB once rounded; the card used and its capability stay one card's.
+        let near = profile(&[card("a", Some(12200), "7.5"), card("b", Some(12280), "8.6")]);
+        assert_eq!(near.gpus[0].vram_bytes, near.gpus[1].vram_bytes);
+        assert_eq!(cuda_card(&near), Some("b"));
+        assert_eq!(nvidia_compute_capability(&near), Some((8, 6)));
+        assert!(nvidia_answered(&near));
+        // A card whose memory is not known yet, or the one to use without an id: asked again.
+        let partial = profile(&[card("a", Some(8192), "8.6"), card("b", None, "8.9")]);
+        assert_eq!(cuda_card(&partial), Some("a"));
+        assert!(!nvidia_answered(&partial));
+        let mut nameless = card("b", Some(24576), "8.9");
+        nameless.uuid = None;
+        assert!(!nvidia_answered(&profile(&[
+            card("a", Some(8192), "8.6"),
+            nameless
+        ])));
     }
 
     #[test]
@@ -2177,6 +2202,7 @@ mod tests {
             runtime_epoch: None,
             catalogue_epoch: None,
             reported_at: "2026-12-18T00:00:00Z".into(),
+            nvidia_card: None,
         };
         assert_eq!(
             profile.usable_memory_bytes("CoreMLExecutionProvider"),
@@ -2240,6 +2266,7 @@ mod tests {
             runtime_epoch: None,
             catalogue_epoch: None,
             reported_at: "2026-12-18T00:00:00Z".into(),
+            nvidia_card: None,
         };
         assert_eq!(
             profile.usable_memory_bytes("CUDAExecutionProvider"),
@@ -2290,6 +2317,7 @@ mod tests {
             runtime_epoch: None,
             catalogue_epoch: None,
             reported_at: "2026-12-18T00:00:00Z".into(),
+            nvidia_card: None,
         };
         assert_eq!(
             cpu_host.usable_memory_bytes("CPUExecutionProvider"),
@@ -2378,6 +2406,7 @@ mod tests {
             runtime_epoch: None,
             catalogue_epoch: None,
             reported_at: "2026-12-18T00:00:00Z".into(),
+            nvidia_card: None,
         };
         assert_eq!(
             profile.usable_memory_bytes("OpenVINOExecutionProvider"),
