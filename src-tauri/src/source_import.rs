@@ -545,7 +545,7 @@ fn batch_manifest(
 ) -> Result<Option<Manifest>, String> {
     use crate::photo_sources::Pin;
     let approval = consent.approval(saved, identity)?;
-    if base.starts_with(root) || root.starts_with(base) {
+    if crate::copy_source::paths_overlap(base, root) {
         return Err("source_staging_overlap".into());
     }
     let pin = if let Some(media) = approval.media() {
@@ -748,7 +748,7 @@ fn reconnect_camera_at(
     if matches!(cursor.state.as_str(), "complete" | "cancelled") && !continues(&manifest, &cursor) {
         return Err("source_run_terminal".into());
     }
-    if root.starts_with(&journal.root) || journal.root.starts_with(&root) {
+    if crate::copy_source::paths_overlap(&root, &journal.root) {
         return Err("source_staging_overlap".into());
     }
     let directory = approval.open_source(&root)?;
@@ -1634,7 +1634,7 @@ impl SourceJobs {
         scan: crate::photo_sources::FolderScan,
     ) -> Result<(), String> {
         let approval = consent.approved_scope(saved, identity)?;
-        if base.starts_with(approval.root()) || approval.root().starts_with(base) {
+        if crate::copy_source::paths_overlap(base, approval.root()) {
             return Err("source_staging_overlap".into());
         }
         let manifest = make_manifest(consent, approval, scan, None)?;
@@ -1737,7 +1737,7 @@ impl SourceJobs {
             return Err("source_control_invalid".into());
         }
         self.stop().await;
-        if base.starts_with(approval.root()) || approval.root().starts_with(base) {
+        if crate::copy_source::paths_overlap(base, approval.root()) {
             return Err("source_staging_overlap".into());
         }
         sweep_abandoned_sources(base);

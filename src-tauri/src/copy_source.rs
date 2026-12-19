@@ -825,7 +825,7 @@ impl CopyApproval {
         let relative_path = relative_path(relative)?;
         let root = reconnected_root.unwrap_or_else(|| self.root());
         crate::native_runtime::absolute_directory(destination)?;
-        if destination.starts_with(root) || root.starts_with(destination) {
+        if paths_overlap(destination, root) {
             return Err("source_staging_overlap".into());
         }
         let dir = self.open_source_cached(root, camera_cache.as_deref_mut())?;
@@ -1465,8 +1465,51 @@ pub(crate) fn release_stages(destination: &Path) {
     }
 }
 
+/// A path with its links followed. What does not exist yet is appended to its nearest
+/// existing ancestor, so a folder still to be created compares like one that exists.
+fn resolved(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = fs::canonicalize(current) {
+            return tail.iter().rev().fold(real, |path, part| path.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+/// Whether one directory is, or holds, the other once links are followed: a staging folder
+/// linked into the photo source overlaps it whatever the two paths are called.
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let (a, b) = (resolved(a), resolved(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_folder_linked_into_the_source_overlaps_it() {
+        let root = std::env::temp_dir().join(format!("frameleaf-overlap-{}", Uuid::new_v4()));
+        let (source, elsewhere) = (root.join("source"), root.join("elsewhere"));
+        fs::create_dir_all(source.join("inside")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(source.join("inside"), root.join("stage")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("moved")).unwrap();
+        assert!(paths_overlap(&root.join("stage"), &source));
+        assert!(paths_overlap(
+            &root.join("stage").join("not-made-yet"),
+            &source
+        ));
+        assert!(!paths_overlap(&root.join("moved"), &source));
+        assert!(paths_overlap(&source.join("not-made-yet"), &source));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     use super::*;
     #[cfg(unix)]
     #[test]
