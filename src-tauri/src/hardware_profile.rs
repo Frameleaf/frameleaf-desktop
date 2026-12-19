@@ -410,10 +410,7 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
     let hardware = cached
         .take()
         .unwrap_or_else(|| probe_with(&LiveHardwareProbe, Default::default()));
-    let answered = !hardware
-        .gpus
-        .iter()
-        .any(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia && gpu.vram_bytes.is_none());
+    let answered = nvidia_answered(&hardware);
     *cached = answered.then(|| hardware.clone());
     drop(cached);
     DesktopHardwareProfile {
@@ -426,6 +423,16 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
         reported_at: LiveHardwareProbe.now_rfc3339(),
         ..hardware
     }
+}
+
+/// Whether the NVIDIA driver told all about every NVIDIA card: the fallbacks know no compute
+/// capability, and not always the memory.
+fn nvidia_answered(hardware: &DesktopHardwareProfile) -> bool {
+    hardware
+        .gpus
+        .iter()
+        .filter(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia)
+        .all(|gpu| gpu.vram_bytes.is_some() && gpu.compute_capability.is_some())
 }
 
 /// The NVIDIA card an AI runtime must use when the computer has several: the one with the most
@@ -870,7 +877,9 @@ fn xe_regions_vram(answer: &[u8]) -> Option<u64> {
     let count = u32::from_ne_bytes(answer.get(..4)?.try_into().ok()?) as usize;
     let total: u64 = answer
         .get(8..)?
-        .chunks_exact(88)
+        .as_chunks::<88>()
+        .0
+        .iter()
         .take(count)
         .filter(|region| u16::from_ne_bytes([region[0], region[1]]) == 1)
         .filter_map(|region| Some(u64::from_ne_bytes(region[8..16].try_into().ok()?)))
@@ -1936,6 +1945,15 @@ mod tests {
             .hardware_encoders
             .contains(&DesktopHardwareEncoder::H264Qsv));
         assert_eq!(nvidia_compute_capability(&profile), Some((8, 9)));
+        assert!(nvidia_answered(&profile));
+        // Only the registry answered: its memory, no compute capability. Asked again next time.
+        probe.nvidia.clear();
+        let fallback = probe_with(&probe, HardwareContext::default());
+        assert!(fallback
+            .gpus
+            .iter()
+            .any(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia));
+        assert!(!nvidia_answered(&fallback));
         assert!(compute_capability_at_least("8.9", 8, 0));
         assert!(!compute_capability_at_least("7.5", 8, 0));
     }
