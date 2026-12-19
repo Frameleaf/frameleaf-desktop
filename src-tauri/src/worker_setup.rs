@@ -1677,8 +1677,7 @@ async fn refresh_session(saved: &SavedConnection) -> Result<(), String> {
         return Err("desktop_worker_session_unavailable".into());
     }
     // Issue rechecks the existing device and photo session; recovery must never re-enroll a revoked device.
-    let worker =
-        crate::transport::issue_worker_session(&client, saved, capabilities.clock_skew_ms).await?;
+    let worker = crate::transport::issue_worker_session(&client, saved, &capabilities).await?;
     crate::credentials::save("worker-session", &worker)
 }
 /// FD-64: what stopped a qualification or a measurement, if anything. `Ok` is a pause for power,

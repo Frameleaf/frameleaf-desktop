@@ -686,9 +686,12 @@ impl CopyApproval {
                 code
             }
         })?;
+        // Signed in, but the server has not registered this computer: not a saved approval's fault.
+        if saved.device_id.as_deref().is_none_or(str::is_empty) {
+            return Err("source_computer_unregistered".into());
+        }
         if saved.server_id.is_empty()
             || saved.account_id.is_empty()
-            || saved.device_id.as_deref().is_none_or(str::is_empty)
             || max_item_bytes == 0
             // Reserved: approvals signed with the old 2 GiB default are read as unlimited.
             || max_item_bytes == LEGACY_ITEM_CAP

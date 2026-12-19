@@ -217,7 +217,7 @@ async fn prepare_view(
             if !caps.features.enrollment {
                 return ConnectionView::new(saved, "unsupported-server".into(), caps.features);
             }
-            match transport::enroll(client, saved, caps.clock_skew_ms).await {
+            match transport::enroll(client, saved, &caps).await {
                 Ok(enrollment) => {
                     saved.device_id = Some(enrollment.id);
                     if credentials::save("connection", saved).is_err() {
@@ -252,9 +252,7 @@ async fn prepare_view(
                         // the reason on the AI processing page, and waits out the ones that
                         // pass (AI processing off for the account, away from the home network,
                         // a busy server). Only a session that can't be saved stops it here.
-                        let issued =
-                            transport::issue_worker_session(client, saved, caps.clock_skew_ms)
-                                .await;
+                        let issued = transport::issue_worker_session(client, saved, &caps).await;
                         if issued.is_ok_and(|worker| {
                             credentials::save("worker-session", &worker).is_err()
                         }) {

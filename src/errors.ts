@@ -268,6 +268,7 @@ const messages: Record<string, string> = {
   source_remove_previous_approval: 'Remove the existing folder permission before choosing another folder.',
   source_photo_session_changed: 'This folder permission belongs to an earlier sign-in. Remove it and approve the folder again.',
   source_approval_invalid: 'The saved folder permission no longer matches this connection. Remove it before continuing.',
+  source_computer_unregistered: 'Your server has not registered this computer yet. Reopen Frameleaf to try again. If it keeps happening, update your server.',
   source_server_update_required: 'Your server needs the desktop photo-source update.',
   source_registration_unavailable: 'The server could not be reached. The local permission is saved; retry registration when connected.',
   source_registration_response_invalid: 'The server did not confirm this exact folder permission. Copying remains stopped.',

@@ -52,13 +52,13 @@ fn actual_native_folder_copy() {
             mode: "client-worker".into(),
             device_id: None,
         };
-        saved.server_id = transport::capabilities(&client, &saved)
+        let capabilities = transport::capabilities(&client, &saved)
             .await
             .unwrap()
-            .unwrap()
-            .server_id;
+            .unwrap();
+        saved.server_id.clone_from(&capabilities.server_id);
         saved.device_id = Some(
-            transport::enroll_with_identity(&client, &saved, &identity, 0)
+            transport::enroll_with_identity(&client, &saved, &identity, &capabilities)
                 .await
                 .unwrap()
                 .id,

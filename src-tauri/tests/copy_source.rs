@@ -364,3 +364,15 @@ fn approvals_refuse_limits_beyond_exact_canonical_signing() {
         Some("source_approval_invalid")
     );
 }
+
+#[test]
+fn a_computer_the_server_has_not_registered_is_named_as_the_reason() {
+    let root = Folder::new();
+    let mut saved = saved();
+    saved.device_id = None;
+    let refused = CopyApproval::approve(&saved, &DeviceIdentity::generate(), &root.0, 1024, true);
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("source_computer_unregistered")
+    );
+}
