@@ -1811,19 +1811,31 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
-/// Download models while other tasks work. A pause keeps what was received and carries on from
-/// there; a network that turns metered ends it unless the person allowed the download.
-async fn fetch_later(
+/// Download models while other tasks work (`fetch` gets one). A pause keeps what was received and
+/// carries on from there. One that fails is put in `failed` with its reason and the rest go on; a
+/// network that turns metered ends them all unless the person allowed the download, and so does a
+/// stop. Returns whether to set up again with what arrived.
+async fn fetch_later<F: Future<Output = Result<(), String>>>(
     profiles: &[crate::model_catalogue::ApprovedProfile],
-    root: &std::path::Path,
-    client: &reqwest::Client,
     explicit_permission: bool,
     progress: &Progress,
-) -> Result<(), String> {
-    for profile in profiles {
+    failed: &Mutex<std::collections::BTreeMap<String, String>>,
+    fetch: impl Fn(crate::model_catalogue::ApprovedProfile) -> F,
+) -> bool {
+    // Held across both, so the reason and its status change as one.
+    let give_up = |profile: &crate::model_catalogue::ApprovedProfile, code: &str| {
+        let mut failed = failed.lock().unwrap();
+        failed.insert(profile.model_key().to_owned(), code.to_owned());
+        let workload = profile.model_key().split(':').next().unwrap_or_default();
+        progress.workload(workload, "unavailable", Some(code.to_owned()));
+    };
+    let mut arrived = false;
+    for (index, profile) in profiles.iter().enumerate() {
         loop {
             while progress.user_paused.load(Ordering::Acquire) {
-                check_cancel(&progress.cancelled)?;
+                if check_cancel(&progress.cancelled).is_err() {
+                    return false;
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             let metered = async {
@@ -1839,16 +1851,29 @@ async fn fetch_later(
                 .await
             };
             tokio::select! {
-                fetched = profile.prepare_cache_fast(root, client, &progress.cancelled, true, |_| {}) => {
-                    fetched.map_err(|code| disk_shortfall(code, root, profile.cache_bytes()))?;
+                fetched = fetch(profile.clone()) => {
+                    if check_cancel(&progress.cancelled).is_err() {
+                        return false;
+                    }
+                    match fetched {
+                        Ok(()) => arrived = true,
+                        Err(code) => give_up(profile, &code),
+                    }
                     break;
                 }
                 () = flag_set(&progress.user_paused) => {}
-                () = metered => return Err("model_download_permission_required".into()),
+                () = metered => {
+                    // Setting up again now would stop the working tasks to ask for the
+                    // permission: what arrived is used from the next setup on.
+                    for profile in &profiles[index..] {
+                        give_up(profile, "model_download_permission_required");
+                    }
+                    return false;
+                }
             }
         }
     }
-    Ok(())
+    arrived
 }
 async fn flag_set(flag: &AtomicBool) {
     while !flag.load(Ordering::Acquire) {
@@ -3741,8 +3766,8 @@ async fn serve(
     }
     // Set once the models left for later are in: everything is then set up again with them.
     let fetched = Arc::new(AtomicBool::new(false));
-    // Why the download beside the work ended without them, shown in place of "downloading".
-    let fetch_failed = Arc::new(std::sync::Mutex::new(None::<String>));
+    // Why a download beside the work failed, by model key, shown in place of "downloading".
+    let fetch_failed = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
     let mut fetching = (!later.is_empty()).then(|| {
         let (root, client, progress, fetched) = (
             paths.data.join("models"),
@@ -3752,21 +3777,19 @@ async fn serve(
         );
         let fetch_failed = fetch_failed.clone();
         AbortOnDrop(tauri::async_runtime::spawn(async move {
-            match fetch_later(&later, &root, &client, explicit_permission, &progress).await {
-                Ok(()) => fetched.store(true, Ordering::Release),
-                Err(code) => {
-                    // Held across both, so the reason and its status change as one.
-                    let mut failed = fetch_failed.lock().unwrap();
-                    *failed = Some(code.clone());
-                    for profile in &later {
-                        let workload = profile
-                            .model_key()
-                            .split(':')
-                            .next()
-                            .unwrap_or("description");
-                        progress.workload(workload, "unavailable", Some(code.clone()));
-                    }
+            let fetch = |profile: crate::model_catalogue::ApprovedProfile| {
+                let (root, client, cancelled) =
+                    (root.clone(), client.clone(), progress.cancelled.clone());
+                async move {
+                    profile
+                        .prepare_cache_fast(&root, &client, &cancelled, true, |_| {})
+                        .await
+                        .map(drop)
+                        .map_err(|code| disk_shortfall(code, &root, profile.cache_bytes()))
                 }
+            };
+            if fetch_later(&later, explicit_permission, &progress, &fetch_failed, fetch).await {
+                fetched.store(true, Ordering::Release);
             }
         }))
     });
@@ -3847,8 +3870,8 @@ async fn serve(
                 let Some(cache) = caches[index].clone() else {
                     let mut code = unprepared.get(profile.model_key()).cloned();
                     let failed = fetch_failed.lock().unwrap();
-                    if code.as_deref() == Some("workload_model_downloading") && failed.is_some() {
-                        code = failed.clone();
+                    if code.as_deref() == Some("workload_model_downloading") {
+                        code = failed.get(profile.model_key()).cloned().or(code);
                     }
                     progress.workload(workload, "unavailable", code);
                     drop(failed);
@@ -4676,8 +4699,8 @@ async fn serve(
                     // Read and shown under the same lock the download reports its failure
                     // under, so "downloading" never replaces a reason that just arrived.
                     let failed = fetch_failed.lock().unwrap();
-                    if code.as_deref() == Some("workload_model_downloading") && failed.is_some() {
-                        code = failed.clone();
+                    if code.as_deref() == Some("workload_model_downloading") {
+                        code = failed.get(profile.model_key()).cloned().or(code);
                     }
                     progress.workload(workload, "unavailable", code);
                     drop(failed);
@@ -7713,6 +7736,65 @@ mod tests {
         assert!(!others_waiting(failed(), &failures));
         assert!(!others_waiting(failed(), &failures));
         assert!(others_waiting(failed(), &failures));
+    }
+
+    #[tokio::test]
+    async fn one_model_that_fails_to_download_does_not_hold_back_the_others() {
+        let profile = |name: &str| {
+            crate::model_catalogue::setup_profiles(
+                name,
+                "f2c451a6bf71ca3f3aec986e07f0852937268e2f",
+                crate::provider_selection::CPU,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let later = [profile("PP-OCRv5_mobile"), profile("buffalo_s")];
+        let (bad, good) = (later[0].model_key(), later[1].model_key());
+        let row = |name: &str| WorkloadStatus {
+            workload: name.into(),
+            state: "unavailable".into(),
+            model_names: Vec::new(),
+            code: Some("workload_model_downloading".into()),
+            reason: None,
+            required_memory_bytes: None,
+            device_memory_bytes: None,
+            device_total_memory_bytes: None,
+        };
+        let progress = quiet();
+        progress.workloads(vec![row("ocr"), row("face")]);
+        let failed = Mutex::new(std::collections::BTreeMap::new());
+        let fetch = |profile: crate::model_catalogue::ApprovedProfile| async move {
+            match profile.model_key().starts_with("ocr") {
+                true => Err("model_download_hash_mismatch".to_owned()),
+                false => Ok(()),
+            }
+        };
+        // The second arrived: everything is set up again with it.
+        assert!(fetch_later(&later, true, &progress, &failed, fetch).await);
+        // Only the first is marked, with its own reason.
+        assert_eq!(
+            *failed.lock().unwrap(),
+            [(bad.to_owned(), "model_download_hash_mismatch".to_owned())].into()
+        );
+        assert!(!failed.lock().unwrap().contains_key(good));
+        let codes: Vec<_> = progress
+            .status
+            .lock()
+            .unwrap()
+            .workloads
+            .iter()
+            .map(|item| item.code.clone().unwrap())
+            .collect();
+        assert_eq!(
+            codes,
+            ["model_download_hash_mismatch", "workload_model_downloading"]
+        );
+        // Nothing arrived: nothing to set up again for.
+        assert!(!fetch_later(&later[..1], true, &progress, &failed, fetch).await);
+        // A stop ends it.
+        progress.cancelled.store(true, Ordering::Release);
+        assert!(!fetch_later(&later, true, &progress, &failed, fetch).await);
     }
 
     #[test]
