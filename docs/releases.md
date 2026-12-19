@@ -379,8 +379,8 @@ the Ed25519 release signing key to app-build jobs. Specify a successful
 | `factory-runtime-linux-aarch64` | `linux`, `macos-linux`, `all` |
 | `factory-runtime-windows-x86_64` | `windows`, `all` |
 
-Each artifact contains `runtime.tar`, with `manifest.json`, `manifest.sig` and
-`payload/` at its root. Create the tar on the factory OS to retain executable
+Each artifact contains `runtime.tar`, with `manifest.json`, `manifest.sig`,
+`payload/` and [`studio-renderer/`](#studio-renderer-fd-107) at its root. Create the tar on the factory OS to retain executable
 modes. Use the existing `build_runtime.py` and `sign_runtime.mjs` in the trusted
 factory environment, with a source/profile approved by `runtime/profiles.json`.
 Sign Mach-O runtime code with Developer ID and the required hardened-runtime
@@ -389,6 +389,45 @@ manifest signature. Never re-sign payload bytes after the manifest is signed.
 The runtime pack producer/upload is a separate factory-authoring prerequisite;
 the existing `Private CPU runtime candidate` workflow uploads receipts only and
 does not satisfy this artifact contract.
+
+### Studio renderer (FD-107)
+
+Every installer carries what renders Studio exports, so any connected computer
+makes them with nothing to turn on. It is the folder
+`native-runtime/studio-renderer`, beside the AI runtime and not inside it, so it
+is used whichever graphics card pack is active. It holds the server's Studio
+worker and fonts, a private Chromium, Node and FFmpeg, and has its own
+`manifest.json` and `manifest.sig`, signed with the same release key.
+
+| Target | Private browser |
+| --- | --- |
+| macOS ARM64 and Intel | ungoogled-chromium 156.0.8078.79 disk image |
+| Windows x86-64 | ungoogled-chromium 156.0.8078.79 archive, as in the companion |
+| Linux x86-64 and ARM64 | Debian's `chromium-headless-shell` 156.0.8078.79 and the libraries Ubuntu lacks, from `snapshot.debian.org` (`runtime/studio-linux-browser.json`) |
+
+- **Build:** the factory's `build` job runs `tools/build_studio_renderer.py` for
+  the installer's pack, from pinned downloads and the runtime's own source
+  revision, then makes a real test render with
+  `tools/qualify_studio_renderer.mjs`. `Studio renderer`
+  (`studio-renderer.yml`) does the same on pull requests that change it, on all
+  five targets, and once more on Ubuntu 24.04 under the AppArmor profile.
+- **Sign:** on macOS `tools/sign_macos_studio_renderer.py` signs Node, FFmpeg and
+  Chromium with Developer ID first. `tools/factory_runtime.mjs` then signs the
+  manifest. `Signed desktop release` makes a test render with the signed copy in
+  the macOS app.
+- **Verify:** `packageConfiguration` hashes every file when an installer is made
+  and checked. The app checks the signature and that each file is there with its
+  size. A missing or damaged renderer only means no Studio exports on that
+  computer.
+- **Engine:** a server takes exports only from a renderer with its own Studio
+  engine (`upstreamCommit` in the source's `studio/engine-build.json`). When the
+  server moves to another engine, move the runtime's source revision too and
+  build a new runtime, or updated servers stop using these computers for exports.
+
+On Linux, Ubuntu 23.10 and later let a program make the browser's sandbox only
+with an AppArmor profile. The `.deb` installs one
+(`packaging/linux/frameleaf-studio-renderer`) where AppArmor 4 is present. An
+AppImage cannot, so it makes no Studio exports on those systems; use the `.deb`.
 
 ### Model catalogue and runtime profiles
 

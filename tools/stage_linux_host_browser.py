@@ -1,8 +1,9 @@
-"""Stage Debian's pinned Chromium headless browser for the Ubuntu x64 host."""
+"""Stage Debian's pinned Chromium headless browser for the Ubuntu host and the Desktop renderer."""
 
 import argparse
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -18,6 +19,8 @@ PACKAGES = {
     "libflac12_1.4.2+ds-2_amd64.deb": "4d8431c274eef13ec9ee2c0bf988c34b4342367dec053b7f69a432525be5b1fe",
     "libjpeg62-turbo_1%3a2.1.5-2_amd64.deb": "95ec30140789a342add8f8371ed018924de51b539056522b66f207b25cba9cad",
 }
+# The name a program loads a library by, not the versioned file that name points to.
+LIBRARY = re.compile(r"lib[^/]+\.so(\.\d+)?")
 LAUNCHER = """#!/bin/sh
 set -eu
 here=${0%/*}
@@ -26,12 +29,15 @@ exec "$here/chromium-headless-shell" "$@"
 """
 
 
-def stage(packages: Path, output: Path) -> None:
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise ValueError("Expected an x86_64 Linux build environment")
-    archives = [packages / filename for filename in PACKAGES]
+def stage(packages: Path, output: Path, pins: dict[str, str] = PACKAGES) -> None:
+    """Every library in the pinned packages goes beside the browser; the rest are the system's."""
+    machine = platform.machine()
+    suffix = {"x86_64": "_amd64.deb", "aarch64": "_arm64.deb"}.get(machine)
+    if platform.system() != "Linux" or not suffix or not all(name.endswith(suffix) for name in pins):
+        raise ValueError("Expected a Linux build environment of the packages' architecture")
+    archives = [packages / filename for filename in pins]
     for archive in archives:
-        if archive.is_symlink() or not archive.is_file() or sha256(archive) != PACKAGES[archive.name]:
+        if archive.is_symlink() or not archive.is_file() or sha256(archive) != pins[archive.name]:
             raise ValueError(f"Unexpected Debian package: {archive.name}")
 
     with TemporaryDirectory() as directory:
@@ -41,9 +47,10 @@ def stage(packages: Path, output: Path) -> None:
         browser = root / "usr/lib/chromium"
         libraries = browser / "private-libs"
         libraries.mkdir()
-        # Ubuntu 24.04 does not supply these exact Debian ABI variants.
-        for name in ["libFLAC.so.12", "libdav1d.so.6", "libjpeg.so.62"]:
-            shutil.copy2(root / "usr/lib/x86_64-linux-gnu" / name, libraries / name)
+        # Ubuntu does not supply these exact Debian ABI variants.
+        for path in sorted((root / f"usr/lib/{machine}-linux-gnu").rglob("*")):
+            if LIBRARY.fullmatch(path.name) and path.is_file():
+                shutil.copy2(path, libraries / path.name)
         notices = browser / "licenses"
         notices.mkdir()
         for archive in archives:

@@ -10,6 +10,7 @@ import {
   signCandidate,
   verifyUnsignedAccelerated,
 } from "./sign_runtime.mjs";
+import { hasStudioRenderer, signStudioRenderer } from "./studio_renderer.mjs";
 
 const profiles = JSON.parse(
   await readFile(new URL("../runtime/profiles.json", import.meta.url)),
@@ -150,6 +151,13 @@ export async function signFactoryRuntime(candidate, target, epoch, privatePem, p
       privatePem,
       policy,
       true,
+    );
+  if (await hasStudioRenderer(candidate))
+    receipt.studioRenderer = await signStudioRenderer(
+      candidate,
+      target,
+      privatePem,
+      policy,
     );
   await packageConfiguration(candidate, policy);
   return receipt;

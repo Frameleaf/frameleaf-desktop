@@ -116,7 +116,6 @@ const messages: Record<string, string> = {
   render_worker_request_interrupted: 'A render worker request to your server was interrupted.',
   render_worker_upload_interrupted: 'Uploading the rendered result back to your server was interrupted.',
   pro_gpu_pack_required: 'This operation requires the Pro GPU pack to be installed on this computer.',
-  render_ffmpeg_unavailable: 'No verified FFmpeg encoder was found on this computer.',
   render_settings_invalid: 'Your server sent invalid render settings for this operation.',
   render_execution_failed: 'Rendering this media operation failed on this computer.',
   desktop_protocol_unsupported: 'Your server does not accept AI processing from this computer. Update the server, then try again.',
@@ -351,7 +350,7 @@ const messages: Record<string, string> = {
 /** Why AI processing on this computer is not running, for the codes that can stop it. */
 export type WorkerReason =
   | 'network' | 'download' | 'storage' | 'not-enabled' | 'removed' | 'memory' | 'runtime' | 'restart' | 'checks'
-  | 'renewing' | 'update' | 'power' | 'metered' | 'resumed' | 'by-you' | 'setup-mismatch' | 'credential-store';
+  | 'renewing' | 'update' | 'power' | 'metered' | 'export' | 'resumed' | 'by-you' | 'setup-mismatch' | 'credential-store';
 
 // Copy shared by a family of backend codes: [worker reason or '', what happened and what to do, codes].
 // Every code is listed by name, so test/errors.test.ts still fails when the backend adds one without copy.
@@ -473,6 +472,12 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['metered', 'AI processing pauses on metered networks. Photos remain available.', 'metered_network'],
   ['metered', 'Network cost could not be determined. AI processing is paused.', 'network_unknown'],
   ['memory', 'Waiting for enough memory for the selected model. Closing other apps can help.', 'memory_low'],
+  ['export', 'This computer is making a Studio export, which needs the memory the AI models use.', 'studio_export_running'],
+  // ---- Studio exports on this computer ----
+  ['', 'The Studio renderer in this copy of Frameleaf is missing or damaged, so this computer makes no Studio exports. Install Frameleaf again to add it. Everything else keeps working.', 'studio_renderer_signature_invalid studio_renderer_manifest_invalid'],
+  ['', 'The Studio renderer could not start on this computer. Frameleaf tries again later. Everything else keeps working.', 'studio_renderer_io_failed studio_renderer_start_failed studio_worker_start_timeout studio_worker_exited'],
+  ['', 'Your server is not using this computer for Studio exports right now. Frameleaf asks again later.', 'studio_worker_refused studio_export_not_offered'],
+  ['', 'Your server did not answer the Studio renderer on this computer. Frameleaf keeps trying by itself.', 'studio_worker_admission_interrupted studio_worker_server_interrupted'],
   ['memory', 'Photo descriptions need more free memory than this computer has now. Other AI tasks continue, and descriptions are tried again later. Closing other apps can help.', 'workload_memory_low'],
   ['', 'This model requires more memory than this computer has available. Other AI tasks continue.', 'workload_hardware_memory_exceeded'],
   ['', 'The photo description models are downloading. Other AI tasks continue, and descriptions start when the download is done.', 'workload_model_downloading'],

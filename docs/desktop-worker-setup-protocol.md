@@ -197,7 +197,8 @@ To issue a challenge:
 
 To accept a report:
 - It is bound to the challenge, profile and signed runtime (`DesktopQualificationReceipt.validate`).
-- The account approval is current.
+- The account's Desktop AI processing entry is current. The server makes it when a computer links;
+  nobody approves it (owner decision, 2026-12-19: any connected computer can run jobs).
 - The profile is still the configured one (re-read inside the grant transaction).
 - For CLIP, the desktop vector index is admitted for the profile's embedding space. A library
   the server already embedded is accepted and keeps its vectors; another runtime revision of the
@@ -209,8 +210,8 @@ Removed: the server's own reference run (`DesktopNasProducerService`), default-r
 
 ### Leasing
 
-A job whose admission lands on a home destination (Local or LAN) can go to a ready desktop of an
-approved account, whatever the route's origin (default, pinned or legacy) and whether or not that
+A job whose admission lands on a home destination (Local or LAN) can go to a ready desktop of any
+account, whatever the route's origin (default, pinned or legacy) and whether or not that
 destination's AI is up. Work an administrator sends to Frameleaf Cloud stays on Frameleaf Cloud.
 
 ### Several tasks at once
@@ -342,8 +343,8 @@ the oldest task its qualified models can run, with `FOR UPDATE SKIP LOCKED`, so 
 asks first gets the next item. To keep them busy, the server starts one extra job (as many as
 the desktop said it can run, where it holds several leases) in a queue
 (`smartSearch`, `faceDetection`, `ocr`) for a desktop only when all of these hold: the desktop is
-online (a request in the last 150 seconds: the lease plus 30 seconds), its account is still
-approved, it holds an unexpired qualification for the model the settings ask for now, and that
+online (a request in the last 150 seconds: the lease plus 30 seconds), its account's Desktop AI
+processing entry is current, it holds an unexpired qualification for the model the settings ask for now, and that
 queue's work would go to desktops first (the first place in the processing order that is available
 now is the desktops). Each lease a desktop holds counts for the queue of the job it is for. Each task it can still
 take counts for the first of smart search, faces and text that it can work, that has a job coming
@@ -447,7 +448,7 @@ under different statuses (policy-off was 401 at session issue and 409 on report 
 
 | HTTP | Server `message` | When | Desktop code | What the desktop does |
 |---|---|---|---|---|
-| 403 | `desktop_pool_policy_required` | Account has not turned on Desktop AI processing (every endpoint, session issue and report included) | `worker_policy_required` | Waits; asks again every 5 minutes and when the network changes |
+| 403 | `desktop_pool_policy_required` | The account has no Desktop AI processing entry, or the server is from before FL-2198 and an administrator has not approved the account (every endpoint, session issue and report included) | `worker_policy_required` | Waits; asks again every 5 minutes and when the network changes |
 | 403 | `desktop_worker_lan_required` | Not on the server's home network (`/worker/*` and `/tasks/*`; not session issue, renew or revoke) | `worker_lan_required` | Same |
 | 409 | `desktop_pool_policy_changed` | The policy the lease or session ran under changed | `worker_policy_changed` | New session, qualify again, carry on |
 | 401 | `desktop_worker_credential_invalid` (worker endpoints) | Worker session ended (household change) or proof refused | `worker_session_rejected` | New session, qualify again, carry on |

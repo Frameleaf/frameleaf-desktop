@@ -1,0 +1,12 @@
+#!/bin/sh
+# Installs the AppArmor profile on systems that need one. Never fails the installation: without the
+# profile this computer makes no Studio exports, and everything else works.
+profile=/etc/apparmor.d/frameleaf-studio-renderer
+if [ "${1:-}" = configure ] && [ -e /etc/apparmor.d/abi/4.0 ]; then
+    if cp /usr/share/Frameleaf/apparmor/frameleaf-studio-renderer "$profile" && chmod 0644 "$profile"; then
+        if aa-enabled --quiet 2>/dev/null; then
+            apparmor_parser --replace --skip-cache "$profile" || true
+        fi
+    fi
+fi
+exit 0

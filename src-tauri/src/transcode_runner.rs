@@ -34,7 +34,7 @@ const FOLDER: &str = "transcodes";
 const INPUT: &str = "input";
 const OUTPUT: &str = "output.mp4";
 const PASS_LOG: &str = "pass";
-const PROCESS_RECORD: &str = "process.json";
+pub(crate) const PROCESS_RECORD: &str = "process.json";
 
 /// Asking is also how the server learns this desktop can convert: it forgets after 150 seconds.
 const CLAIM_EVERY: Duration = Duration::from_secs(30);
@@ -291,7 +291,7 @@ pub(crate) fn clean_after_crash(data: &Path) {
     }
     clear(&data.join(FOLDER), "ffmpeg");
 }
-fn clear(root: &Path, program: &str) {
+pub(crate) fn clear(root: &Path, program: &str) {
     #[cfg(unix)]
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -390,25 +390,6 @@ fn located_host() -> Option<Arc<Encoder>> {
     }
     known.0.clone()
 }
-pub(crate) struct LeasedFfmpeg {
-    pub(crate) path: PathBuf,
-    pub(crate) _lease: Option<CodeLease>,
-}
-
-pub(crate) fn locate_host_ffmpeg_leased() -> Option<LeasedFfmpeg> {
-    let enc = located_host()?;
-    match enc.ready() {
-        Ok((lease, ffmpeg)) => Some(LeasedFfmpeg {
-            path: ffmpeg.path,
-            _lease: lease,
-        }),
-        Err(_) => {
-            forget_host();
-            None
-        }
-    }
-}
-
 fn forget_host() {
     *HOST.lock().unwrap_or_else(|poison| poison.into_inner()) = (None, Some(Instant::now()));
 }
@@ -733,8 +714,17 @@ async fn make_copy(
             return made;
         };
         progress.clear();
-        let partial = folder.join(OUTPUT);
-        let removed = blocking(move || fs::remove_file(partial)).await;
+        let left = folder.to_path_buf();
+        let removed = blocking(move || {
+            // The logs of two passes would count towards what one pass may write.
+            for entry in fs::read_dir(&left)?.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(PASS_LOG) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            fs::remove_file(left.join(OUTPUT))
+        })
+        .await;
         if removed.is_none_or(
             |removed| matches!(removed, Err(error) if error.kind() != std::io::ErrorKind::NotFound),
         ) {

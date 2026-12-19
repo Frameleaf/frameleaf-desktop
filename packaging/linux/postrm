@@ -1,0 +1,13 @@
+#!/bin/sh
+profile=/etc/apparmor.d/frameleaf-studio-renderer
+case "${1:-}" in
+    remove|purge)
+        if [ -e "$profile" ]; then
+            if aa-enabled --quiet 2>/dev/null; then
+                apparmor_parser --remove "$profile" || true
+            fi
+            rm -f "$profile"
+        fi
+        ;;
+esac
+exit 0

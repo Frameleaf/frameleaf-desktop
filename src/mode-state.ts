@@ -122,6 +122,7 @@ const pausedFor: Partial<Record<WorkerReason, string>> = {
   memory: 'Waiting for free memory',
   power: 'Waiting for power',
   metered: 'Waiting for an unmetered network',
+  export: 'Waiting for a Studio export',
   resumed: 'Rechecking after sleep',
 };
 function retryingCopy(code: string): string | null {

@@ -10,6 +10,11 @@ import {
   verifySignedAccelerated,
   verifySignedCandidate,
 } from "./sign_runtime.mjs";
+import {
+  hasStudioRenderer,
+  studioRenderer,
+  verifyStudioRenderer,
+} from "./studio_renderer.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 export async function packageConfiguration(candidate, policy) {
@@ -56,6 +61,13 @@ export async function packageConfiguration(candidate, policy) {
   // OpenVINO). Each is a few kilobytes; the packs themselves are release assets.
   for (const name of await verifyDeliveries(candidate, manifest, policy))
     extra.push(`${deliveryDirectory}/${name}`);
+  // FD-107: what renders Studio exports, with a signed manifest of its own.
+  const studio = await hasStudioRenderer(candidate);
+  if (studio) {
+    await verifyStudioRenderer(candidate, `${platform}-${architecture}`, policy);
+    for (const name of ["manifest.json", "manifest.sig", "payload"])
+      extra.push(`${studioRenderer}/${name}`);
+  }
   if (platform === "linux") {
     // linuxdeploy rewrites ELF files under usr/lib; keep the signed runtime outside that scan.
     const files = {
@@ -65,7 +77,19 @@ export async function packageConfiguration(candidate, policy) {
     };
     for (const name of extra)
       files[`/usr/share/Frameleaf/native-runtime/${name}`] = join(candidate, name);
-    return { bundle: { linux: { deb: { files }, appimage: { files }, rpm: { files } } } };
+    const deb = { files };
+    if (studio) {
+      // Ubuntu lets a program make the browser's sandbox only with an AppArmor profile, which a
+      // package can install and an AppImage cannot.
+      const folder = join(root, "packaging/linux");
+      deb.files = {
+        ...files,
+        "/usr/share/Frameleaf/apparmor/frameleaf-studio-renderer": join(folder, "frameleaf-studio-renderer"),
+      };
+      deb.postInstallScript = join(folder, "postinst");
+      deb.postRemoveScript = join(folder, "postrm");
+    }
+    return { bundle: { linux: { deb, appimage: { files }, rpm: { files } } } };
   }
   return {
     bundle: {

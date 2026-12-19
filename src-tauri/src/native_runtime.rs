@@ -444,7 +444,7 @@ pub(crate) fn files_listed(root: &Path, files: &BTreeMap<String, Artifact>) -> b
             .all(|(name, artifact)| listed_file(root, name, artifact).is_ok())
 }
 /// One listed file is there: no link, a plain file of its listed size.
-fn listed_file(root: &Path, name: &str, artifact: &Artifact) -> Result<(), String> {
+pub(crate) fn listed_file(root: &Path, name: &str, artifact: &Artifact) -> Result<(), String> {
     let meta = no_link(&root.join(relative(name)?))?;
     if !meta.is_file() || meta.len() != artifact.bytes {
         return Err("runtime_artifact_changed".into());

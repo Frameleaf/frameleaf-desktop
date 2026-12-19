@@ -17,55 +17,6 @@ pub(crate) enum Pass {
     Second,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OutputFormat {
-    Mp4,
-    Mov,
-    Webm,
-    Jpg,
-}
-
-impl OutputFormat {
-    pub(crate) fn from_studio(value: Option<&str>, kind: &str) -> Result<Self, String> {
-        if kind == "studio_preview" {
-            return Ok(Self::Jpg);
-        }
-        match value.unwrap_or("mp4") {
-            "mp4" => Ok(Self::Mp4),
-            "mov" | "quicktime" => Ok(Self::Mov),
-            "webm" => Ok(Self::Webm),
-            _ => Err("render_settings_invalid".into()),
-        }
-    }
-
-    pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::Mp4 => "mp4",
-            Self::Mov => "mov",
-            Self::Webm => "webm",
-            Self::Jpg => "jpg",
-        }
-    }
-
-    pub(crate) fn ffmpeg_muxer(self) -> &'static str {
-        match self {
-            Self::Mp4 => "mp4",
-            Self::Mov => "mov",
-            Self::Webm => "webm",
-            Self::Jpg => "mjpeg",
-        }
-    }
-
-    pub(crate) fn content_type(self) -> &'static str {
-        match self {
-            Self::Mp4 => "video/mp4",
-            Self::Mov => "video/quicktime",
-            Self::Webm => "video/webm",
-            Self::Jpg => "image/jpeg",
-        }
-    }
-}
-
 fn number(value: &str, low: u32, high: u32) -> bool {
     !value.is_empty()
         && value.len() <= 7
@@ -355,71 +306,6 @@ pub(crate) fn validate_split(
     Ok((input.to_vec(), output.to_vec()))
 }
 
-pub(crate) fn validate_split_for_format(
-    input: &[String],
-    output: &[String],
-    format: OutputFormat,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let refused = || "transcode_options_refused".to_string();
-    if format == OutputFormat::Jpg {
-        if input.len() > 12
-            || !input.len().is_multiple_of(2)
-            || output.len() > MAX_OPTIONS
-            || !output.len().is_multiple_of(2)
-        {
-            return Err(refused());
-        }
-        let mut seen_input = BTreeSet::new();
-        for pair in input.as_chunks::<2>().0 {
-            let (flag, value) = (pair[0].as_str(), pair[1].as_str());
-            if input_value_allowed(flag, value) != Some(true) || !seen_input.insert(flag) {
-                return Err(refused());
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut maps = 0;
-        for pair in output.as_chunks::<2>().0 {
-            let (flag, value) = (pair[0].as_str(), pair[1].as_str());
-            let allowed = match flag {
-                "-c:v" => value == "mjpeg",
-                "-frames:v" => value == "1",
-                "-q:v" => number(value, 1, 31),
-                "-pix_fmt" => matches!(value, "yuvj420p" | "yuvj422p" | "yuvj444p" | "yuv420p"),
-                "-vf" => filters(value),
-                "-map" => stream(value),
-                "-map_metadata" => value == "-1",
-                "-fps_mode" => value == "passthrough",
-                "-v" => value == "verbose",
-                "-threads" => number(value, 1, 1024),
-                _ => false,
-            };
-            if !allowed {
-                return Err(refused());
-            }
-            if flag == "-map" {
-                maps += 1;
-            } else if !seen.insert(flag) {
-                return Err(refused());
-            }
-        }
-        if maps > 1 {
-            return Err(refused());
-        }
-        return Ok((input.to_vec(), output.to_vec()));
-    }
-    let (validated_in, validated_out) = validate_split(input, output)?;
-    for pair in validated_out.as_chunks::<2>().0 {
-        let flag = pair[0].as_str();
-        if flag == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
-            return Err(refused());
-        }
-        if flag == "-tag:v" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
-            return Err(refused());
-        }
-    }
-    Ok((validated_in, validated_out))
-}
-
 /// The server's options, checked.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate(input: &[String], output: &[String]) -> Result<Vec<String>, String> {
@@ -446,26 +332,6 @@ pub(crate) fn ffmpeg_args_with_input(
     options: &[String],
     pass: Pass,
 ) -> Vec<OsString> {
-    ffmpeg_args_with_format(
-        input,
-        output,
-        pass_log,
-        input_options,
-        options,
-        pass,
-        OutputFormat::Mp4,
-    )
-}
-
-pub(crate) fn ffmpeg_args_with_format(
-    input: &Path,
-    output: &Path,
-    pass_log: &Path,
-    input_options: &[String],
-    options: &[String],
-    pass: Pass,
-    format: OutputFormat,
-) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-nostdin",
         "-hide_banner",
@@ -482,34 +348,7 @@ pub(crate) fn ffmpeg_args_with_format(
     args.extend(input_options.iter().map(OsString::from));
     args.push(OsString::from("-i"));
     args.push(input.into());
-    for pair in options.as_chunks::<2>().0 {
-        if pair[0] == "-movflags" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
-            continue;
-        }
-        if pair[0] == "-tag:v" && !matches!(format, OutputFormat::Mp4 | OutputFormat::Mov) {
-            continue;
-        }
-        args.push(OsString::from(&pair[0]));
-        args.push(OsString::from(&pair[1]));
-    }
-    if format == OutputFormat::Jpg {
-        if !options
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|pair| pair[0] == "-c:v")
-        {
-            args.extend(["-c:v", "mjpeg"].map(OsString::from));
-        }
-        if !options
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|pair| pair[0] == "-frames:v")
-        {
-            args.extend(["-frames:v", "1"].map(OsString::from));
-        }
-    }
+    args.extend(options.iter().map(OsString::from));
     let number = match pass {
         Pass::Only => None,
         Pass::First => Some("1"),
@@ -522,7 +361,7 @@ pub(crate) fn ffmpeg_args_with_format(
     if pass == Pass::First {
         args.extend(["-f", "null", "-"].map(OsString::from));
     } else {
-        args.extend(["-f", format.ffmpeg_muxer()].map(OsString::from));
+        args.extend(["-f", "mp4"].map(OsString::from));
         args.push(output.as_os_str().to_owned());
     }
     args
@@ -962,68 +801,5 @@ mod tests {
             "scale=-2:720",
         ]);
         assert!(validate_split(&list(&vaapi), &not_uploaded).is_err());
-    }
-
-    #[test]
-    fn studio_formats_select_matching_muxer_and_reject_container_specific_flags() {
-        let webm_opts = list(&[
-            "-c:v", "vp9", "-c:a", "libopus", "-map", "0:0", "-map", "0:1",
-        ]);
-        assert!(validate_split_for_format(&[], &webm_opts, OutputFormat::Webm).is_ok());
-        let args = ffmpeg_args_with_format(
-            Path::new("/in.mov"),
-            Path::new("/out.webm"),
-            Path::new("/pass"),
-            &[],
-            &webm_opts,
-            Pass::Only,
-            OutputFormat::Webm,
-        );
-        let text: Vec<String> = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(text.windows(2).any(|w| w == ["-f", "webm"]));
-
-        let movflags_opts = list(&[
-            "-c:v",
-            "vp9",
-            "-c:a",
-            "libopus",
-            "-map",
-            "0:0",
-            "-movflags",
-            "faststart",
-        ]);
-        assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Webm).is_err());
-        assert!(validate_split_for_format(&[], &movflags_opts, OutputFormat::Mov).is_ok());
-
-        // JPG validation uses a single-frame MJPEG allowlist and keeps export rules untouched.
-        assert!(validate_split_for_format(
-            &[],
-            &list(&["-c:v", "libx264", "-c:a", "aac", "-map", "0:0"]),
-            OutputFormat::Jpg,
-        )
-        .is_err());
-        assert!(validate(&[], &list(&["-c:v", "mjpeg", "-c:a", "aac", "-map", "0:0"])).is_err());
-
-        let jpg_opts = list(&["-c:v", "mjpeg", "-map", "0:0", "-q:v", "3"]);
-        assert!(validate_split_for_format(&[], &jpg_opts, OutputFormat::Jpg).is_ok());
-        let jpg_args = ffmpeg_args_with_format(
-            Path::new("/in.mov"),
-            Path::new("/out.jpg"),
-            Path::new("/pass"),
-            &[],
-            &jpg_opts,
-            Pass::Only,
-            OutputFormat::Jpg,
-        );
-        let jpg_text: Vec<String> = jpg_args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(jpg_text.windows(2).any(|w| w == ["-c:v", "mjpeg"]));
-        assert!(jpg_text.windows(2).any(|w| w == ["-frames:v", "1"]));
-        assert!(jpg_text.windows(2).any(|w| w == ["-f", "mjpeg"]));
     }
 }

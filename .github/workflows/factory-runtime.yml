@@ -248,6 +248,11 @@ jobs:
           echo "QWEN_RUNTIME=$out" >> "$GITHUB_ENV"
           digest="$(python -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/$name")"
           echo "QWEN_SHA256=$digest" >> "$GITHUB_ENV"
+      # FD-107: every installer carries the Studio renderer, beside the runtime and not inside a pack.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        if: ${{ !matrix.delivered }}
+        with:
+          node-version: '22.23.4'
       - name: Build the approved unsigned runtime without signing credentials
         env:
           SOURCE_REVISION: ${{ matrix.source_revision }}
@@ -265,6 +270,16 @@ jobs:
           # COPYFILE_DISABLE: on a Mac whose files carry extended attributes (the owner's Mac), tar
           # would add a ._ entry beside each file, which the inventory check then refuses.
           COPYFILE_DISABLE=1 tar -cf runtime-unsigned.tar -C candidate "${manifests[@]}" payload
+      - name: Build the Studio renderer and make a real test render with it
+        if: ${{ !matrix.delivered }}
+        env:
+          SOURCE_REVISION: ${{ matrix.source_revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python desktop/tools/build_studio_renderer.py --source source --revision "$SOURCE_REVISION" --work "$RUNNER_TEMP/fl" --output candidate/studio-renderer | tee -a "$GITHUB_STEP_SUMMARY"
+          node desktop/tools/qualify_studio_renderer.mjs candidate/studio-renderer
+          COPYFILE_DISABLE=1 tar -rf runtime-unsigned.tar -C candidate studio-renderer
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: unsigned-runtime-${{ matrix.pack }}
@@ -432,6 +447,7 @@ jobs:
           bash tools/import_apple_certificate.sh
           unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
           python tools/sign_macos_runtime.py candidate
+          if [ -d candidate/studio-renderer ]; then python tools/sign_macos_studio_renderer.py candidate/studio-renderer; fi
       - name: Remove Apple signing material
         if: always() && runner.os == 'macOS'
         shell: bash
@@ -461,7 +477,10 @@ jobs:
           if [ -d candidate/accelerated ]; then manifests+=(accelerated); fi
           # COPYFILE_DISABLE: on a Mac whose files carry extended attributes (the owner's Mac), tar
           # would add a ._ entry beside each file, which the inventory check then refuses.
-          COPYFILE_DISABLE=1 tar -cf runtime.tar -C candidate "${manifests[@]}" payload
+          # The release reads this tar up to `payload` only, so the renderer goes after it.
+          parts=(payload)
+          if [ -d candidate/studio-renderer ]; then parts+=(studio-renderer); fi
+          COPYFILE_DISABLE=1 tar -cf runtime.tar -C candidate "${manifests[@]}" "${parts[@]}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: factory-runtime-${{ matrix.target }}

@@ -272,6 +272,7 @@ test('memory, power and network pauses wait by themselves and say what they wait
     ['memory_low', 'Waiting for free memory', /enough memory.*continues by itself/],
     ['on_battery', 'Waiting for power', /Plug in this computer/],
     ['metered_network', 'Waiting for an unmetered network', /metered networks/],
+    ['studio_export_running', 'Waiting for a Studio export', /making a Studio export.*continues by itself/],
     ['system_resumed', 'Rechecking after sleep', /Rechecking the selected models/],
   ] as const) {
     const view = await card({ state: 'paused', code });

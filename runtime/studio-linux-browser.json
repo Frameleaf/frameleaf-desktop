@@ -1,0 +1,373 @@
+{
+ "schemaVersion": 1,
+ "archives": {
+  "main": "https://snapshot.debian.org/archive/debian/20261105T000000Z/",
+  "security": "https://snapshot.debian.org/archive/debian-security/20261105T000000Z/"
+ },
+ "packages": {
+  "x86_64": [
+   {
+    "archive": "security",
+    "path": "pool/updates/main/c/chromium/chromium-common_156.0.8078.79-1~deb12u1_amd64.deb",
+    "sha256": "22f8b358b96ee1afca2cefa496b303f29381cea846a3791b23128dee154e3b6b",
+    "bytes": 31631552
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/c/chromium/chromium-headless-shell_156.0.8078.79-1~deb12u1_amd64.deb",
+    "sha256": "9ce30e8db4ab49b7a4770df094fe8afdf9105263e5c477fc78f41761674599f8",
+    "bytes": 64043120
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/a/alsa-lib/libasound2_1.2.8-1+b1_amd64.deb",
+    "sha256": "44c77b076a7b11ae99712439022d822245b1994c435da564ebd320bb676faf4c",
+    "bytes": 361788
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/liba/libasyncns/libasyncns0_0.8-6+b3_amd64.deb",
+    "sha256": "cadaff99f4178b1f580331045621b363abaaefc994e78eecba1857774a3cead2",
+    "bytes": 12920
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libb/libbsd/libbsd0_0.11.7-2_amd64.deb",
+    "sha256": "bb31cc8b40f962a85b2cec970f7f79cc704a1ae4bad24257a822055404b2c60b",
+    "bytes": 117416
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/d/dav1d/libdav1d6_1.0.0-2+deb12u1_amd64.deb",
+    "sha256": "197f08108242177aeae4c04aac11825c39b7d18598191ab769f910687ccb387f",
+    "bytes": 513432
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/d/double-conversion/libdouble-conversion3_3.2.1-1_amd64.deb",
+    "sha256": "802b880ed900e4a8d54bab77b7551a7f3408b04891c3e5650fdc2368cc1fbc0a",
+    "bytes": 41460
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/f/flac/libflac12_1.4.2+ds-2_amd64.deb",
+    "sha256": "4d8431c274eef13ec9ee2c0bf988c34b4342367dec053b7f69a432525be5b1fe",
+    "bytes": 198124
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/g/graphite2/libgraphite2-3_1.3.14-1+deb12u1_amd64.deb",
+    "sha256": "c19a7f6ba9298db7eef041ae27b08985f2c02009e418063f8bccdb5bc5e858dc",
+    "bytes": 74564
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/h/harfbuzz/libharfbuzz-subset0_6.0.0+dfsg-3_amd64.deb",
+    "sha256": "020de1eeba5fb56052a6ca71b259f8cbe3f6fce5038f4caca751c7e4867ca33f",
+    "bytes": 1931236
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/h/harfbuzz/libharfbuzz0b_6.0.0+dfsg-3_amd64.deb",
+    "sha256": "bfce132b7ee67b9c2d2166075b1936a25c8cc6866b6a049f99b8e94baa916e71",
+    "bytes": 1945396
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libj/libjpeg-turbo/libjpeg62-turbo_2.1.5-2_amd64.deb",
+    "sha256": "95ec30140789a342add8f8371ed018924de51b539056522b66f207b25cba9cad",
+    "bytes": 166332
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/l/lcms2/liblcms2-2_2.14-2+deb12u1_amd64.deb",
+    "sha256": "333efe13d165b8a98194d95e72fd10b502ebbee4dc2eb43fc2ab83e2b53e5f17",
+    "bytes": 153540
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libm/libmd/libmd0_1.0.4-2_amd64.deb",
+    "sha256": "03539fd30c509e27101d13a56e52eda9062bdf1aefe337c07ab56def25a13eab",
+    "bytes": 29456
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/m/minizip/libminizip1_1.1-8+deb12u1_amd64.deb",
+    "sha256": "b2999b980cbb9e6dcaa2d5154c9d1f1b9d55f5a0ca8166699de7ab47afaf4a36",
+    "bytes": 20136
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/l/lame/libmp3lame0_3.100-6_amd64.deb",
+    "sha256": "b1292c749172e7623547ecf684da57d3ec6ca22109f08b11bbb9e6be6e6beb95",
+    "bytes": 364932
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/m/mpg123/libmpg123-0_1.31.2-1+deb12u1_amd64.deb",
+    "sha256": "a10ad0d59995b859797a5f20d2833672051d0b2c7dab4c71f2e79258b2e3f631",
+    "bytes": 146980
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/n/nspr/libnspr4_4.35-1_amd64.deb",
+    "sha256": "6cca09767e94e4b5d2888ef31ad797bd3e7cec27fbbe98b49b10d4884746ce77",
+    "bytes": 113108
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/n/nss/libnss3_3.87.1-1+deb12u4_amd64.deb",
+    "sha256": "666bce4768414a6a79d2dacb1549f922cedb1facd373790a477e12739878284e",
+    "bytes": 1330556
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libo/libogg/libogg0_1.3.5-3_amd64.deb",
+    "sha256": "f67acb0477aed0354f411172e37af338f3ac6bd4f3766134a2cf5539884b5a28",
+    "bytes": 23412
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/o/openh264/libopenh264-7_2.3.1+dfsg-3+deb12u1_amd64.deb",
+    "sha256": "ee15b248f2a4daa7aecda9b8794c7126888dcc75af059c279e33b84d5331968b",
+    "bytes": 393108
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/o/openjpeg2/libopenjp2-7_2.5.0-2+deb12u3_amd64.deb",
+    "sha256": "a127e2f1741d66bdddb6393a718e3cbec327d53f88c89b859b1f8d73f64cf635",
+    "bytes": 189312
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/o/opus/libopus0_1.3.1-3_amd64.deb",
+    "sha256": "c172e212f9039e741916aa8e12f3670d1e049dc0c16685325641288c2d83faa7",
+    "bytes": 195192
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/p/pulseaudio/libpulse0_16.1+dfsg1-2+b1_amd64.deb",
+    "sha256": "7b2c5403cb726312219aad678becc6d6adcee1d8694fdffce0b6ec15ae010831",
+    "bytes": 273952
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libs/libsndfile/libsndfile1_1.2.0-1+deb12u1_amd64.deb",
+    "sha256": "02dc3f08fe8476e82e005f412e3b7289ff641180f33a9be8073f4bde61c85e8e",
+    "bytes": 196540
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_amd64.deb",
+    "sha256": "a8d78b40e9b4e422224aeebfe0e4dfc243f6acf3532490b0c05480d4283d41e2",
+    "bytes": 838808
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libv/libvorbis/libvorbis0a_1.3.7-1_amd64.deb",
+    "sha256": "01c14f9d1109650077a4c5c337c285476a6932d4d448f5a190c2b845724dbf21",
+    "bytes": 93028
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libv/libvorbis/libvorbisenc2_1.3.7-1_amd64.deb",
+    "sha256": "75dd4d6f904c7db82f5112e60d8efea9e81dfedf94e970c5da7af2b3d81643c0",
+    "bytes": 80568
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libx/libxnvctrl/libxnvctrl0_525.85.05-3~deb12u1_amd64.deb",
+    "sha256": "6fc26e4b6069f4648692e0c225f580161e3b0c04e4bac1c616c8a418a9a9817d",
+    "bytes": 13460
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5_amd64.deb",
+    "sha256": "6315b5ac38b724a710fb96bf1042019398cb656718b1522279a5185ed39318fa",
+    "bytes": 290036
+   }
+  ],
+  "aarch64": [
+   {
+    "archive": "security",
+    "path": "pool/updates/main/c/chromium/chromium-common_156.0.8078.79-1~deb12u1_arm64.deb",
+    "sha256": "853af7690a8ea35a73911c7bf816fe032888099ebb3d6c9ba98e2b94668fa44f",
+    "bytes": 36934836
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/c/chromium/chromium-headless-shell_156.0.8078.79-1~deb12u1_arm64.deb",
+    "sha256": "a809ab7e58b780386d1e46f1b3c4390d6192abf6e5a8bd51308d8e6c4c3223e1",
+    "bytes": 56878412
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/a/alsa-lib/libasound2_1.2.8-1+b1_arm64.deb",
+    "sha256": "9fa889400fcee4b92c8f4a2fafbb7f2cd33444d9ec1665a71002ab67c06114bb",
+    "bytes": 327044
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/liba/libasyncns/libasyncns0_0.8-6+b3_arm64.deb",
+    "sha256": "30ec77ed3695fc09863427bf30e27318b74909089144ac24db17c3ab1f184a62",
+    "bytes": 12456
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libb/libbsd/libbsd0_0.11.7-2_arm64.deb",
+    "sha256": "ef00f132ddd268ee67d756998723ee18543db27ab34930c0a9f1cff75cf55382",
+    "bytes": 115116
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/d/dav1d/libdav1d6_1.0.0-2+deb12u1_arm64.deb",
+    "sha256": "579c820b80ce3491143c411a342b3a222ce3a381c7c052e8c8501de5bace954f",
+    "bytes": 274856
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/d/double-conversion/libdouble-conversion3_3.2.1-1_arm64.deb",
+    "sha256": "84ce970692c83dcad802d5250dec44056b92d4f0ad5a8d40c5e41906f61100af",
+    "bytes": 37592
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/f/flac/libflac12_1.4.2+ds-2_arm64.deb",
+    "sha256": "338f78e2a140ed4ffca36d4240a7fc6f7867999bea000762a0c1b3924245a868",
+    "bytes": 161192
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/g/graphite2/libgraphite2-3_1.3.14-1+deb12u1_arm64.deb",
+    "sha256": "fca82a3f01cb2cfe607efb6f21f489081716ddcf8a71e2f588d3d67ad39107a2",
+    "bytes": 68660
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/h/harfbuzz/libharfbuzz-subset0_6.0.0+dfsg-3_arm64.deb",
+    "sha256": "cde543fedd1c0c63b000532ffc80935c9cece2bea505993709d396a9215024d9",
+    "bytes": 1901900
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/h/harfbuzz/libharfbuzz0b_6.0.0+dfsg-3_arm64.deb",
+    "sha256": "64b1d4aa672dc4eda5e11b9ff8061122060fc7aba6ad16908c89a269ffa174ee",
+    "bytes": 1914384
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libj/libjpeg-turbo/libjpeg62-turbo_2.1.5-2_arm64.deb",
+    "sha256": "de66f186f3ff3c1d10c2e75ae056b019b3f7f091f51096a06cade48b2dea875b",
+    "bytes": 171432
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/l/lcms2/liblcms2-2_2.14-2+deb12u1_arm64.deb",
+    "sha256": "753a2c7baa2d0a84b7c6ca6e80bbe37beadc2410939e5b34cbb4341234428a92",
+    "bytes": 143756
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libm/libmd/libmd0_1.0.4-2_arm64.deb",
+    "sha256": "99a8c7dd591fae9fb37d8bf8dfdffa850e207fa405b3198c5b24711a5f972381",
+    "bytes": 29400
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/m/minizip/libminizip1_1.1-8+deb12u1_arm64.deb",
+    "sha256": "52f966886b1794ca93748f2df1d6885abe339ea13730654f688c515a11620180",
+    "bytes": 19828
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/l/lame/libmp3lame0_3.100-6_arm64.deb",
+    "sha256": "4259ab5810ec52b03344e8c8fbcad330561ad6758f35f07233af3224d2824547",
+    "bytes": 357228
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/m/mpg123/libmpg123-0_1.31.2-1+deb12u1_arm64.deb",
+    "sha256": "a4348cc2939baabb498158c94229941d09fc42070af765dc45ef9b26eab727d2",
+    "bytes": 140704
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/n/nspr/libnspr4_4.35-1_arm64.deb",
+    "sha256": "3aa6bc5a1a3f83627f735b9712eed74ed2c345ae9148e9d876887a97982ae28d",
+    "bytes": 105324
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/n/nss/libnss3_3.87.1-1+deb12u4_arm64.deb",
+    "sha256": "aaa1b291b6330590079a0eb1404650c7c4f6c788f9213ab6911149dc22b2b6d0",
+    "bytes": 1215528
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libo/libogg/libogg0_1.3.5-3_arm64.deb",
+    "sha256": "1a3e6c2a934a4099dcd982785d1563212fc6ad20f021a6f06aa0d6e6582416d3",
+    "bytes": 23040
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/o/openh264/libopenh264-7_2.3.1+dfsg-3+deb12u1_arm64.deb",
+    "sha256": "90bae8581fca4c70b375cb09a7c34843d2d3899d7edc016cb9d8d1a0ad7aa616",
+    "bytes": 332376
+   },
+   {
+    "archive": "security",
+    "path": "pool/updates/main/o/openjpeg2/libopenjp2-7_2.5.0-2+deb12u3_arm64.deb",
+    "sha256": "c3cfa6f3ec67bb3caa361c21034df0a5a1c8359a16e00a460f62920fc07e561a",
+    "bytes": 176232
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/o/opus/libopus0_1.3.1-3_arm64.deb",
+    "sha256": "a7efb06da15cc7f1ffff62bfdd77ba43f2a2065b8b59185ad1d14031c5a9e354",
+    "bytes": 175924
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/p/pulseaudio/libpulse0_16.1+dfsg1-2+b1_arm64.deb",
+    "sha256": "26f17e3457c5fce0104a6b2f0efb75a3256b24b32ca7cfda6266373758a930cb",
+    "bytes": 230964
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libs/libsndfile/libsndfile1_1.2.0-1+deb12u1_arm64.deb",
+    "sha256": "9113167979c64bae0a73d2ee0740e662b25bb45b2f76e4745ea27db9f43f7b24",
+    "bytes": 183460
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_arm64.deb",
+    "sha256": "a690f7f2aa6435bd1fd7cbbd2216acb9acbb8c48c9721f2c195766375439eb13",
+    "bytes": 785596
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libv/libvorbis/libvorbis0a_1.3.7-1_arm64.deb",
+    "sha256": "2f902ae456bcada7b0d494d7bd7c994feb81c4158209d8a12c0b2d9e255edda7",
+    "bytes": 86196
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libv/libvorbis/libvorbisenc2_1.3.7-1_arm64.deb",
+    "sha256": "f1089e220c81e267caec859bf2e440bb78ed9f318bbb51cfd6c85d35bf80144b",
+    "bytes": 80416
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libx/libxnvctrl/libxnvctrl0_525.85.05-3~deb12u1_arm64.deb",
+    "sha256": "1ae076388f1e866751feb5b2b952326f8576a7bc95d5269f60777ebef352cda8",
+    "bytes": 13380
+   },
+   {
+    "archive": "main",
+    "path": "pool/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5_arm64.deb",
+    "sha256": "95e173c9538f96ede4fc275ec7863f395a97dd0ea62454be9bc914efa1b9be93",
+    "bytes": 250548
+   }
+  ]
+ }
+}
