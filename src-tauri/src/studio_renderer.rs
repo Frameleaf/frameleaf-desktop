@@ -505,8 +505,8 @@ async fn session(
     if !admission.kinds.iter().any(|kind| kind == "studio_export") {
         return Err("studio_export_not_offered".into());
     }
-    // Paused or disconnected while the server answered.
-    if signals.stop_work() {
+    // On battery, paused or disconnected while the server answered.
+    if low_power().await || signals.stop_work() {
         return Ok(());
     }
     let (running, mut events) = {

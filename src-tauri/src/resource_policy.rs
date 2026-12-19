@@ -40,7 +40,7 @@ impl Snapshot {
     /// `refusal_while_loaded`, and for the AI models also a Studio export they don't fit beside.
     pub fn refusal_for_models(&self) -> Option<&'static str> {
         self.refusal_beside_export(
-            EXPORT_RUNNING.load(Ordering::Acquire),
+            studio_export_running(),
             MODELS_FIT_BESIDE.load(Ordering::Acquire),
         )
     }
@@ -56,6 +56,9 @@ static EXPORT_RUNNING: AtomicBool = AtomicBool::new(false);
 static MODELS_FIT_BESIDE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn studio_export(running: bool) {
     EXPORT_RUNNING.store(running, Ordering::Release);
+}
+pub(crate) fn studio_export_running() -> bool {
+    EXPORT_RUNNING.load(Ordering::Acquire)
 }
 /// Set with each set of models about to be loaded; until then they are taken not to fit.
 pub(crate) fn models_fit_beside_export(fit: bool) {
