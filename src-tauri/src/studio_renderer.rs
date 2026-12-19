@@ -32,6 +32,8 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// From a start to the worker's first session: one small test render, and the server's answer.
 const ADMISSION_LIMIT: Duration = Duration::from_secs(15 * 60);
 const POWER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Nobody has to approve exports, so a refusal ends as soon as the server or this app is updated.
+const RETRY_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +212,8 @@ fn environment(
         ("HOME", (&home).into()),
         ("USERPROFILE", (&home).into()),
         ("LANG", "C".into()),
+        // A home server's own certificate that this computer was told to trust.
+        ("NODE_USE_SYSTEM_CA", "1".into()),
     ];
     for name in ["TMPDIR", "TMP", "TEMP"] {
         variables.push((name, (&folders.scratch).into()));
@@ -510,7 +514,7 @@ pub(crate) async fn run(
         if let Err(code) = outcome {
             eprintln!("studio renderer: {code}");
             failures = failures.saturating_add(1);
-            let pause = retry_after(failures, is_refusal(&code));
+            let pause = retry_after(failures, is_refusal(&code)).min(RETRY_LIMIT);
             wait_to_retry(pause, CHANGE_CHECK_INTERVAL, &signals, || false).await;
         }
     }
@@ -729,6 +733,7 @@ mod tests {
             !cfg!(windows)
         );
         assert_eq!(variables["TMPDIR"], folders.scratch.as_os_str());
+        assert_eq!(variables["NODE_USE_SYSTEM_CA"], "1");
         let search: Vec<_> = std::env::split_paths(&variables["PATH"]).collect();
         assert_eq!(search[0], root.0.join("payload").join("media-tools"));
         let (run, scratch) = (folders.run.clone(), folders.scratch.clone());
