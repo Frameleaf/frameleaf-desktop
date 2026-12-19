@@ -801,6 +801,15 @@ fn next_wave(has_work: &[bool], current: usize) -> usize {
         .unwrap_or((current + 1) % count)
 }
 
+/// The set to load while a Studio export runs: `current` if it fits beside the export, else the
+/// next one round from it that does and has work waiting; `current` when there is none.
+fn wave_beside_export(fits: &[bool], has_work: &[bool], current: usize) -> usize {
+    (0..fits.len())
+        .map(|step| (current + step) % fits.len())
+        .find(|&index| fits[index] && (index == current || has_work.get(index) == Some(&true)))
+        .unwrap_or(current)
+}
+
 /// For each set of models, whether the server has tasks waiting for any of them (every set,
 /// when it cannot say).
 fn waves_with_work(
@@ -4339,15 +4348,39 @@ async fn serve(
                 wave = next_wave(&has_work, waves.len() - 1);
             }
         }
+        let fits: Vec<bool> = waves
+            .iter()
+            .map(|set| {
+                fits_beside_export(
+                    set.iter()
+                        .map(|&index| wave_need(&direct_groups[index], &hardware_profile))
+                        .collect(),
+                    &hardware_profile,
+                )
+            })
+            .collect();
         loop {
-            crate::resource_policy::models_fit_beside_export(fits_beside_export(
-                waves[wave]
-                    .iter()
-                    .map(|&index| wave_need(&direct_groups[index], &hardware_profile))
-                    .collect(),
-                &hardware_profile,
-            ));
-            wait_for_capacity(&progress, || worker.maintain_session()).await?;
+            crate::resource_policy::models_fit_beside_export(fits[wave]);
+            // Looked at again for as long as it waits: work for a set that fits may come later.
+            let chosen = AtomicUsize::new(wave);
+            wait_for_capacity(&progress, || async {
+                worker.maintain_session().await?;
+                let current = chosen.load(Ordering::Acquire);
+                if !fits[current]
+                    && fits.contains(&true)
+                    && crate::resource_policy::studio_export_running()
+                {
+                    if let Ok(pending) = worker.pending(&model_keys).await {
+                        let has_work = waves_with_work(&waves, &direct_groups, Some(&pending));
+                        let next = wave_beside_export(&fits, &has_work, current);
+                        chosen.store(next, Ordering::Release);
+                        crate::resource_policy::models_fit_beside_export(fits[next]);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            wave = chosen.into_inner();
             progress.set("starting-worker", None);
             let wave_groups: Vec<_> = waves[wave]
                 .iter()
@@ -8134,6 +8167,20 @@ mod tests {
         assert_eq!(next_wave(&[true, false, true], 2), 0);
         assert_eq!(next_wave(&[false, true, false], 1), 1);
         assert_eq!(next_wave(&[false, false, false], 1), 2);
+    }
+    #[test]
+    fn a_set_that_fits_beside_an_export_goes_before_one_that_does_not() {
+        // The one whose turn it is fits: it stays, with or without work.
+        assert_eq!(wave_beside_export(&[true, true], &[false, true], 0), 0);
+        // It does not fit: the next that fits and has work.
+        assert_eq!(
+            wave_beside_export(&[false, true, true], &[true, false, true], 0),
+            2
+        );
+        assert_eq!(wave_beside_export(&[true, false], &[true, true], 1), 0);
+        // None can run: its turn is kept until the export is over.
+        assert_eq!(wave_beside_export(&[false, true], &[true, false], 0), 0);
+        assert_eq!(wave_beside_export(&[false, false], &[true, true], 1), 1);
     }
 
     #[test]

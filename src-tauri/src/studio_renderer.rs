@@ -284,11 +284,18 @@ impl Drop for Running {
 /// Ends the worker, and goes on until none of its processes is left or the app needs no more of it.
 async fn end(mut running: Running, signals: &RenderSignals<'_>) {
     loop {
-        let stopped = tauri::async_runtime::spawn_blocking(move || {
+        let mut ending = tauri::async_runtime::spawn_blocking(move || {
             let gone = running.end();
             (running, gone)
-        })
-        .await;
+        });
+        let stopped = loop {
+            match tokio::time::timeout(POWER_CHECK_INTERVAL, &mut ending).await {
+                Ok(stopped) => break stopped,
+                // A process held up in the system: the thread keeps it, and clears up after it.
+                Err(_) if signals.over() => return,
+                Err(_) => {}
+            }
+        };
         match stopped {
             Ok((left, false)) if !signals.over() => running = left,
             Ok((left, _)) => {
@@ -416,7 +423,10 @@ impl Drop for ExportFlag {
 }
 
 async fn low_power() -> bool {
-    tauri::async_runtime::spawn_blocking(crate::resource_policy::sample_fast)
+    refuses(crate::resource_policy::sample_fast).await
+}
+async fn refuses(sample: fn() -> crate::resource_policy::Snapshot) -> bool {
+    tauri::async_runtime::spawn_blocking(sample)
         .await
         .is_ok_and(|status| status.refusal_while_loaded().is_some())
 }
@@ -505,8 +515,8 @@ async fn session(
     if !admission.kinds.iter().any(|kind| kind == "studio_export") {
         return Err("studio_export_not_offered".into());
     }
-    // Paused or disconnected while the server answered.
-    if signals.stop_work() {
+    // On battery, paused or disconnected while the server answered.
+    if refuses(crate::resource_policy::sample_now).await || signals.stop_work() {
         return Ok(());
     }
     let (running, mut events) = {

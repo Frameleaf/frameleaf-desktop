@@ -40,7 +40,7 @@ impl Snapshot {
     /// `refusal_while_loaded`, and for the AI models also a Studio export they don't fit beside.
     pub fn refusal_for_models(&self) -> Option<&'static str> {
         self.refusal_beside_export(
-            EXPORT_RUNNING.load(Ordering::Acquire),
+            studio_export_running(),
             MODELS_FIT_BESIDE.load(Ordering::Acquire),
         )
     }
@@ -56,6 +56,9 @@ static EXPORT_RUNNING: AtomicBool = AtomicBool::new(false);
 static MODELS_FIT_BESIDE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn studio_export(running: bool) {
     EXPORT_RUNNING.store(running, Ordering::Release);
+}
+pub(crate) fn studio_export_running() -> bool {
+    EXPORT_RUNNING.load(Ordering::Acquire)
 }
 /// Set with each set of models about to be loaded; until then they are taken not to fit.
 pub(crate) fn models_fit_beside_export(fit: bool) {
@@ -73,14 +76,28 @@ pub(crate) fn sample_fast() -> Snapshot {
     }
 }
 
+/// `sample_fast` with power and network read again, for a decision that a reading a few seconds old
+/// is not good enough for.
+pub(crate) fn sample_now() -> Snapshot {
+    let (external_power, unmetered) = power_and_network(Duration::ZERO);
+    Snapshot {
+        external_power,
+        unmetered,
+        available_memory: None,
+    }
+}
+
 type PowerNetworkCache = (Instant, Option<bool>, Option<bool>);
 
 fn cached_power_and_network() -> (Option<bool>, Option<bool>) {
+    power_and_network(POWER_CACHE_TTL)
+}
+fn power_and_network(max_age: Duration) -> (Option<bool>, Option<bool>) {
     static CACHE: OnceLock<Mutex<Option<PowerNetworkCache>>> = OnceLock::new();
     let mutex = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = mutex.lock() {
         if let Some((at, power, unmetered)) = *guard {
-            if at.elapsed() < POWER_CACHE_TTL {
+            if at.elapsed() < max_age {
                 return (power, unmetered);
             }
         }

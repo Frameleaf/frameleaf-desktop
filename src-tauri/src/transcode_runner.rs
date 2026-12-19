@@ -1058,7 +1058,8 @@ async fn encode(
         .terminate_and_confirm(&mut running.child, Duration::from_secs(2))
         .is_err()
     {
-        return Err(failed);
+        // Not `failed`: the software encoder must not start in a folder still being written to.
+        return Err(End::HandBack("cancelled"));
     }
     if !status.success() {
         return Err(failed);
