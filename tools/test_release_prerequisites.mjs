@@ -112,6 +112,20 @@ test("the factory workflow has no default epoch and the record is the highest ep
   assert.ok(read("docs/releases.md").includes(`the next epoch to use is **${record.highestUsedEpoch + 1}**`));
 });
 
+test("the factory runs a Windows installer only at a pinned version and after its checksum", () => {
+  const workflow = read(".github/workflows/factory-runtime.yml");
+  assert.doesNotMatch(workflow, /download\/latest\//);
+  for (const [name, url, check] of [
+    ["cuda_installer", "cuda/12.9.0/network_installers/cuda_12.9.0_windows_network.exe", /echo '[0-9a-f]{32} \*cuda_12\.9\.0_windows_network\.exe' \| md5sum --check --strict\)/],
+    ["vk_installer", "1.4.313.2/windows/vulkansdk-windows-X64-1.4.313.2.exe", /echo '[0-9a-f]{64} \*vulkan-sdk\.exe' \| sha256sum --check --strict\)/],
+  ]) {
+    const download = workflow.indexOf(`${url}\n`, workflow.indexOf(`curl -fsSL -o "$${name}"`));
+    const run = workflow.indexOf(`\n                "$${name}" -`);
+    assert.ok(download > 0 && run > download, name);
+    assert.match(workflow.slice(download, run), check);
+  }
+});
+
 test("the factory run must hold an unexpired pack for every selected platform", () => {
   const artifacts = ["macos-aarch64", "linux-x86_64", "linux-aarch64"].map((target) => ({ name: `factory-runtime-${target}`, expired: false }));
   assert.doesNotThrow(() => checkFactoryArtifacts(artifacts, "linux", "42"));
