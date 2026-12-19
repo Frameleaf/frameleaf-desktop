@@ -236,7 +236,7 @@ fn actual_native_nas_library_jobs() {
     let attestation = store.attestation(&installed).unwrap();
     tauri::async_runtime::block_on(async {
         let inventory = worker
-            .model_inventory(installed.source_revision(), installed.provider())
+            .model_inventory_v3(installed.source_revision(), installed.provider(), None)
             .await
             .unwrap();
         let (groups, statuses) = crate::worker_setup::inventory_profiles(

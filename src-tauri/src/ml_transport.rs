@@ -2135,14 +2135,6 @@ impl WorkerTransport {
             .await?;
         Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
     }
-    pub(crate) async fn model_inventory(
-        &self,
-        source: &str,
-        provider: &str,
-    ) -> Result<serde_json::Value, String> {
-        self.model_inventory_v3(source, provider, None).await
-    }
-
     pub(crate) async fn model_inventory_v3(
         &self,
         source: &str,

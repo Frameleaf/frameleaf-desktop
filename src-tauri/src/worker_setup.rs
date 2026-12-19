@@ -1879,6 +1879,12 @@ async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
         }
     }
 }
+/// What the server last said about its Jobs setting, and when it was last asked. Kept across the
+/// sets of models a computer loads in turn, each of which may be shorter than `MODEL_RECHECK`.
+struct ServerLimits {
+    checked: std::time::Instant,
+    limits: std::collections::BTreeMap<String, u32>,
+}
 struct DirectWatchConfig {
     progress: Progress,
     worker: Arc<crate::ml_transport::WorkerTransport>,
@@ -1887,7 +1893,12 @@ struct DirectWatchConfig {
     source: String,
     provider: String,
     signature: Vec<(String, String, Vec<String>)>,
+    /// Asked with, as `signature` was: the server leaves out models that do not fit.
+    hardware_profile: Option<crate::hardware_profile::DesktopHardwareProfile>,
     model_recheck: Duration,
+    server_limits: Arc<Mutex<ServerLimits>>,
+    /// Follow the limits just stored in `server_limits`.
+    on_limits: Arc<dyn Fn() + Send + Sync>,
     sample_fast: fn() -> crate::resource_policy::Snapshot,
 }
 struct DirectWatch {
@@ -1955,13 +1966,15 @@ impl DirectWatch {
         let watch_source = config.source;
         let watch_provider = config.provider;
         let watch_signature = config.signature;
+        let watch_hardware = config.hardware_profile;
         let watch_reason = stop_reason.clone();
         let watch_restart = restart_models.clone();
         let model_recheck = config.model_recheck;
+        let server_limits = config.server_limits;
+        let on_limits = config.on_limits;
         let sample_fast = config.sample_fast;
         let mut watch_stop_rx = watcher_stop_rx;
         let watcher = tokio::spawn(async move {
-            let mut last_model_check = std::time::Instant::now();
             loop {
                 if *watch_stop_rx.borrow_and_update()
                     || watch_progress.cancelled.load(Ordering::Acquire)
@@ -2007,9 +2020,9 @@ impl DirectWatch {
                     break;
                 }
                 if !watch_progress.user_paused.load(Ordering::Acquire)
-                    && last_model_check.elapsed() >= model_recheck
+                    && server_limits.lock().unwrap().checked.elapsed() >= model_recheck
                 {
-                    last_model_check = std::time::Instant::now();
+                    server_limits.lock().unwrap().checked = std::time::Instant::now();
                     // `maintain_session` runs its actual checkpoint inside a detached spawn
                     // (`ensure_current_owned`), so cancelling the await here does not interrupt
                     // a token rotation in flight while keeping shutdown immediate.
@@ -2038,7 +2051,9 @@ impl DirectWatch {
                             let _ = watch_tx.send(true);
                             break;
                         }
-                        res = watch_worker.model_inventory(&watch_source, &watch_provider) => res,
+                        res = watch_worker.model_inventory_v3(
+                            &watch_source, &watch_provider, watch_hardware.as_ref(),
+                        ) => res,
                     };
                     if let Ok(latest) = inventory {
                         if inventory_signature(&latest) != watch_signature {
@@ -2046,6 +2061,8 @@ impl DirectWatch {
                             let _ = watch_tx.send(true);
                             break;
                         }
+                        server_limits.lock().unwrap().limits = inventory_concurrency(&latest);
+                        on_limits();
                     }
                 }
                 tokio::select! {
@@ -3961,6 +3978,10 @@ async fn serve(
                 .map(|group| wave_need(group, &hardware_profile))
                 .collect::<Vec<_>>(),
         );
+        let server_limits = Arc::new(Mutex::new(ServerLimits {
+            checked: models_checked,
+            limits: limits.clone(),
+        }));
         // The first set loaded is the first the server has work for.
         let mut wave = 0usize;
         if waves.len() > 1 {
@@ -4009,18 +4030,36 @@ async fn serve(
                 local_limit(accelerated, cores, free_memory, max_model_memory)
             };
             let local = local_limits.0;
-            let at_once = match several_leases {
-                true => concurrent_tasks(&limits, &ready, local, progress.capacity_ceiling()),
-                false => 1,
+            let live_at_once = Arc::new(AtomicUsize::new(1));
+            // Again whenever the server's limits or this computer's capacity change.
+            let follow_limits: Arc<dyn Fn() + Send + Sync> = {
+                let (server_limits, live_at_once, progress) = (
+                    server_limits.clone(),
+                    live_at_once.clone(),
+                    progress.clone(),
+                );
+                Arc::new(move || {
+                    // Held to the end, so that running short meanwhile is not undone.
+                    let server = server_limits.lock().unwrap();
+                    let ceiling = progress.capacity_ceiling();
+                    let tasks = match several_leases {
+                        true => concurrent_tasks(&server.limits, &ready, local, ceiling),
+                        false => 1,
+                    };
+                    live_at_once.store(tasks as usize, Ordering::Release);
+                    progress.running_at_once(
+                        tasks,
+                        concurrent_limit(
+                            several_leases,
+                            &server.limits,
+                            &ready,
+                            local_limits,
+                            ceiling,
+                        ),
+                    );
+                })
             };
-            let limit_reason = concurrent_limit(
-                several_leases,
-                &limits,
-                &ready,
-                local_limits,
-                progress.capacity_ceiling(),
-            );
-            progress.running_at_once(at_once, limit_reason);
+            follow_limits();
             let threads = match several_leases {
                 true => local.clamp(1, MOST_AT_ONCE),
                 false => 1,
@@ -4173,7 +4212,10 @@ async fn serve(
                 source: source.clone(),
                 provider: provider.clone(),
                 signature: signature.clone(),
+                hardware_profile: Some(hardware_profile.clone()),
                 model_recheck: MODEL_RECHECK,
+                server_limits: server_limits.clone(),
+                on_limits: follow_limits.clone(),
                 sample_fast: crate::resource_policy::sample_fast,
             });
             let mut ready_cancel = watch.cancel_rx.clone();
@@ -4369,11 +4411,8 @@ async fn serve(
                 dropped: None,
                 refused_in_a_row: 0,
             }));
-            let live_at_once = Arc::new(AtomicUsize::new(at_once.max(1) as usize));
-            let completed_at_once = live_at_once.clone();
             let dropped_at_once = live_at_once.clone();
-            let completed_limits = limits.clone();
-            let completed_ready = ready.clone();
+            let dropped_limits = server_limits.clone();
             let completed_trouble = direct_trouble.clone();
             let completed_accel = accelerated_models.clone();
             let dropped_trouble = direct_trouble.clone();
@@ -4409,26 +4448,7 @@ async fn serve(
                             state.recovered |= well;
                             if clean && completed_progress.capacity_ceiling().is_some() {
                                 completed_progress.raise_capacity();
-                                let more = match several_leases {
-                                    true => concurrent_tasks(
-                                        &completed_limits,
-                                        &completed_ready,
-                                        local,
-                                        completed_progress.capacity_ceiling(),
-                                    ),
-                                    false => 1,
-                                };
-                                completed_at_once.store(more as usize, Ordering::Release);
-                                completed_progress.running_at_once(
-                                    more,
-                                    concurrent_limit(
-                                        several_leases,
-                                        &completed_limits,
-                                        &completed_ready,
-                                        local_limits,
-                                        completed_progress.capacity_ceiling(),
-                                    ),
-                                );
+                                follow_limits();
                             }
                         }),
                         on_dropped: Arc::new(move |model_key, code| {
@@ -4440,6 +4460,7 @@ async fn serve(
                                 "runtime_prediction_refused" => state.refused_in_a_row + 1,
                                 _ => 0,
                             };
+                            let _following = dropped_limits.lock().unwrap();
                             let current = dropped_at_once.load(Ordering::Acquire) as u32;
                             if state.refused_in_a_row >= 2 && current > 1 {
                                 state.refused_in_a_row = 0;
@@ -8871,6 +8892,73 @@ mod tests {
         assert_eq!(desc_row.device_total_memory_bytes, Some(tight_system_ram));
     }
 
+    fn server_limits() -> Arc<Mutex<ServerLimits>> {
+        Arc::new(Mutex::new(ServerLimits {
+            checked: std::time::Instant::now(),
+            limits: Default::default(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_changed_jobs_setting_reaches_a_working_computer_even_when_its_models_take_turns() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let inventory = serde_json::json!({"protocolVersion": 2, "workloads": [
+            {"workload": "clip", "state": "eligible", "modelKeys": ["clip:a"], "concurrency": 5}
+        ]});
+        let signature = inventory_signature(&inventory);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let reply = inventory.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        });
+        let limits = server_limits();
+        // Last asked during an earlier set of models: due at once, not a full wait later.
+        limits.lock().unwrap().checked = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap();
+        let followed = Arc::new(tokio::sync::Notify::new());
+        let follow = followed.clone();
+        let watch = DirectWatch::spawn(DirectWatchConfig {
+            progress: quiet(),
+            worker: Arc::new(crate::ml_transport::WorkerTransport::test_direct(
+                &format!("http://{addr}/"),
+                true,
+            )),
+            fetched: Arc::new(AtomicBool::new(false)),
+            rest_ends: None,
+            source: "a".repeat(40),
+            provider: "CPUExecutionProvider".into(),
+            signature,
+            hardware_profile: None,
+            model_recheck: Duration::from_secs(60),
+            server_limits: limits.clone(),
+            on_limits: Arc::new(move || follow.notify_one()),
+            sample_fast: || crate::resource_policy::Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: None,
+            },
+        });
+        tokio::time::timeout(Duration::from_secs(5), followed.notified())
+            .await
+            .expect("the new limits were not followed");
+        assert_eq!(limits.lock().unwrap().limits["clip"], 5);
+        assert!(limits.lock().unwrap().checked.elapsed() < Duration::from_secs(30));
+        // The models stay loaded.
+        let (reason, restart) = watch.finish().await;
+        assert!(reason.is_none() && !restart);
+    }
+
     #[tokio::test]
     async fn stalled_models_inventory_does_not_delay_cancel_or_watcher_exit() {
         use std::{
@@ -8921,6 +9009,9 @@ mod tests {
             source: "a".repeat(40),
             provider: "CPUExecutionProvider".into(),
             signature: Vec::new(),
+            hardware_profile: None,
+            server_limits: server_limits(),
+            on_limits: Arc::new(|| {}),
             model_recheck: Duration::ZERO,
             sample_fast: ok_resources,
         });
@@ -8961,6 +9052,9 @@ mod tests {
             source: "a".repeat(40),
             provider: "CPUExecutionProvider".into(),
             signature: Vec::new(),
+            hardware_profile: None,
+            server_limits: server_limits(),
+            on_limits: Arc::new(|| {}),
             model_recheck: Duration::from_secs(3600),
             sample_fast: ok_resources,
         });

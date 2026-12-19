@@ -1004,7 +1004,7 @@ async fn a_refused_timestamp_is_a_clock_problem_and_the_next_request_is_timed_ri
     let source = "0".repeat(40);
     assert_eq!(
         worker
-            .model_inventory(&source, "CPUExecutionProvider")
+            .model_inventory_v3(&source, "CPUExecutionProvider", None)
             .await
             .err()
             .as_deref(),
@@ -1012,7 +1012,7 @@ async fn a_refused_timestamp_is_a_clock_problem_and_the_next_request_is_timed_ri
     );
     // That refusal carried the server's time: the same session's next request is accepted.
     let again = worker
-        .model_inventory(&source, "CPUExecutionProvider")
+        .model_inventory_v3(&source, "CPUExecutionProvider", None)
         .await;
     assert_ne!(again.err().as_deref(), Some("clock_invalid"));
     // It passed the server's credential and timestamp checks: only then is a request recorded.
