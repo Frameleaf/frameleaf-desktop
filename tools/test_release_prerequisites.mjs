@@ -116,8 +116,8 @@ test("the factory runs a Windows installer only at a pinned version and after it
   const workflow = read(".github/workflows/factory-runtime.yml");
   assert.doesNotMatch(workflow, /download\/latest\//);
   for (const [name, url, check] of [
-    ["cuda_installer", "cuda/12.9.0/network_installers/cuda_12.9.0_windows_network.exe", /echo '[0-9a-f]{32} \*cuda_12\.9\.0_windows_network\.exe' \| md5sum --check --strict\)/],
-    ["vk_installer", "1.4.313.2/windows/vulkansdk-windows-X64-1.4.313.2.exe", /echo '[0-9a-f]{64} \*vulkan-sdk\.exe' \| sha256sum --check --strict\)/],
+    ["cuda_installer", "cuda/12.9.0/network_installers/cuda_12.9.0_windows_network.exe", /\n +\(cd "\$RUNNER_TEMP" && echo '[0-9a-f]{32} \*cuda_12\.9\.0_windows_network\.exe' \| md5sum --check --strict\)/],
+    ["vk_installer", "1.4.313.2/windows/vulkansdk-windows-X64-1.4.313.2.exe", /\n +\(cd "\$RUNNER_TEMP" && echo '[0-9a-f]{64} \*vulkan-sdk\.exe' \| sha256sum --check --strict\)/],
   ]) {
     const download = workflow.indexOf(`${url}\n`, workflow.indexOf(`curl -fsSL -o "$${name}"`));
     const run = workflow.indexOf(`\n                "$${name}" -`);

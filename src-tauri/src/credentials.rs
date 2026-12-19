@@ -89,7 +89,10 @@ pub fn save_confirmed<T: Serialize>(
     confirm().inspect_err(|error| {
         // A changed item is no longer the one saved here, so it is left alone.
         if error != "credential_confirmation_changed" {
-            let _ = delete(account);
+            // The first error is the one to act on; this one says why pairing again may be refused.
+            if let Err(code) = delete(account) {
+                eprintln!("credential_unconfirmed_not_removed: {code}");
+            }
         }
     })
 }

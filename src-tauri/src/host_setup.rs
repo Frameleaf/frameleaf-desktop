@@ -1355,7 +1355,7 @@ pub(crate) async fn authorize_owner(
     configuration: &Configuration,
     identity: &crate::connection::DeviceIdentity,
     password: zeroize::Zeroizing<String>,
-    allow_recovery: bool,
+    mut allow_recovery: bool,
     existing: Option<crate::manager::SavedManager>,
     persist: impl FnOnce(&crate::manager::SavedManager) -> Result<(), String>,
 ) -> Result<crate::manager::View, String> {
@@ -1372,6 +1372,9 @@ pub(crate) async fn authorize_owner(
             manager.management_identity(configuration)?;
             return Ok(view);
         }
+        // The new pairing keeps the recovery access the old one had, as a pairing that is kept does:
+        // a restore begun with it may still have to be checked or resumed.
+        allow_recovery |= view.scopes.contains(&crate::manager::Scope::Restore);
     }
     if !manager.claimed().await? {
         let proof = claim_proof(&configuration.data)?;
