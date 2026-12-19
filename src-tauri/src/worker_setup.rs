@@ -4666,6 +4666,8 @@ async fn serve(
         }
     }
 
+    // These are not the models the last set loaded directly was measured for.
+    crate::resource_policy::models_fit_beside_export(false);
     'qualification: loop {
         refused_at.clear();
         let pass_started = tokio::time::Instant::now();

@@ -714,8 +714,17 @@ async fn make_copy(
             return made;
         };
         progress.clear();
-        let partial = folder.join(OUTPUT);
-        let removed = blocking(move || fs::remove_file(partial)).await;
+        let left = folder.to_path_buf();
+        let removed = blocking(move || {
+            // The logs of two passes would count towards what one pass may write.
+            for entry in fs::read_dir(&left)?.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(PASS_LOG) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            fs::remove_file(left.join(OUTPUT))
+        })
+        .await;
         if removed.is_none_or(
             |removed| matches!(removed, Err(error) if error.kind() != std::io::ErrorKind::NotFound),
         ) {

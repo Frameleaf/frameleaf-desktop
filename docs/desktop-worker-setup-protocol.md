@@ -343,8 +343,8 @@ the oldest task its qualified models can run, with `FOR UPDATE SKIP LOCKED`, so 
 asks first gets the next item. To keep them busy, the server starts one extra job (as many as
 the desktop said it can run, where it holds several leases) in a queue
 (`smartSearch`, `faceDetection`, `ocr`) for a desktop only when all of these hold: the desktop is
-online (a request in the last 150 seconds: the lease plus 30 seconds), its account is still
-approved, it holds an unexpired qualification for the model the settings ask for now, and that
+online (a request in the last 150 seconds: the lease plus 30 seconds), its account's Desktop AI
+processing entry is current, it holds an unexpired qualification for the model the settings ask for now, and that
 queue's work would go to desktops first (the first place in the processing order that is available
 now is the desktops). Each lease a desktop holds counts for the queue of the job it is for. Each task it can still
 take counts for the first of smart search, faces and text that it can work, that has a job coming

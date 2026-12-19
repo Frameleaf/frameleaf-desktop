@@ -147,13 +147,7 @@ impl Folders {
     fn create(root: &Path) -> Result<Self, String> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let run = root.join(format!("run-{id}"));
-        // macOS gives the whole path of a socket 104 bytes, and Chromium makes one in here.
-        #[cfg(unix)]
-        let scratch = std::fs::canonicalize("/tmp")
-            .map_err(|_| "studio_renderer_io_failed")?
-            .join(format!("frameleaf-{}", &id[..12]));
-        #[cfg(not(unix))]
-        let scratch = run.join("tmp");
+        let scratch = scratch_of(&run).ok_or("studio_renderer_io_failed")?;
         let folders = Self { run, scratch };
         crate::runtime_store::private_directory(root)?;
         create_private_directory(&folders.run)?;
@@ -164,17 +158,43 @@ impl Folders {
         Ok(folders)
     }
 }
+/// Where the run in this folder keeps its temporary files; `None` when it is not a run's folder.
+fn scratch_of(run: &Path) -> Option<PathBuf> {
+    let id = run.file_name()?.to_str()?.strip_prefix("run-")?;
+    uuid::Uuid::try_parse(id).ok()?;
+    // macOS gives the whole path of a socket 104 bytes, and Chromium makes one in here.
+    #[cfg(unix)]
+    let scratch = std::fs::canonicalize("/tmp")
+        .ok()?
+        .join(format!("frameleaf-{}", id.get(..12)?));
+    #[cfg(not(unix))]
+    let scratch = run.join("tmp");
+    Some(scratch)
+}
+/// What a crash left behind: a worker still running, its secret and its scratch files.
+fn clear(root: &Path) {
+    let scratch: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|run| scratch_of(&run.path()))
+        .collect();
+    crate::transcode_runner::clear(root, "node");
+    scratch.iter().for_each(|folder| remove(folder));
+}
+fn remove(folder: &Path) {
+    // The browser's own watchdog ends it a moment after the worker.
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 impl Drop for Folders {
     fn drop(&mut self) {
-        for folder in [&self.scratch, &self.run] {
-            // The browser's own watchdog ends it a moment after the worker.
-            for _ in 0..20 {
-                if std::fs::remove_dir_all(folder).is_ok() || !folder.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
+        remove(&self.scratch);
+        remove(&self.run);
     }
 }
 
@@ -248,11 +268,36 @@ struct Running {
     tree: ProcessTree,
     _folders: Folders,
 }
+impl Running {
+    /// Ends every process; whether none is left.
+    fn end(&mut self) -> bool {
+        self.tree
+            .terminate_and_confirm(&mut self.child, Duration::from_secs(2))
+            .is_ok()
+    }
+}
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self
-            .tree
-            .terminate_and_confirm(&mut self.child, Duration::from_secs(2));
+        self.end();
+    }
+}
+/// Ends the worker, and goes on until none of its processes is left or the app needs no more of it.
+async fn end(mut running: Running, signals: &RenderSignals<'_>) {
+    loop {
+        let stopped = tauri::async_runtime::spawn_blocking(move || {
+            let gone = running.end();
+            (running, gone)
+        })
+        .await;
+        match stopped {
+            Ok((left, false)) if !signals.over() => running = left,
+            Ok((left, _)) => {
+                let _ = tauri::async_runtime::spawn_blocking(move || drop(left)).await;
+                return;
+            }
+            Err(_) => return,
+        }
+        tokio::time::sleep(POWER_CHECK_INTERVAL).await;
     }
 }
 
@@ -283,6 +328,10 @@ fn event(line: &str) -> Option<Event> {
     }
     if line.starts_with("The conformance render produced no verified MP4") {
         return Some(Event::NotAdmitted { refused: true });
+    }
+    // It asks for another only when it has none in hand.
+    if line.starts_with("Claim request failed") {
+        return Some(Event::ExportEnded);
     }
     if line.starts_with("Claimed export ") {
         return Some(Event::ExportStarted);
@@ -376,12 +425,12 @@ async fn low_power() -> bool {
 /// after a pause. An export in hand is given up only for a pause, a stop or a failure.
 async fn follow<F: Future<Output = bool>>(
     events: &mut UnboundedReceiver<Event>,
+    export: &mut ExportFlag,
     failures: &mut u32,
     signals: &RenderSignals<'_>,
     mut moved: impl FnMut() -> F,
 ) -> Result<(), String> {
     let now = tokio::time::Instant::now;
-    let mut export = ExportFlag(false);
     let mut admitted = false;
     let give_up = now() + ADMISSION_LIMIT;
     let mut power_check = now() + POWER_CHECK_INTERVAL;
@@ -393,6 +442,8 @@ async fn follow<F: Future<Output = bool>>(
         match tokio::time::timeout(STOP_POLL, events.recv()).await {
             Ok(Some(Event::Admitted)) => {
                 admitted = true;
+                // A new session: an export of the last one whose end was not said is over.
+                export.set(false);
                 *failures = 0;
             }
             // The worker would ask again every 15 seconds with the same secret.
@@ -454,6 +505,10 @@ async fn session(
     if !admission.kinds.iter().any(|kind| kind == "studio_export") {
         return Err("studio_export_not_offered".into());
     }
+    // Paused or disconnected while the server answered.
+    if signals.stop_work() {
+        return Ok(());
+    }
     let (running, mut events) = {
         let (renderer, root, server) = (renderer.clone(), root.to_path_buf(), server.clone());
         tauri::async_runtime::spawn_blocking(move || {
@@ -468,8 +523,10 @@ async fn session(
             .await
             .is_ok_and(|now| now.is_ok_and(|now| now != server))
     };
-    let outcome = follow(&mut events, failures, signals, moved).await;
-    let _ = tauri::async_runtime::spawn_blocking(move || drop(running)).await;
+    // Until the worker is gone: what it uses is not free for the AI models before that.
+    let mut export = ExportFlag(false);
+    let outcome = follow(&mut events, &mut export, failures, signals, moved).await;
+    end(running, signals).await;
     outcome
 }
 
@@ -488,11 +545,7 @@ pub(crate) async fn run(
 ) {
     let root = plain(data).join(FOLDER);
     let left = root.clone();
-    // What a crash left behind: a worker still running, its secret and its scratch files.
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        crate::transcode_runner::clear(&left, "node");
-    })
-    .await;
+    let _ = tauri::async_runtime::spawn_blocking(move || clear(&left)).await;
     let mut failures = 0u32;
     while !signals.over() {
         if signals.stop_work() || low_power().await {
@@ -680,6 +733,10 @@ mod tests {
             said("Claimed export 1234 (attempt 1)"),
             Some(Event::ExportStarted)
         );
+        assert_eq!(
+            said("Claim request failed (fetch failed)"),
+            Some(Event::ExportEnded)
+        );
         for end in [
             "completed",
             "cancelled by its owner",
@@ -741,6 +798,19 @@ mod tests {
         assert!(!run.exists() && !scratch.exists());
     }
 
+    #[test]
+    fn what_a_crash_left_is_removed_with_its_scratch_files() {
+        let root = Temporary::new();
+        let data = root.0.join("data");
+        let folders = Folders::create(&data).unwrap();
+        fs::write(folders.scratch.join("profile"), "left").unwrap();
+        let (run, scratch) = (folders.run.clone(), folders.scratch.clone());
+        std::mem::forget(folders);
+        fs::create_dir(data.join("run-other")).unwrap();
+        clear(&data);
+        assert!(!run.exists() && !scratch.exists());
+    }
+
     /// A shell script stands in for the worker: it says what the worker would, and then waits.
     #[cfg(unix)]
     #[tokio::test]
@@ -775,21 +845,25 @@ mod tests {
             paused: &paused,
             ended: &off,
         };
-        let mut failures = 3;
+        let (mut failures, mut export) = (3, ExportFlag(false));
         let pausing = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             paused.store(true, Ordering::Release);
         };
         let (outcome, ()) = tokio::join!(
-            follow(&mut events, &mut failures, &signals, || async { false }),
+            follow(
+                &mut events,
+                &mut export,
+                &mut failures,
+                &signals,
+                || async { false }
+            ),
             pausing
         );
         assert_eq!(outcome, Ok(()));
         assert_eq!(failures, 0);
         let pid = running.child.id() as i32;
-        tokio::task::spawn_blocking(move || drop(running))
-            .await
-            .unwrap();
+        end(running, &signals).await;
         assert!(!run.exists());
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     }
@@ -821,7 +895,14 @@ mod tests {
             }
             drop(sender);
             let mut failures = 1;
-            let outcome = follow(&mut events, &mut failures, &signals, || async { false }).await;
+            let outcome = follow(
+                &mut events,
+                &mut ExportFlag(false),
+                &mut failures,
+                &signals,
+                || async { false },
+            )
+            .await;
             assert_eq!(outcome, Err(code.to_owned()));
             assert_eq!(failures, 1);
             assert_eq!(is_refusal(code), refusal);

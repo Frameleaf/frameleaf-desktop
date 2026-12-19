@@ -39,6 +39,15 @@ class StudioRendererTests(unittest.TestCase):
                 self.assertEqual("guard" in manifest["entryPoints"], not windows)
                 self.assertLessEqual(set(manifest["entryPoints"].values()), set(manifest["files"]))
 
+    def test_the_output_may_not_share_a_folder_with_the_work(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(renderer, "host_target", return_value=("linux", "x86_64")):
+            root = Path(folder)
+            for work, output in [("work", "work/out"), ("out/work", "out"), ("same", "same")]:
+                with self.subTest(work=work), self.assertRaisesRegex(BuildError, "studio_renderer_output_invalid"):
+                    renderer.build(root, "a" * 40, root / "node", root / work, root / output)
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_a_missing_part_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -157,7 +157,8 @@ def build(source: Path, revision: str, node: Path, work: Path, output: Path) -> 
     """`node` is the Node the Studio engine is built with; `work` and `output` must not exist."""
     target = host_target()
     source, node, work, output = (path.resolve() for path in [source, node, work, output])
-    if output.exists() or work.exists():
+    # `work` is removed at the end, with anything in it.
+    if output.exists() or work.exists() or output.is_relative_to(work) or work.is_relative_to(output):
         raise BuildError("studio_renderer_output_invalid")
     work.mkdir(parents=True)
     output.mkdir(parents=True)
