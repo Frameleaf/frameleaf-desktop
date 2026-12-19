@@ -64,16 +64,27 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
 
-fn provider_matches_runtime(runtime_provider: &str, engine: &str, spec_provider: &str) -> bool {
+/// What the catalogue calls the graphics side of llama.cpp in a runtime that names its provider
+/// after ONNX Runtime: the CoreML pack's is built with Metal, the OpenVINO pack's with Vulkan.
+pub(crate) fn llama_provider(runtime_provider: &str) -> Option<&'static str> {
+    match runtime_provider {
+        "CoreMLExecutionProvider" => Some("MetalExecutionProvider"),
+        "OpenVINOExecutionProvider" => Some("VulkanExecutionProvider"),
+        _ => None,
+    }
+}
+
+pub(crate) fn provider_matches_runtime(
+    runtime_provider: &str,
+    engine: &str,
+    spec_provider: &str,
+) -> bool {
     if !valid_runtime_provider(spec_provider) {
         return false;
     }
     if engine == "qwen-gguf" {
         spec_provider == runtime_provider
-            || (runtime_provider == "CoreMLExecutionProvider"
-                && spec_provider == "MetalExecutionProvider")
-            || (runtime_provider == "OpenVINOExecutionProvider"
-                && spec_provider == "VulkanExecutionProvider")
+            || llama_provider(runtime_provider) == Some(spec_provider)
             || (runtime_provider == "ProGpuMps"
                 && matches!(spec_provider, "MetalExecutionProvider" | "ProGpuMps"))
             || (runtime_provider == "ProGpuCuda"
@@ -417,17 +428,20 @@ pub(crate) fn check_listed_files(
     root: &Path,
     files: &BTreeMap<String, Artifact>,
 ) -> Result<(), String> {
-    let listed = absolute_directory(root).is_ok()
-        && inventory(root)
-            .is_ok_and(|found| found == files.keys().cloned().collect::<BTreeSet<_>>())
-        && files
-            .iter()
-            .all(|(name, artifact)| listed_file(root, name, artifact).is_ok());
-    if listed {
+    if files_listed(root, files) {
         Ok(())
     } else {
         verify_files(root, files)
     }
+}
+/// Exactly the manifest's files are there at their listed sizes. Reads no file.
+pub(crate) fn files_listed(root: &Path, files: &BTreeMap<String, Artifact>) -> bool {
+    absolute_directory(root).is_ok()
+        && inventory(root)
+            .is_ok_and(|found| found == files.keys().cloned().collect::<BTreeSet<_>>())
+        && files
+            .iter()
+            .all(|(name, artifact)| listed_file(root, name, artifact).is_ok())
 }
 /// One listed file is there: no link, a plain file of its listed size.
 fn listed_file(root: &Path, name: &str, artifact: &Artifact) -> Result<(), String> {

@@ -39,6 +39,14 @@ struct ProfileData {
 #[derive(Clone)]
 pub struct ApprovedProfile(ProfileData);
 impl ApprovedProfile {
+    /// The same model for another provider, with another memory need.
+    #[cfg(test)]
+    pub(crate) fn twin(&self, provider: &str, minimum_memory: u64) -> Self {
+        let mut twin = self.0.clone();
+        twin.spec["provider"] = provider.into();
+        twin.spec["minMemoryBytes"] = minimum_memory.into();
+        Self(twin)
+    }
     /// A profile exactly as the server's catalogue ships it, after the same checks every profile gets.
     pub fn from_served(value: &Value) -> Result<Self, String> {
         let profile: ProfileData = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
@@ -90,8 +98,13 @@ impl ApprovedProfile {
             .stored_artifacts()
             .map_or(0, |(_, sizes)| sizes.values().copied().sum())
     }
-    pub(crate) fn spec_json(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(&self.0.spec).map_err(|_| invalid())
+    /// The binding for a direct start on a runtime of `provider`, which takes only its own name:
+    /// the CoreML runtime runs a Metal model (`native_runtime::llama_provider`) as CoreML, with
+    /// every layer on the graphics processor either way.
+    pub(crate) fn spec_json(&self, provider: &str) -> Result<Vec<u8>, String> {
+        let mut spec = self.0.spec.clone();
+        spec["provider"] = provider.into();
+        serde_json::to_vec(&spec).map_err(|_| invalid())
     }
     pub(crate) async fn prepare_cache_fast(
         &self,
