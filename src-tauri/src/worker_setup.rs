@@ -752,14 +752,27 @@ fn waves_with_work(
 /// How long one set of models keeps the computer while others have work.
 const WAVE_SLICE: Duration = Duration::from_secs(10 * 60);
 
+/// How many times in a row a set finds no work before it asks whether the others have any: 3
+/// (some ten seconds), or 150 (several minutes, at one to three seconds each) once every set has
+/// been loaded in turn without a single task. A server that cannot say which models have work
+/// would otherwise have an idle computer load models for ever.
+fn idle_claims(sets_without_a_task: usize, sets: usize) -> u32 {
+    if sets_without_a_task < sets {
+        3
+    } else {
+        150
+    }
+}
+
 fn wave_turn(
     worker: Arc<crate::ml_transport::WorkerTransport>,
     others: Vec<String>,
+    idle_claims: u32,
 ) -> crate::native_predictor::WaveTurn {
     let others = Arc::new(others);
     let failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
     crate::native_predictor::WaveTurn {
-        idle_claims: 3,
+        idle_claims,
         slice: WAVE_SLICE,
         others_waiting: Arc::new(move || {
             let (worker, others, failures) = (worker.clone(), others.clone(), failures.clone());
@@ -4013,6 +4026,7 @@ async fn serve(
         }));
         // The first set loaded is the first the server has work for.
         let mut wave = 0usize;
+        let mut sets_without_a_task = 0usize;
         if waves.len() > 1 {
             if let Ok(pending) = worker.pending(&model_keys).await {
                 let has_work = waves_with_work(&waves, &direct_groups, Some(&pending));
@@ -4455,8 +4469,10 @@ async fn serve(
                         .filter(|key| !wave_keys.contains(key))
                         .cloned()
                         .collect(),
+                    idle_claims(sets_without_a_task, waves.len()),
                 )
             }));
+            let completed_before = progress.completed_tasks();
             let run_result = predictor
                 .run_pipelined(
                     worker.clone(),
@@ -4544,6 +4560,11 @@ async fn serve(
             }
             plan.set_crash_record((trouble.at_one, trouble.clean_accelerated));
             check_cancel(&progress.cancelled)?;
+            if progress.completed_tasks() > completed_before || last_dropped.is_some() {
+                sets_without_a_task = 0;
+            } else if turn_ended {
+                sets_without_a_task += 1;
+            }
             // Process a GPU crash-out or non-retryable session error BEFORE returning/continuing
             // on concurrent `restart_models` or `stop_reason` so demotion is never lost after
             // `judge()` already reset `trouble.at_one`.
@@ -7723,21 +7744,6 @@ mod tests {
         assert_eq!(server.failures(), ["cancelled", "cancelled", "cancelled"]);
     }
 
-    #[test]
-    fn a_failing_count_of_waiting_work_still_lets_the_other_models_have_a_turn() {
-        let failures = std::sync::atomic::AtomicU32::new(0);
-        let failed = || Err("server_http_500".to_owned());
-        let count = |count| Ok(std::collections::BTreeMap::from([("m".to_owned(), count)]));
-        assert!(others_waiting(Err("server_http_404".into()), &failures));
-        assert!(!others_waiting(failed(), &failures));
-        assert!(!others_waiting(failed(), &failures));
-        assert!(!others_waiting(count(0), &failures)); // an answer starts the count again
-        assert!(others_waiting(count(1), &failures));
-        assert!(!others_waiting(failed(), &failures));
-        assert!(!others_waiting(failed(), &failures));
-        assert!(others_waiting(failed(), &failures));
-    }
-
     #[tokio::test]
     async fn one_model_that_fails_to_download_does_not_hold_back_the_others() {
         let profile = |name: &str| {
@@ -7795,6 +7801,28 @@ mod tests {
         // A stop ends it.
         progress.cancelled.store(true, Ordering::Release);
         assert!(!fetch_later(&later, true, &progress, &failed, fetch).await);
+    }
+
+    #[test]
+    fn a_failing_count_of_waiting_work_still_lets_the_other_models_have_a_turn() {
+        let failures = std::sync::atomic::AtomicU32::new(0);
+        let failed = || Err("server_http_500".to_owned());
+        let count = |count| Ok(std::collections::BTreeMap::from([("m".to_owned(), count)]));
+        assert!(others_waiting(Err("server_http_404".into()), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(!others_waiting(count(0), &failures)); // an answer starts the count again
+        assert!(others_waiting(count(1), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(!others_waiting(failed(), &failures));
+        assert!(others_waiting(failed(), &failures));
+    }
+
+    #[test]
+    fn an_idle_computer_stays_on_one_set_once_every_set_found_no_work() {
+        // Three sets: each is tried once, quickly, and then the one loaded is kept a while.
+        let tried: Vec<_> = (0..5).map(|idle| idle_claims(idle, 3)).collect();
+        assert_eq!(tried, [3, 3, 3, 150, 150]);
     }
 
     #[test]
