@@ -99,7 +99,8 @@ def stage_macos_browser(machine: str, work: Path, destination: Path) -> None:
         check=True, stdout=subprocess.DEVNULL,
     )
     try:
-        subprocess.run(["/usr/bin/ditto", "--noextattr", "--noqtn", mount / "Chromium.app", app], check=True)
+        # codesign refuses files with extended attributes; ditto drops them only with --norsrc.
+        subprocess.run(["/usr/bin/ditto", "--norsrc", "--noextattr", "--noqtn", mount / "Chromium.app", app], check=True)
     finally:
         subprocess.run(["/usr/bin/hdiutil", "detach", "-force", mount], check=True, stdout=subprocess.DEVNULL)
     # A local signature, so that the app runs here; the factory signs it again with Developer ID.
@@ -160,6 +161,9 @@ def build(source: Path, revision: str, node: Path, work: Path, output: Path) -> 
     work.mkdir(parents=True)
     output.mkdir(parents=True)
     payload = output / "payload"
+    if target[0] == "windows":
+        # In Git Bash the first tar is GNU's, which reads the drive of a Windows path as a remote host.
+        os.environ["PATH"] = os.path.join(os.environ["SystemRoot"], "System32") + os.pathsep + os.environ["PATH"]
     build_host_studio.build(source, revision, node, work / "studio")
     shutil.move(work / "studio/studio-worker", payload)
     build_host_ffmpeg.build(source, revision, work / "media")
