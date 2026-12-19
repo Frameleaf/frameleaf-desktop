@@ -441,7 +441,7 @@ impl CopyApproval {
         root: &Path,
         cache: Option<&mut CameraVolumeCache>,
     ) -> Result<Dir, String> {
-        crate::native_runtime::absolute_directory(root).map_err(|code| {
+        crate::native_runtime::unlinked_directory(root).map_err(|code| {
             match (self.media().is_some(), code.as_str()) {
                 (true, "runtime_file_unavailable") => "source_camera_unavailable".into(),
                 (true, "runtime_link_forbidden" | "runtime_root_invalid") => {
@@ -679,7 +679,7 @@ impl CopyApproval {
     ) -> Result<Self, String> {
         normalize_server(&saved.server)?;
         #[cfg(windows)]
-        crate::native_runtime::absolute_directory(root).map_err(|code| {
+        crate::native_runtime::unlinked_directory(root).map_err(|code| {
             if code == "runtime_link_forbidden" {
                 "source_cloud_copy_pending".into()
             } else {

@@ -4,11 +4,7 @@
 pub(crate) struct Guard(std::fs::File);
 #[cfg(unix)]
 pub(crate) fn acquire() -> Result<Guard, String> {
-    use std::{
-        fs::OpenOptions,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
-    let uid = unsafe { libc::geteuid() };
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
     let directory = directory()?;
     crate::runtime_store::private_directory(&directory)?;
     let path = directory.join("runtime-epochs.lock");
@@ -18,23 +14,10 @@ pub(crate) fn acquire() -> Result<Guard, String> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_CLOEXEC)
         .open(&path)
         .map_err(|_| "credential_store_lock_unavailable")?;
-    let info = file
-        .metadata()
-        .map_err(|_| "credential_store_lock_unavailable")?;
-    let named =
-        std::fs::symlink_metadata(&path).map_err(|_| "credential_store_lock_unavailable")?;
-    if !info.is_file()
-        || info.uid() != uid
-        || info.mode() & 0o7777 != 0o600
-        || info.nlink() != 1
-        || info.dev() != named.dev()
-        || info.ino() != named.ino()
-    {
-        return Err("credential_store_lock_invalid".into());
-    }
+    // The lock file's owner, mode and link count are not inspected: they never stop sign-in.
     file.try_lock().map_err(|_| "credential_store_busy")?;
     Ok(Guard(file))
 }

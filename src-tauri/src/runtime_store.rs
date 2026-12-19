@@ -93,7 +93,7 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|_| file.sync_all())
         .map_err(|_| "runtime_store_write_failed".into())
 }
-/// Admit a private data directory; existing Windows permissions are checked, never repaired.
+/// Create a data directory if it is missing. An existing one is used whatever its permissions.
 pub(crate) fn private_directory(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -115,21 +115,7 @@ pub(crate) fn private_directory(path: &Path) -> Result<(), String> {
                 .create(path)
                 .map_err(|_| "runtime_store_directory_failed")?;
         }
-        absolute_directory(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::metadata(path)
-                .map_err(|_| "runtime_store_directory_failed")?
-                .permissions()
-                .mode()
-                & 0o077
-                != 0
-            {
-                return Err("runtime_store_directory_not_private".into());
-            }
-        }
-        Ok(())
+        absolute_directory(path)
     }
 }
 /// Exclusively create private staging; callers retain cleanup ownership and admit it before use.

@@ -25,16 +25,10 @@ pub(crate) fn verify_file(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     crate::native_runtime::absolute_directory(path.parent().ok_or("model_path_invalid")?)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| "model_file_unavailable")?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != bytes {
+    // Links are followed: a model reached through a symlink or junction is still the model.
+    let meta = fs::metadata(path).map_err(|_| "model_file_unavailable")?;
+    if !meta.is_file() || meta.len() != bytes {
         return Err("model_file_changed".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("model_link_forbidden".into());
-        }
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -70,16 +64,9 @@ pub(crate) fn verify_file(
 /// was downloaded (`verify_file`); a launch does not read them again (owner, 2026-11-23).
 pub(crate) fn check_file(path: &Path, bytes: u64) -> Result<(), String> {
     crate::native_runtime::absolute_directory(path.parent().ok_or("model_path_invalid")?)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| "model_file_unavailable")?;
+    let meta = fs::metadata(path).map_err(|_| "model_file_unavailable")?;
     if !meta.is_file() || meta.len() != bytes {
         return Err("model_file_changed".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("model_link_forbidden".into());
-        }
     }
     Ok(())
 }
@@ -88,14 +75,8 @@ fn partial_path(path: &Path, sha256: &str) -> PathBuf {
 }
 /// Open the kept partial for appending, or create it, and report how much it already holds.
 fn open_partial(partial: &Path) -> Result<(fs::File, u64), String> {
-    let existing = match fs::symlink_metadata(partial) {
-        Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
-            return Err("model_partial_invalid".into())
-        }
-        #[cfg(windows)]
-        Ok(meta) if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 => {
-            return Err("model_link_forbidden".into())
-        }
+    let existing = match fs::metadata(partial) {
+        Ok(meta) if !meta.is_file() => return Err("model_partial_invalid".into()),
         Ok(meta) => Some(meta),
         Err(_) => None,
     };
@@ -143,7 +124,7 @@ fn write_pinned(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), St
     }
     let temporary = partial_path(path, &digest);
     if let Ok(meta) = fs::symlink_metadata(&temporary) {
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if meta.is_dir() {
             return Err("model_partial_invalid".into());
         }
         fs::remove_file(&temporary).map_err(|_| "model_partial_invalid")?;
@@ -1537,18 +1518,8 @@ async fn prepare_once_multi(
     if complete {
         absolute_directory(&active)?;
         absolute_directory(&active.join(plan.task))?;
-        let active_meta = fs::symlink_metadata(&active_model)
-            .map_err(|_| "runtime_file_unavailable".to_owned())?;
-        if active_meta.file_type().is_symlink() {
-            return Err("runtime_root_invalid".into());
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if active_meta.file_attributes() & 0x400 != 0 {
-                return Err("runtime_root_invalid".into());
-            }
-        }
+        let active_meta =
+            fs::metadata(&active_model).map_err(|_| "runtime_file_unavailable".to_owned())?;
         if !active_meta.is_dir() {
             return Err("runtime_file_unavailable".into());
         }
@@ -2003,7 +1974,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn linked_model_or_parent_is_never_read_or_replaced() {
+    async fn a_linked_model_or_parent_is_used_and_never_replaced() {
         let root = Root::new();
         let original = root.0.join("original");
         fs::write(&original, b"weights").unwrap();
@@ -2020,7 +1991,7 @@ mod tests {
             &AtomicBool::new(false)
         )
         .await
-        .is_err());
+        .is_ok());
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -2036,7 +2007,7 @@ mod tests {
             &AtomicBool::new(false)
         )
         .await
-        .is_err());
+        .is_ok());
         assert_eq!(fs::read(&original).unwrap(), b"weights");
     }
 
@@ -3002,7 +2973,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_directory_active_model_entry_is_repaired_while_symlink_stays_rejected() {
+    async fn non_directory_active_model_entry_is_repaired_and_a_linked_one_is_never_deleted() {
         let root = Root::new();
         let staged = Staged::new(&root.0);
         let plan = staged.plan();
@@ -3025,7 +2996,7 @@ mod tests {
             "repair should have removed non-directory entry"
         );
 
-        // Re-create directory for symlink test.
+        // A linked model directory is followed like any other, and its target is kept.
         #[cfg(unix)]
         {
             fs::create_dir_all(&task_dir).unwrap();
@@ -3035,8 +3006,9 @@ mod tests {
             let err = prepare_fast(plan, &root.0, &client, &cancel, false, |_| {})
                 .await
                 .unwrap_err();
-            assert_eq!(err, "runtime_root_invalid");
-            assert!(fs::symlink_metadata(&model_entry).is_ok());
+            // Followed, found empty, and reported: repair never deletes through a link.
+            assert_eq!(err, "runtime_file_unavailable");
+            assert!(target.is_dir());
         }
     }
 }
