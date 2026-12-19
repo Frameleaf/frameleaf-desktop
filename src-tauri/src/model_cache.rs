@@ -1030,6 +1030,12 @@ fn plain_directory(meta: &fs::Metadata) -> bool {
     }
     meta.is_dir() && !meta.file_type().is_symlink()
 }
+/// Every directory below `base`, down to and including `path`, is a plain directory.
+fn plain_between(base: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|directory| *directory != base)
+        .all(|directory| fs::symlink_metadata(directory).is_ok_and(|meta| plain_directory(&meta)))
+}
 /// A read-me file or a dotfile: never loaded, so it cannot change a model's output.
 fn non_deciding(name: &str) -> bool {
     crate::native_runtime::relative(name).is_ok()
@@ -1046,8 +1052,13 @@ fn drop_non_deciding_files(
     hashes: &serde_json::Map<String, serde_json::Value>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    // Migration deletes files, and nothing is deleted through a linked model directory.
-    if !fs::symlink_metadata(model).is_ok_and(|meta| plain_directory(&meta)) {
+    // Migration deletes files, and nothing is deleted through a link: not through the model
+    // directory, nor its task or revision directory. The cache root may itself be relocated.
+    if !model
+        .ancestors()
+        .nth(3)
+        .is_some_and(|root| plain_between(root, model))
+    {
         return Ok(());
     }
     let receipt_path = model.join(".frameleaf-staged.json");
@@ -1079,6 +1090,15 @@ fn drop_non_deciding_files(
             .iter()
             .all(|(name, hash)| old.get(name) == Some(hash))
     {
+        return Ok(());
+    }
+    // Nor through a link inside the model: checked for every file before any is removed.
+    if !extra.iter().all(|name| {
+        crate::native_runtime::relative(name)
+            .ok()
+            .and_then(|relative| model.join(relative).parent().map(Path::to_path_buf))
+            .is_some_and(|parent| plain_between(model, &parent))
+    }) {
         return Ok(());
     }
     let resolved_model = fs::canonicalize(model).map_err(|_| "model_path_invalid")?;
@@ -2859,6 +2879,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs::read(outside.join("model.onnx")).unwrap(), b"weights");
+        // The full preparation path accepts it too, and a linked weight in a plain folder.
+        prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        fs::remove_file(&visual).unwrap();
+        fs::create_dir(&visual).unwrap();
+        std::os::unix::fs::symlink(outside.join("model.onnx"), visual.join("model.onnx")).unwrap();
+        for _ in 0..2 {
+            prepare(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+                .await
+                .unwrap();
+        }
+        prepare_fast(staged.plan(), &root.0, &client, &cancel, false, |_| {})
+            .await
+            .unwrap();
+        assert!(cache.join("clip/test").is_dir());
+        assert_eq!(fs::read(outside.join("model.onnx")).unwrap(), b"weights");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receipt_migration_deletes_nothing_through_a_link() {
+        // `linked` names what is replaced by a link: the task directory, or the obsolete
+        // file's own parent, pointed back inside the model.
+        for linked in ["task", "parent"] {
+            let root = Root::new();
+            let revision = "1".repeat(40);
+            let model = root.0.join(&revision).join("clip/test");
+            for directory in ["visual", "models--frameleaf--test/refs"] {
+                fs::create_dir_all(model.join(directory)).unwrap();
+            }
+            fs::write(model.join("visual/model.onnx"), b"weights").unwrap();
+            fs::write(model.join("models--frameleaf--test/refs/main"), &revision).unwrap();
+            let card = if linked == "parent" {
+                fs::write(model.join("visual/README.md"), b"card").unwrap();
+                std::os::unix::fs::symlink(model.join("visual"), model.join("docs")).unwrap();
+                "docs/README.md"
+            } else {
+                fs::write(model.join("README.md"), b"card").unwrap();
+                "README.md"
+            };
+            let reference = format!("{:x}", Sha256::digest(revision.as_bytes()));
+            let mut full = serde_json::json!({
+                "visual/model.onnx": weights_hash(),
+                "models--frameleaf--test/refs/main": reference,
+            });
+            full[card] = format!("{:x}", Sha256::digest(b"card")).into();
+            let receipt = serde_json::to_vec(&full).unwrap();
+            fs::write(model.join(".frameleaf-staged.json"), &receipt).unwrap();
+            let kept = if linked == "task" {
+                let task = root.0.join(&revision).join("clip");
+                let elsewhere = root.0.join("elsewhere");
+                fs::rename(&task, &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &task).unwrap();
+                elsewhere.join("test")
+            } else {
+                model.clone()
+            };
+            let hashes = serde_json::json!({
+                "visual/model.onnx": weights_hash(),
+                "models--frameleaf--test/refs/main": reference,
+            });
+            drop_non_deciding_files(&model, hashes.as_object().unwrap(), &AtomicBool::new(false))
+                .unwrap();
+            let card = if linked == "parent" {
+                "visual/README.md"
+            } else {
+                "README.md"
+            };
+            assert_eq!(fs::read(kept.join(card)).unwrap(), b"card", "{linked}");
+            assert_eq!(
+                fs::read(kept.join(".frameleaf-staged.json")).unwrap(),
+                receipt,
+                "{linked}"
+            );
+        }
     }
 
     #[tokio::test]
