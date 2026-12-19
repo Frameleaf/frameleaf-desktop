@@ -84,7 +84,7 @@ pub(crate) fn available_bytes(path: &Path) -> Result<u64, String> {
 
 /// Open the physical directory without following links; inspection does not require startup headroom.
 pub(crate) fn directory(path: &Path) -> Result<std::fs::File, String> {
-    crate::native_runtime::absolute_directory(path)?;
+    crate::native_runtime::unlinked_directory(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

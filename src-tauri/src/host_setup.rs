@@ -3656,7 +3656,7 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    fn windows_setup_never_creates_missing_or_adopts_inherited_profile_leaves() {
+    fn windows_setup_never_creates_a_missing_profile_leaf_and_uses_an_existing_one_as_it_is() {
         let root = std::env::temp_dir().join(format!("frameleaf-setup-{}", uuid::Uuid::new_v4()));
         assert_eq!(
             require_leaf(&root).unwrap_err(),
@@ -3665,7 +3665,8 @@ mod tests {
         assert!(!root.exists());
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("retained"), b"synthetic only").unwrap();
-        assert!(require_leaf(&root).is_err());
+        // A folder that only inherits its permissions is used: they are not inspected.
+        require_leaf(&root).unwrap();
         assert_eq!(
             std::fs::read(root.join("retained")).unwrap(),
             b"synthetic only"

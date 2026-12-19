@@ -179,7 +179,7 @@ pub(crate) fn probe(dir: &Dir, name: &Path, meta: &Metadata) -> Result<Observati
 pub(crate) fn open_preview_root(path: &Path) -> Result<Dir, String> {
     #[cfg(not(windows))]
     {
-        crate::native_runtime::absolute_directory(path)?;
+        crate::native_runtime::unlinked_directory(path)?;
         Dir::open_ambient_dir(path, cap_std::ambient_authority())
             .map_err(|_| "source_folder_unavailable".into())
     }

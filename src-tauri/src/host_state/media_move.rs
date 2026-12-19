@@ -95,7 +95,7 @@ impl Target {
         if !path.is_absolute() || path.starts_with(profile) || profile.starts_with(path) {
             return Err(INVALID.into());
         }
-        crate::native_runtime::absolute_directory(path)?;
+        crate::native_runtime::unlinked_directory(path)?;
         let canonical_profile = profile.canonicalize().map_err(|_| INVALID)?;
         let canonical_target = path.canonicalize().map_err(|_| INVALID)?;
         if canonical_target.starts_with(&canonical_profile)

@@ -170,8 +170,9 @@ pub(crate) fn absolute_directory(path: &Path) -> Result<(), String> {
         Err(_) => Err("runtime_file_unavailable".into()),
     }
 }
-/// A photo source root: a link or cloud placeholder anywhere in its path is reported, so the
-/// import can say the folder is still syncing rather than read through it.
+/// A directory with no link or cloud placeholder anywhere in its path. Photo source roots use
+/// it so the import can say a folder is still syncing rather than read through it; the local
+/// server (Manager, host state and its database) keeps it unchanged.
 pub(crate) fn unlinked_directory(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("runtime_root_invalid".into());
