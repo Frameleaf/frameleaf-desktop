@@ -774,15 +774,15 @@ impl HostSetup {
             allow_recovery,
             existing,
             |saved| {
-                crate::credentials::save(crate::manager::CREDENTIAL, saved)?;
-                if let Some(window) = window {
-                    crate::credentials::confirm_new_sign_in(
-                        crate::manager::CREDENTIAL,
-                        saved,
-                        window,
-                    )?;
-                }
-                Ok(())
+                crate::credentials::save_confirmed(crate::manager::CREDENTIAL, saved, || {
+                    window.map_or(Ok(()), |window| {
+                        crate::credentials::confirm_new_sign_in(
+                            crate::manager::CREDENTIAL,
+                            saved,
+                            window,
+                        )
+                    })
+                })
             },
         )
         .await
@@ -1363,13 +1363,15 @@ pub(crate) async fn authorize_owner(
     let certificate = manager.management_identity(configuration)?;
     if let Some(saved) = existing {
         let view = local_grant(&saved, identity, configuration, &certificate.sha256)?;
-        if allow_recovery && !view.scopes.contains(&crate::manager::Scope::Restore) {
-            return Err("manager_recovery_approval_required".into());
+        // A pairing this Manager no longer knows is replaced below; any other refusal keeps it.
+        if crate::manager::reauthenticate_known(&saved, password.to_string()).await? {
+            if allow_recovery && !view.scopes.contains(&crate::manager::Scope::Restore) {
+                return Err("manager_recovery_approval_required".into());
+            }
+            crate::manager::send(&saved, identity, crate::manager::Command::Status {}).await?;
+            manager.management_identity(configuration)?;
+            return Ok(view);
         }
-        crate::manager::reauthenticate(&saved, password.to_string()).await?;
-        crate::manager::send(&saved, identity, crate::manager::Command::Status {}).await?;
-        manager.management_identity(configuration)?;
-        return Ok(view);
     }
     if !manager.claimed().await? {
         let proof = claim_proof(&configuration.data)?;

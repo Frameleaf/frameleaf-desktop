@@ -1136,6 +1136,15 @@ pub async fn reauthenticate(saved: &SavedManager, password: String) -> Result<()
     )
     .await
 }
+/// `reauthenticate`, with `false` when Manager accepted the password but no longer has this
+/// grant: it was revoked or has expired there, so it can only be replaced by pairing again.
+pub async fn reauthenticate_known(saved: &SavedManager, password: String) -> Result<bool, String> {
+    match reauthenticate(saved, password).await {
+        Ok(()) => Ok(true),
+        Err(code) if code == "manager_pair_again" => Ok(false),
+        Err(code) => Err(code),
+    }
+}
 pub async fn disconnect(saved: &SavedManager, password: String) -> Result<(), String> {
     grant_action(saved, password, "desktop-grants/revoke", "revoked").await
 }

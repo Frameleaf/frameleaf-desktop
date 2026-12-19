@@ -65,8 +65,9 @@ pub(crate) async fn pair_manager(
         certificate,
         allow_recovery,
         |saved| {
-            credentials::save(manager::CREDENTIAL, saved)?;
-            credentials::confirm_new_sign_in(manager::CREDENTIAL, saved, &window)
+            credentials::save_confirmed(manager::CREDENTIAL, saved, || {
+                credentials::confirm_new_sign_in(manager::CREDENTIAL, saved, &window)
+            })
         },
     )
     .await

@@ -78,6 +78,22 @@ pub fn confirm_new_sign_in<T: Serialize>(
     Ok(())
 }
 
+/// Save a new sign-in and keep it only once the person has confirmed it. The caller revokes a
+/// sign-in that fails here, so the copy saved a moment ago must not stay behind.
+pub fn save_confirmed<T: Serialize>(
+    account: &str,
+    value: &T,
+    confirm: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    save(account, value)?;
+    confirm().inspect_err(|error| {
+        // A changed item is no longer the one saved here, so it is left alone.
+        if error != "credential_confirmation_changed" {
+            let _ = delete(account);
+        }
+    })
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 fn read_record<T: DeserializeOwned>(account: &str, prompt: Prompt) -> Result<Option<T>, String> {
     macos::read(account, prompt)
@@ -417,5 +433,40 @@ mod library_switch_source_scope_tests {
         saved.token = "fixture".into();
         delete_record(&approval).unwrap();
         assert!(load_source::<String>(account, &saved).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod save_confirmed_tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_that_is_not_confirmed_is_not_left_saved() {
+        let _store = use_test_store();
+        let account = crate::manager::CREDENTIAL;
+        let saved = || load::<String>(account).unwrap();
+
+        for code in [
+            "credential_unlock_required",
+            "credential_confirmation_unavailable",
+        ] {
+            let refused = save_confirmed(account, &"revoked", || {
+                assert_eq!(saved().as_deref(), Some("revoked"));
+                Err(code.into())
+            });
+            assert_eq!(refused.unwrap_err(), code);
+            assert_eq!(saved(), None);
+        }
+
+        // Something else saved its own sign-in meanwhile: that one is not ours to remove.
+        let changed = save_confirmed(account, &"revoked", || {
+            save(account, &"another")?;
+            Err("credential_confirmation_changed".into())
+        });
+        assert_eq!(changed.unwrap_err(), "credential_confirmation_changed");
+        assert_eq!(saved().as_deref(), Some("another"));
+
+        save_confirmed(account, &"confirmed", || Ok(())).unwrap();
+        assert_eq!(saved().as_deref(), Some("confirmed"));
     }
 }
