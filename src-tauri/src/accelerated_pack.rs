@@ -440,7 +440,7 @@ pub(crate) fn pro_gpu_installable(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = pro_gpu_ready(data);
     (ready_matches_in(&dir, &delivery)
-        && verify_pro_gpu_ready(
+        && read_pro_gpu_ready(
             &dir,
             &keys,
             floor,
@@ -457,14 +457,46 @@ pub(crate) struct VerifiedProGpuPack {
     #[cfg_attr(not(test), allow(dead_code))]
     pub provider: String,
     pub epoch: u64,
+    /// The SHA-256 of its manifest.
+    generation: String,
 }
 
+/// Every byte of a pack that has just arrived, once, before it is put in place.
 fn verify_pro_gpu_ready(
     ready_dir: &Path,
     keys: &[VerifyingKey],
     floor: u64,
     os: &str,
     arch: &str,
+) -> Result<VerifiedProGpuPack, String> {
+    check_pro_gpu_ready(ready_dir, keys, floor, os, arch, |payload, files| {
+        crate::native_runtime::verify_files(payload, files).is_ok()
+    })
+}
+/// A pack already in place: its signed manifest, and its files there at their listed sizes.
+fn read_pro_gpu_ready(
+    ready_dir: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+) -> Result<VerifiedProGpuPack, String> {
+    check_pro_gpu_ready(
+        ready_dir,
+        keys,
+        floor,
+        os,
+        arch,
+        crate::native_runtime::files_listed,
+    )
+}
+fn check_pro_gpu_ready(
+    ready_dir: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+    files_present: impl Fn(&Path, &BTreeMap<String, crate::native_runtime::Artifact>) -> bool,
 ) -> Result<VerifiedProGpuPack, String> {
     let raw = read_bounded(&ready_dir.join(ACCELERATED_MANIFEST), 8 * 1024 * 1024)
         .map_err(|_| "accelerated_pack_missing".to_owned())?;
@@ -495,8 +527,9 @@ fn verify_pro_gpu_ready(
         return Err("accelerated_pack_manifest_invalid".into());
     }
     let payload = ready_dir.join("payload");
-    crate::native_runtime::verify_files(&payload, &manifest.files)
-        .map_err(|_| "accelerated_pack_missing".to_owned())?;
+    if !files_present(&payload, &manifest.files) {
+        return Err("accelerated_pack_missing".into());
+    }
     if !payload.join(python_rel).is_file() {
         return Err("accelerated_pack_missing".into());
     }
@@ -504,30 +537,50 @@ fn verify_pro_gpu_ready(
         ready_dir: ready_dir.to_path_buf(),
         provider: manifest.provider,
         epoch: manifest.epoch,
+        generation: format!("{:x}", Sha256::digest(&raw)),
     })
 }
 
-pub(crate) fn verified_pro_gpu_ready(
+/// The last look at the pack in place, with the manifest file it was of. Renders, heartbeats and
+/// status pages ask every few seconds; until that manifest is replaced the answer stands.
+type Seen = (std::time::SystemTime, Result<VerifiedProGpuPack, String>);
+static SEEN: Mutex<BTreeMap<PathBuf, Seen>> = Mutex::new(BTreeMap::new());
+/// The Pro GPU pack in place, or why it cannot be used. `None` when there is none.
+fn pro_gpu_in_place(
     data: &Path,
     os: &str,
     arch: &str,
-) -> Result<VerifiedProGpuPack, String> {
-    let (floor, keys) = crate::release_policy::trust()?;
-    verify_pro_gpu_ready(&pro_gpu_ready(data), &keys, floor, os, arch)
+) -> Option<Result<VerifiedProGpuPack, String>> {
+    match crate::release_policy::trust() {
+        Ok((floor, keys)) => pro_gpu_in_place_with(&pro_gpu_ready(data), &keys, floor, os, arch),
+        Err(code) => fs::symlink_metadata(pro_gpu_ready(data).join(ACCELERATED_MANIFEST))
+            .is_ok()
+            .then_some(Err(code)),
+    }
+}
+fn pro_gpu_in_place_with(
+    ready_dir: &Path,
+    keys: &[VerifyingKey],
+    floor: u64,
+    os: &str,
+    arch: &str,
+) -> Option<Result<VerifiedProGpuPack, String>> {
+    let written = fs::symlink_metadata(ready_dir.join(ACCELERATED_MANIFEST))
+        .ok()?
+        .modified()
+        .ok()?;
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, pack)) = seen.get(ready_dir).filter(|(when, _)| *when == written) {
+        return Some(pack.clone());
+    }
+    let pack = read_pro_gpu_ready(ready_dir, keys, floor, os, arch);
+    seen.insert(ready_dir.to_path_buf(), (written, pack.clone()));
+    Some(pack)
 }
 
-/// Returns the manifest SHA-256 of the currently verified Pro GPU pack if one is ready.
+/// Returns the manifest SHA-256 of the Pro GPU pack in place if one is ready.
 pub(crate) fn current_pro_gpu_generation(data: &Path, os: &str, arch: &str) -> Option<String> {
-    let _guard = READY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let verified = verified_pro_gpu_ready(data, os, arch).ok()?;
-    let raw = read_bounded(
-        &verified.ready_dir.join(ACCELERATED_MANIFEST),
-        8 * 1024 * 1024,
-    )
-    .ok()?;
-    Some(format!("{:x}", Sha256::digest(&raw)))
+    Some(pro_gpu_in_place(data, os, arch)?.ok()?.generation)
 }
 
 /// Verify the installed Pro GPU pack with explicit trust keys/floor and acquire a generation
@@ -543,7 +596,12 @@ pub(crate) fn with_verified_pro_gpu_lock_with<T>(
     let _guard = READY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let verified = verify_pro_gpu_ready(ready_dir, keys, floor, os, arch)?;
+    // Looked at afresh: files that went missing since are noticed here, and by the next status.
+    let verified = read_pro_gpu_ready(ready_dir, keys, floor, os, arch).inspect_err(|_| {
+        SEEN.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(ready_dir);
+    })?;
     let lease = acquire_pro_gpu_lease();
     f(&verified, lease)
 }
@@ -582,21 +640,14 @@ pub(crate) fn pro_gpu_status(
         None
     };
 
-    let trust = crate::release_policy::trust();
-    let ready_dir = pro_gpu_ready(data);
-    let ready_present = fs::symlink_metadata(ready_dir.join(ACCELERATED_MANIFEST)).is_ok();
-    let (installed_manifest, error) = match (&trust, ready_present) {
-        (Ok((floor, keys)), true) => match verify_pro_gpu_ready(&ready_dir, keys, *floor, os, arch)
-        {
-            Ok(verified) => (Some(verified), None),
-            Err(code) => (None, Some(code)),
-        },
-        (Err(code), true) => (None, Some(code.clone())),
-        (_, false) => (None, None),
+    let (installed_manifest, error) = match pro_gpu_in_place(data, os, arch) {
+        Some(Ok(pack)) => (Some(pack), None),
+        Some(Err(code)) => (None, Some(code)),
+        None => (None, None),
     };
 
     let available = backend.is_some()
-        || trust.ok().is_some_and(|(floor, keys)| {
+        || crate::release_policy::trust().is_ok_and(|(floor, keys)| {
             deliveries(bundle, &keys, floor, os, arch).iter().any(|d| {
                 PRO_GPU_PROVIDERS.contains(&d.provider())
                     && device_eligible(d.provider(), os, arch, probe)
@@ -1376,7 +1427,7 @@ fn status_of_pro_gpu(
     let ready_dir = store_root.join("ready");
     let ready_ok = ready_matches_in(&ready_dir, delivery)
         && keys.is_some_and(|keys| {
-            verify_pro_gpu_ready(
+            read_pro_gpu_ready(
                 &ready_dir,
                 keys,
                 floor,
@@ -1475,7 +1526,7 @@ impl ProGpuPack {
         let store_root = pro_gpu_root(&data);
         let ready_dir = pro_gpu_ready(&data);
         let already_ready = ready_matches_in(&ready_dir, &delivery)
-            && verify_pro_gpu_ready(
+            && read_pro_gpu_ready(
                 &ready_dir,
                 &keys,
                 floor,
@@ -1654,6 +1705,23 @@ mod pro_gpu_tests {
             verify_pro_gpu_ready(&ready, &keys, 21, "macos", "aarch64").unwrap_err(),
             "accelerated_pack_missing"
         );
+        fs::write(&py_file, b"test").unwrap();
+
+        // 2c. Every byte is read once, when the pack arrives: one in place is known by its
+        // manifest and its files' sizes, and is looked at again only when it was replaced or a
+        // launch found it damaged.
+        let in_place = || pro_gpu_in_place_with(&ready, &keys, 21, "macos", "aarch64").unwrap();
+        let generation = format!("{:x}", Sha256::digest(&valid_raw));
+        fs::write(&py_file, b"same").unwrap();
+        assert_eq!(in_place().unwrap().generation, generation);
+        fs::write(&py_file, b"longer").unwrap();
+        assert_eq!(in_place().unwrap().generation, generation);
+        assert_eq!(
+            with_verified_pro_gpu_lock_with(&ready, &keys, 21, "macos", "aarch64", |_, _| Ok(()))
+                .unwrap_err(),
+            "accelerated_pack_missing"
+        );
+        assert_eq!(in_place().unwrap_err(), "accelerated_pack_missing");
         fs::write(&py_file, b"test").unwrap();
 
         // 3. Epoch below floor is rejected even when validly signed.

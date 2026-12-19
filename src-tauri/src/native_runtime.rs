@@ -417,17 +417,20 @@ pub(crate) fn check_listed_files(
     root: &Path,
     files: &BTreeMap<String, Artifact>,
 ) -> Result<(), String> {
-    let listed = absolute_directory(root).is_ok()
-        && inventory(root)
-            .is_ok_and(|found| found == files.keys().cloned().collect::<BTreeSet<_>>())
-        && files
-            .iter()
-            .all(|(name, artifact)| listed_file(root, name, artifact).is_ok());
-    if listed {
+    if files_listed(root, files) {
         Ok(())
     } else {
         verify_files(root, files)
     }
+}
+/// Exactly the manifest's files are there at their listed sizes. Reads no file.
+pub(crate) fn files_listed(root: &Path, files: &BTreeMap<String, Artifact>) -> bool {
+    absolute_directory(root).is_ok()
+        && inventory(root)
+            .is_ok_and(|found| found == files.keys().cloned().collect::<BTreeSet<_>>())
+        && files
+            .iter()
+            .all(|(name, artifact)| listed_file(root, name, artifact).is_ok())
 }
 /// One listed file is there: no link, a plain file of its listed size.
 fn listed_file(root: &Path, name: &str, artifact: &Artifact) -> Result<(), String> {

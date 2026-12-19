@@ -2671,13 +2671,19 @@ async fn prepare_on(
         paused: &progress.user_paused,
         ended: &ended,
     };
-    let pro_gpu_status = crate::accelerated_pack::pro_gpu_status(
-        &paths.bundle,
-        &paths.data,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        &crate::provider_selection::Host,
-    );
+    // The first look at the pack checks its files; later ones are answered from it.
+    let (bundle, data) = (paths.bundle.clone(), paths.data.clone());
+    let pro_gpu_status = tauri::async_runtime::spawn_blocking(move || {
+        crate::accelerated_pack::pro_gpu_status(
+            &bundle,
+            &data,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &crate::provider_selection::Host,
+        )
+    })
+    .await
+    .unwrap_or_default();
     crate::hardware_profile::register_worker_paths(paths.bundle.clone(), paths.data.clone());
     crate::hardware_profile::register_active_engines(
         vec![installed.provider().to_owned()],
