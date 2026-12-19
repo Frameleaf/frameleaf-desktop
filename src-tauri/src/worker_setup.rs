@@ -5253,7 +5253,7 @@ async fn serve(
         .await
         .map_err(|_| "worker_cache_publish_failed")??;
         // Best effort: reclaim superseded model revisions and abandoned staging.
-        let models = paths.data.join("models");
+        let model_caches = paths.data.join("models");
         let referenced = profiles
             .iter()
             .map(|profile| profile.cache_identity().2.to_owned())
@@ -5266,7 +5266,7 @@ async fn serve(
             .map(|runtime| runtime.manifest_sha256().to_owned());
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let now = std::time::SystemTime::now();
-            let _ = crate::model_cache::prune(&models, &referenced, now);
+            let _ = crate::model_cache::prune(&model_caches, &referenced, now);
             if let Some(active) = accelerated_runtime {
                 crate::provider_selection::reclaim_superseded(&data, &bundle, &active);
             }
