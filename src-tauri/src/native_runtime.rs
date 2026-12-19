@@ -1170,6 +1170,10 @@ impl VerifiedRuntime {
                 (is_direct && self.provider() == "CoreMLExecutionProvider")
                     .then_some(("MACHINE_LEARNING_MAX_BATCH_SIZE__FACIAL_RECOGNITION", "1")),
             )
+            .envs(
+                crate::hardware_profile::largest_cuda_card()
+                    .map(|card| ("CUDA_VISIBLE_DEVICES", card)),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

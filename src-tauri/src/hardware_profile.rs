@@ -27,7 +27,7 @@ pub struct DesktopHardwareProfile {
 }
 
 impl DesktopHardwareProfile {
-    fn discrete_gpu_vram_for_provider(&self, provider: &str) -> Option<u64> {
+    pub(crate) fn discrete_gpu_vram_for_provider(&self, provider: &str) -> Option<u64> {
         if provider == "CPUExecutionProvider" {
             return None;
         }
@@ -102,6 +102,10 @@ impl DesktopHardwareProfile {
                 (false, None) => return None,
             };
             let budget = ((physical as u128 * 3) / 4) as u64;
+            // The processor is not held to the graphics working set (as on the server).
+            if provider == "CPUExecutionProvider" {
+                return (budget > 0).then_some(budget);
+            }
             let working_set_cap = unified.filter(|&u| self.system_memory_bytes > 0 && u < physical);
             let metal_vram = self
                 .gpus
@@ -288,6 +292,7 @@ pub(crate) struct ProbedNvidiaGpu {
     pub vram_bytes: Option<u64>,
     pub compute_capability: Option<String>,
     pub driver_version: Option<String>,
+    pub uuid: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,6 +316,10 @@ pub(crate) trait HardwareProbe {
     fn env(&self, name: &str) -> Option<String>;
     fn nvidia_gpus(&self) -> Vec<ProbedNvidiaGpu>;
     fn windows_adapters(&self) -> Vec<WindowsDisplayAdapter>;
+    /// Linux: the memory of the graphics card `card` (`card0`) as the xe driver states it.
+    fn xe_vram_bytes(&self, _card: &str) -> Option<u64> {
+        None
+    }
     fn now_rfc3339(&self) -> String;
 }
 
@@ -378,6 +387,10 @@ impl HardwareProbe for LiveHardwareProbe {
         live_windows_adapters()
     }
 
+    fn xe_vram_bytes(&self, card: &str) -> Option<u64> {
+        live_xe_vram_bytes(card)
+    }
+
     fn now_rfc3339(&self) -> String {
         OffsetDateTime::now_utc()
             .format(&Rfc3339)
@@ -385,8 +398,70 @@ impl HardwareProbe for LiveHardwareProbe {
     }
 }
 
+/// The hardware is probed once per run (FD-100): starting NVML and reading the registry took
+/// up to a second each time on Windows, and a setup asked four or five times. A card put in
+/// while the app runs shows after it restarts. An NVIDIA card whose driver did not answer is
+/// asked again next time.
 pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
-    probe_with(&LiveHardwareProbe, ctx)
+    static HARDWARE: std::sync::Mutex<Option<DesktopHardwareProfile>> = std::sync::Mutex::new(None);
+    let mut cached = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hardware = cached
+        .take()
+        .unwrap_or_else(|| probe_with(&LiveHardwareProbe, Default::default()));
+    let answered = nvidia_answered(&hardware);
+    *cached = answered.then(|| hardware.clone());
+    drop(cached);
+    DesktopHardwareProfile {
+        pro_gpu_pack: ctx
+            .pro_gpu_pack
+            .unwrap_or_else(|| hardware.pro_gpu_pack.clone()),
+        installed_engines: ctx.installed_engines,
+        runtime_epoch: ctx.runtime_epoch,
+        catalogue_epoch: ctx.catalogue_epoch,
+        reported_at: LiveHardwareProbe.now_rfc3339(),
+        ..hardware
+    }
+}
+
+/// Whether the NVIDIA driver told all about every NVIDIA card: the fallbacks know no compute
+/// capability, and not always the memory.
+fn nvidia_answered(hardware: &DesktopHardwareProfile) -> bool {
+    hardware
+        .gpus
+        .iter()
+        .filter(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia)
+        .all(|gpu| gpu.vram_bytes.is_some() && gpu.compute_capability.is_some())
+}
+
+/// The NVIDIA card an AI runtime must use when the computer has several: the one with the most
+/// memory, which the memory budget counts here and on the server. CUDA's own first card is the
+/// fastest one, which may hold less. `None` with one card, or when a card gives no id.
+// ponytail: NVIDIA only; DirectML and ROCm still take their own first card, pin them if two-card PCs show up
+pub(crate) fn largest_cuda_card() -> Option<&'static str> {
+    static CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(card) = CARD.get() {
+        return card.as_deref();
+    }
+    let gpus = LiveHardwareProbe.nvidia_gpus();
+    if gpus.is_empty() {
+        // No card, or a driver that did not answer: ask again next time.
+        return None;
+    }
+    CARD.get_or_init(|| largest_card(&gpus)).as_deref()
+}
+
+fn largest_card(gpus: &[ProbedNvidiaGpu]) -> Option<String> {
+    if gpus.len() < 2 {
+        return None;
+    }
+    // The first of equals, as `max_by_key` alone would take the last.
+    gpus.iter()
+        .rev()
+        .max_by_key(|gpu| gpu.vram_bytes)?
+        .uuid
+        .clone()
 }
 
 static WORKER_HARDWARE_PATHS: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> =
@@ -557,7 +632,7 @@ pub(crate) fn probe_with(
                         encoders.insert(DesktopHardwareEncoder::HevcNvenc);
                     }
                 } else if adapter.hardware_id.starts_with("PCI\\VEN_8086") {
-                    let integrated = !adapter.description.to_ascii_lowercase().contains("arc");
+                    let integrated = !intel_arc_card(&adapter.description);
                     gpus.push(DesktopGpuInfo {
                         vendor: DesktopGpuVendor::Intel,
                         name: fallback_name(&adapter.description, "Intel Graphics"),
@@ -670,11 +745,16 @@ pub(crate) fn probe_with(
                     }
                     "0x8086" => {
                         has_intel = true;
+                        // i915 states the card's memory in sysfs; xe only answers a query.
                         let vram_bytes = probe
                             .read(&format!("/sys/class/drm/{card}/device/lmem_total_bytes"))
                             .and_then(|s| s.trim().parse::<u64>().ok())
-                            .filter(|&v| v > 0);
-                        let integrated = vram_bytes.is_none();
+                            .filter(|&v| v > 0)
+                            .or_else(|| probe.xe_vram_bytes(&card));
+                        let arc_card = probe
+                            .read(&format!("/sys/class/drm/{card}/device/device"))
+                            .is_some_and(|device| intel_arc_device_id(&device));
+                        let integrated = vram_bytes.is_none() && !arc_card;
                         gpus.push(DesktopGpuInfo {
                             vendor: DesktopGpuVendor::Intel,
                             name: product_name.unwrap_or_else(|| "Intel Graphics".to_owned()),
@@ -691,11 +771,21 @@ pub(crate) fn probe_with(
                             .read(&format!("/sys/class/drm/{card}/device/mem_info_vram_total"))
                             .and_then(|s| s.trim().parse::<u64>().ok())
                             .filter(|&v| v > 0);
+                        // A Ryzen processor's graphics report the slice of memory set aside
+                        // for them (512 MB to 2 GB) as their own; they share the computer's.
+                        // Only they have a northbridge voltage sensor (`in1`), a small card has not.
+                        let hwmon = format!("/sys/class/drm/{card}/device/hwmon");
+                        let in_processor = probe
+                            .list(&hwmon)
+                            .iter()
+                            .any(|entry| probe.exists(&format!("{hwmon}/{entry}/in1_input")));
+                        let integrated =
+                            vram_bytes.is_none_or(|bytes| in_processor && bytes <= 2 << 30);
                         gpus.push(DesktopGpuInfo {
                             vendor: DesktopGpuVendor::Amd,
                             name: product_name.unwrap_or_else(|| "AMD Radeon Graphics".to_owned()),
                             vram_bytes,
-                            integrated: false,
+                            integrated,
                             driver_version: None,
                             backend: if rocm_kfd_present {
                                 DesktopGpuBackend::Rocm
@@ -721,6 +811,15 @@ pub(crate) fn probe_with(
         _ => {}
     }
 
+    // Drivers report a little under a card's size (RTX 4090: 24564 MiB, RTX 5090: 32607 MiB) while
+    // model envelopes are whole card sizes, so a 24 GB card must read as 24 GiB here and on the
+    // server, or every 24 GiB model shows red on it.
+    for gpu in gpus.iter_mut().filter(|gpu| !gpu.integrated) {
+        gpu.vram_bytes = gpu
+            .vram_bytes
+            .map(|bytes| bytes.next_multiple_of(VRAM_STEP));
+    }
+
     let pro_gpu_pack = ctx
         .pro_gpu_pack
         .unwrap_or_else(|| default_pro_gpu_pack_status(&platform, &architecture, &gpus));
@@ -741,6 +840,108 @@ pub(crate) fn probe_with(
         catalogue_epoch: ctx.catalogue_epoch,
         reported_at: probe.now_rfc3339(),
     }
+}
+
+const VRAM_STEP: u64 = 256 * 1024 * 1024;
+
+/// An Intel Arc graphics card, not a Core Ultra processor's built-in "Arc Graphics" / "Arc 140V":
+/// the cards carry a model number (A770, B580, Pro A60).
+fn intel_arc_card(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    let Some(at) = lower.find("arc") else {
+        return false;
+    };
+    lower[at + 3..]
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| !word.is_empty() && *word != "tm" && *word != "pro")
+        .is_some_and(|model| {
+            // A770M: the laptop cards.
+            let mut chars = model.strip_suffix('m').unwrap_or(model).chars();
+            matches!(chars.next(), Some('a' | 'b'))
+                && chars.as_str().len() >= 2
+                && chars.all(|c| c.is_ascii_digit())
+        })
+}
+
+/// PCI device ids of Intel Arc cards: Alchemist (0x56xx) and Battlemage (0xe2xx).
+fn intel_arc_device_id(text: &str) -> bool {
+    u32::from_str_radix(text.trim().trim_start_matches("0x"), 16)
+        .is_ok_and(|id| (0x5690..=0x56ff).contains(&id) || (0xe200..=0xe2ff).contains(&id))
+}
+
+/// The card's own memory in the xe driver's answer to its memory regions query: a count (u32,
+/// padded to 8 bytes), then 88 bytes a region: class (u16; 1 is the card's own memory), instance
+/// (u16), page size (u32), total size (u64), and fields not used here.
+#[cfg(any(target_os = "linux", test))]
+fn xe_regions_vram(answer: &[u8]) -> Option<u64> {
+    let count = u32::from_ne_bytes(answer.get(..4)?.try_into().ok()?) as usize;
+    let total: u64 = answer
+        .get(8..)?
+        .as_chunks::<88>()
+        .0
+        .iter()
+        .take(count)
+        .filter(|region| u16::from_ne_bytes([region[0], region[1]]) == 1)
+        .filter_map(|region| Some(u64::from_ne_bytes(region[8..16].try_into().ok()?)))
+        .sum();
+    (total > 0).then_some(total)
+}
+
+#[cfg(target_os = "linux")]
+fn live_xe_vram_bytes(card: &str) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    /// `struct drm_xe_device_query` (include/uapi/drm/xe_drm.h).
+    #[repr(C)]
+    struct Query {
+        extensions: u64,
+        query: u32,
+        size: u32,
+        data: u64,
+        reserved: [u64; 2],
+    }
+    const MEM_REGIONS: u32 = 1;
+    /// `DRM_IOCTL_XE_DEVICE_QUERY`: _IOWR('d', 0x40, struct drm_xe_device_query).
+    const DEVICE_QUERY: u32 = 0xC028_6440;
+    let driver = std::fs::read_link(format!("/sys/class/drm/{card}/device/driver")).ok()?;
+    if driver.file_name()? != "xe" {
+        return None;
+    }
+    let node = std::fs::read_dir(format!("/sys/class/drm/{card}/device/drm"))
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .find(|name| name.starts_with("renderD"))?;
+    let device = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/dri/{node}"))
+        .ok()?;
+    let mut query = Query {
+        extensions: 0,
+        query: MEM_REGIONS,
+        size: 0,
+        data: 0,
+        reserved: [0; 2],
+    };
+    // Asked without room for the answer, the driver says how much it needs.
+    // SAFETY: `query` is the layout the request names and outlives both calls; `data` points at
+    // `size` writable bytes.
+    if unsafe { libc::ioctl(device.as_raw_fd(), DEVICE_QUERY as _, &raw mut query) } != 0
+        || !(8..=65_536).contains(&query.size)
+    {
+        return None;
+    }
+    let mut answer = vec![0u64; query.size.div_ceil(8) as usize];
+    query.data = answer.as_mut_ptr() as u64;
+    if unsafe { libc::ioctl(device.as_raw_fd(), DEVICE_QUERY as _, &raw mut query) } != 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = answer.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    xe_regions_vram(&bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_xe_vram_bytes(_card: &str) -> Option<u64> {
+    None
 }
 
 fn default_pro_gpu_pack_status(
@@ -781,25 +982,22 @@ pub(crate) fn compute_capability_at_least(cap: &str, min_major: u32, min_minor: 
     (major, minor) >= (min_major, min_minor)
 }
 
-/// Maximum live NVIDIA compute capability probed on this host, if any.
-pub(crate) fn max_nvidia_compute_capability(
-    profile: &DesktopHardwareProfile,
-) -> Option<(u32, u32)> {
-    profile
+/// The compute capability of the NVIDIA card the AI runtimes use: the one with the most memory
+/// (`largest_cuda_card`).
+pub(crate) fn nvidia_compute_capability(profile: &DesktopHardwareProfile) -> Option<(u32, u32)> {
+    let card = profile
         .gpus
         .iter()
+        .rev()
         .filter(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia)
-        .filter_map(|gpu| {
-            let cap = gpu.compute_capability.as_deref()?;
-            let mut parts = cap.trim().split('.');
-            let major = parts.next()?.parse::<u32>().ok()?;
-            let minor = parts
-                .next()
-                .and_then(|p| p.parse::<u32>().ok())
-                .unwrap_or(0);
-            Some((major, minor))
-        })
-        .max()
+        .max_by_key(|gpu| gpu.vram_bytes)?;
+    let mut parts = card.compute_capability.as_deref()?.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
 }
 
 pub(crate) fn normalize_platform(os: &str) -> &str {
@@ -1176,6 +1374,7 @@ where
     let driver_sym = load(b"nvmlSystemGetDriverVersion\0");
     let name_sym = load(b"nvmlDeviceGetName\0");
     let mem_sym = load(b"nvmlDeviceGetMemoryInfo\0");
+    let uuid_sym = load(b"nvmlDeviceGetUUID\0");
     let cc_sym = load(b"nvmlDeviceGetCudaComputeCapability\0");
 
     let driver_version = if !driver_sym.is_null() {
@@ -1231,11 +1430,22 @@ where
             } else {
                 None
             };
+            let uuid = if !uuid_sym.is_null() {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int =
+                    std::mem::transmute(uuid_sym);
+                let mut buf = [0u8; 96];
+                (f(dev, buf.as_mut_ptr().cast(), buf.len() as c_uint) == 0)
+                    .then(|| c_buf_to_string(&buf))
+                    .flatten()
+            } else {
+                None
+            };
             gpus.push(ProbedNvidiaGpu {
                 name,
                 vram_bytes,
                 compute_capability,
                 driver_version: driver_version.clone(),
+                uuid,
             });
         }
     }
@@ -1316,6 +1526,7 @@ where
                 vram_bytes,
                 compute_capability,
                 driver_version: None,
+                uuid: None,
             });
         }
     }
@@ -1333,8 +1544,8 @@ fn c_buf_to_string(buf: &[u8]) -> Option<String> {
 fn live_windows_adapters() -> Vec<WindowsDisplayAdapter> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-        KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, REG_SZ,
     };
 
     const DISPLAY_CLASS: &str =
@@ -1421,19 +1632,79 @@ fn live_windows_adapters() -> Vec<WindowsDisplayAdapter> {
         None
     }
 
-    unsafe {
-        let path_w = wide(DISPLAY_CLASS);
-        let mut class_key: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            path_w.as_ptr(),
-            0,
-            KEY_READ,
-            &raw mut class_key,
-        ) != ERROR_SUCCESS
-        {
+    unsafe fn read_adapter(key: HKEY) -> Option<WindowsDisplayAdapter> {
+        let hardware_id = reg_string(key, "MatchingDeviceId").unwrap_or_default();
+        (!hardware_id.is_empty()).then(|| WindowsDisplayAdapter {
+            hardware_id,
+            driver_version: reg_string(key, "DriverVersion").unwrap_or_default(),
+            description: reg_string(key, "DriverDesc").unwrap_or_default(),
+            vram_bytes: reg_vram_bytes(key),
+        })
+    }
+
+    unsafe fn open(root: HKEY, path: &str) -> Option<HKEY> {
+        let path_w = wide(path);
+        let mut key: HKEY = std::ptr::null_mut();
+        (RegOpenKeyExW(root, path_w.as_ptr(), 0, KEY_READ, &raw mut key) == ERROR_SUCCESS)
+            .then_some(key)
+    }
+
+    // FD-100: the adapters started since boot. The display class key below also keeps every card
+    // ever installed, so a card taken out would still be reported.
+    unsafe fn present() -> Vec<WindowsDisplayAdapter> {
+        const PREFIX: &str = "\\registry\\machine\\";
+        let Some(map) = open(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP\\VIDEO") else {
             return Vec::new();
+        };
+        let mut paths = BTreeSet::new();
+        for index in 0..64u32 {
+            let mut name = [0u16; 128];
+            let mut name_len = name.len() as u32;
+            let mut kind = 0u32;
+            let mut data = [0u16; 512];
+            let mut data_len = (data.len() * 2) as u32;
+            if RegEnumValueW(
+                map,
+                index,
+                name.as_mut_ptr(),
+                &raw mut name_len,
+                std::ptr::null(),
+                &raw mut kind,
+                data.as_mut_ptr().cast(),
+                &raw mut data_len,
+            ) != ERROR_SUCCESS
+            {
+                break;
+            }
+            if kind != REG_SZ {
+                continue;
+            }
+            let value = String::from_utf16_lossy(&data[..(data_len as usize / 2).min(data.len())]);
+            let value = value.trim_end_matches('\0');
+            if value.len() > PREFIX.len() && value[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+                paths.insert(value[PREFIX.len()..].to_owned());
+            }
         }
+        RegCloseKey(map);
+        paths
+            .iter()
+            .filter_map(|path| {
+                let key = open(HKEY_LOCAL_MACHINE, path)?;
+                let adapter = read_adapter(key);
+                RegCloseKey(key);
+                adapter
+            })
+            .collect()
+    }
+
+    unsafe {
+        let present = present();
+        if !present.is_empty() {
+            return present;
+        }
+        let Some(class_key) = open(HKEY_LOCAL_MACHINE, DISPLAY_CLASS) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for index in 0..64u32 {
             let mut sub_name = [0u16; 128];
@@ -1457,26 +1728,11 @@ fn live_windows_adapters() -> Vec<WindowsDisplayAdapter> {
             if !name.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
-            let sub_w = wide(&name);
-            let mut sub_key: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(class_key, sub_w.as_ptr(), 0, KEY_READ, &raw mut sub_key)
-                != ERROR_SUCCESS
-            {
+            let Some(sub_key) = open(class_key, &name) else {
                 continue;
-            }
-            let hardware_id = reg_string(sub_key, "MatchingDeviceId").unwrap_or_default();
-            let driver_version = reg_string(sub_key, "DriverVersion").unwrap_or_default();
-            let description = reg_string(sub_key, "DriverDesc").unwrap_or_default();
-            let vram_bytes = reg_vram_bytes(sub_key);
+            };
+            out.extend(read_adapter(sub_key));
             RegCloseKey(sub_key);
-            if !hardware_id.is_empty() {
-                out.push(WindowsDisplayAdapter {
-                    hardware_id,
-                    driver_version,
-                    description,
-                    vram_bytes,
-                });
-            }
         }
         RegCloseKey(class_key);
         out
@@ -1506,6 +1762,7 @@ mod tests {
         env: BTreeMap<String, String>,
         nvidia: Vec<ProbedNvidiaGpu>,
         windows_adapters: Vec<WindowsDisplayAdapter>,
+        xe_vram: BTreeMap<String, u64>,
     }
 
     impl FakeProbe {
@@ -1523,6 +1780,7 @@ mod tests {
                 env: BTreeMap::new(),
                 nvidia: Vec::new(),
                 windows_adapters: Vec::new(),
+                xe_vram: BTreeMap::new(),
             }
         }
     }
@@ -1563,6 +1821,9 @@ mod tests {
         }
         fn windows_adapters(&self) -> Vec<WindowsDisplayAdapter> {
             self.windows_adapters.clone()
+        }
+        fn xe_vram_bytes(&self, card: &str) -> Option<u64> {
+            self.xe_vram.get(card).copied()
         }
         fn now_rfc3339(&self) -> String {
             "2026-12-16T00:00:00Z".into()
@@ -1616,17 +1877,35 @@ mod tests {
     }
 
     #[test]
+    fn several_nvidia_cards_run_models_on_the_one_with_the_most_memory() {
+        let card = |id: &str, gib: u64| ProbedNvidiaGpu {
+            name: id.into(),
+            vram_bytes: Some(gib << 30),
+            compute_capability: None,
+            driver_version: None,
+            uuid: Some(id.into()),
+        };
+        let pick = |gpus: &[ProbedNvidiaGpu]| largest_card(gpus);
+        assert_eq!(pick(&[card("a", 12)]), None);
+        assert_eq!(pick(&[card("a", 12), card("b", 24)]).as_deref(), Some("b"));
+        assert_eq!(pick(&[card("a", 24), card("b", 24)]).as_deref(), Some("a"));
+    }
+
+    #[test]
     fn windows_nvidia_ada_and_intel_igpu_probe() {
         let mut probe = FakeProbe::new("windows", "x86_64");
+        probe.system_memory_bytes = 64 * 1024 * 1024 * 1024;
         probe.env.insert("SystemRoot".into(), "C:\\Windows".into());
         probe
             .files
             .insert("C:\\Windows\\System32\\nvcuda.dll".into());
         probe.nvidia.push(ProbedNvidiaGpu {
             name: "NVIDIA GeForce RTX 4090".into(),
-            vram_bytes: Some(24 * 1024 * 1024 * 1024),
+            // What NVML reports for a 24 GB card.
+            vram_bytes: Some(24564 * 1024 * 1024),
             compute_capability: Some("8.9".into()),
             driver_version: Some("560.94".into()),
+            uuid: None,
         });
         probe.windows_adapters = vec![
             WindowsDisplayAdapter {
@@ -1650,7 +1929,14 @@ mod tests {
         assert_eq!(profile.gpus.len(), 2);
         assert_eq!(profile.gpus[0].vendor, DesktopGpuVendor::Nvidia);
         assert_eq!(profile.gpus[0].compute_capability.as_deref(), Some("8.9"));
+        assert_eq!(profile.gpus[0].vram_bytes, Some(24 * 1024 * 1024 * 1024));
+        assert_eq!(
+            profile.usable_memory_bytes("CUDAExecutionProvider"),
+            Some(24 * 1024 * 1024 * 1024)
+        );
         assert_eq!(profile.gpus[1].vendor, DesktopGpuVendor::Intel);
+        // An integrated GPU's carve-out is left as reported.
+        assert_eq!(profile.gpus[1].vram_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(profile.gpus[1].backend, DesktopGpuBackend::Openvino);
         assert!(profile
             .hardware_encoders
@@ -1658,9 +1944,105 @@ mod tests {
         assert!(profile
             .hardware_encoders
             .contains(&DesktopHardwareEncoder::H264Qsv));
-        assert_eq!(max_nvidia_compute_capability(&profile), Some((8, 9)));
+        assert_eq!(nvidia_compute_capability(&profile), Some((8, 9)));
+        assert!(nvidia_answered(&profile));
+        // Only the registry answered: its memory, no compute capability. Asked again next time.
+        probe.nvidia.clear();
+        let fallback = probe_with(&probe, HardwareContext::default());
+        assert!(fallback
+            .gpus
+            .iter()
+            .any(|gpu| gpu.vendor == DesktopGpuVendor::Nvidia));
+        assert!(!nvidia_answered(&fallback));
         assert!(compute_capability_at_least("8.9", 8, 0));
         assert!(!compute_capability_at_least("7.5", 8, 0));
+    }
+
+    #[test]
+    fn intel_arc_cards_are_told_from_core_ultra_built_in_arc_graphics() {
+        for card in [
+            "Intel(R) Arc(TM) A770 Graphics",
+            "Intel(R) Arc(TM) B580 Graphics",
+            "Intel(R) Arc(TM) A380 Graphics",
+            "Intel(R) Arc(TM) Pro A60 Graphics",
+            "Intel(R) Arc(TM) A770M Graphics",
+            "Intel(R) Arc(TM) Pro A60M Graphics",
+        ] {
+            assert!(intel_arc_card(card), "{card}");
+        }
+        for built_in in [
+            "Intel(R) Arc(TM) Graphics",
+            "Intel(R) Arc(TM) 140V GPU (16GB)",
+            "Intel(R) Arc(TM) 130T GPU",
+            "Intel(R) UHD Graphics 770",
+            "Intel(R) Iris(R) Xe Graphics",
+        ] {
+            assert!(!intel_arc_card(built_in), "{built_in}");
+        }
+    }
+
+    #[test]
+    fn linux_tells_ryzen_graphics_from_a_small_card_and_arc_from_built_in_graphics() {
+        let mut probe = FakeProbe::new("linux", "x86_64");
+        probe.dirs.insert(
+            "/sys/class/drm".into(),
+            (0..4).map(|index| format!("card{index}")).collect(),
+        );
+        for (card, vendor, device) in [
+            ("card0", "0x1002", "0x1638"), // Ryzen graphics, 512 MB set aside
+            ("card1", "0x1002", "0x699f"), // Radeon RX 550, 2 GB
+            ("card2", "0x8086", "0xe20b"), // Arc B580 on the xe driver
+            ("card3", "0x8086", "0x56a0"), // Arc A770 whose driver did not say
+        ] {
+            let path = format!("/sys/class/drm/{card}/device");
+            for (name, text) in [("vendor", vendor), ("device", device)] {
+                probe.contents.insert(format!("{path}/{name}"), text.into());
+            }
+            probe
+                .dirs
+                .insert(format!("{path}/hwmon"), vec!["hwmon3".into()]);
+        }
+        for (card, bytes) in [("card0", 512u64 << 20), ("card1", 2 << 30)] {
+            probe.contents.insert(
+                format!("/sys/class/drm/{card}/device/mem_info_vram_total"),
+                bytes.to_string(),
+            );
+        }
+        probe
+            .files
+            .insert("/sys/class/drm/card0/device/hwmon/hwmon3/in1_input".into());
+        probe.xe_vram.insert("card2".into(), 12 << 30);
+        let profile = probe_with(&probe, HardwareContext::default());
+        let seen: Vec<_> = profile
+            .gpus
+            .iter()
+            .map(|gpu| (gpu.integrated, gpu.vram_bytes))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (true, Some(512 << 20)),
+                (false, Some(2 << 30)),
+                (false, Some(12 << 30)),
+                (false, None),
+            ]
+        );
+        assert_eq!(
+            profile.usable_memory_bytes("OpenVINOExecutionProvider"),
+            Some(12 << 30)
+        );
+    }
+
+    #[test]
+    fn xe_memory_is_the_cards_own_region() {
+        let mut answer = vec![0u8; 8 + 2 * 88];
+        answer[..4].copy_from_slice(&2u32.to_ne_bytes());
+        answer[16..24].copy_from_slice(&(32u64 << 30).to_ne_bytes()); // the computer's memory
+        answer[96..98].copy_from_slice(&1u16.to_ne_bytes());
+        answer[104..112].copy_from_slice(&(12u64 << 30).to_ne_bytes());
+        assert_eq!(xe_regions_vram(&answer), Some(12 << 30));
+        assert_eq!(xe_regions_vram(&answer[..96]), None);
+        assert_eq!(xe_regions_vram(&[]), None);
     }
 
     #[test]
@@ -1820,6 +2202,11 @@ mod tests {
         assert_eq!(
             capped.usable_memory_bytes("CoreMLExecutionProvider"),
             Some(21 * GIB)
+        );
+        // The processor keeps 75% of the memory: the working set only limits the GPU.
+        assert_eq!(
+            capped.usable_memory_bytes("CPUExecutionProvider"),
+            Some(24 * GIB)
         );
         assert_eq!(
             capped.total_memory_bytes_for_provider("CoreMLExecutionProvider"),

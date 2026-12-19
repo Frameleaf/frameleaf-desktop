@@ -1439,6 +1439,37 @@ impl WorkerTransport {
         Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
     }
 
+    /// How many tasks wait for each of `model_keys` (FD-100), so a computer that holds only some of
+    /// its models at once loads the ones with work. `Err("server_http_404" | "server_http_405")`
+    /// on servers without it.
+    pub(crate) async fn pending(
+        &self,
+        model_keys: &[String],
+    ) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        #[derive(Deserialize)]
+        struct Pending {
+            pending: std::collections::BTreeMap<String, u64>,
+        }
+        let payload = serde_json::json!({ "modelKeys": model_keys, "protocolVersion": 3 });
+        // Only advice, on the connection that renews and hands back leases: never hold it long.
+        let payload = payload.to_string();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let response = self
+                .send_serialized(
+                    Method::POST,
+                    "api/desktop/worker/pending",
+                    "pending",
+                    &payload,
+                    false,
+                    true,
+                )
+                .await?;
+            Ok(worker_json::<Pending>(response, 65_536).await?.pending)
+        })
+        .await
+        .unwrap_or_else(|_| Err("worker_request_interrupted".to_owned()))
+    }
+
     pub(crate) async fn resume(
         &self,
         model_keys: Option<&[String]>,
