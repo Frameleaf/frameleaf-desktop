@@ -489,6 +489,14 @@ async fn follow<F: Future<Output = bool>>(
     }
 }
 
+/// Whether the server gives this computer Studio exports. Servers 1.3.16 to 1.3.21 answer with every
+/// kind they know, `studio_preview` too, which is never asked for here, and then admit no such
+/// worker: each try would cost a test render.
+fn offers_exports(kinds: &[String]) -> bool {
+    let listed = |wanted: &str| kinds.iter().any(|kind| kind == wanted);
+    listed("studio_export") && !listed("studio_preview")
+}
+
 /// One run of the worker, from a new secret to its end.
 async fn session(
     worker: &WorkerTransport,
@@ -512,7 +520,7 @@ async fn session(
     let admission = worker
         .render_admission(None, None, None, &["studio_export"], Some(&renderer.engine))
         .await?;
-    if !admission.kinds.iter().any(|kind| kind == "studio_export") {
+    if !offers_exports(&admission.kinds) {
         return Err("studio_export_not_offered".into());
     }
     // On battery, paused or disconnected while the server answered.
@@ -774,6 +782,29 @@ mod tests {
             destination: String::new(),
             kinds: vec!["studio_export".into()],
         }
+    }
+
+    #[test]
+    fn a_server_that_lists_every_kind_gives_no_exports() {
+        let offers = |kinds: &[&str]| {
+            offers_exports(
+                &kinds
+                    .iter()
+                    .map(|kind| kind.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Server 1.3.22.
+        assert!(offers(&["studio_export"]));
+        // Servers 1.3.16 to 1.3.21.
+        assert!(!offers(&[
+            "restoration",
+            "restoration_preview",
+            "quick_edit",
+            "studio_export",
+            "studio_preview",
+        ]));
+        assert!(!offers(&["restoration"]));
     }
 
     #[test]
