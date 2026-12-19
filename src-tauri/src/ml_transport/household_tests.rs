@@ -584,7 +584,8 @@ impl FakeServer {
         let notice = capabilities.features.worker_withdrawal_notice;
         let several = capabilities.features.worker_concurrent_leases;
         let worker =
-            transport::issue_worker_session_as(&client, saved, &device.identity, skew).await?;
+            transport::issue_worker_session_as(&client, saved, &device.identity, &capabilities)
+                .await?;
         Ok(WorkerTransport::over(Connection {
             client,
             streaming_client: None,
@@ -1019,13 +1020,15 @@ async fn a_refused_timestamp_is_a_clock_problem_and_the_next_request_is_timed_ri
     assert_eq!(server.handled(), ["models"]);
     let _ = qualification;
     // At session issue a refused timestamp is the clock too, never "this device is refused".
-    let stale = transport::issue_worker_session_as(
-        &transport::client().unwrap(),
-        &device.saved,
-        &device.identity,
-        0,
-    )
-    .await;
+    let client = transport::client().unwrap();
+    let mut capabilities = transport::capabilities(&client, &device.saved)
+        .await
+        .unwrap()
+        .unwrap();
+    capabilities.clock_skew_ms = 0;
+    let stale =
+        transport::issue_worker_session_as(&client, &device.saved, &device.identity, &capabilities)
+            .await;
     assert_eq!(stale.err().as_deref(), Some("clock_invalid"));
 }
 

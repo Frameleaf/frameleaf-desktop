@@ -219,13 +219,14 @@ pub async fn capabilities(
     }
     Ok(Some(caps))
 }
-/// `clock_skew_ms`: from the capabilities just read (`Capabilities::clock_skew_ms`).
+/// `caps`: the capabilities just read. A server without `workerProtocolV3` refuses the whole
+/// request over a field it does not know, so it is sent only what it always took.
 pub async fn enroll(
     client: &Client,
     saved: &SavedConnection,
-    clock_skew_ms: i64,
+    caps: &Capabilities,
 ) -> Result<Enrollment, String> {
-    enroll_with_identity(client, saved, &credentials::identity()?, clock_skew_ms).await
+    enroll_with_identity(client, saved, &credentials::identity()?, caps).await
 }
 
 #[derive(serde::Serialize)]
@@ -235,26 +236,30 @@ struct EnrollmentWireRequest<'a> {
     base: &'a crate::connection::EnrollmentRequest,
     #[serde(skip_serializing_if = "Option::is_none")]
     hardware_profile: Option<crate::hardware_profile::DesktopHardwareProfile>,
-    capabilities: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<[&'static str; 1]>,
 }
 
 pub(crate) async fn enroll_with_identity(
     client: &Client,
     saved: &SavedConnection,
     identity: &crate::connection::DeviceIdentity,
-    clock_skew_ms: i64,
+    caps: &Capabilities,
 ) -> Result<Enrollment, String> {
     let base_dto = identity.enrollment_at(
         &saved.server_id,
         &saved.account_id,
         &saved.device_name,
         &saved.mode,
-        clock_skew_ms,
+        caps.clock_skew_ms,
     )?;
     let dto = EnrollmentWireRequest {
         base: &base_dto,
-        hardware_profile: crate::hardware_profile::probe_live_installed(),
-        capabilities: vec!["render"],
+        hardware_profile: caps
+            .worker_protocol_v3
+            .then(crate::hardware_profile::probe_live_installed)
+            .flatten(),
+        capabilities: caps.worker_protocol_v3.then_some(["render"]),
     };
     let base = normalize_server(&saved.server)?;
     let response = client
@@ -293,16 +298,16 @@ pub(crate) fn valid_device_id(id: &str) -> bool {
 pub async fn issue_worker_session(
     client: &Client,
     saved: &SavedConnection,
-    clock_skew_ms: i64,
+    caps: &Capabilities,
 ) -> Result<crate::worker::SavedWorker, String> {
-    issue_worker_session_as(client, saved, &credentials::identity()?, clock_skew_ms).await
+    issue_worker_session_as(client, saved, &credentials::identity()?, caps).await
 }
 
 pub(crate) async fn issue_worker_session_as(
     client: &Client,
     saved: &SavedConnection,
     identity: &crate::connection::DeviceIdentity,
-    clock_skew_ms: i64,
+    caps: &Capabilities,
 ) -> Result<crate::worker::SavedWorker, String> {
     let device = saved
         .device_id
@@ -313,10 +318,13 @@ pub(crate) async fn issue_worker_session_as(
         &saved.server_id,
         &saved.account_id,
         device,
-        clock_skew_ms,
+        caps.clock_skew_ms,
     )?;
-    dto.hardware_profile = crate::hardware_profile::probe_live_installed();
-    dto.protocol_version = Some(3);
+    // As `enroll`: an older server refuses these.
+    if caps.worker_protocol_v3 {
+        dto.hardware_profile = crate::hardware_profile::probe_live_installed();
+        dto.protocol_version = Some(3);
+    }
     let base = normalize_server(&saved.server)?;
     let response = client
         .post(base.join("api/desktop/devices/session").unwrap())
