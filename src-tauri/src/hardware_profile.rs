@@ -566,7 +566,11 @@ pub(crate) fn probe_with(
             }
         }
         "windows" => {
-            let adapters = probe.windows_adapters();
+            let mut adapters = probe.windows_adapters();
+            // Drivers register their id in either case ("pci\\ven_8086&dev_a780").
+            for adapter in &mut adapters {
+                adapter.hardware_id.make_ascii_uppercase();
+            }
             let nvml_gpus = probe.nvidia_gpus();
             nvidia_card = largest_card(&nvml_gpus);
             let mut matched_nvidia_drivers: Vec<String> = Vec::new();
@@ -1981,6 +1985,37 @@ mod tests {
         assert!(!nvidia_answered(&fallback));
         assert!(compute_capability_at_least("8.9", 8, 0));
         assert!(!compute_capability_at_least("7.5", 8, 0));
+    }
+
+    #[test]
+    fn windows_adapters_are_found_whatever_the_case_of_their_registered_id() {
+        let mut probe = FakeProbe::new("windows", "x86_64");
+        probe.windows_adapters = [
+            ("pci\\ven_10de&dev_2684", "NVIDIA GeForce RTX 4090"),
+            ("Pci\\Ven_8086&Dev_A780", "Intel(R) UHD Graphics 770"),
+            ("pci\\ven_1002&dev_744c", "AMD Radeon RX 7900 XTX"),
+        ]
+        .map(|(id, description)| WindowsDisplayAdapter {
+            hardware_id: id.into(),
+            driver_version: "32.0.15.6094".into(),
+            description: description.into(),
+            vram_bytes: Some(8 << 30),
+        })
+        .into();
+        let vendors: Vec<_> = probe_with(&probe, HardwareContext::default())
+            .gpus
+            .iter()
+            .map(|gpu| (gpu.vendor, gpu.driver_version.clone()))
+            .collect();
+        let driver = || Some("32.0.15.6094".to_owned());
+        assert_eq!(
+            vendors,
+            [
+                (DesktopGpuVendor::Nvidia, driver()),
+                (DesktopGpuVendor::Intel, driver()),
+                (DesktopGpuVendor::Amd, driver()),
+            ]
+        );
     }
 
     #[test]
