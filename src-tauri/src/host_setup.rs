@@ -5091,10 +5091,10 @@ mod tests {
         use std::os::unix::fs::OpenOptionsExt;
         let fixture = OwnedFixture::new();
         let (state, data) = (fixture.state(), fixture.0.join("data"));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let probe = move || crate::manager_host::listener(port);
+        // Never a port this test has closed: on Linux a program another test is starting holds a
+        // copy of the socket until it execs, so a closed port can still answer.
+        let answer = std::cell::Cell::new(Evidence::Clear);
+        let probe = || answer.get();
         let hosted = on_disk(&state, &data, &probe);
         // The library stopped cleanly: its journal alone would allow an update.
         cleanly_stopped(&state);
@@ -5137,9 +5137,13 @@ mod tests {
         assert!(restarted.lock_for_update_at(Some(hosted)).is_ok());
 
         // A Manager that was never recorded still answers on its port.
-        let unrecorded = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let unrecorded = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        answer.set(crate::manager_host::listener(
+            unrecorded.local_addr().unwrap().port(),
+        ));
+        assert_eq!(answer.get(), Evidence::Running);
         assert!(restarted.lock_for_update_at(Some(hosted)).is_err());
-        drop(unrecorded);
+        answer.set(Evidence::Clear);
         assert!(restarted.lock_for_update_at(Some(hosted)).is_ok());
     }
 
