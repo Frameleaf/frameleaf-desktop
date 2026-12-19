@@ -451,9 +451,8 @@ impl ProcessTree {
             unsafe {
                 libc::kill(-self.0, libc::SIGKILL);
             }
+            let _ = child.wait();
             loop {
-                // Not `wait`: a process held up in the system would keep this past its timeout.
-                let _ = child.try_wait();
                 let rc = unsafe { libc::kill(-self.0, 0) };
                 if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                     return Ok(());
@@ -469,9 +468,9 @@ impl ProcessTree {
         }
         #[cfg(windows)]
         {
-            self.terminate_confirmed(timeout)?;
+            let res = self.terminate_confirmed(timeout);
             let _ = child.wait();
-            Ok(())
+            res
         }
     }
 }

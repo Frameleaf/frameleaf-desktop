@@ -4360,17 +4360,27 @@ async fn serve(
             })
             .collect();
         loop {
-            if !fits[wave]
-                && fits.contains(&true)
-                && crate::resource_policy::studio_export_running()
-            {
-                if let Ok(pending) = worker.pending(&model_keys).await {
-                    let has_work = waves_with_work(&waves, &direct_groups, Some(&pending));
-                    wave = wave_beside_export(&fits, &has_work, wave);
-                }
-            }
             crate::resource_policy::models_fit_beside_export(fits[wave]);
-            wait_for_capacity(&progress, || worker.maintain_session()).await?;
+            // Looked at again for as long as it waits: work for a set that fits may come later.
+            let chosen = AtomicUsize::new(wave);
+            wait_for_capacity(&progress, || async {
+                worker.maintain_session().await?;
+                let current = chosen.load(Ordering::Acquire);
+                if !fits[current]
+                    && fits.contains(&true)
+                    && crate::resource_policy::studio_export_running()
+                {
+                    if let Ok(pending) = worker.pending(&model_keys).await {
+                        let has_work = waves_with_work(&waves, &direct_groups, Some(&pending));
+                        let next = wave_beside_export(&fits, &has_work, current);
+                        chosen.store(next, Ordering::Release);
+                        crate::resource_policy::models_fit_beside_export(fits[next]);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            wave = chosen.into_inner();
             progress.set("starting-worker", None);
             let wave_groups: Vec<_> = waves[wave]
                 .iter()
