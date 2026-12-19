@@ -458,6 +458,7 @@ fn hardware_profile_probe_reports_macos_windows_and_linux_telemetry() {
                 vram_bytes: Some(24 * 1024 * 1024 * 1024),
                 compute_capability: Some("8.9".into()),
                 driver_version: Some("560.94".into()),
+                uuid: None,
             }],
             windows_adapters: vec![WindowsDisplayAdapter {
                 hardware_id: "PCI\\VEN_8086&DEV_56A0".into(),
@@ -496,6 +497,7 @@ fn hardware_profile_probe_reports_macos_windows_and_linux_telemetry() {
                 vram_bytes: Some(16 * 1024 * 1024 * 1024),
                 compute_capability: Some("8.9".into()),
                 driver_version: None,
+                uuid: None,
             }],
             windows_adapters: vec![],
             files: BTreeMap::from([

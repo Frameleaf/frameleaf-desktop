@@ -292,6 +292,7 @@ pub(crate) struct ProbedNvidiaGpu {
     pub vram_bytes: Option<u64>,
     pub compute_capability: Option<String>,
     pub driver_version: Option<String>,
+    pub uuid: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,6 +406,28 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
         reported_at: LiveHardwareProbe.now_rfc3339(),
         ..hardware.clone()
     }
+}
+
+/// The NVIDIA card an AI runtime must use when the computer has several: the one with the most
+/// memory, which the memory budget counts here and on the server. CUDA's own first card is the
+/// fastest one, which may hold less. `None` with one card, or when a card gives no id.
+// ponytail: NVIDIA only; DirectML and ROCm still take their own first card, pin them if two-card PCs show up
+pub(crate) fn largest_cuda_card() -> Option<&'static str> {
+    static CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CARD.get_or_init(|| largest_card(&LiveHardwareProbe.nvidia_gpus()))
+        .as_deref()
+}
+
+fn largest_card(gpus: &[ProbedNvidiaGpu]) -> Option<String> {
+    if gpus.len() < 2 {
+        return None;
+    }
+    // The first of equals, as `max_by_key` alone would take the last.
+    gpus.iter()
+        .rev()
+        .max_by_key(|gpu| gpu.vram_bytes)?
+        .uuid
+        .clone()
 }
 
 static WORKER_HARDWARE_PATHS: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> =
@@ -1252,6 +1275,7 @@ where
     let driver_sym = load(b"nvmlSystemGetDriverVersion\0");
     let name_sym = load(b"nvmlDeviceGetName\0");
     let mem_sym = load(b"nvmlDeviceGetMemoryInfo\0");
+    let uuid_sym = load(b"nvmlDeviceGetUUID\0");
     let cc_sym = load(b"nvmlDeviceGetCudaComputeCapability\0");
 
     let driver_version = if !driver_sym.is_null() {
@@ -1307,11 +1331,22 @@ where
             } else {
                 None
             };
+            let uuid = if !uuid_sym.is_null() {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int =
+                    std::mem::transmute(uuid_sym);
+                let mut buf = [0u8; 96];
+                (f(dev, buf.as_mut_ptr().cast(), buf.len() as c_uint) == 0)
+                    .then(|| c_buf_to_string(&buf))
+                    .flatten()
+            } else {
+                None
+            };
             gpus.push(ProbedNvidiaGpu {
                 name,
                 vram_bytes,
                 compute_capability,
                 driver_version: driver_version.clone(),
+                uuid,
             });
         }
     }
@@ -1392,6 +1427,7 @@ where
                 vram_bytes,
                 compute_capability,
                 driver_version: None,
+                uuid: None,
             });
         }
     }
@@ -1737,6 +1773,21 @@ mod tests {
     }
 
     #[test]
+    fn several_nvidia_cards_run_models_on_the_one_with_the_most_memory() {
+        let card = |id: &str, gib: u64| ProbedNvidiaGpu {
+            name: id.into(),
+            vram_bytes: Some(gib << 30),
+            compute_capability: None,
+            driver_version: None,
+            uuid: Some(id.into()),
+        };
+        let pick = |gpus: &[ProbedNvidiaGpu]| largest_card(gpus);
+        assert_eq!(pick(&[card("a", 12)]), None);
+        assert_eq!(pick(&[card("a", 12), card("b", 24)]).as_deref(), Some("b"));
+        assert_eq!(pick(&[card("a", 24), card("b", 24)]).as_deref(), Some("a"));
+    }
+
+    #[test]
     fn windows_nvidia_ada_and_intel_igpu_probe() {
         let mut probe = FakeProbe::new("windows", "x86_64");
         probe.system_memory_bytes = 64 * 1024 * 1024 * 1024;
@@ -1750,6 +1801,7 @@ mod tests {
             vram_bytes: Some(24564 * 1024 * 1024),
             compute_capability: Some("8.9".into()),
             driver_version: Some("560.94".into()),
+            uuid: None,
         });
         probe.windows_adapters = vec![
             WindowsDisplayAdapter {
