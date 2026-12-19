@@ -695,6 +695,44 @@ fn removing_a_pairing_clears_local_state_even_when_manager_is_unreachable() {
 }
 
 #[test]
+fn only_a_grant_manager_no_longer_has_may_be_replaced() {
+    tauri::async_runtime::block_on(async {
+        for (status, body, expected) in [
+            ("200 OK", r#"{"authenticated":true}"#, Ok(true)),
+            (
+                "401 Unauthorized",
+                r#"{"code":"desktop_grant_invalid"}"#,
+                Ok(false),
+            ),
+            (
+                "401 Unauthorized",
+                r#"{"code":"invalid_credentials"}"#,
+                Err("manager_invalid_credentials"),
+            ),
+            ("503 Service Unavailable", "", Err("manager_request_failed")),
+        ] {
+            let session = format!("X-Frameleaf-Manager-Session: {}\r\n", "a".repeat(64));
+            let (origin, server) = serve(vec![
+                http(
+                    "200 OK",
+                    &session,
+                    &json!({"csrf":"c".repeat(64)}).to_string(),
+                ),
+                http(status, "", body),
+                http("200 OK", "", "{}"),
+            ]);
+            let mut existing = saved();
+            existing.origin = origin;
+            assert_eq!(
+                reauthenticate_known(&existing, "synthetic password".into()).await,
+                expected.map_err(String::from)
+            );
+            server.join().unwrap();
+        }
+    });
+}
+
+#[test]
 fn pairing_requires_https_only_for_a_manager_beyond_the_home_network() {
     for origin in [
         "http://203.0.113.10",
