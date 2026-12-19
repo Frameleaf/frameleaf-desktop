@@ -577,10 +577,9 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use std::{
-        fs,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    #[cfg(unix)]
+    use std::sync::atomic::Ordering;
+    use std::{fs, sync::atomic::AtomicBool};
 
     const ENGINE: &str = "4d62e8082c5eb387a96275bcbd323d28f6e41a62";
 
@@ -757,6 +756,7 @@ mod tests {
         assert_eq!(event("Admitted until tomorrow"), None);
     }
 
+    #[cfg(unix)]
     fn admission() -> RenderAdmissionResponse {
         RenderAdmissionResponse {
             render_worker_id: "worker".into(),
