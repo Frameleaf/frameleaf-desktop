@@ -158,9 +158,9 @@ def source_package(tracked: list[str]) -> str:
     namespaces = {
         name.split("/")[1] for name in tracked if name.startswith("machine-learning/")
     }
-    if len(namespaces) != 1 or not namespaces <= {"immich_ml", "frameleaf_ml"}:
+    if namespaces != {"frameleaf_ml"}:
         raise BuildError("runtime_source_package_invalid")
-    namespace = next(iter(namespaces))
+    namespace = "frameleaf_ml"
     required = {
         f"machine-learning/{namespace}/{name}"
         for name in ["__init__.py", "native_runtime.py", "native_qualification.py"]
@@ -178,7 +178,7 @@ def manifest(
     system: str,
     architecture: str,
     provider: str,
-    module_namespace: str = "immich_ml",
+    module_namespace: str = "frameleaf_ml",
     *,
     metal_observer: bool = False,
 ) -> dict:
@@ -186,7 +186,7 @@ def manifest(
     if (
         not re.fullmatch(r"[a-f0-9]{40}", revision)
         or not 1 <= epoch < 2**63
-        or module_namespace not in {"immich_ml", "frameleaf_ml"}
+        or module_namespace != "frameleaf_ml"
         or system not in {"macos", "windows", "linux"}
         or architecture not in {"aarch64", "x86_64"}
         or not (
@@ -204,7 +204,6 @@ def manifest(
     if metal_observer and (
         system != "macos"
         or architecture != "aarch64"
-        or module_namespace != "frameleaf_ml"
         or any(
             f"{METAL_PACKAGE}/{name}" not in files
             or not 0 < files[f"{METAL_PACKAGE}/{name}"]["bytes"] <= 4 * 1024 * 1024
@@ -221,11 +220,7 @@ def manifest(
         "provider": provider,
         "python": python,
         "sourceRevision": revision,
-        **(
-            {"moduleNamespace": module_namespace}
-            if module_namespace == "frameleaf_ml"
-            else {}
-        ),
+        "moduleNamespace": module_namespace,
         **(
             {"deviceObserver": {"kind": "metal-v1"}}
             if metal_observer and provider == "CoreMLExecutionProvider"
@@ -680,7 +675,6 @@ def build(
                 "--name-only",
                 revision,
                 "--",
-                "machine-learning/immich_ml",
                 "machine-learning/frameleaf_ml",
             ],
             cwd=source,
@@ -688,10 +682,7 @@ def build(
         ).splitlines()
         module_namespace = source_package(tracked)
         metal_observer = profile["provider"] == "CoreMLExecutionProvider"
-        if metal_observer and (
-            module_namespace != "frameleaf_ml"
-            or "machine-learning/frameleaf_ml/native_device.py" not in tracked
-        ):
+        if metal_observer and "machine-learning/frameleaf_ml/native_device.py" not in tracked:
             raise BuildError("runtime_observer_source_incompatible")
         uv_version = run([uv, "--version"], cwd=work, env=env)
         if uv_version.split()[1] != profile["uv"]:

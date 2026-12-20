@@ -19,15 +19,12 @@ pub(crate) struct Artifact {
 #[derive(Clone, Copy, Default, Deserialize)]
 enum ModuleNamespace {
     #[default]
-    #[serde(rename = "immich_ml")]
-    Immich,
     #[serde(rename = "frameleaf_ml")]
     Frameleaf,
 }
 impl ModuleNamespace {
     fn prefix(self) -> &'static str {
         match self {
-            Self::Immich => "immich_ml",
             Self::Frameleaf => "frameleaf_ml",
         }
     }

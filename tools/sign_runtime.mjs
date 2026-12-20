@@ -207,7 +207,7 @@ async function checkedCandidate(
   if (
     Object.keys(manifest).sort().join(",") !== fields.sort().join(",") ||
     (Object.hasOwn(manifest, "moduleNamespace") &&
-      !["immich_ml", "frameleaf_ml"].includes(manifest.moduleNamespace)) ||
+      manifest.moduleNamespace !== "frameleaf_ml") ||
     manifest.schemaVersion !== 1 ||
     manifest.protocolVersion !== 1 ||
     !Number.isSafeInteger(manifest.epoch) ||

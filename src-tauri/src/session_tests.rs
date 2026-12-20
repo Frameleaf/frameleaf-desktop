@@ -390,12 +390,12 @@ fn photo_session_cookies_omit_secure_attribute_for_plain_http() {
             "plain HTTP cookies must leave secure unset so wry omits NSHTTPCookieSecure on macOS"
         );
     }
-    assert_eq!(cookies[0].name(), "immich_access_token");
+    assert_eq!(cookies[0].name(), "frameleaf_access_token");
     assert_eq!(cookies[0].value(), "session-tok");
     assert_eq!(cookies[0].http_only(), Some(true));
-    assert_eq!(cookies[1].name(), "immich_is_authenticated");
+    assert_eq!(cookies[1].name(), "frameleaf_is_authenticated");
     assert_eq!(cookies[1].http_only(), None);
-    assert_eq!(cookies[2].name(), "immich_auth_type");
+    assert_eq!(cookies[2].name(), "frameleaf_auth_type");
     assert_eq!(cookies[2].http_only(), None);
 
     let https = url::Url::parse("https://photos.example/").unwrap();

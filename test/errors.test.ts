@@ -13,7 +13,7 @@ const generic = 'This operation could not finish. Check your connection and try 
 // Code-shaped strings the backend produces that are names, not errors or statuses. A new entry
 // here needs the same care as new copy: the UI shows a generic message for anything listed.
 const notErrorCodes = new Set([
-  'immich_ml', 'frameleaf_ml', // Python module namespaces of the AI runtime
+  'frameleaf_ml', // Python module namespace of the AI runtime
   'native_runtime', 'native_qualification', // names of the runtime's two launch modes
   'x86_64', // CPU architecture reported at enrollment
   'email_code', 'recovery_code', // sign-in method names

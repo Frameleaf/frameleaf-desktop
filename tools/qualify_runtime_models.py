@@ -31,7 +31,7 @@ def main(arguments):
     pack, work, names = Path(arguments[0]).resolve(), Path(arguments[1]).resolve(), arguments[2:]
     manifest = json.loads((pack / "manifest.json").read_text())
     python = pack / "payload" / manifest["python"]
-    namespace = manifest.get("moduleNamespace", "immich_ml")
+    namespace = manifest.get("moduleNamespace", "frameleaf_ml")
     catalogue = json.loads((ROOT / "runtime/model-catalogue.json").read_text())
     cache = work / "cache"
     cache.mkdir(parents=True)

@@ -265,13 +265,13 @@ class RuntimeBuilderTests(unittest.TestCase):
                 ]
             ]
 
-        for namespace in ["immich_ml", "frameleaf_ml"]:
-            self.assertEqual(builder.source_package(files(namespace)), namespace)
+        self.assertEqual(builder.source_package(files("frameleaf_ml")), "frameleaf_ml")
         for invalid in [
             [],
             files("foreign"),
+            files("other_ml"),
             files("frameleaf_ml")[:-1],
-            files("frameleaf_ml") + files("immich_ml"),
+            files("frameleaf_ml") + files("other_ml"),
         ]:
             with self.assertRaises(builder.BuildError):
                 builder.source_package(invalid)
@@ -280,32 +280,39 @@ class RuntimeBuilderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "python").write_bytes(b"fixture")
-            for namespace in ["immich_ml", "frameleaf_ml"]:
-                result = builder.manifest(
-                    root,
-                    "python",
-                    "a" * 40,
-                    7,
-                    "macos",
-                    "aarch64",
-                    "CPUExecutionProvider",
-                    namespace,
-                )
-                self.assertEqual(result.get("moduleNamespace", "immich_ml"), namespace)
-                self.assertEqual(
-                    "moduleNamespace" in result, namespace == "frameleaf_ml"
-                )
-            with self.assertRaises(builder.BuildError):
-                builder.manifest(
-                    root,
-                    "python",
-                    "a" * 40,
-                    7,
-                    "macos",
-                    "aarch64",
-                    "CPUExecutionProvider",
-                    "foreign",
-                )
+            default_result = builder.manifest(
+                root,
+                "python",
+                "a" * 40,
+                7,
+                "macos",
+                "aarch64",
+                "CPUExecutionProvider",
+            )
+            self.assertEqual(default_result["moduleNamespace"], "frameleaf_ml")
+            explicit_result = builder.manifest(
+                root,
+                "python",
+                "a" * 40,
+                7,
+                "macos",
+                "aarch64",
+                "CPUExecutionProvider",
+                "frameleaf_ml",
+            )
+            self.assertEqual(explicit_result["moduleNamespace"], "frameleaf_ml")
+            for invalid in ["foreign", "other_ml"]:
+                with self.assertRaises(builder.BuildError):
+                    builder.manifest(
+                        root,
+                        "python",
+                        "a" * 40,
+                        7,
+                        "macos",
+                        "aarch64",
+                        "CPUExecutionProvider",
+                        invalid,
+                    )
 
     def metal_root(self, temporary):
         root = Path(temporary)
@@ -345,9 +352,9 @@ class RuntimeBuilderTests(unittest.TestCase):
                 ("windows", "x86_64", "frameleaf_ml", True),
                 ("linux", "aarch64", "frameleaf_ml", True),
                 ("macos", "x86_64", "frameleaf_ml", True),
-                # A CoreML runtime without its collector, or on the upstream namespace, is never admitted.
+                # A CoreML runtime without its collector, or with an unapproved namespace, is never admitted.
                 ("macos", "aarch64", "frameleaf_ml", False),
-                ("macos", "aarch64", "immich_ml", True),
+                ("macos", "aarch64", "other_ml", True),
             ]:
                 with self.assertRaises(builder.BuildError):
                     builder.manifest(
