@@ -2394,7 +2394,11 @@ mod tests {
                 commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{name}: {commit} is not a commit"
             );
-            if profile["runtimeSourceRevision"] != "64eae8b8b2d8ef62db65f75bcc863f36667dd598" {
+            // Expanded (protocol 3) profiles name the Hugging Face commit itself, in epoch 32 and in
+            // their epoch 33 twins for the server's own AI build.
+            if profile["runtimeSourceRevision"] != "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+                && profile["spec"]["protocolVersion"] != 3
+            {
                 assert_ne!(commit, revision, "{name}");
             }
             // A runtime that hashes every file keeps the card, written from Desktop's own copy; a
@@ -2407,8 +2411,14 @@ mod tests {
                 !decisive || !artifacts.keys().any(|file| non_deciding(file)),
                 "{name} {runtime}"
             );
+            // Epoch 33 is the server's own AI build: no desktop runtime has this source, so Desktop
+            // never stages these profiles and carries no card for the models only they keep one for.
+            let server_only = runtime == "5485717d8e1191260ee0b90eb29ac628d97fa36f";
             for file in artifacts.keys().filter(|file| non_deciding(file)) {
-                if file.to_ascii_lowercase().ends_with(".md") && stored(file, runtime) {
+                if !server_only
+                    && file.to_ascii_lowercase().ends_with(".md")
+                    && stored(file, runtime)
+                {
                     let sha256 = profile["spec"]["models"][0]["artifacts"][file]
                         .as_str()
                         .unwrap();
