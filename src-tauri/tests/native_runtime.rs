@@ -341,7 +341,8 @@ fn main(){{
         fs::read_to_string(cache.0.join("module")).unwrap(),
         "frameleaf_ml.native_qualification"
     );
-    for namespace in ["frameleaf_ml"] {
+    {
+        let namespace = "frameleaf_ml";
         manifest["moduleNamespace"] = json!(namespace);
         let raw = serde_json::to_vec(&manifest).unwrap();
         let namespaced = VerifiedRuntime::verify(
