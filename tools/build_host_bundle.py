@@ -88,7 +88,7 @@ def host_entries() -> dict[str, str]:
         "studio": "studio/tools/bundled-worker.mjs",
         "studioBrowser": "browser/chrome.exe" if os.name == "nt" else "browser/chrome-headless-shell",
         "studioBrowserGuard": "studio/guard/studio-browser-guard",
-        "corePlugin": "build/plugins/immich-plugin-core/manifest.json",
+        "corePlugin": "build/plugins/frameleaf-plugin-core/manifest.json",
         "mlManifest": "ml/manifest.json",
         "manager": "manager/app/build/main.js",
         "managerWebIndex": "manager/app/ui/dist/index.html",

@@ -1,10 +1,10 @@
 $ErrorActionPreference = 'Stop'
-throw 'No signed Windows installer exists for Frameleaf 1.3.14, so this package must not be published.'
+throw 'No signed Windows installer exists for Frameleaf 1.4.0, so this package must not be published.'
 
 $packageArgs = @{
   packageName    = $env:ChocolateyPackageName
   fileType       = 'msi'
-  url64bit       = 'https://github.com/Frameleaf/frameleaf-desktop/releases/download/v1.3.14/Frameleaf_1.3.14_x64_en-US.msi'
+  url64bit       = 'https://github.com/Frameleaf/frameleaf-desktop/releases/download/v1.4.0/Frameleaf_1.4.0_x64_en-US.msi'
   checksum64     = 'checksum-pending-release'
   checksumType64 = 'sha256'
   softwareName   = 'Frameleaf'

@@ -136,7 +136,7 @@ class WindowsHostAssemblyTests(unittest.TestCase):
         def assemble(host, ml, manager, backup, output, revision, epoch):
             self.assertTrue((host/'server/dist/main.js').is_file())
             self.assertTrue((host/'raw/bin/darktable-cli.exe').is_file())
-            self.assertTrue((host/'build/plugins/immich-plugin-core/dist/plugin.wasm').is_file())
+            self.assertTrue((host/'build/plugins/frameleaf-plugin-core/dist/plugin.wasm').is_file())
             self.assertEqual((host/'licenses/Node-LICENSE').read_bytes(), b'node-license')
             self.assertFalse((host/'libraries').exists())
             self.assertTrue((ml/'payload/model').is_file())
