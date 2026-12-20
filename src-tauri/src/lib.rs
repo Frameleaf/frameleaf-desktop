@@ -920,20 +920,26 @@ pub(crate) fn photo_session_cookies(
     let secure = base.scheme() == "https";
     Ok([
         photo_session_cookie(
-            "immich_access_token",
+            "frameleaf_access_token",
             token.to_string(),
             domain,
             secure,
             true,
         ),
         photo_session_cookie(
-            "immich_is_authenticated",
+            "frameleaf_is_authenticated",
             "true".into(),
             domain,
             secure,
             false,
         ),
-        photo_session_cookie("immich_auth_type", "password".into(), domain, secure, false),
+        photo_session_cookie(
+            "frameleaf_auth_type",
+            "password".into(),
+            domain,
+            secure,
+            false,
+        ),
     ])
 }
 

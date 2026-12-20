@@ -72,12 +72,7 @@ fn signed_module_namespaces_are_closed_and_bound_to_manifest_bytes() {
     let root = Fixture::new();
     fs::write(root.0.join("python"), b"fixture").unwrap();
     let signing = key();
-    for namespace in [
-        json!("immich_ml"),
-        json!("frameleaf_ml"),
-        json!("foreign"),
-        json!(null),
-    ] {
+    for namespace in [json!("frameleaf_ml"), json!("foreign"), json!(null)] {
         let mut spec: serde_json::Value = serde_json::from_slice(&root.manifest()).unwrap();
         spec["moduleNamespace"] = namespace.clone();
         let raw = serde_json::to_vec(&spec).unwrap();
@@ -89,10 +84,7 @@ fn signed_module_namespaces_are_closed_and_bound_to_manifest_bytes() {
             7,
         )
         .is_ok();
-        assert_eq!(
-            accepted,
-            namespace == "immich_ml" || namespace == "frameleaf_ml"
-        );
+        assert_eq!(accepted, namespace == "frameleaf_ml");
     }
 }
 
@@ -155,7 +147,7 @@ fn owned_runtime_clears_ambient_credentials_and_stops_on_drop() {
 use std::{env,fs,io::{self,Read},thread,time::Duration};
 fn main(){
  let mut gate=[0;23];io::stdin().read_exact(&mut gate).unwrap();assert_eq!(&gate,b"frameleaf-native-start\n");
- let args:Vec<_>=env::args().collect();assert_eq!(args[1],"-I");assert_eq!(args[2],"-X");assert!(args[3].starts_with("pycache_prefix=")&&args[3].contains("bytecode"));assert_eq!(args[4],"-c");assert!(["immich_ml.native_runtime","frameleaf_ml.native_runtime"].contains(&args[6].as_str()));
+ let args:Vec<_>=env::args().collect();assert_eq!(args[1],"-I");assert_eq!(args[2],"-X");assert!(args[3].starts_with("pycache_prefix=")&&args[3].contains("bytecode"));assert_eq!(args[4],"-c");assert_eq!(args[6],"frameleaf_ml.native_runtime");
  let token=env::var("FRAMELEAF_ML_AUTH_TOKEN").unwrap();assert_eq!(token.len(),64);
  assert!(env::var("HOME").is_err());assert!(env::var("PYTHONPATH").is_err());assert!(env::var("AWS_SECRET_ACCESS_KEY").is_err());
  assert_eq!(env::var("MACHINE_LEARNING_MODEL_INTRA_OP_THREADS").unwrap(),"4");
@@ -189,7 +181,7 @@ fn main(){
     spec["python"] = json!(executable);
     spec["files"] =
         json!({executable:{"sha256":format!("{:x}",Sha256::digest(&bytes)),"bytes":bytes.len()}});
-    for namespace in [None, Some("immich_ml"), Some("frameleaf_ml")] {
+    for namespace in [None, Some("frameleaf_ml")] {
         if let Some(namespace) = namespace {
             spec["moduleNamespace"] = json!(namespace);
         } else {
@@ -217,7 +209,7 @@ fn main(){
         }
         assert_eq!(
             fs::read_to_string(runtime.working_dir().join("ready")).unwrap(),
-            format!("{}.native_runtime", namespace.unwrap_or("immich_ml"))
+            format!("{}.native_runtime", namespace.unwrap_or("frameleaf_ml"))
         );
         let scratch = runtime.working_dir().to_path_buf();
         runtime.stop().unwrap();
@@ -290,7 +282,7 @@ fn qualifier_checks_exit_report_binding_deadline_and_cancellation() {
 use std::{{env,fs,io::{{self,Read}},thread,time::Duration}};
 fn main(){{
  let mut gate=[0;23];io::stdin().read_exact(&mut gate).unwrap();assert_eq!(&gate,b"frameleaf-native-start\n");
- let args:Vec<_>=env::args().collect();assert!(["immich_ml.native_qualification","frameleaf_ml.native_qualification"].contains(&args[6].as_str()));
+ let args:Vec<_>=env::args().collect();assert_eq!(args[6],"frameleaf_ml.native_qualification");
  let argument=|name:&str|args[args.iter().position(|v|v==name).unwrap()+1].clone();
  fs::write(std::path::Path::new(&argument("--cache-dir")).join("module"),&args[6]).unwrap();
  let mode=fs::read_to_string(std::path::Path::new(&argument("--cache-dir")).join("mode")).unwrap_or_default();
@@ -347,9 +339,10 @@ fn main(){{
     assert_eq!(result.manifest_sha256(), pack.manifest_sha256());
     assert_eq!(
         fs::read_to_string(cache.0.join("module")).unwrap(),
-        "immich_ml.native_qualification"
+        "frameleaf_ml.native_qualification"
     );
-    for namespace in ["immich_ml", "frameleaf_ml"] {
+    {
+        let namespace = "frameleaf_ml";
         manifest["moduleNamespace"] = json!(namespace);
         let raw = serde_json::to_vec(&manifest).unwrap();
         let namespaced = VerifiedRuntime::verify(

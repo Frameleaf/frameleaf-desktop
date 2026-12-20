@@ -51,6 +51,7 @@ async function fixture(t) {
     provider: "CPUExecutionProvider",
     python: "python",
     sourceRevision: "a".repeat(40),
+    moduleNamespace: "frameleaf_ml",
     files: {
       python: artifact(Buffer.from("fixture")),
       "provenance.json": artifact(provenance),
@@ -298,10 +299,14 @@ test("packaging refuses a correctly signed runtime for another operating system"
   );
 });
 
-for (const namespace of ["immich_ml", "frameleaf_ml", "foreign", null]) {
+for (const namespace of ["frameleaf_ml", "other_ml", "foreign", null, undefined]) {
   test(`runtime signing restricts module namespace ${namespace}`, async (t) => {
     const f = await fixture(t);
-    f.manifest.moduleNamespace = namespace;
+    if (namespace === undefined) {
+      delete f.manifest.moduleNamespace;
+    } else {
+      f.manifest.moduleNamespace = namespace;
+    }
     await writeFile(join(f.root, "manifest.json"), JSON.stringify(f.manifest));
     const signing = signCandidate(
       f.root,
@@ -309,7 +314,7 @@ for (const namespace of ["immich_ml", "frameleaf_ml", "foreign", null]) {
       f.privatePem,
       f.policy,
     );
-    if (["immich_ml", "frameleaf_ml"].includes(namespace)) await signing;
+    if (namespace === "frameleaf_ml") await signing;
     else await assert.rejects(signing, /runtime_manifest_invalid/);
   });
 }
@@ -567,12 +572,12 @@ for (const [label, change, code] of [
     /runtime_device_observer_invalid/,
   ],
   [
-    "uses the upstream namespace",
+    "omits the module namespace",
     (f) => {
       delete f.accelerated.moduleNamespace;
       delete f.manifest.moduleNamespace;
     },
-    /runtime_device_observer_invalid/,
+    /runtime_manifest_invalid/,
   ],
   [
     "is for an Intel Mac",

@@ -39,6 +39,7 @@ async function fixture(t, changes = {}) {
     provider: "CPUExecutionProvider",
     python: "python",
     sourceRevision: factorySourceRevisionFor(`${platform}-${architecture}`),
+    moduleNamespace: "frameleaf_ml",
     ...changes,
   };
   const files = {

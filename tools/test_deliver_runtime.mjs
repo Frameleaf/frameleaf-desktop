@@ -100,6 +100,7 @@ async function pack(t, { platform = "windows", architecture = "x86_64", profile 
     provider: "CPUExecutionProvider",
     python: "python/python.exe",
     sourceRevision,
+    moduleNamespace: "frameleaf_ml",
     files: {},
   };
   for (const [name, content] of Object.entries(files)) {

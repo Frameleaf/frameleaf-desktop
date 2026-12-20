@@ -74,6 +74,7 @@ async function fixture(t) {
       provider: "CPUExecutionProvider",
       python: "python",
       sourceRevision: "a".repeat(40),
+      moduleNamespace: "frameleaf_ml",
       files: {
         python: artifact(Buffer.from("fixture")),
         "provenance.json": artifact(provenance),

@@ -113,7 +113,7 @@ def build(source: Path, approvals: dict, output: Path, epoch: int) -> None:
         for source_root, destination in [
             (roots['database']/'postgres','pg'), (roots['hdr']/'media','media'),
             (roots['media']/'media','media-tools'), (assets/'web/www','build/www'),
-            (assets/'plugin/plugin','build/plugins/immich-plugin-core'),
+            (assets/'plugin/plugin','build/plugins/frameleaf-plugin-core'),
             (assets/'studio/studio-worker/studio','studio'),
             (assets/'studio/studio-worker/fonts','fonts'),
             (support/'support/browser','browser'), (geodata/'geodata','build/geodata'),

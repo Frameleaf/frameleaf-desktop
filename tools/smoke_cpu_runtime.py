@@ -9,6 +9,7 @@ and onnxruntime must be native to the named architecture, not another one under 
 """
 
 import importlib
+import importlib.util
 import platform
 import sys
 import tempfile
@@ -22,11 +23,9 @@ from onnx import TensorProto, helper, numpy_helper
 architecture = sys.argv[1]
 machine = {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
 assert machine == architecture, f"the pack's interpreter is {machine}, not {architecture}"
-namespace = next(
-    name for name in ("frameleaf_ml", "immich_ml") if importlib.util.find_spec(name)
-)
-importlib.import_module(f"{namespace}.native_runtime")
-importlib.import_module(f"{namespace}.native_qualification")
+assert importlib.util.find_spec("frameleaf_ml"), "frameleaf_ml package is missing"
+importlib.import_module("frameleaf_ml.native_runtime")
+importlib.import_module("frameleaf_ml.native_qualification")
 print("onnxruntime", ort.__version__, "numpy", np.__version__, "onnx", onnx.__version__, machine)
 assert "CPUExecutionProvider" in ort.get_available_providers(), ort.get_available_providers()
 

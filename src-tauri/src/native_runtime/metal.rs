@@ -1,6 +1,6 @@
 //! The CoreML device collector the server requires (`desktop-runtime-attestation.ts`): a fixed
 //! private package named by the signed manifest, never a module the pack or a server selects.
-use super::{digest_valid, Manifest, ModuleNamespace};
+use super::{digest_valid, Manifest};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
@@ -30,7 +30,6 @@ pub(super) fn validate(manifest: &Manifest) -> Result<(), String> {
         )
         || manifest.platform != "macos"
         || manifest.architecture != "aarch64"
-        || !matches!(manifest.module_namespace, ModuleNamespace::Frameleaf)
         || FILES.iter().any(|name| {
             manifest
                 .files
@@ -263,14 +262,7 @@ mod tests {
     fn descriptor_cannot_select_another_platform_namespace_kind_or_missing_file() {
         let valid = manifest();
         assert!(validate(&valid).is_ok());
-        for field in [
-            "platform",
-            "architecture",
-            "provider",
-            "kind",
-            "namespace",
-            "file",
-        ] {
+        for field in ["platform", "architecture", "provider", "kind", "file"] {
             let mut changed = manifest();
             match field {
                 "platform" => changed.platform = "linux".into(),
@@ -279,7 +271,6 @@ mod tests {
                 "kind" => {
                     changed.device_observer.as_mut().unwrap().kind = "arbitrary-module".into()
                 }
-                "namespace" => changed.module_namespace = ModuleNamespace::Immich,
                 "file" => {
                     changed.files.remove(&format!("{PACKAGE}/entry.py"));
                 }
@@ -291,6 +282,20 @@ mod tests {
                 "{field}"
             );
         }
+        assert!(serde_json::from_value::<Manifest>(json!({
+            "schemaVersion": 1,
+            "protocolVersion": 1,
+            "epoch": 1,
+            "platform": "macos",
+            "architecture": "aarch64",
+            "provider": "CoreMLExecutionProvider",
+            "python": "python",
+            "sourceRevision": "b".repeat(40),
+            "moduleNamespace": "other_ml",
+            "deviceObserver": {"kind": "metal-v1"},
+            "files": {}
+        }))
+        .is_err());
         assert!(
             serde_json::from_value::<Descriptor>(json!({"kind":"metal-v1","module":"os"})).is_err()
         );

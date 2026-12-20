@@ -450,8 +450,10 @@ fn actual_factory_runtime_serves_three_qualified_roles_in_one_owned_process() {
         process::{Command, Stdio},
     };
     let manifest: Value = serde_json::from_slice(&raw).unwrap();
-    let namespace = manifest["moduleNamespace"].as_str().unwrap_or("immich_ml");
-    assert!(["immich_ml", "frameleaf_ml"].contains(&namespace));
+    let namespace = manifest["moduleNamespace"]
+        .as_str()
+        .unwrap_or("frameleaf_ml");
+    assert_eq!(namespace, "frameleaf_ml");
     let script = format!("import json,sys; from {namespace}.qualification import compare_output; [compare_output(pair['actual'], pair['expected']) for pair in json.load(sys.stdin)]");
     let mut comparison = Command::new(
         pack.join("payload")
