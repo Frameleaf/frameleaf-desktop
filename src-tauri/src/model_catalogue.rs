@@ -1817,7 +1817,8 @@ mod tests {
         let (server_builds, rest) = rest.split_at(54);
         let (epoch29, rest) = rest.split_at(77);
         let (epoch30, rest) = rest.split_at(9);
-        let (epoch31, epoch32) = rest.split_at(60);
+        let (epoch31, rest) = rest.split_at(60);
+        let (epoch32, epoch33) = rest.split_at(337);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1907,7 +1908,8 @@ mod tests {
             - epoch29.len()
             - epoch30.len()
             - epoch31.len()
-            - epoch32.len()]
+            - epoch32.len()
+            - epoch33.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -2030,6 +2032,20 @@ mod tests {
                 profile.runtime_source_revision,
                 "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
             );
+            assert!(profile
+                .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
+                .is_ok());
+        }
+        // Epoch 33 (FL-2208): the server's own AI build again, 19 smart-search profiles.
+        // No desktop runtime is built from this source.
+        assert_eq!(epoch33.len(), 19);
+        for profile in epoch33 {
+            assert_eq!(
+                profile.runtime_source_revision,
+                "5485717d8e1191260ee0b90eb29ac628d97fa36f"
+            );
+            assert_eq!(profile.workload, "clip");
+            assert_eq!(profile.spec["provider"], "CPUExecutionProvider");
             assert!(profile
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
                 .is_ok());

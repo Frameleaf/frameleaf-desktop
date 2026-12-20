@@ -448,7 +448,7 @@ admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
 The CPU and accelerated profiles build the pinned revisions in `runtime/profiles.json`
-(currently synced to catalogue epoch 31), with the CPU pack also carrying the pinned
+(currently synced to catalogue epoch 33), with the CPU pack also carrying the pinned
 `llama-server` for photo descriptions built by `.github/workflows/factory-runtime.yml`.
 Every accelerated profile verifies the model bytes a session loads.
 
@@ -460,13 +460,17 @@ The factory workflow builds it for `macos-aarch64` by default (`accelerated:
 default`; choose `none` for the processor pack alone), and signs both manifests
 (`manifest-accelerated.sig`) after Apple code signing; packaging ships the second
 manifest beside the first. Both manifests of that pack name the accelerated
-profile's source, so the server must already carry this catalogue's epoch (31
-today): against an
-older server neither manifest is known and that Mac has no AI processing until
-the server is updated. Release the server first: a tagged release run stops in
-`prepare` with `catalogue_ahead_of_server` when `runtime/model-catalogue.json` has
-a higher epoch than the catalogue in the latest published `frameleaf-v<version>`
-release of `Frameleaf/frameleaf-app`, unless `allow_unreleased_catalogue` is set.
+profile's source, so the server's catalogue must have profiles for that source.
+The current one (`64eae8b8`) has been there since epoch 32: against a server
+older than that, neither manifest is known and that Mac has no AI processing
+until the server is updated. Epoch 33 added profiles only for the server's own AI
+build, so an epoch 32 server still knows the current runtimes.
+
+The release check is stricter and compares only epochs. Release the server first:
+a tagged release run stops in `prepare` with `catalogue_ahead_of_server` when
+`runtime/model-catalogue.json` (epoch 33 today) has a higher epoch than the
+catalogue in the latest published `frameleaf-v<version>` release of
+`Frameleaf/frameleaf-app`, unless `allow_unreleased_catalogue` is set.
 
 ### Runtime epoch
 
@@ -918,7 +922,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
    epoch than the latest `frameleaf-v<version>` server release (Desktop is
-   currently at epoch 32). The
+   currently at epoch 33). The
    release only refuses a catalogue ahead of the server; one behind it still
    fails the parity check above, so copy the server's catalogue first.
 3. **Merge everything that ships, including the version change**, to `main`.
