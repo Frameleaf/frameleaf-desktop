@@ -76,6 +76,6 @@ jobs:
             ${{ runner.temp }}/frameleaf-linux-database/command-error.log
             ${{ runner.temp }}/frameleaf-linux-database/postgres.log
             ${{ runner.temp }}/frameleaf-linux-database/dependency-versions.txt
-            ${{ runner.temp }}/frameleaf-linux-database/work/postgres/postgresql-19beta4/config.log
+            ${{ runner.temp }}/frameleaf-linux-database/work/postgres/postgresql-19.0/config.log
           retention-days: 7
           if-no-files-found: warn

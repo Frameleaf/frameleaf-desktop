@@ -112,7 +112,7 @@ async function fixture(t) {
     ...target,
     sourceRevision: "b".repeat(40),
     nodeVersion: "26.11.1",
-    postgresVersion: "19beta4",
+    postgresVersion: "19.0",
     vectorVersion: "0.8.7",
     certified: false,
     entryPoints: entries,

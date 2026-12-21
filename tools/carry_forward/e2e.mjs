@@ -51,7 +51,7 @@ function config(pkg, state, mode, extra = {}) {
   };
 }
 const exportConfig = (state, permitId) => config(PREVIOUS, state, "carry-export",
-  { carry: { permitId, libraryId, target: { manifestSha256: NEXT.manifestSha256, postgresVersion: "19beta4", vectorVersion: "0.8.7" } } });
+  { carry: { permitId, libraryId, target: { manifestSha256: NEXT.manifestSha256, postgresVersion: "19.0", vectorVersion: "0.8.7" } } });
 const restoreConfig = (state, permitId) => config(NEXT, state, "carry-restore",
   { carry: { permitId, libraryId, source: { manifestSha256: PREVIOUS.manifestSha256, sourceRevision: PREVIOUS.sourceRevision, postgresMajor: PREVIOUS.postgresMajor } } });
 
@@ -267,7 +267,7 @@ test("a library moves from the previous Postgres to the new one, and both the ol
   const nearest = (await psql(NEXT, NEXT.databasePort, ["-At", "-c",
     `SET enable_seqscan = off; EXPLAIN SELECT "assetId" FROM smart_search ORDER BY embedding <=> (SELECT embedding FROM smart_search LIMIT 1) LIMIT 5`]));
   assert.match(nearest, /Index Scan using clip_index/);
-  assert.match(await psql(NEXT, NEXT.databasePort, ["-At", "-c", "SELECT version()"]), /PostgreSQL 19beta4/);
+  assert.match(await psql(NEXT, NEXT.databasePort, ["-At", "-c", "SELECT version()"]), /PostgreSQL 19\.0/);
   stop();
   await served;
   assert.equal(await exists(join(database, "postmaster.pid")), false);

@@ -90,7 +90,7 @@ impl Fixture {
         let spec = json!({"schemaVersion":1,"protocolVersion":2,"epoch":1,
             "platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,
             "sourceRevision":"a".repeat(40),"nodeVersion":"26.11.1",
-            "postgresVersion":"19beta4","vectorVersion":"0.8.7","certified":false,
+            "postgresVersion":"19.0","vectorVersion":"0.8.7","certified":false,
             "entryPoints":paths,"files":files});
         Self(root, spec, candidate)
     }

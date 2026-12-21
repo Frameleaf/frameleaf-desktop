@@ -24,7 +24,7 @@ async function fixture(t) {
       "hdr", "studioBrowserGuard", "studio"].map(name => [name, "bin/" + name])), pgChecksums: "bin/pg_checksums", ffmpeg: "media/ffmpeg",
       ffprobe: "media/ffprobe", rawRenderer: "raw/darktable-cli", rawDecoder: "raw/dcraw_emu", studioBrowser: "browser/chrome" },
   });
-  const exporting = (carry = { permitId, libraryId, target: { manifestSha256: next.manifestSha256, postgresVersion: "19beta4", vectorVersion: "0.8.7" } }) =>
+  const exporting = (carry = { permitId, libraryId, target: { manifestSha256: next.manifestSha256, postgresVersion: "19.0", vectorVersion: "0.8.7" } }) =>
     config(previous, "carry-export", carry);
   const restoring = (carry = { permitId, libraryId, source: { ...previous } }) => config(next, "carry-restore", carry);
   return { state, config, exporting, restoring };
@@ -41,7 +41,7 @@ async function exported(f, change = record => record) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const record = change({ schemaVersion: 1, permitId, libraryId,
     source: { ...previous, postgresVersion: "18.7", vectorVersion: "0.8.7" },
-    target: { manifestSha256: next.manifestSha256, postgresVersion: "19beta4", vectorVersion: "0.8.7" },
+    target: { manifestSha256: next.manifestSha256, postgresVersion: "19.0", vectorVersion: "0.8.7" },
     checkpoint: receipt, extensions: [{ name: "vector", version: "0.8.7" }], tables: [{ name: "public.asset", rows: 3 }],
     vectorIndexes: [{ name: "public.clip_index", method: "hnsw", valid: true }] });
   await writeFile(join(directory, "export.json"), JSON.stringify(record) + "\n", { mode: 0o600 });
@@ -64,7 +64,7 @@ test("only the export run may name another Postgres major, and no carry step is 
 
 test("a carry step without a well-formed permit does nothing", { skip }, async t => {
   const f = await fixture(t);
-  const target = { manifestSha256: next.manifestSha256, postgresVersion: "19beta4", vectorVersion: "0.8.7" };
+  const target = { manifestSha256: next.manifestSha256, postgresVersion: "19.0", vectorVersion: "0.8.7" };
   for (const carry of [undefined, null, {}, { permitId, libraryId }, { permitId: "../x", libraryId, target }, { permitId, libraryId: "C".repeat(12), target },
     { permitId, libraryId, target, extra: true }, { permitId, libraryId, target: { ...target, manifestSha256: previous.manifestSha256 } },
     { permitId, libraryId, target: { ...target, postgresVersion: "../19" } }, { permitId, libraryId, target: { ...target, path: "/x" } },

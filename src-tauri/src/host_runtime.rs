@@ -2592,7 +2592,7 @@ mod carry_tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    const CURRENT: (&str, &str) = ("19beta4", "0.8.7");
+    const CURRENT: (&str, &str) = ("19.0", "0.8.7");
     fn declared(postgres: &str, vector: &str) -> Vec<CarrySource> {
         vec![CarrySource {
             postgres_version: postgres.into(),
@@ -2621,7 +2621,7 @@ mod carry_tests {
             r#"{"schemaVersion":2,"from":[]}"#,
             r#"{"schemaVersion":1,"from":[],"extra":true}"#,
             // The current build is not a source for itself.
-            r#"{"schemaVersion":1,"from":[{"postgresVersion":"19beta4","pgvectorVersion":"0.8.7"}]}"#,
+            r#"{"schemaVersion":1,"from":[{"postgresVersion":"19.0","pgvectorVersion":"0.8.7"}]}"#,
             // A newer Postgres: its dump could not be read here.
             r#"{"schemaVersion":1,"from":[{"postgresVersion":"20.1","pgvectorVersion":"0.8.7"}]}"#,
             r#"{"schemaVersion":1,"from":[{"postgresVersion":"../18","pgvectorVersion":"0.8.7"}]}"#,
@@ -2631,6 +2631,7 @@ mod carry_tests {
         ] {
             assert_eq!(carry_sources(raw, CURRENT), Vec::new(), "{raw}");
         }
+        assert_eq!(postgres_major("19.0"), Ok("19"));
         assert_eq!(postgres_major("19beta4"), Ok("19"));
         assert_eq!(postgres_major("18.7"), Ok("18"));
         for version in ["9.6", "beta", "", "190", "07.1"] {
@@ -2642,7 +2643,7 @@ mod carry_tests {
     fn the_current_package_carries_the_pins_exactly_and_a_carry_source_never_does() {
         let current = (Some(CURRENT.0), Some(CURRENT.1));
         let sources = declared("18.7", "0.8.7");
-        assert!(database_pins_admitted("19beta4", "0.8.7", current, None));
+        assert!(database_pins_admitted("19.0", "0.8.7", current, None));
         assert!(!database_pins_admitted("18.7", "0.8.7", current, None));
         assert!(database_pins_admitted(
             "18.7",
@@ -2652,7 +2653,7 @@ mod carry_tests {
         ));
         // The current package cannot be passed off as a carry source, nor an undeclared build.
         assert!(!database_pins_admitted(
-            "19beta4",
+            "19.0",
             "0.8.7",
             current,
             Some(&sources)
@@ -2678,7 +2679,7 @@ mod carry_tests {
             Some(&sources)
         ));
         assert!(!database_pins_admitted(
-            "19beta4",
+            "19.0",
             "0.8.7",
             (current.0, None),
             None

@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn a_permit_is_durable_before_its_run_and_is_used_by_exactly_one_export() {
         let data = directory();
-        let (previous, target) = (package("a", "18.7"), package("b", "19beta4"));
+        let (previous, target) = (package("a", "18.7"), package("b", "19.0"));
         assert_eq!(stored(&data), Stored::Absent);
         let mut permit = permit_for(stored(&data), LIBRARY, &previous, &target, 100).unwrap();
         assert_eq!((permit.stage, permit.export_runs), (Stage::Permitted, 0));
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn a_permit_is_bound_to_its_library_previous_package_and_current_pins() {
-        let (previous, target) = (package("a", "18.7"), package("b", "19beta4"));
+        let (previous, target) = (package("a", "18.7"), package("b", "19.0"));
         let unused = Permit::new(LIBRARY, &previous, &target, 1);
         let mut exported = unused.clone();
         exported.exported("d".repeat(64)).unwrap();
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn stages_only_move_forward_and_a_record_that_skips_a_proof_is_unreadable() {
         let data = directory();
-        let mut permit = Permit::new(LIBRARY, &package("a", "18.7"), &package("b", "19beta4"), 1);
+        let mut permit = Permit::new(LIBRARY, &package("a", "18.7"), &package("b", "19.0"), 1);
         assert_eq!(
             permit.restored("x".into()).unwrap_err(),
             "host_carry_permit_mismatch"
@@ -827,12 +827,12 @@ mod tests {
     #[test]
     fn an_export_or_restore_record_counts_only_for_its_own_permit_and_packages() {
         let state = directory();
-        let mut permit = Permit::new(LIBRARY, &package("a", "18.7"), &package("b", "19beta4"), 1);
+        let mut permit = Permit::new(LIBRARY, &package("a", "18.7"), &package("b", "19.0"), 1);
         assert_eq!(read_export(&state, &permit), Ok(None));
         assert_eq!(read_restore(&state, &permit), Ok(None));
         let export = serde_json::json!({"schemaVersion":1,"permitId":permit.permit_id,"libraryId":LIBRARY,
             "source":{"manifestSha256":"a".repeat(64),"sourceRevision":"1".repeat(40),"postgresMajor":"18","postgresVersion":"18.7","vectorVersion":"0.8.7"},
-            "target":{"manifestSha256":"b".repeat(64),"postgresVersion":"19beta4","vectorVersion":"0.8.7"},
+            "target":{"manifestSha256":"b".repeat(64),"postgresVersion":"19.0","vectorVersion":"0.8.7"},
             "checkpoint":{"operationId":permit.permit_id},"extensions":[],"tables":[{"name":"public.asset","rows":3}],"vectorIndexes":[]});
         write_record(&state, &permit, "export.json", &export);
         let digest = read_export(&state, &permit).unwrap().unwrap();
@@ -938,7 +938,7 @@ mod tests {
             std::fs::write(state.join("agent.log"), log).unwrap();
             assert_eq!(agent_refusal(&state), None, "{log}");
         }
-        let permit = Permit::new(LIBRARY, &package("a", "18.7"), &package("b", "19beta4"), 1);
+        let permit = Permit::new(LIBRARY, &package("a", "18.7"), &package("b", "19.0"), 1);
         assert_eq!(step(&state, &permit), None);
         write_record(&state, &permit, "progress", &serde_json::json!(0));
         for (text, expected) in [

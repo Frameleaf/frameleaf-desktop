@@ -52,7 +52,7 @@ class HostDatabaseTests(unittest.TestCase):
         )
         self.assertEqual(database_contract(dockerfile, lock), lock)
         for changed in [
-            dockerfile.replace("19beta4", "16"),
+            dockerfile.replace("postgres:19-bookworm", "postgres:16-bookworm"),
             dockerfile.replace("0.8.7", "0.8.6"),
             dockerfile.replace(lock["pgvectorSourceSha256"], "0" * 64),
         ]:

@@ -76,7 +76,6 @@ def build(source: Path, revision: str, node: Path, output: Path) -> None:
         "LICENSE",
         "packages/sdk",
         "packages/ui",
-        "packages/justified-layout-wasm",
         "packages/patches",
         "web",
         "i18n",
