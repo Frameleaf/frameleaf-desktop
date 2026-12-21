@@ -2395,7 +2395,7 @@ mod tests {
                 "{name}: {commit} is not a commit"
             );
             // Expanded (protocol 3) profiles name the Hugging Face commit itself, in epoch 32 and in
-            // their epoch 33 twins for the server's own AI build.
+            // their epoch 33 to 37 twins for the server's own AI build.
             if profile["runtimeSourceRevision"] != "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
                 && profile["spec"]["protocolVersion"] != 3
             {
@@ -2411,9 +2411,17 @@ mod tests {
                 !decisive || !artifacts.keys().any(|file| non_deciding(file)),
                 "{name} {runtime}"
             );
-            // Epoch 33 is the server's own AI build: no desktop runtime has this source, so Desktop
-            // never stages these profiles and carries no card for the models only they keep one for.
-            let server_only = runtime == "5485717d8e1191260ee0b90eb29ac628d97fa36f";
+            // Epochs 33 to 37 are the server's own AI build: no desktop runtime has these sources, so
+            // Desktop never stages these profiles and carries no card for the models only they keep
+            // one for.
+            let server_only = [
+                "5485717d8e1191260ee0b90eb29ac628d97fa36f",
+                "ef88a7d78f77e21470ceab5ecef17ad9525439e8",
+                "4bf4c47776a0e7a045f4d39a3c4229a96ef51b2a",
+                "98f672e65a34ab38aefc0a186aa2d4882efe7032",
+                "4c79a91b6302cc5c918d9a3da63c02186cea716c",
+            ]
+            .contains(&runtime);
             for file in artifacts.keys().filter(|file| non_deciding(file)) {
                 if !server_only
                     && file.to_ascii_lowercase().ends_with(".md")

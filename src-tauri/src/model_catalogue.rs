@@ -1818,7 +1818,7 @@ mod tests {
         let (epoch29, rest) = rest.split_at(77);
         let (epoch30, rest) = rest.split_at(9);
         let (epoch31, rest) = rest.split_at(60);
-        let (epoch32, epoch33) = rest.split_at(337);
+        let (epoch32, server_only) = rest.split_at(337);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1909,7 +1909,7 @@ mod tests {
             - epoch30.len()
             - epoch31.len()
             - epoch32.len()
-            - epoch33.len()]
+            - server_only.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -2036,13 +2036,20 @@ mod tests {
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
                 .is_ok());
         }
-        // Epoch 33 (FL-2208): the server's own AI build again, 19 smart-search profiles.
-        // No desktop runtime is built from this source.
-        assert_eq!(epoch33.len(), 19);
-        for profile in epoch33 {
+        // Epochs 33 to 37 (FL-2208, FL-2207, FL-2212, FL-2220, FL-2221): the server's own AI build
+        // again, 19 smart-search profiles each. No desktop runtime is built from these sources.
+        const SERVER_ONLY_SOURCES: [&str; 5] = [
+            "5485717d8e1191260ee0b90eb29ac628d97fa36f",
+            "ef88a7d78f77e21470ceab5ecef17ad9525439e8",
+            "4bf4c47776a0e7a045f4d39a3c4229a96ef51b2a",
+            "98f672e65a34ab38aefc0a186aa2d4882efe7032",
+            "4c79a91b6302cc5c918d9a3da63c02186cea716c",
+        ];
+        assert_eq!(server_only.len(), 19 * SERVER_ONLY_SOURCES.len());
+        for (index, profile) in server_only.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
-                "5485717d8e1191260ee0b90eb29ac628d97fa36f"
+                SERVER_ONLY_SOURCES[index / 19]
             );
             assert_eq!(profile.workload, "clip");
             assert_eq!(profile.spec["provider"], "CPUExecutionProvider");
