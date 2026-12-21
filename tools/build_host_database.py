@@ -38,8 +38,12 @@ def database_contract(dockerfile: str, lock: dict) -> dict:
     ):
         raise BuildError("host_database_contract_invalid")
     image = lock.get("postgresImage", "")
+    image_tags = {version}
+    if "." in version:
+        image_tags.add(version.split(".", 1)[0])
+    tag_pattern = "|".join(re.escape(tag) for tag in sorted(image_tags))
     if not isinstance(image, str) or not re.fullmatch(
-        rf"docker.io/library/postgres:{re.escape(version)}-bookworm@sha256:[0-9a-f]{{64}}",
+        rf"docker.io/library/postgres:(?:{tag_pattern})-bookworm@sha256:[0-9a-f]{{64}}",
         image,
     ):
         raise BuildError("host_database_contract_invalid")

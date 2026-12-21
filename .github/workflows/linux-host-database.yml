@@ -7,7 +7,7 @@ concurrency:
   group: private-linux-database-candidate
   cancel-in-progress: false
 env:
-  SOURCE_REVISION: 94d52a8244da0edfa9f680a3b357fdccbc0ad7e8
+  SOURCE_REVISION: dec858cdba3fbac96c80ce7908a079ed87a3c8b2
 jobs:
   database:
     if: github.ref == 'refs/heads/main'
@@ -76,6 +76,6 @@ jobs:
             ${{ runner.temp }}/frameleaf-linux-database/command-error.log
             ${{ runner.temp }}/frameleaf-linux-database/postgres.log
             ${{ runner.temp }}/frameleaf-linux-database/dependency-versions.txt
-            ${{ runner.temp }}/frameleaf-linux-database/work/postgres/postgresql-19beta4/config.log
+            ${{ runner.temp }}/frameleaf-linux-database/work/postgres/postgresql-19.0/config.log
           retention-days: 7
           if-no-files-found: warn

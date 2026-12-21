@@ -25,9 +25,8 @@ from verify_reused_host_sources import verify as verify_reused
 
 SOURCE_REVISION = '4bb6a63c20f6aad5bda0eb838abcf995faf106f8'
 MANAGER_REVISION = SOURCE_REVISION
-# The Windows database stays on the qualified PostgreSQL 19beta4 build from this revision. The server accepts
-# any 19.x, and moving existing data directories to 19.0 needs a dump and restore (FD-58 carry-forward).
-DATABASE_REVISION = '9f22a57adb7a271d97ead305103c094fb3d25ad2'
+# The Windows database uses the PostgreSQL 19.0 GA Dockerfile pin from this frameleaf-app revision.
+DATABASE_REVISION = 'dec858cdba3fbac96c80ce7908a079ed87a3c8b2'
 # Canonical Git archives independently verified for this immutable application snapshot.
 SOURCE_ARCHIVES = {
     'web': '26c5a12db6965e46fd8961d5ac592cbe959c5d6aaaa1c48afad24ddfd3d47ca6',

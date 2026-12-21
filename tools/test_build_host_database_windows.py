@@ -142,9 +142,9 @@ class WindowsDatabaseTests(unittest.TestCase):
                     stage_dependencies(prefix, dependencies, "dumpbin", {})
 
     def test_qualification_drains_owned_state_and_erases_the_password_on_failure(self):
-        lock = {"postgresVersion": "19beta4", "pgvectorVersion": "0.8.7"}
+        lock = {"postgresVersion": "19.0", "pgvectorVersion": "0.8.7"}
         expected = {
-            "serverVersion": "19beta4", "vectorVersion": "0.8.7",
+            "serverVersion": "19.0", "vectorVersion": "0.8.7",
             "extensions": ["cube", "earthdistance", "pg_trgm", "unaccent", "uuid-ossp", "vector"],
             "checksums": "on", "neighbor": 1,
         }

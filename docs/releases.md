@@ -131,11 +131,11 @@ and the journals for inspection.
 The Windows host is built from one frameleaf-app revision, `SOURCE_REVISION` in
 `tools/obtain_windows_host_components.py`, which includes #1071. Manager, the
 server, web, plugin, Studio and RAW all come from it. The database is the one
-exception: it stays on the qualified PostgreSQL 19beta4 build. That build comes
-from `windows-host-database.yml` at frameleaf-app `94d52a8`. Assembly checks its
-pins against the database image at `DATABASE_REVISION` (`9f22a57`) and fetches
-that revision for the check. The server accepts any PostgreSQL 19, and moving an
-existing Windows library to 19.0 needs a dump and restore. That is FD-58
+exception: it tracks the PostgreSQL 19.0 GA build. That build comes
+from `windows-host-database.yml` at frameleaf-app `dec858c`. Assembly checks its
+pins against the database image at `DATABASE_REVISION` (`dec858c`) and fetches
+that revision for the check. The server accepts PostgreSQL 19.0 GA, and moving an
+existing Windows library between incompatible PostgreSQL builds uses FD-58
 carry-forward, which Windows has too (#340). FFmpeg, HDR codecs and darktable
 are unchanged and their components are reused.
 
@@ -481,8 +481,8 @@ replaces a newer active runtime. Epochs still go up with each release and are
 never reused for different bytes, so packs stay easy to tell apart.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
-pack was built with for a release or a draft. It is 24 (the 1.3.13
-release), so the next epoch to use is **25**. The factory workflow
+pack was built with for a release or a draft. It is 25 (the 1.3.14
+release), so the next epoch to use is **26**. The factory workflow
 has no default epoch: `epoch` must be given and must be above the record, and a
 tagged release refuses a pack whose epoch is not above it. Every platform of one
 release uses the same new epoch, in one factory run or several. After the
@@ -492,7 +492,7 @@ with the same epoch reached a draft or a tester needs the next epoch: raise the
 record first.
 
 ```sh
-gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=25 -f accelerated=default
+gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=26 -f accelerated=default
 ```
 
 The app installs the accelerated manifest in its own store and qualifies each

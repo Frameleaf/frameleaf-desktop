@@ -21,7 +21,7 @@ packages:
 | | Stand-in |
 |---|---|
 | Previous package | Postgres 18.7 with pgvector 0.8.7, built from source |
-| New package | the pins in `runtime/host-database.json` (Postgres 19beta4, pgvector 0.8.7), built from the pinned sources with the switches `tools/build_host_database.py` uses |
+| New package | the pins in `runtime/host-database.json` (Postgres 19.0, pgvector 0.8.7), built from the pinned sources with the switches `tools/build_host_database.py` uses |
 | Photo server | the server image's own build, which also supplies Node |
 
 The library schema is created by the product server's own migrations. The server refuses any

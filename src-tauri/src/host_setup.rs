@@ -2705,7 +2705,7 @@ mod tests {
             },
             PackageIdentity {
                 manifest_sha256: next.clone(),
-                postgres_version: "19beta4".into(),
+                postgres_version: "19.0".into(),
                 pgvector_version: "0.8.7".into(),
             },
         );
@@ -2762,7 +2762,7 @@ mod tests {
         );
         let export = serde_json::json!({"schemaVersion":1,"permitId":permit.permit_id,"libraryId":id,
             "source":{"manifestSha256":previous,"sourceRevision":"1".repeat(40),"postgresMajor":"18","postgresVersion":"18.7","vectorVersion":"0.8.7"},
-            "target":{"manifestSha256":next,"postgresVersion":"19beta4","vectorVersion":"0.8.7"},
+            "target":{"manifestSha256":next,"postgresVersion":"19.0","vectorVersion":"0.8.7"},
             "checkpoint":{"operationId":permit.permit_id},"extensions":[],"tables":[{"name":"public.asset","rows":3}],"vectorIndexes":[]});
         std::fs::write(
             records.join("export.json"),
