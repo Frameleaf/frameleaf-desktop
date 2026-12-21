@@ -31,7 +31,7 @@ class WindowsHostAssetsTests(unittest.TestCase):
                 (source / 'studio/engine-build.json').write_text(json.dumps(configuration))
                 files = ['package.json', 'pnpm-workspace.yaml', '.pnpmfile.cjs', 'LICENSE',
                          'packages/sdk/package.json', 'packages/ui/package.json',
-                         'packages/patches/example',
+                         'packages/justified-layout-wasm/package.json', 'packages/patches/example',
                          'web/package.json', 'i18n/example', 'licenses/example',
                          'scripts/frameleaf-studio-contracts.mjs', 'scripts/frameleaf-studio-rights.mjs',
                          'server/resources/studio-fonts/example', 'server/src/utils/studio-fonts.generated.ts']

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -84,6 +85,16 @@ def build(source: Path, revision: str, node: Path, output: Path) -> None:
         "scripts/frameleaf-studio-contracts.mjs",
         "scripts/frameleaf-studio-rights.mjs",
     ]
+    if subprocess.run(
+        [git, "ls-tree", "--name-only", revision, "--", "packages/justified-layout-wasm"],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip():
+        archive_paths.insert(archive_paths.index("packages/patches"), "packages/justified-layout-wasm")
     run(
         [
             git,

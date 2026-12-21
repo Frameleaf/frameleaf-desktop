@@ -131,11 +131,11 @@ and the journals for inspection.
 The Windows host is built from one frameleaf-app revision, `SOURCE_REVISION` in
 `tools/obtain_windows_host_components.py`, which includes #1071. Manager, the
 server, web, plugin, Studio and RAW all come from it. The database is the one
-exception: it stays on the qualified PostgreSQL 19beta4 build. That build comes
-from `windows-host-database.yml` at frameleaf-app `94d52a8`. Assembly checks its
-pins against the database image at `DATABASE_REVISION` (`9f22a57`) and fetches
-that revision for the check. The server accepts any PostgreSQL 19, and moving an
-existing Windows library to 19.0 needs a dump and restore. That is FD-58
+exception: it tracks the PostgreSQL 19.0 GA build. That build comes
+from `windows-host-database.yml` at frameleaf-app `dec858c`. Assembly checks its
+pins against the database image at `DATABASE_REVISION` (`dec858c`) and fetches
+that revision for the check. The server accepts PostgreSQL 19.0 GA, and moving an
+existing Windows library between incompatible PostgreSQL builds uses FD-58
 carry-forward, which Windows has too (#340). FFmpeg, HDR codecs and darktable
 are unchanged and their components are reused.
 
