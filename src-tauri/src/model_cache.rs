@@ -2411,7 +2411,7 @@ mod tests {
                 !decisive || !artifacts.keys().any(|file| non_deciding(file)),
                 "{name} {runtime}"
             );
-            // Epochs 33 to 37 are the server's own AI build: no desktop runtime has these sources, so
+            // Epochs 33 to 38 are the server's own AI build: no desktop runtime has these sources, so
             // Desktop never stages these profiles and carries no card for the models only they keep
             // one for.
             let server_only = [
@@ -2420,6 +2420,7 @@ mod tests {
                 "4bf4c47776a0e7a045f4d39a3c4229a96ef51b2a",
                 "98f672e65a34ab38aefc0a186aa2d4882efe7032",
                 "4c79a91b6302cc5c918d9a3da63c02186cea716c",
+                "53aab4832ed3549baf6cf3fdd405b891e5436576",
             ]
             .contains(&runtime);
             for file in artifacts.keys().filter(|file| non_deciding(file)) {

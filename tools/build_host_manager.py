@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -59,6 +60,8 @@ def stage_manager(source: Path, destination: Path, revision: str) -> dict:
         ".github/verify-release-bundle.cjs",
         "cosign.pub",
     ]
+    if os.path.lexists(source.parent / "cosign-previous.pub"):
+        support.append("cosign-previous.pub")
     for name in support:
         if not stat.S_ISREG(regular(source.parent / name).st_mode):
             raise BuildError("host_manager_component_missing")
@@ -137,6 +140,16 @@ def build(source: Path, revision: str, node: Path, output: Path) -> None:
         ".github/verify-release-bundle.cjs",
         "cosign.pub",
     ]
+    if subprocess.run(
+        [git, "ls-tree", "--name-only", revision, "--", "cosign-previous.pub"],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip():
+        archive_paths.append("cosign-previous.pub")
     run(
         [
             git,

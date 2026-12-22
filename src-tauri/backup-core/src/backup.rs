@@ -402,14 +402,11 @@ pub fn backup(
     }
     check_snapshot_id(options.snapshot_id.as_deref())?;
     repository.load_index()?;
-    let parent_key = repository
-        .list_snapshots()?
-        .last()
-        .map(|(key, _)| key.clone());
-    let parent = parent_key
-        .as_deref()
-        .map(|key| repository.read_snapshot(key))
-        .transpose()?;
+    // A damaged newest backup must not stop the new one that makes up for it.
+    let (parent_key, parent) = match repository.newest_snapshot()? {
+        Some((key, snapshot)) => (Some(key), Some(snapshot)),
+        None => (None, None),
+    };
     let target = options.pack_target.unwrap_or(PACK_TARGET);
     let max_chunk = repository.config.chunker.max;
     let mut run = Run {
