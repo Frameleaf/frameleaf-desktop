@@ -1320,3 +1320,226 @@ fn one_file_that_cannot_be_put_back_stops_nothing_and_trying_again_leaves_what_i
     assert!(!target.join(".frameleaf-restore-1").exists());
     assert!(target.join(".frameleaf-restore-notes").exists());
 }
+
+#[test]
+fn load_index_reads_indexes_oldest_first_so_newer_repaired_copy_wins() {
+    use frameleaf_backup_core::repository::{PackEntry, WrittenPack};
+    use std::time::{Duration, SystemTime};
+
+    let store = Arc::new(MemoryStore::new());
+    let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, None).unwrap();
+    let id = [0x42u8; 32];
+    let old_pack = format!("p/{}", "11".repeat(16));
+    let new_pack = format!("p/{}", "22".repeat(16));
+    store.put(&old_pack, b"old-pack").unwrap();
+    store.put(&new_pack, b"new-pack").unwrap();
+
+    repository
+        .write_index(&[WrittenPack {
+            pack: old_pack.clone(),
+            entries: vec![PackEntry {
+                id,
+                offset: 0,
+                length: 10,
+            }],
+        }])
+        .unwrap();
+    let old_index = store.list("i/").unwrap()[0].key.clone();
+
+    repository
+        .write_index(&[WrittenPack {
+            pack: new_pack.clone(),
+            entries: vec![PackEntry {
+                id,
+                offset: 12,
+                length: 20,
+            }],
+        }])
+        .unwrap();
+    let new_index = store
+        .list("i/")
+        .unwrap()
+        .into_iter()
+        .map(|o| o.key)
+        .find(|key| key != &old_index)
+        .unwrap();
+
+    // Force deterministic timestamps regardless of lexical key order.
+    {
+        let mut objects = store.objects.lock().unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        objects.get_mut(&old_index).unwrap().1 = t0;
+        objects.get_mut(&new_index).unwrap().1 = t1;
+    }
+
+    repository.load_index().unwrap();
+    let location = repository.index.get(&id).unwrap();
+    assert_eq!(location.pack.as_ref(), new_pack.as_str());
+    assert_eq!((location.offset, location.length), (12, 20));
+
+    // Reverse timestamps so the result depends on modification time regardless of lexical names.
+    {
+        let mut objects = store.objects.lock().unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        objects.get_mut(&old_index).unwrap().1 = t1;
+        objects.get_mut(&new_index).unwrap().1 = t0;
+    }
+
+    repository.load_index().unwrap();
+    let location = repository.index.get(&id).unwrap();
+    assert_eq!(location.pack.as_ref(), old_pack.as_str());
+    assert_eq!((location.offset, location.length), (0, 10));
+}
+
+#[test]
+fn backup_skips_damaged_newest_snapshot_and_outage_is_not_treated_as_damage() {
+    let work = tempfile::tempdir().unwrap();
+    let source = work.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.txt"), "alpha").unwrap();
+
+    let store = Arc::new(MemoryStore::new());
+    let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, None).unwrap();
+    let first = backup(&mut repository, &fs_source(&source), &options()).unwrap();
+    fs::write(source.join("b.txt"), "beta").unwrap();
+    let second = backup(&mut repository, &fs_source(&source), &options()).unwrap();
+
+    // Corrupt the newest snapshot so it fails to unseal.
+    store
+        .objects
+        .lock()
+        .unwrap()
+        .get_mut(&second.key)
+        .unwrap()
+        .0[0] ^= 0xff;
+
+    let newest = repository.newest_snapshot().unwrap().unwrap();
+    assert_eq!(newest.0, first.key);
+
+    // Next backup recovers by comparing against the newest valid snapshot.
+    fs::write(source.join("c.txt"), "gamma").unwrap();
+    let third = backup(&mut repository, &fs_source(&source), &options()).unwrap();
+    assert_eq!(third.snapshot.parent.as_deref(), Some(first.key.as_str()));
+
+    // A storage outage (e.g. S3 503 or unmounted repo without `config`) is never treated as damage.
+    assert!(repository
+        .assert_damage(Error::S3 {
+            message: "ServiceUnavailable".into(),
+            status: Some(503),
+            code: Some("ServiceUnavailable".into()),
+        })
+        .is_err());
+    assert!(repository
+        .assert_damage(Error::S3 {
+            message: "NoSuchBucket".into(),
+            status: Some(404),
+            code: Some("NoSuchBucket".into()),
+        })
+        .is_err());
+    assert!(repository
+        .assert_damage(Error::S3 {
+            message: "NoSuchKey".into(),
+            status: Some(404),
+            code: Some("NoSuchKey".into()),
+        })
+        .is_ok());
+
+    store.delete("config").unwrap();
+    assert!(repository
+        .assert_damage(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "unmounted",
+        )))
+        .is_err());
+}
+
+#[test]
+fn backup_reports_unread_paths_as_lost_when_a_newer_snapshot_was_skipped() {
+    struct UnreadableOverlay {
+        entries: Vec<SourceEntry>,
+        unreadable: Vec<String>,
+        contents: std::collections::HashMap<String, Vec<u8>>,
+    }
+    impl Source for UnreadableOverlay {
+        fn list(&self, path: &[String]) -> io::Result<Vec<SourceEntry>> {
+            assert!(path.is_empty());
+            Ok(self.entries.clone())
+        }
+        fn read<'a>(&'a self, path: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            let name = path.last().unwrap();
+            if self.unreadable.iter().any(|item| item == name) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"));
+            }
+            Ok(Box::new(self.contents[name].as_slice()))
+        }
+    }
+    let file_entry = |name: &str, data: &[u8]| SourceEntry {
+        name: name.into(),
+        kind: EntryType::File,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime: 1_700_000_000_000,
+        size: data.len() as u64,
+        target: None,
+        unreadable: None,
+        key: None,
+    };
+
+    // Empty history stays distinct: an unreadable file on the first backup is not reported as lost.
+    let empty_store = Arc::new(MemoryStore::new());
+    let mut empty_repo = Repository::init(empty_store, &ROOT_KEY, None, None).unwrap();
+    let first_only = UnreadableOverlay {
+        entries: vec![file_entry("only.txt", b"first")],
+        unreadable: vec!["only.txt".into()],
+        contents: std::collections::HashMap::new(),
+    };
+    let empty_result = backup(&mut empty_repo, &first_only, &options()).unwrap();
+    assert!(empty_result.lost.is_empty());
+
+    // Snapshot A holds `a.txt`; snapshot B adds `b.txt` and updates `a.txt`, then B is corrupted.
+    let store = Arc::new(MemoryStore::new());
+    let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, None).unwrap();
+    let snap_a = UnreadableOverlay {
+        entries: vec![file_entry("a.txt", b"v1")],
+        unreadable: vec![],
+        contents: [("a.txt".into(), b"v1".to_vec())].into_iter().collect(),
+    };
+    let first = backup(&mut repository, &snap_a, &options()).unwrap();
+    let snap_b = UnreadableOverlay {
+        entries: vec![
+            file_entry("a.txt", b"v2-updated"),
+            file_entry("b.txt", b"from-b"),
+        ],
+        unreadable: vec![],
+        contents: [
+            ("a.txt".into(), b"v2-updated".to_vec()),
+            ("b.txt".into(), b"from-b".to_vec()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let second = backup(&mut repository, &snap_b, &options()).unwrap();
+    store
+        .objects
+        .lock()
+        .unwrap()
+        .get_mut(&second.key)
+        .unwrap()
+        .0[0] ^= 0xff;
+
+    // On the next backup, both `a.txt` (modified mtime/size vs A) and `b.txt` (absent from A) are unreadable.
+    let snap_c = UnreadableOverlay {
+        entries: vec![
+            file_entry("a.txt", b"v2-updated"),
+            file_entry("b.txt", b"from-b"),
+        ],
+        unreadable: vec!["a.txt".into(), "b.txt".into()],
+        contents: std::collections::HashMap::new(),
+    };
+    let third = backup(&mut repository, &snap_c, &options()).unwrap();
+    assert_eq!(third.snapshot.parent.as_deref(), Some(first.key.as_str()));
+    assert_eq!(third.lost, vec![vec!["a.txt"], vec!["b.txt"]]);
+}

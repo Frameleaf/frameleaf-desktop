@@ -29,7 +29,7 @@ class HostSourceArchiveTests(unittest.TestCase):
             source.mkdir()
             names = [
                 "LICENSE", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
-                ".pnpmfile.cjs", "mise.lock", "cosign.pub", "manager/fixture",
+                ".pnpmfile.cjs", "mise.lock", "cosign.pub", "cosign-previous.pub", "manager/fixture",
                 ".github/frameleaf-release.cjs", ".github/verify-release-bundle.cjs",
                 "packages/sdk/fixture", "packages/plugin-sdk/fixture", "packages/sql-tools/fixture",
                 "packages/locked-crypto/dist/fixture.js", "packages/backup-core/dist/fixture.js",

@@ -151,6 +151,19 @@ pub fn check_snapshot_id(id: Option<&str>) -> Result<()> {
     }
 }
 
+/// Whether a read failed because of the stored object itself: it doesn't open, is cut short, or is gone.
+fn about_the_object(error: &Error) -> bool {
+    match error {
+        Error::Unseal => true,
+        Error::S3 { status, code, .. } => {
+            *status == Some(416)
+                || (*status == Some(404) && code.as_deref() != Some("NoSuchBucket"))
+        }
+        Error::Io(io_error) => io_error.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
 pub struct Repository {
     pub store: Arc<dyn Store>,
     pub config: RepositoryConfig,
@@ -243,7 +256,12 @@ impl Repository {
             .map(|object| object.key)
             .collect();
         let mut indexed: HashSet<String> = HashSet::new();
-        for object in self.store.list("i/")? {
+        // Oldest first, so of two copies the one stored last is read: a backup stores a piece again
+        // only when the copy before it is damaged, and this holds even when that damage could not
+        // be noted.
+        let mut indexes = self.store.list("i/")?;
+        indexes.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.key.cmp(&b.key)));
+        for object in indexes {
             let sealed = self.store.get(&object.key, None)?;
             // The index is only a faster copy of what packs say about themselves. One that fails its seal is
             // left out; the packs it listed are read from their own trailers below.
@@ -290,8 +308,10 @@ impl Repository {
             // A pack whose trailer can't be opened was never finished. A storage failure is not that, and is passed on.
             let adopted = match self.read_trailer(pack) {
                 Ok(entries) => entries,
-                Err(Error::Unseal) => Vec::new(),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.assert_damage(error)?;
+                    Vec::new()
+                }
             };
             let name: Arc<str> = pack.as_str().into();
             for entry in adopted {
@@ -304,6 +324,21 @@ impl Repository {
                     },
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Returns when a failed read says the stored object is damaged, cut short or gone, and returns
+    /// the error when it says nothing about it: storage that can't be reached, credentials that
+    /// were refused, or anything not known to be damage.
+    pub fn assert_damage(&self, error: Error) -> Result<()> {
+        if !about_the_object(&error) {
+            return Err(error);
+        }
+        // "Not there" is also what a drive answers once it is unmounted: then the repository's own
+        // description is gone too.
+        if !matches!(error, Error::Unseal) {
+            self.store.get("config", None)?;
         }
         Ok(())
     }
@@ -442,6 +477,17 @@ impl Repository {
             .collect();
         found.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         Ok(found)
+    }
+
+    /// The newest backup that still opens: what the next one is compared with.
+    pub fn newest_snapshot(&self) -> Result<Option<(String, Snapshot)>> {
+        for (key, _) in self.list_snapshots()?.into_iter().rev() {
+            match self.read_snapshot(&key) {
+                Ok(snapshot) => return Ok(Some((key, snapshot))),
+                Err(error) => self.assert_damage(error)?,
+            }
+        }
+        Ok(None)
     }
 
     pub fn read_snapshot(&self, key: &str) -> Result<Snapshot> {

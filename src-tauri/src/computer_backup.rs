@@ -960,7 +960,13 @@ fn last_held(repository: &mut Repository) -> engine::Result<Option<BTreeSet<Stri
         return Ok(Some(BTreeSet::new()));
     };
     repository.load_index()?;
-    let snapshot = repository.read_snapshot(&key)?;
+    let snapshot = match repository.read_snapshot(&key) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            repository.assert_damage(error)?;
+            return Ok(None);
+        }
+    };
     match engine::list_folder(repository, &snapshot, &[]) {
         Ok(top) => Ok(Some(top.into_iter().map(|entry| entry.name).collect())),
         Err(error) if error.is_damage() => Ok(None),
@@ -1748,6 +1754,28 @@ pub(crate) fn open_browser() -> Result<Browser, String> {
     open_browser_with(link, &key)
 }
 
+fn read_browser_snapshot(
+    repo: &Repository,
+    key: &str,
+    expected_head: Option<&str>,
+) -> Result<Option<engine::Snapshot>, String> {
+    match repo.read_snapshot(key) {
+        Ok(snap) => Ok(Some(snap)),
+        Err(err) => {
+            if expected_head == Some(key) {
+                return Err(if err.is_damage() {
+                    "computer_backup_history_invalid".into()
+                } else {
+                    engine_code(&err)
+                });
+            }
+            repo.assert_damage(err)
+                .map_err(|outage| engine_code(&outage))?;
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, String> {
     let cloud = Arc::new(Cloud::try_new(link)?);
     let vault = cloud.link.instance_id.clone();
@@ -1762,11 +1790,13 @@ pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, S
         .rev()
         .map(|(key, _)| key)
         .collect();
-    if let Some(head) = head {
-        let expected_key = head
-            .object_key
+    let expected_head = head.as_ref().map(|head| {
+        head.object_key
             .strip_prefix(&prefix(&cloud.link))
-            .unwrap_or(&head.object_key);
+            .unwrap_or(&head.object_key)
+            .to_string()
+    });
+    if let Some(expected_key) = expected_head.as_deref() {
         if !keys.iter().any(|key| key == expected_key) {
             return Err("computer_backup_history_invalid".into());
         }
@@ -1776,10 +1806,10 @@ pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, S
     let snapshots = if workers <= 1 {
         let mut out = Vec::with_capacity(count);
         for key in keys {
-            let snap = repository
-                .read_snapshot(&key)
-                .map_err(|e| engine_code(&e))?;
-            out.push((key, snap));
+            if let Some(snap) = read_browser_snapshot(&repository, &key, expected_head.as_deref())?
+            {
+                out.push((key, snap));
+            }
         }
         out
     } else {
@@ -1792,6 +1822,7 @@ pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, S
             for _ in 0..workers {
                 let repo = &repository;
                 let keys = &keys;
+                let expected_head = expected_head.as_deref();
                 let next = &next;
                 let failed = &failed;
                 let results = &results;
@@ -1805,12 +1836,13 @@ pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, S
                         return;
                     }
                     let key = &keys[idx];
-                    match repo.read_snapshot(key).map_err(|e| engine_code(&e)) {
-                        Ok(snap) => {
+                    match read_browser_snapshot(repo, key, expected_head) {
+                        Ok(Some(snap)) => {
                             if let Ok(mut guard) = results.lock() {
                                 guard[idx] = Some((key.clone(), snap));
                             }
                         }
+                        Ok(None) => {}
                         Err(err) => {
                             failed.store(true, Ordering::Relaxed);
                             if let Ok(mut slot) = first_err.lock() {
@@ -1834,6 +1866,9 @@ pub(crate) fn open_browser_with(link: Link, key: &[u8; 32]) -> Result<Browser, S
             .flatten()
             .collect()
     };
+    if count > 0 && snapshots.is_empty() {
+        return Err("computer_backup_history_invalid".into());
+    }
     Ok(Browser {
         repository,
         snapshots,
@@ -2938,6 +2973,68 @@ mod tests {
             .call(reqwest::Method::DELETE, "/v1/instance", None)
             .unwrap();
         assert!(Cloud::new(link).get("/v1/backup/usage").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_skips_damaged_non_head_snapshot_while_enforcing_signed_head_and_last_held() {
+        let store = Arc::new(engine::MemoryStore::new());
+        let key = [0x33u8; 32];
+        let mut repo = Repository::init(store.clone(), &key, None, None).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("frameleaf-browser-damage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("Documents")).unwrap();
+        fs::write(root.join("Documents/a.txt"), b"alpha").unwrap();
+        let first = engine::backup(
+            &mut repo,
+            &engine::fs_source(&root),
+            &BackupOptions::default(),
+        )
+        .unwrap();
+        fs::write(root.join("Documents/b.txt"), b"beta").unwrap();
+        let second = engine::backup(
+            &mut repo,
+            &engine::fs_source(&root),
+            &BackupOptions::default(),
+        )
+        .unwrap();
+        // Corrupt the second snapshot; `last_held` treats it as damaged (`Ok(None)`), and a third
+        // backup still publishes cleanly.
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .get_mut(&second.key)
+            .unwrap()
+            .0[0] ^= 0xff;
+        assert_eq!(last_held(&mut repo).unwrap(), None);
+        fs::write(root.join("Documents/c.txt"), b"gamma").unwrap();
+        let third = engine::backup(
+            &mut repo,
+            &engine::fs_source(&root),
+            &BackupOptions::default(),
+        )
+        .unwrap();
+
+        // With `third` as signed head: `third` and `first` open, damaged `second` is skipped.
+        assert!(read_browser_snapshot(&repo, &third.key, Some(&third.key))
+            .unwrap()
+            .is_some());
+        assert!(read_browser_snapshot(&repo, &second.key, Some(&third.key))
+            .unwrap()
+            .is_none());
+        assert!(read_browser_snapshot(&repo, &first.key, Some(&third.key))
+            .unwrap()
+            .is_some());
+        // If the signed head itself is damaged, refuse instead of silently dropping it.
+        assert_eq!(
+            read_browser_snapshot(&repo, &second.key, Some(&second.key)).unwrap_err(),
+            "computer_backup_history_invalid"
+        );
+        // If `config` is missing (unmounted/outage), missing snapshots fail instead of skipping.
+        store.delete("config").unwrap();
+        assert!(read_browser_snapshot(&repo, "s/000000000099-deadbeef", None).is_err());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -448,7 +448,7 @@ admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
 The CPU and accelerated profiles build the pinned revisions in `runtime/profiles.json`
-(currently synced to catalogue epoch 37), with the CPU pack also carrying the pinned
+(currently synced to catalogue epoch 38), with the CPU pack also carrying the pinned
 `llama-server` for photo descriptions built by `.github/workflows/factory-runtime.yml`.
 Every accelerated profile verifies the model bytes a session loads.
 
@@ -463,12 +463,12 @@ manifest beside the first. Both manifests of that pack name the accelerated
 profile's source, so the server's catalogue must have profiles for that source.
 The current one (`64eae8b8`) has been there since epoch 32: against a server
 older than that, neither manifest is known and that Mac has no AI processing
-until the server is updated. Epochs 33 to 37 added profiles only for the server's own
+until the server is updated. Epochs 33 to 38 added profiles only for the server's own
 AI build, so an epoch 32 server still knows the current runtimes.
 
 The release check is stricter and compares only epochs. Release the server first:
 a tagged release run stops in `prepare` with `catalogue_ahead_of_server` when
-`runtime/model-catalogue.json` (epoch 37 today) has a higher epoch than the
+`runtime/model-catalogue.json` (epoch 38 today) has a higher epoch than the
 catalogue in the latest published `frameleaf-v<version>` release of
 `Frameleaf/frameleaf-app`, unless `allow_unreleased_catalogue` is set.
 
@@ -481,8 +481,8 @@ replaces a newer active runtime. Epochs still go up with each release and are
 never reused for different bytes, so packs stay easy to tell apart.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
-pack was built with for a release or a draft. It is 25 (the 1.3.14
-release), so the next epoch to use is **26**. The factory workflow
+pack was built with for a release or a draft. It is 26 (the 1.4.0
+release), so the next epoch to use is **27**. The factory workflow
 has no default epoch: `epoch` must be given and must be above the record, and a
 tagged release refuses a pack whose epoch is not above it. Every platform of one
 release uses the same new epoch, in one factory run or several. After the
@@ -492,7 +492,7 @@ with the same epoch reached a draft or a tester needs the next epoch: raise the
 record first.
 
 ```sh
-gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=26 -f accelerated=default
+gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=27 -f accelerated=default
 ```
 
 The app installs the accelerated manifest in its own store and qualifies each
@@ -922,14 +922,14 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
    epoch than the latest `frameleaf-v<version>` server release (Desktop is
-   currently at epoch 37). The
+   currently at epoch 38). The
    release only refuses a catalogue ahead of the server; one behind it still
    fails the parity check above, so copy the server's catalogue first.
 3. **Merge everything that ships, including the version change**, to `main`.
    The commit to release is `<commit>`; `node tools/release_inputs.mjs v<version>`
    on it prints the tag.
 4. **Build the runtime packs** on `main`, at or before `<commit>`, with the next
-   epoch ([Runtime epoch](#runtime-epoch): 25), for every platform being
+   epoch ([Runtime epoch](#runtime-epoch): 27), for every platform being
    released. Separate runs per platform are fine; note each run id. A run is
    only accepted by the release when every platform in it succeeded, so build
    Intel by itself until it has succeeded once.
@@ -940,7 +940,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
 
    ```sh
    gh workflow run factory-runtime.yml --repo Frameleaf/frameleaf-desktop --ref main \
-     -f platforms=<platforms> -f epoch=25 -f accelerated=default
+     -f platforms=<platforms> -f epoch=27 -f accelerated=default
    ```
 
    With `accelerated=default` a `windows` or `linux` run also builds the CUDA and

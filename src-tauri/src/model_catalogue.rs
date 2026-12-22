@@ -2036,14 +2036,16 @@ mod tests {
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
                 .is_ok());
         }
-        // Epochs 33 to 37 (FL-2208, FL-2207, FL-2212, FL-2220, FL-2221): the server's own AI build
-        // again, 19 smart-search profiles each. No desktop runtime is built from these sources.
-        const SERVER_ONLY_SOURCES: [&str; 5] = [
+        // Epochs 33 to 38 (FL-2208, FL-2207, FL-2212, FL-2220, FL-2221, FL-2276): the server's own
+        // AI build again, 19 smart-search profiles each. No desktop runtime is built from these
+        // sources.
+        const SERVER_ONLY_SOURCES: [&str; 6] = [
             "5485717d8e1191260ee0b90eb29ac628d97fa36f",
             "ef88a7d78f77e21470ceab5ecef17ad9525439e8",
             "4bf4c47776a0e7a045f4d39a3c4229a96ef51b2a",
             "98f672e65a34ab38aefc0a186aa2d4882efe7032",
             "4c79a91b6302cc5c918d9a3da63c02186cea716c",
+            "53aab4832ed3549baf6cf3fdd405b891e5436576",
         ];
         assert_eq!(server_only.len(), 19 * SERVER_ONLY_SOURCES.len());
         for (index, profile) in server_only.iter().enumerate() {

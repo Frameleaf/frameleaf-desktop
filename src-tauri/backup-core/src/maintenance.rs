@@ -93,7 +93,12 @@ fn mark(
     let read = |id: &Id, missing: &mut Option<&mut BTreeSet<String>>| match repository.read_blob(id)
     {
         Ok(data) => Ok(Some(data)),
-        Err(Error::MissingBlob(_) | Error::Unseal) if missing.is_some() => {
+        Err(Error::MissingBlob(_)) if missing.is_some() => {
+            missing.as_mut().unwrap().insert(hex::encode(id));
+            Ok(None)
+        }
+        Err(error) if missing.is_some() => {
+            repository.assert_damage(error)?;
             missing.as_mut().unwrap().insert(hex::encode(id));
             Ok(None)
         }
@@ -156,8 +161,10 @@ pub fn verify(repository: &mut Repository, read_pack: Option<PackFilter>) -> Res
                 )?;
                 report.snapshots += 1;
             }
-            Err(Error::Unseal) => report.damaged_snapshots.push(key),
-            Err(error) => return Err(error),
+            Err(error) => {
+                repository.assert_damage(error)?;
+                report.damaged_snapshots.push(key);
+            }
         }
     }
     for id in &live {
@@ -198,7 +205,8 @@ pub fn verify(repository: &mut Repository, read_pack: Option<PackFilter>) -> Res
             }
             Ok(())
         })();
-        if whole.is_err() {
+        if let Err(error) = whole {
+            repository.assert_damage(error)?;
             report.damaged_packs.push(pack.clone());
         }
     }

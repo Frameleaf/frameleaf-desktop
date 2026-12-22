@@ -113,6 +113,7 @@ class HostManagerTests(unittest.TestCase):
         for name in ["frameleaf-release.cjs", "verify-release-bundle.cjs"]:
             (root / ".github" / name).write_text("module.exports = {};")
         (root / "cosign.pub").write_text("fixture public key")
+        (root / "cosign-previous.pub").write_text("fixture previous public key")
         (source / "package.json").write_text(
             json.dumps(
                 {
@@ -152,6 +153,7 @@ class HostManagerTests(unittest.TestCase):
                 "app/release-worker.cjs",
                 "app/media-copy.cjs",
                 "cosign.pub",
+                "cosign-previous.pub",
             ]:
                 self.assertTrue((output / name).is_file(), name)
             for name in ["src", "test", "package-lock.json"]:
@@ -160,6 +162,30 @@ class HostManagerTests(unittest.TestCase):
                 stage_manager(source, output, "a" * 40)
             with self.assertRaises(BuildError):
                 stage_manager(source, source / "nested", "a" * 40)
+
+    def test_stages_without_previous_cosign_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = self.fixture(root)
+            (root / "cosign-previous.pub").unlink()
+            output = root / "without-previous"
+            stage_manager(source, output, "a" * 40)
+            self.assertTrue((output / "cosign.pub").is_file())
+            self.assertFalse((output / "cosign-previous.pub").exists())
+
+    def test_rejects_symlink_previous_cosign_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = self.fixture(root)
+            (root / "cosign-previous.pub").unlink()
+            outside = root / "outside-key"
+            outside.write_text("outside")
+            try:
+                (root / "cosign-previous.pub").symlink_to(outside)
+            except OSError:
+                self.skipTest("symlink creation unavailable")
+            with self.assertRaises(BuildError):
+                stage_manager(source, root / "with-symlink", "a" * 40)
 
     def test_missing_ui_dependency_or_backend_cannot_be_packaged(self):
         for missing in [
