@@ -1377,6 +1377,20 @@ fn load_index_reads_indexes_oldest_first_so_newer_repaired_copy_wins() {
     let location = repository.index.get(&id).unwrap();
     assert_eq!(location.pack.as_ref(), new_pack.as_str());
     assert_eq!((location.offset, location.length), (12, 20));
+
+    // Reverse timestamps so the result depends on modification time regardless of lexical names.
+    {
+        let mut objects = store.objects.lock().unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        objects.get_mut(&old_index).unwrap().1 = t1;
+        objects.get_mut(&new_index).unwrap().1 = t0;
+    }
+
+    repository.load_index().unwrap();
+    let location = repository.index.get(&id).unwrap();
+    assert_eq!(location.pack.as_ref(), old_pack.as_str());
+    assert_eq!((location.offset, location.length), (0, 10));
 }
 
 #[test]
@@ -1439,4 +1453,93 @@ fn backup_skips_damaged_newest_snapshot_and_outage_is_not_treated_as_damage() {
             "unmounted",
         )))
         .is_err());
+}
+
+#[test]
+fn backup_reports_unread_paths_as_lost_when_a_newer_snapshot_was_skipped() {
+    struct UnreadableOverlay {
+        entries: Vec<SourceEntry>,
+        unreadable: Vec<String>,
+        contents: std::collections::HashMap<String, Vec<u8>>,
+    }
+    impl Source for UnreadableOverlay {
+        fn list(&self, path: &[String]) -> io::Result<Vec<SourceEntry>> {
+            assert!(path.is_empty());
+            Ok(self.entries.clone())
+        }
+        fn read<'a>(&'a self, path: &[String]) -> io::Result<Box<dyn io::Read + 'a>> {
+            let name = path.last().unwrap();
+            if self.unreadable.iter().any(|item| item == name) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"));
+            }
+            Ok(Box::new(self.contents[name].as_slice()))
+        }
+    }
+    let file_entry = |name: &str, data: &[u8]| SourceEntry {
+        name: name.into(),
+        kind: EntryType::File,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime: 1_700_000_000_000,
+        size: data.len() as u64,
+        target: None,
+        unreadable: None,
+        key: None,
+    };
+
+    // Empty history stays distinct: an unreadable file on the first backup is not reported as lost.
+    let empty_store = Arc::new(MemoryStore::new());
+    let mut empty_repo = Repository::init(empty_store, &ROOT_KEY, None, None).unwrap();
+    let first_only = UnreadableOverlay {
+        entries: vec![file_entry("only.txt", b"first")],
+        unreadable: vec!["only.txt".into()],
+        contents: std::collections::HashMap::new(),
+    };
+    let empty_result = backup(&mut empty_repo, &first_only, &options()).unwrap();
+    assert!(empty_result.lost.is_empty());
+
+    // Snapshot A holds `a.txt`; snapshot B adds `b.txt` and updates `a.txt`, then B is corrupted.
+    let store = Arc::new(MemoryStore::new());
+    let mut repository = Repository::init(store.clone(), &ROOT_KEY, None, None).unwrap();
+    let snap_a = UnreadableOverlay {
+        entries: vec![file_entry("a.txt", b"v1")],
+        unreadable: vec![],
+        contents: [("a.txt".into(), b"v1".to_vec())].into_iter().collect(),
+    };
+    let first = backup(&mut repository, &snap_a, &options()).unwrap();
+    let snap_b = UnreadableOverlay {
+        entries: vec![
+            file_entry("a.txt", b"v2-updated"),
+            file_entry("b.txt", b"from-b"),
+        ],
+        unreadable: vec![],
+        contents: [
+            ("a.txt".into(), b"v2-updated".to_vec()),
+            ("b.txt".into(), b"from-b".to_vec()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let second = backup(&mut repository, &snap_b, &options()).unwrap();
+    store
+        .objects
+        .lock()
+        .unwrap()
+        .get_mut(&second.key)
+        .unwrap()
+        .0[0] ^= 0xff;
+
+    // On the next backup, both `a.txt` (modified mtime/size vs A) and `b.txt` (absent from A) are unreadable.
+    let snap_c = UnreadableOverlay {
+        entries: vec![
+            file_entry("a.txt", b"v2-updated"),
+            file_entry("b.txt", b"from-b"),
+        ],
+        unreadable: vec!["a.txt".into(), "b.txt".into()],
+        contents: std::collections::HashMap::new(),
+    };
+    let third = backup(&mut repository, &snap_c, &options()).unwrap();
+    assert_eq!(third.snapshot.parent.as_deref(), Some(first.key.as_str()));
+    assert_eq!(third.lost, vec![vec!["a.txt"], vec!["b.txt"]]);
 }

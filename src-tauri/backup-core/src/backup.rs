@@ -85,6 +85,8 @@ struct Run<'a> {
     trees: PackWriter,
     problems: Vec<BackupProblem>,
     lost: Vec<Vec<String>>,
+    /// True when one or more damaged newest snapshots were skipped when choosing the parent.
+    history_incomplete: bool,
     stats: Stats,
     unchanged: u64,
 }
@@ -203,7 +205,7 @@ impl Run<'_> {
             }
             before => before.cloned(),
         };
-        if kept.is_none() && (before.is_some() || unknown) {
+        if (kept.is_none() && (before.is_some() || unknown)) || self.history_incomplete {
             self.lost.push(path.to_vec());
         }
         Ok(kept)
@@ -323,9 +325,12 @@ impl Run<'_> {
                 self.unread(path, error.to_string());
                 // A folder that can't be listed today keeps what it held in the last backup, instead of looking empty.
                 if let (Some(tree), Some(earlier)) = (before_tree, &earlier) {
+                    if self.history_incomplete {
+                        self.lost.push(path.to_vec());
+                    }
                     return Ok(Some(Run::totals(tree.to_string(), earlier)));
                 }
-                if unknown {
+                if unknown || self.history_incomplete {
                     self.lost.push(path.to_vec());
                 }
                 return Ok(None);
@@ -403,10 +408,15 @@ pub fn backup(
     check_snapshot_id(options.snapshot_id.as_deref())?;
     repository.load_index()?;
     // A damaged newest backup must not stop the new one that makes up for it.
+    let latest_key = repository
+        .list_snapshots()?
+        .last()
+        .map(|(key, _)| key.clone());
     let (parent_key, parent) = match repository.newest_snapshot()? {
         Some((key, snapshot)) => (Some(key), Some(snapshot)),
         None => (None, None),
     };
+    let history_incomplete = latest_key.is_some() && parent_key != latest_key;
     let target = options.pack_target.unwrap_or(PACK_TARGET);
     let max_chunk = repository.config.chunker.max;
     let mut run = Run {
@@ -417,6 +427,7 @@ pub fn backup(
         trees: PackWriter::new(target),
         problems: Vec::new(),
         lost: Vec::new(),
+        history_incomplete,
         stats: Stats::default(),
         unchanged: 0,
     };

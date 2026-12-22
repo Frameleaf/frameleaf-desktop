@@ -163,7 +163,7 @@ class HostManagerTests(unittest.TestCase):
             with self.assertRaises(BuildError):
                 stage_manager(source, source / "nested", "a" * 40)
 
-    def test_stages_without_previous_cosign_key_and_rejects_symlink_previous_key(self):
+    def test_stages_without_previous_cosign_key(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             source = self.fixture(root)
@@ -172,9 +172,18 @@ class HostManagerTests(unittest.TestCase):
             stage_manager(source, output, "a" * 40)
             self.assertTrue((output / "cosign.pub").is_file())
             self.assertFalse((output / "cosign-previous.pub").exists())
+
+    def test_rejects_symlink_previous_cosign_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = self.fixture(root)
+            (root / "cosign-previous.pub").unlink()
             outside = root / "outside-key"
             outside.write_text("outside")
-            (root / "cosign-previous.pub").symlink_to(outside)
+            try:
+                (root / "cosign-previous.pub").symlink_to(outside)
+            except OSError:
+                self.skipTest("symlink creation unavailable")
             with self.assertRaises(BuildError):
                 stage_manager(source, root / "with-symlink", "a" * 40)
 
