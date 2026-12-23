@@ -6,7 +6,7 @@ Frameleaf Desktop for Mac, Windows and Linux opens your photo library in its own
 
 [**Download Frameleaf Desktop**](https://github.com/Frameleaf/frameleaf-desktop/releases/latest) · [Take the tour](https://frameleaf.app/apps/desktop/) · [Install guide](https://frameleaf.app/docs/apps/desktop/#install) · [Get Frameleaf](https://frameleaf.app/)
 
-<p align="center"><img src="https://frameleaf.app/desktop/overview.webp" alt="Frameleaf Desktop on a Mac"></p>
+<p align="center"><img src="https://frameleaf.app/desktop/overview-mac-2026-12.webp" alt="Frameleaf Desktop on a Mac: Overview with the connected library, live AI throughput, items that need attention and library drive storage"></p>
 
 ## Choose how you use it
 
@@ -31,9 +31,9 @@ See your servers, their status and storage, AI processing, photo sources, Cloud 
 
 ### AI processing that stays out of your way
 
-Your computer helps with smart search, face recognition and text recognition. It runs one task at a time, only when plugged in, on an unmetered network and with enough free memory. Pause or stop it whenever you like. Server administrators decide which work goes to which computers.
+Your computer helps with smart search, face recognition and text recognition. It runs several tasks at once, only when plugged in, on an unmetered network and with enough free memory. Pause or stop it whenever you like. Server administrators decide which work goes to which computers.
 
-<p align="center"><img src="https://frameleaf.app/desktop/ai.webp" alt="AI processing: smart search, face recognition and text recognition ready on this Mac" width="80%"></p>
+<p align="center"><img src="https://frameleaf.app/desktop/ai-mac-2026-12.webp" alt="Frameleaf Desktop on a Mac: AI processing running 552 tasks a minute on Apple graphics, with a card for each kind of work" width="80%"></p>
 
 ### Bring in your folders
 
@@ -44,7 +44,7 @@ Copy OneDrive or local folders to your server. Preview a folder before you appro
 - Each action opens a preview for one folder or up to 100 files from the same folder. If Desktop is signed out, sign in to your library and send the selection again.
 
 <p align="center">
-  <img src="https://frameleaf.app/desktop/sources-preview.webp" alt="A OneDrive Pictures folder previewed before approval: 4,812 photo or video filenames found, nothing read or downloaded" width="49%">
+  <img src="https://frameleaf.app/desktop/sources-preview-2026-12.webp" alt="A OneDrive Pictures folder previewed before approval: 4,812 photo or video filenames found, nothing read or downloaded" width="49%">
   <img src="https://frameleaf.app/desktop/sources.webp" alt="Photo sources: a OneDrive Pictures folder copying to the server, 3,127 of 4,812 copies confirmed" width="49%">
 </p>
 
@@ -84,7 +84,7 @@ Menu bar and system tray access, Touch ID on Mac, a separate Photos window, conn
 | **Linux** | Ubuntu 24.04 or AppImage, Intel/AMD and ARM64 | `.deb` or `.AppImage` |
 
 <p align="center">
-  <img src="https://frameleaf.app/desktop/overview.webp" alt="Frameleaf Desktop on a Mac" width="32%">
+  <img src="https://frameleaf.app/desktop/overview-mac-2026-12.webp" alt="Frameleaf Desktop on a Mac" width="32%">
   <img src="https://frameleaf.app/desktop/overview-windows.webp" alt="Frameleaf Desktop on Windows" width="32%">
   <img src="https://frameleaf.app/desktop/overview-linux.webp" alt="Frameleaf Desktop on Linux" width="32%">
 </p>
