@@ -68,11 +68,32 @@ int main(void) {
             if (result) { CFRelease(result); result = NULL; }
             if (failed) NSLog(@"Legacy migration or noninteractive denial failed; status %d", (int)status);
         }
+        // One unlock per launch: a foreground read unlocks, and from then on unattended reads and
+        // writes of every sign-in succeed, including one an earlier version left in the login keychain.
+        if (!failed) {
+            NSData *renewed = [@"renewed" dataUsingEncoding:NSUTF8StringEncoding];
+            OSStatus status = frameleaf_keychain(FrameleafKeychainRead, login.UTF8String, true, 1, NULL, 0, &result);
+            if (status || ![(__bridge NSData *)result isEqual:fixture]) { NSLog(@"Foreground read did not unlock; status %d", (int)status); failed = 1; }
+            if (result) { CFRelease(result); result = NULL; }
+            for (NSString *account in @[login, oldLogin]) {
+                if (failed) break;
+                status = check(FrameleafKeychainRead, account, true, nil, &result);
+                if (status || ![(__bridge NSData *)result isEqual:fixture]) { NSLog(@"Unattended read after the unlock was refused; status %d", (int)status); failed = 1; }
+                if (result) { CFRelease(result); result = NULL; }
+            }
+            if (!failed && classic(oldLogin, nil) != errSecItemNotFound) { NSLog(@"Legacy sign-in was not moved after the unlock"); failed = 1; }
+            if (!failed) {
+                status = check(FrameleafKeychainWrite, login, true, renewed, NULL);
+                if (!status) status = check(FrameleafKeychainRead, login, true, nil, &result);
+                if (status || ![(__bridge NSData *)result isEqual:renewed]) { NSLog(@"Unattended renewal after the unlock failed; status %d", (int)status); failed = 1; }
+                if (result) { CFRelease(result); result = NULL; }
+            }
+        }
         for (NSString *account in @[worker, login, oldWorker, oldLogin]) {
             OSStatus status = check(FrameleafKeychainDelete, account, [account isEqual:login], nil, NULL);
             if (status && status != errSecItemNotFound) { NSLog(@"Synthetic credential cleanup failed; status %d", (int)status); failed = 1; }
         }
-        if (!failed) NSLog(@"Data Protection Keychain worker round trip and protected unattended refusal passed");
+        if (!failed) NSLog(@"Data Protection Keychain worker round trip, refusal before the unlock and unattended use after it passed");
         return failed;
     }
 }

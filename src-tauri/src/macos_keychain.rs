@@ -200,10 +200,11 @@ mod tests {
         });
     }
 
-    // The unlock is once per launch. With user presence on the items themselves, macOS asks again on
-    // every read and write and stops all background work when the Mac locks. Removed three times.
+    // With user presence on the items themselves, macOS asks again on every read and write and stops
+    // all background work when the Mac locks. Removed three times. The once-per-launch unlock itself
+    // needs a real keychain: tools/qualify_macos_keychain.m checks it on the signed build.
     #[test]
-    fn saved_sign_ins_unlock_once_per_launch() {
+    fn saved_sign_ins_have_no_access_control() {
         extern "C" {
             fn frameleaf_keychain_rechecks_presence() -> bool;
         }
