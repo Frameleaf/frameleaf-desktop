@@ -14,7 +14,7 @@ plutil -insert CFBundleIdentifier -string app.frameleaf.desktop "$contents/Info.
 plutil -insert CFBundlePackageType -string APPL "$contents/Info.plist"
 plutil -insert CFBundleExecutable -string keychain-qualification "$contents/Info.plist"
 plutil -insert CFBundleVersion -string 1 "$contents/Info.plist"
-xcrun clang -fobjc-arc -framework Foundation -framework Security -framework LocalAuthentication \
+xcrun clang -fobjc-arc -DFRAMELEAF_KEYCHAIN_QUALIFICATION -framework Foundation -framework Security -framework LocalAuthentication \
   tools/qualify_macos_keychain.m src-tauri/src/macos_keychain.m -o "$contents/MacOS/keychain-qualification"
 codesign --force --timestamp --options runtime --keychain "$RUNNER_TEMP/desktop-release.keychain-db" \
   --sign "$APPLE_SIGNING_IDENTITY" --entitlements "$test_dir/gui-entitlements.plist" "$probe"
