@@ -1040,22 +1040,28 @@ pub(crate) fn shared_cache(
     for (profile, cache) in profiles.iter().zip(caches) {
         let profile = &profile.0;
         profile.validate()?;
-        let prefix = PathBuf::from(
-            profile.spec["models"][0]["task"]
-                .as_str()
-                .ok_or_else(invalid)?,
-        )
-        .join(&profile.model_name);
+        let task = profile.spec["models"][0]["task"]
+            .as_str()
+            .ok_or_else(invalid)?;
+        let stored = PathBuf::from(task).join(&profile.model_name);
+        let mut places = vec![stored.clone()];
+        if task == "face-eye-score" {
+            // FD-118: a face task that asks for eye scores loads this model beside the face models.
+            places.push(PathBuf::from("facial-recognition").join(&profile.model_name));
+        }
         let (hashes, sizes) = profile.stored_artifacts()?;
         let receipt = serde_json::to_vec(&hashes).map_err(|_| invalid())?;
         let mut add = |name: &str, bytes: u64, hash: String| -> Result<(), String> {
-            let relative = prefix.join(name);
-            if let Some((_, old_bytes, old_hash)) = files.get(&relative) {
-                if *old_bytes != bytes || *old_hash != hash {
-                    return Err("worker_cache_conflict".into());
+            let source = cache.join(&stored).join(name);
+            for place in &places {
+                let relative = place.join(name);
+                if let Some((_, old_bytes, old_hash)) = files.get(&relative) {
+                    if *old_bytes != bytes || *old_hash != hash {
+                        return Err("worker_cache_conflict".into());
+                    }
+                } else {
+                    files.insert(relative, (source.clone(), bytes, hash.clone()));
                 }
-            } else {
-                files.insert(relative.clone(), (cache.join(relative), bytes, hash));
             }
             Ok(())
         };
@@ -1167,6 +1173,55 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[test]
+    fn the_eye_model_is_also_placed_beside_the_face_models() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("frameleaf-eye-set-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (mut profiles, mut caches) = (Vec::new(), Vec::new());
+        for workload in ["face", "face-eye-score"] {
+            let profile = built_in_catalogue()
+                .unwrap()
+                .iter()
+                .find(|profile| profile.workload == workload)
+                .unwrap()
+                .clone();
+            let cache = root.join(format!("source-{workload}"));
+            let task = profile.spec["models"][0]["task"].as_str().unwrap();
+            let model = cache.join(task).join(&profile.model_name);
+            let (hashes, sizes) = profile.stored_artifacts().unwrap();
+            for (name, bytes) in sizes {
+                let file = model.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                // Only sizes are checked here: an empty file of the right length.
+                let file = std::fs::File::create(file).unwrap();
+                file.set_len(bytes).unwrap();
+            }
+            std::fs::write(
+                model.join(".frameleaf-staged.json"),
+                serde_json::to_vec(&hashes).unwrap(),
+            )
+            .unwrap();
+            profiles.push(ApprovedProfile(profile));
+            caches.push(cache);
+        }
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let sets = root.join("sets");
+        let active = shared_cache(&profiles, &caches, &sets, &cancelled).unwrap();
+        // The runtime looks here for a face task that asks for eye scores, receipt included.
+        for task in ["face-eye-score", "facial-recognition"] {
+            let model = active.join(task).join("buffalo_l-landmarks");
+            assert!(model.join("landmarks/model.onnx").is_file(), "{task}");
+            assert!(model.join(".frameleaf-staged.json").is_file(), "{task}");
+        }
+        assert_eq!(
+            shared_cache(&profiles, &caches, &sets, &cancelled).unwrap(),
+            active
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn composes_distinct_revision_caches_without_replacing_weights_and_detects_tampering() {

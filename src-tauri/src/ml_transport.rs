@@ -1462,16 +1462,24 @@ impl WorkerTransport {
     /// Returns `Ok(true)` when accepted, `Err("server_http_404" | "server_http_405")` on older servers.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn register_ready(&self, model_keys: &[String]) -> Result<bool, String> {
-        self.register_ready_v3(model_keys, None, None, None).await
+        let missing = self.register_ready_v3(model_keys, None, None, None).await?;
+        Ok(missing.is_some())
     }
-
+    /// The models of `model_keys` the server did not grant (held back after failures, say), or
+    /// `None` when it did not accept the request.
     pub(crate) async fn register_ready_v3(
         &self,
         model_keys: &[String],
         _providers: Option<&[String]>,
         hardware_profile: Option<&DesktopHardwareProfile>,
         sleeping: Option<bool>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Vec<String>>, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Ready {
+            accepted: bool,
+            model_keys: Option<Vec<String>>,
+        }
         let protocol_v3 = self.2.load(Ordering::Acquire);
         let mut payload = serde_json::json!({ "modelKeys": model_keys });
         if protocol_v3 {
@@ -1495,7 +1503,13 @@ impl WorkerTransport {
                 true,
             )
             .await?;
-        Ok(worker_json::<Ack>(response, 65_536).await?.accepted)
+        let reply: Ready = worker_json(response, 65_536).await?;
+        // A server that does not say granted them all.
+        let missing = reply.model_keys.map_or_else(Vec::new, |granted| {
+            let held = |key: &&String| !granted.contains(key);
+            model_keys.iter().filter(held).cloned().collect()
+        });
+        Ok(reply.accepted.then_some(missing))
     }
 
     /// How many tasks wait for each of `model_keys` (FD-100), so a computer that holds only some of
