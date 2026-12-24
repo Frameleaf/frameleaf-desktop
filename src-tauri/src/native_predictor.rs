@@ -253,9 +253,10 @@ fn task_scoped(code: &str) -> bool {
             | "worker_text_invalid"
             | "worker_runtime_options_invalid"
             | "runtime_prediction_refused"
-            | "runtime_prediction_overloaded" // A status with no name the worker knows (a 4xx this app has never heard of, a 5xx from a
-                                              // busy server) while fetching, heartbeating or reporting one task says nothing about the
-                                              // session or the next task. A bare 401 or 403 is about who is asking, not about one task.
+            | "runtime_prediction_overloaded"
+            | "runtime_model_unavailable" // A status with no name the worker knows (a 4xx this app has never heard of, a 5xx from a
+                                          // busy server) while fetching, heartbeating or reporting one task says nothing about the
+                                          // session or the next task. A bare 401 or 403 is about who is asking, not about one task.
     ) || (code.starts_with("server_http_")
         && !matches!(code, "server_http_401" | "server_http_403"))
 }
@@ -267,7 +268,8 @@ fn server_unavailable(code: &str) -> bool {
 fn failure_report(code: &str) -> WorkerFailure {
     match code {
         // The lease is handed back unfinished: stop, pause, sign-out, quit, or a wait for power.
-        "worker_cancelled" => WorkerFailure::Cancelled,
+        // So is one a busy runtime did not take: nothing failed (FD-118).
+        "worker_cancelled" | "runtime_prediction_overloaded" => WorkerFailure::Cancelled,
         "worker_runtime_options_invalid" => WorkerFailure::InvalidRuntimeOptions,
         "worker_input_invalid"
         | "worker_input_too_large"
@@ -275,7 +277,7 @@ fn failure_report(code: &str) -> WorkerFailure {
         | "runtime_prediction_refused" => WorkerFailure::InputInvalid,
         "runtime_process_stopped"
         | "runtime_prediction_interrupted"
-        | "runtime_prediction_overloaded"
+        | "runtime_model_unavailable"
         | "runtime_not_ready" => WorkerFailure::ModelUnavailable,
         _ => WorkerFailure::InferenceFailed,
     }
@@ -2099,6 +2101,47 @@ struct LaneOutcome {
     outcome: Result<Value, String>,
 }
 
+/// The same face task without eye scores, when it asks for them.
+fn without_eye_scores(task: &DirectTask) -> Option<DirectTask> {
+    if !task.model_key.starts_with("face:") {
+        return None;
+    }
+    let mut plain = task.clone();
+    let options = plain.runtime_options.as_mut()?.as_object_mut()?;
+    let mut asked = false;
+    for name in ["computeEyeScore", "eyeScores"] {
+        asked |= options.remove(name) == Some(Value::Bool(true));
+    }
+    if let Some(recognition) = options
+        .get_mut("recognition")
+        .and_then(Value::as_object_mut)
+    {
+        asked |= recognition.remove("eyeScores") == Some(Value::Bool(true));
+    }
+    asked.then_some(plain)
+}
+/// Why the local runtime answered 503: every slot is taken (its own `ml_worker_busy`, or its web
+/// server's plain text), or it names a model it cannot load.
+async fn unavailable_reason(mut response: reqwest::Response) -> &'static str {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > 4096 {
+            break;
+        }
+    }
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(value)
+            if value["detail"]
+                .as_str()
+                .is_some_and(|why| why != "ml_worker_busy") =>
+        {
+            "runtime_model_unavailable"
+        }
+        _ => "runtime_prediction_overloaded",
+    }
+}
+
 /// Persistent keep-alive HTTP client bound to one local sidecar process lane.
 #[derive(Clone)]
 struct DirectLaneClient {
@@ -2140,7 +2183,27 @@ impl DirectLaneClient {
         }
         Ok(ready)
     }
+    /// FD-118: eye scores are an extra on a face task. Without their model the faces are still
+    /// found: the task is run again without them, and the server scores the eyes separately.
     async fn predict(
+        &self,
+        task: &DirectTask,
+        input: Vec<u8>,
+        duration: Duration,
+    ) -> Result<Value, String> {
+        let Some(plain) = without_eye_scores(task) else {
+            return self.predict_once(task, input, duration).await;
+        };
+        let began = Instant::now();
+        match self.predict_once(task, input.clone(), duration).await {
+            Err(code) if code == "runtime_model_unavailable" => {
+                let left = duration.saturating_sub(began.elapsed());
+                self.predict_once(&plain, input, left).await
+            }
+            result => result,
+        }
+    }
+    async fn predict_once(
         &self,
         task: &DirectTask,
         input: Vec<u8>,
@@ -2183,6 +2246,9 @@ impl DirectLaneClient {
         } else {
             4 * 1024 * 1024
         };
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(unavailable_reason(response).await.into());
+        }
         let value: Value = match transport::json_limit(response, limit).await {
             Ok(value) => value,
             Err(code)
@@ -2780,7 +2846,7 @@ impl DirectPredictor {
                                                 // and hand sibling leases back as `cancelled`.
                                                 let mut first_crash = None;
                                                 if matches!(report, WorkerFailure::ModelUnavailable)
-                                                    && code != "runtime_prediction_overloaded"
+                                                    && code != "runtime_model_unavailable"
                                                 {
                                                     if let Some(lock) =
                                                         task_lane_crash.get(lane_index)
@@ -3994,6 +4060,8 @@ mod tests {
         }
         for code in [
             "worker_cancelled",
+            // FD-118: a busy runtime is not a failing model.
+            "runtime_prediction_overloaded",
             "worker_input_invalid",
             "runtime_prediction_refused",
             "worker_lease_lost",
@@ -4006,6 +4074,8 @@ mod tests {
             ("worker_cancelled", "cancelled"),
             ("worker_input_invalid", "input-invalid"),
             ("runtime_prediction_refused", "input-invalid"),
+            ("runtime_prediction_overloaded", "cancelled"),
+            ("runtime_model_unavailable", "model-unavailable"),
             ("runtime_process_stopped", "model-unavailable"),
             ("runtime_prediction_interrupted", "model-unavailable"),
             ("worker_execution_deadline", "inference-failed"),
@@ -4530,6 +4600,71 @@ mod direct_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_face_task_runs_without_eye_scores_when_their_model_is_missing_and_busy_is_not_missing(
+    ) {
+        let (missing, busy) = (
+            r#"{"detail":"Model cache is absent, incomplete or changed"}"#,
+            r#"{"detail":"ml_worker_busy"}"#,
+        );
+        let faces = r#"{"facial-recognition":[]}"#;
+        for (key, replies, expected) in [
+            ("face:a", vec![(503, missing), (200, faces)], Ok(())),
+            (
+                "face:a",
+                vec![(503, missing), (503, missing)],
+                Err("runtime_model_unavailable"),
+            ),
+            (
+                "face:a",
+                vec![(503, busy)],
+                Err("runtime_prediction_overloaded"),
+            ),
+            // The web server's own refusal is plain text.
+            (
+                "face:a",
+                vec![(503, "Service Unavailable")],
+                Err("runtime_prediction_overloaded"),
+            ),
+            // Eye scores alone are the whole task: nothing is left to run without them.
+            (
+                "face-eye-score:a",
+                vec![(503, missing)],
+                Err("runtime_model_unavailable"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let served = replies.clone();
+            let server = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                for (status, body) in served {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let (_, _, request) = read_http_request(&mut stream).unwrap();
+                    asked.push(String::from_utf8_lossy(&request).contains("\"eyeScores\":true"));
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                asked
+            });
+            let mut task = sample_direct_task("eyes");
+            task.model_key = key.into();
+            task.runtime_options =
+                Some(json!({"minScore": 0.7, "recognition": {"eyeScores": true}}));
+            let client = DirectLaneClient::new(port, "a".repeat(64)).unwrap();
+            let result = client
+                .predict(&task, b"input".to_vec(), Duration::from_secs(5))
+                .await;
+            assert_eq!(result.map(|_| ()), expected.map_err(str::to_owned), "{key}");
+            let asked = server.join().unwrap();
+            assert!(asked[0]);
+            assert!(asked[1..].iter().all(|eyes| !eyes));
+        }
+    }
     fn sample_direct_task(id: &str) -> DirectTask {
         let now = OffsetDateTime::now_utc();
         let expires = (now + time::Duration::seconds(60))

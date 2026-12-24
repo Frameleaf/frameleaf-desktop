@@ -2038,7 +2038,56 @@ struct ServerLimits {
     checked: std::time::Instant,
     limits: std::collections::BTreeMap<String, u32>,
 }
+/// The server's hold on a model it withdrew lasts five minutes.
+const GRANT_HOLD: Duration = Duration::from_secs(5 * 60 + 30);
+/// FD-118: when to offer the ready models again. The server withdraws a model after failed tasks
+/// and leases nothing for it until it is offered after the hold; nothing tells this computer.
+/// Holds the first and the latest sign that a model may be gone since they were last offered.
+#[derive(Default)]
+struct Regrant(Option<(std::time::Instant, std::time::Instant)>);
+impl Regrant {
+    /// A model was not granted, or a task failed in a way the server counts against its model.
+    fn doubt(&mut self, now: std::time::Instant) {
+        self.0 = Some((self.0.map_or(now, |(first, _)| first), now));
+    }
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.0
+            .is_some_and(|(first, _)| now.duration_since(first) >= GRANT_HOLD)
+    }
+    /// The models are being offered now. What failed within the hold may still be held back.
+    fn offered(&mut self, now: std::time::Instant) {
+        self.0 = self
+            .0
+            .filter(|(_, last)| now.duration_since(*last) < GRANT_HOLD)
+            .map(|(_, last)| (last, last));
+    }
+}
+#[derive(Clone, Default)]
+struct ReadyOffer {
+    model_keys: Vec<String>,
+    providers: Vec<String>,
+    hardware: Option<crate::hardware_profile::DesktopHardwareProfile>,
+    regrant: Arc<Mutex<Regrant>>,
+}
+impl ReadyOffer {
+    async fn again(&self, worker: &crate::ml_transport::WorkerTransport) {
+        let now = std::time::Instant::now();
+        self.regrant.lock().unwrap().offered(now);
+        let missing = worker
+            .register_ready_v3(
+                &self.model_keys,
+                Some(&self.providers),
+                self.hardware.as_ref(),
+                None,
+            )
+            .await;
+        if !matches!(missing, Ok(Some(ref missing)) if missing.is_empty()) {
+            self.regrant.lock().unwrap().doubt(now);
+        }
+    }
+}
 struct DirectWatchConfig {
+    ready_offer: ReadyOffer,
     progress: Progress,
     worker: Arc<crate::ml_transport::WorkerTransport>,
     fetched: Arc<AtomicBool>,
@@ -2128,6 +2177,7 @@ impl DirectWatch {
         let gpu_only = config.gpu_only;
         let on_limits = config.on_limits;
         let sample_fast = config.sample_fast;
+        let ready_offer = config.ready_offer;
         let mut watch_stop_rx = watcher_stop_rx;
         let watcher = tokio::spawn(async move {
             loop {
@@ -2226,6 +2276,20 @@ impl DirectWatch {
                         }
                         server_limits.lock().unwrap().limits = limits;
                         on_limits();
+                    }
+                }
+                let now = std::time::Instant::now();
+                if !watch_progress.user_paused.load(Ordering::Acquire)
+                    && ready_offer.regrant.lock().unwrap().due(now)
+                {
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut watch_stop_rx) => break,
+                        _ = wait_cancelled(&watch_progress) => {
+                            let _ = watch_tx.send(true);
+                            break;
+                        }
+                        () = ready_offer.again(&watch_worker) => {}
                     }
                 }
                 tokio::select! {
@@ -4257,14 +4321,25 @@ async fn serve(
             providers.clone(),
             hardware_profile.runtime_epoch,
         );
+        let ready_offer = ReadyOffer {
+            model_keys: model_keys.clone(),
+            providers: providers.clone(),
+            hardware: Some(ready_profile.clone()),
+            regrant: Default::default(),
+        };
         match cancellable(
             worker.register_ready_v3(&model_keys, Some(&providers), Some(&ready_profile), None),
             &progress.cancelled,
         )
         .await
         {
-            Ok(true) => {}
-            Ok(false) => return Err("worker_models_unavailable".into()),
+            Ok(Some(missing)) => {
+                if !missing.is_empty() {
+                    let mut regrant = ready_offer.regrant.lock().unwrap();
+                    regrant.doubt(std::time::Instant::now());
+                }
+            }
+            Ok(None) => return Err("worker_models_unavailable".into()),
             Err(code) if matches!(code.as_str(), "server_http_404" | "server_http_405") => {
                 break 'direct;
             }
@@ -4525,6 +4600,7 @@ async fn serve(
                 }
             };
             let watch = DirectWatch::spawn(DirectWatchConfig {
+                ready_offer: ready_offer.clone(),
                 progress: progress.clone(),
                 worker: worker.clone(),
                 fetched: fetched.clone(),
@@ -4691,6 +4767,7 @@ async fn serve(
             let completed_accel = accelerated_models.clone();
             let dropped_trouble = direct_trouble.clone();
             let dropped_accel = accelerated_models.clone();
+            let dropped_regrant = ready_offer.regrant.clone();
             progress.set("working", None);
             predictor.set_turn((waves.len() > 1).then(|| {
                 wave_turn(
@@ -4734,6 +4811,10 @@ async fn serve(
                             }
                         }),
                         on_dropped: Arc::new(move |model_key, code| {
+                            if crate::native_predictor::counts_against_grant(code) {
+                                let now = std::time::Instant::now();
+                                dropped_regrant.lock().unwrap().doubt(now);
+                            }
                             let on_accel = dropped_accel.contains(model_key);
                             let mut state = dropped_trouble.lock().unwrap();
                             state.trouble.refused(on_accel);
@@ -9399,6 +9480,95 @@ mod tests {
         assert_eq!(desc_row.device_total_memory_bytes, Some(tight_system_ram));
     }
 
+    #[test]
+    fn models_are_offered_again_once_the_servers_hold_has_passed() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut regrant = Regrant::default();
+        assert!(!regrant.due(at(10_000)));
+        regrant.doubt(at(0));
+        regrant.doubt(at(300));
+        assert!(!regrant.due(at(329)));
+        // Later failures do not put it off.
+        assert!(regrant.due(at(330)));
+        // The failure at 300 may have begun a hold that has not passed yet: once more.
+        regrant.offered(at(330));
+        assert!(!regrant.due(at(629)));
+        assert!(regrant.due(at(630)));
+        regrant.offered(at(630));
+        assert!(!regrant.due(at(10_000)));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_model_is_offered_again_while_the_others_stay_loaded() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut chunk = [0u8; 4096];
+            while !request.contains("face:a") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0);
+                request.push_str(&String::from_utf8_lossy(&chunk[..read]));
+            }
+            let reply = r#"{"accepted":true,"modelKeys":["clip:a","face:a"]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            asked_tx.send(request).unwrap();
+        });
+        let long_ago = std::time::Instant::now()
+            .checked_sub(GRANT_HOLD + Duration::from_secs(1))
+            .unwrap();
+        let regrant = Arc::new(Mutex::new(Regrant(Some((long_ago, long_ago)))));
+        let watch = DirectWatch::spawn(DirectWatchConfig {
+            ready_offer: ReadyOffer {
+                model_keys: vec!["clip:a".into(), "face:a".into()],
+                regrant: regrant.clone(),
+                ..Default::default()
+            },
+            progress: quiet(),
+            worker: Arc::new(crate::ml_transport::WorkerTransport::test_direct(
+                &format!("http://{addr}/"),
+                true,
+            )),
+            fetched: Arc::new(AtomicBool::new(false)),
+            rest_ends: None,
+            source: "a".repeat(40),
+            provider: "CPUExecutionProvider".into(),
+            signature: Vec::new(),
+            hardware_profile: None,
+            model_recheck: Duration::from_secs(600),
+            server_limits: server_limits(),
+            gpu_only: Vec::new(),
+            on_limits: Arc::new(|| {}),
+            sample_fast: || crate::resource_policy::Snapshot {
+                external_power: Some(true),
+                unmetered: Some(true),
+                available_memory: None,
+            },
+        });
+        let request =
+            tokio::task::spawn_blocking(move || asked_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("the models were not offered again");
+        assert!(request.contains("api/desktop/worker/ready"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Granted: nothing more to ask for, and nothing was restarted.
+        assert!(regrant.lock().unwrap().0.is_none());
+        let (reason, restart) = watch.finish().await;
+        assert!(reason.is_none() && !restart);
+    }
+
     fn server_limits() -> Arc<Mutex<ServerLimits>> {
         Arc::new(Mutex::new(ServerLimits {
             checked: std::time::Instant::now(),
@@ -9443,6 +9613,7 @@ mod tests {
         let followed = Arc::new(tokio::sync::Notify::new());
         let follow = followed.clone();
         let watch = DirectWatch::spawn(DirectWatchConfig {
+            ready_offer: Default::default(),
             progress: quiet(),
             worker: Arc::new(crate::ml_transport::WorkerTransport::test_direct(
                 &format!("http://{addr}/"),
@@ -9522,6 +9693,7 @@ mod tests {
             true,
         ));
         let watch = DirectWatch::spawn(DirectWatchConfig {
+            ready_offer: Default::default(),
             progress: progress.clone(),
             worker,
             fetched: Arc::new(AtomicBool::new(false)),
@@ -9566,6 +9738,7 @@ mod tests {
             true,
         ));
         let watch2 = DirectWatch::spawn(DirectWatchConfig {
+            ready_offer: Default::default(),
             progress: progress2.clone(),
             worker: worker2,
             fetched: Arc::new(AtomicBool::new(false)),

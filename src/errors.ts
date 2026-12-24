@@ -424,6 +424,7 @@ const families: readonly (readonly [WorkerReason | '', string, string])[] = [
   ['', 'The AI runtime returned a result Frameleaf could not use, so the task went back to your server.', 'runtime_prediction_invalid'],
   ['', 'The AI model could not process one item, so it went back to your server. Other items continue.', 'runtime_prediction_refused'],
   ['', 'The AI runtime was busy and returned the task to your server. Other items continue.', 'runtime_prediction_overloaded'],
+  ['', 'The AI runtime could not load a model one task needs, so the task went back to your server.', 'runtime_model_unavailable'],
   ['', 'Your server asked for video settings this computer does not accept, so the video went back to your server. Other videos continue.', 'transcode_options_refused'],
   ['', 'This computer’s graphics card could not convert the video, so it went back to your server.', 'hardware_encode_failed'],
   ['', 'Video conversion could not start on this computer, so the video went back to your server.', 'transcode_launch_failed'],

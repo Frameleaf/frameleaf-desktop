@@ -1266,7 +1266,8 @@ async fn protocol_v3_negotiation_and_result_envelopes_work_end_to_end() {
             Some(true),
         )
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
 
     // Strict `DirectTask` claim via `claim_batch_tracked` with stripped configJson & top-level v3 fields.
     server.queue(&device, 1);
