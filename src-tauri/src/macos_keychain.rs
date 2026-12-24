@@ -30,12 +30,12 @@ extern "C" {
 
 const INTERACTION_NOT_ALLOWED: i32 = -25308; // errSecInteractionNotAllowed: the screen is locked
 
-// The process reads user-presence items silently once its context is authorised. macOS can still refuse
-// that context while the screen is locked or asleep, so keep the bytes this process has already
-// authorised for the rest of the open session. Unconfirmed writes never enter the cache until Read
-// or Confirm succeeds with user presence; already-authorised items stay updated on write (e.g.
-// background token refreshes) so one Touch ID per open keeps desktop authenticated across sleep.
-// Note: process memory only, cleared on delete; same reach the authorised context already has.
+// Sign-ins are unlocked once per launch (macos_keychain.m) and stay unlocked until Frameleaf quits.
+// An item an earlier version saved can still be refused by macOS until it has been moved, so the bytes
+// this process has already unlocked are kept for the rest of the launch. Unconfirmed writes never
+// enter the cache until Read or Confirm succeeds; unlocked items stay updated on write (e.g.
+// background token refreshes).
+// Note: process memory only, cleared on delete.
 type Kept = BTreeMap<String, Zeroizing<Vec<u8>>>;
 static UNLOCKED: Mutex<Kept> = Mutex::new(BTreeMap::new());
 fn keep(kept: &mut Kept, account: &str, bytes: Option<&[u8]>) {
@@ -198,6 +198,20 @@ mod tests {
         assert_eq!(used, unsafe {
             kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         });
+    }
+
+    // The unlock is once per launch. With user presence on the items themselves, macOS asks again on
+    // every read and write and stops all background work when the Mac locks. Removed three times.
+    #[test]
+    fn saved_sign_ins_unlock_once_per_launch() {
+        extern "C" {
+            fn frameleaf_keychain_rechecks_presence() -> bool;
+        }
+        assert!(!unsafe { frameleaf_keychain_rechecks_presence() });
+        assert!(
+            !include_str!("macos_keychain.m").contains("SecAccessControlCreate"),
+            "saved sign-ins must not carry an access control: it ends the session when the Mac locks"
+        );
     }
 
     #[test]
