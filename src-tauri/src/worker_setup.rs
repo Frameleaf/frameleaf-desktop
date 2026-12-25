@@ -770,8 +770,8 @@ fn fits_beside_export(
 }
 
 /// FD-100: which workloads are loaded together, in the order the server offered them. All of
-/// them when they fit; otherwise two at a time where two fit, else one, each set put away before
-/// the next is loaded.
+/// them when they fit; otherwise as many as fit in each set, each set put away before the next is
+/// loaded. Every change of set starts the runtime again, so there are as few sets as possible.
 fn memory_waves(needs: &[(bool, u64, Option<u64>)]) -> Vec<Vec<usize>> {
     if fits_together(needs) {
         return vec![(0..needs.len()).collect()];
@@ -779,14 +779,16 @@ fn memory_waves(needs: &[(bool, u64, Option<u64>)]) -> Vec<Vec<usize>> {
     let mut left: Vec<usize> = (0..needs.len()).collect();
     let mut waves = Vec::new();
     while !left.is_empty() {
-        let first = left.remove(0);
-        let partner = left
-            .iter()
-            .position(|&other| fits_together(&[needs[first], needs[other]]));
-        waves.push(match partner {
-            Some(at) => vec![first, left.remove(at)],
-            None => vec![first],
+        let mut set = vec![left.remove(0)];
+        left.retain(|&other| {
+            let together: Vec<_> = set.iter().chain([&other]).map(|&at| needs[at]).collect();
+            let fits = fits_together(&together);
+            if fits {
+                set.push(other);
+            }
+            !fits
         });
+        waves.push(set);
     }
     waves
 }
@@ -822,10 +824,11 @@ fn waves_with_work(
         .map(|set| {
             set.iter().flat_map(|&index| &groups[index]).any(|profile| {
                 pending.is_none_or(|pending| {
+                    // Left out of an answer that has others: the server is not giving it work now.
                     pending.is_empty()
                         || pending
                             .get(profile.model_key())
-                            .is_none_or(|&count| count > 0)
+                            .is_some_and(|&count| count > 0)
                 })
             })
         })
@@ -874,8 +877,7 @@ fn others_waiting(
     match answer {
         Ok(pending) => {
             failures.store(0, Relaxed);
-            // An empty map means an older server did not report counts for unregistered waves;
-            // allow wave rotation (bounded by `idle_claims`).
+            // An older server may count nothing: take turns anyway (bounded by `idle_claims`).
             pending.is_empty() || pending.values().any(|&count| count > 0)
         }
         Err(code) => {
@@ -4340,28 +4342,17 @@ async fn serve(
                 wave = next_wave(&has_work, waves.len() - 1);
             }
         }
-        let initial_ready_keys: Vec<String> = if waves.len() > 1 {
-            waves[wave]
-                .iter()
-                .flat_map(|&index| direct_groups[index].iter())
-                .map(|profile| profile.model_key().to_owned())
-                .collect()
-        } else {
-            model_keys.clone()
-        };
-        let mut ready_offer = ReadyOffer {
-            model_keys: initial_ready_keys.clone(),
+        // Every model this computer can run is offered, loaded or not: work for a set that is not
+        // loaded waits on the server until its turn. Work for a model nobody offers goes elsewhere,
+        // or fails where nothing else can run it.
+        let ready_offer = ReadyOffer {
+            model_keys: model_keys.clone(),
             providers: providers.clone(),
             hardware: Some(ready_profile.clone()),
             regrant: Default::default(),
         };
         match cancellable(
-            worker.register_ready_v3(
-                &initial_ready_keys,
-                Some(&providers),
-                Some(&ready_profile),
-                None,
-            ),
+            worker.register_ready_v3(&model_keys, Some(&providers), Some(&ready_profile), None),
             &progress.cancelled,
         )
         .await
@@ -4379,11 +4370,8 @@ async fn serve(
             Err(code) => return Err(code),
         }
         if worker.is_protocol_v3().await {
-            let _ = worker
-                .resume(Some(&initial_ready_keys), Some(&ready_profile))
-                .await;
+            let _ = worker.resume(Some(&model_keys), Some(&ready_profile)).await;
         }
-        let mut registered_keys = initial_ready_keys;
         let combined = paths.data.join("model-sets");
         let cancelled = progress.cancelled.clone();
         let cache = tauri::async_runtime::spawn_blocking(move || {
@@ -4485,36 +4473,6 @@ async fn serve(
                 .flatten()
                 .map(|profile| profile.model_key().to_owned())
                 .collect();
-            if waves.len() > 1 && wave_keys != registered_keys {
-                ready_offer.model_keys = wave_keys.clone();
-                match cancellable(
-                    worker.register_ready_v3(
-                        &wave_keys,
-                        Some(&providers),
-                        Some(&ready_profile),
-                        None,
-                    ),
-                    &progress.cancelled,
-                )
-                .await
-                {
-                    Ok(Some(missing)) => {
-                        if !missing.is_empty() {
-                            ready_offer
-                                .regrant
-                                .lock()
-                                .unwrap()
-                                .doubt(std::time::Instant::now());
-                        }
-                        registered_keys = wave_keys.clone();
-                    }
-                    Ok(None) => return Err("worker_models_unavailable".into()),
-                    Err(code) if matches!(code.as_str(), "server_http_404" | "server_http_405") => {
-                        break 'direct;
-                    }
-                    Err(code) => return Err(code),
-                }
-            }
             // Only the loaded models count towards how many tasks run at once.
             let ready: std::collections::BTreeSet<String> = wave_keys
                 .iter()
@@ -8259,7 +8217,7 @@ mod tests {
         assert!(!others_waiting(failed(), &failures));
         assert!(!others_waiting(count(0), &failures)); // an answer starts the count again
         assert!(others_waiting(count(1), &failures));
-        // An empty pending map (older server with wave-scoped readiness) still allows rotation.
+        // An older server that counts nothing still lets them take turns.
         assert!(others_waiting(
             Ok(std::collections::BTreeMap::new()),
             &failures
@@ -8301,20 +8259,27 @@ mod tests {
             memory_waves(&[card(4), card(2), ram(8)]),
             vec![vec![0, 1, 2]]
         );
-        // A 12 GB card: CLIP (4) + faces (2) fit beside each other, the 12 GB describer alone.
-        // Work on the processor's memory pairs with work on the card.
+        // A 12 GB card: CLIP (4), faces (2) and 6 more fit beside each other, the 12 GB describer
+        // alone. Work on the processor's memory is counted apart from work on the card.
         assert_eq!(
             memory_waves(&[card(12), card(4), card(2), card(6)]),
-            vec![vec![0], vec![1, 2], vec![3]]
+            vec![vec![0], vec![1, 2, 3]]
         );
         assert_eq!(
             memory_waves(&[card(12), ram(16), card(8)]),
             vec![vec![0, 1], vec![2]]
         );
-        // Never more than two at once when they do not all fit.
+        // As many as fit in each set: every change of set starts the runtime again.
         assert_eq!(
             memory_waves(&[card(4), card(4), card(4), card(4)]),
-            vec![vec![0, 1], vec![2, 3]]
+            vec![vec![0, 1, 2], vec![3]]
+        );
+        // A 32 GB Mac with nine kinds of work: two sets, with search, faces and descriptions
+        // together in the first.
+        let mac = |need: u64| (false, need * GB, Some(22 * GB));
+        assert_eq!(
+            memory_waves(&[4, 2, 2, 12, 8, 6, 3, 1, 2].map(mac)),
+            vec![vec![0, 1, 2, 3, 7], vec![4, 5, 6, 8]]
         );
         // An unknown budget never holds work back.
         assert_eq!(
