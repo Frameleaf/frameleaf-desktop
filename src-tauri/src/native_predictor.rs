@@ -3177,7 +3177,9 @@ impl DirectPredictor {
                         stop_notify.notify_waiters();
                         break;
                     }
-                    empty_claims = empty_claims.saturating_add(1);
+                    if claim_keys.len() == model_keys.len() {
+                        empty_claims = empty_claims.saturating_add(1);
+                    }
                     if let Some(turn) = &turn {
                         // Out of work: give way now if other models have some, else ask again
                         // after a while.

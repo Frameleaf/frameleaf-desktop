@@ -825,7 +825,7 @@ fn waves_with_work(
                     pending.is_empty()
                         || pending
                             .get(profile.model_key())
-                            .is_some_and(|&count| count > 0)
+                            .is_none_or(|&count| count > 0)
                 })
             })
         })
@@ -4818,87 +4818,106 @@ async fn serve(
             let dropped_trouble = direct_trouble.clone();
             let dropped_accel = accelerated_models.clone();
             let dropped_regrant = ready_offer.regrant.clone();
+            let mut resume_interrupted = false;
             if waves.len() > 1 && worker.is_protocol_v3().await {
-                // Wake deferred server jobs for this wave right as the runtime becomes warm.
-                let _ = worker.resume(Some(&wave_keys), Some(&ready_profile)).await;
+                // Wake deferred server jobs for this wave right as the runtime becomes warm,
+                // while staying immediately interruptible on cancel or pause.
+                let mut resume_cancel = watch.cancel_rx.clone();
+                let mut resume_pause = watch.pause_rx.clone();
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut resume_cancel) => {
+                        resume_interrupted = true;
+                    }
+                    _ = wait_watch_true(&mut resume_pause) => {
+                        resume_interrupted = true;
+                    }
+                    _ = worker.resume(Some(&wave_keys), Some(&ready_profile)) => {}
+                }
             }
-            progress.set("working", None);
-            predictor.set_turn((waves.len() > 1).then(|| {
-                wave_turn(
-                    worker.clone(),
-                    model_keys
-                        .iter()
-                        .filter(|key| !wave_keys.contains(key))
-                        .cloned()
-                        .collect(),
-                    idle_claims(sets_without_a_task, waves.len()),
-                )
-            }));
             let completed_before = progress.completed_tasks();
-            let run_result = predictor
-                .run_pipelined(
-                    worker.clone(),
-                    wave_keys.clone(),
-                    live_at_once,
-                    watch.cancel_rx.clone(),
-                    watch.pause_rx.clone(),
-                    crate::native_predictor::DirectHooks {
-                        on_state: Arc::new(move |state| state_progress.set(state, None)),
-                        on_activity: Arc::new(move |workload| activity_progress.active(workload)),
-                        on_running: Arc::new(move |count| running_progress.running(count)),
-                        on_completed: Arc::new(move |model_key, took| {
-                            completed_progress.completed(Some(took));
-                            if completed_llama.contains(model_key) {
-                                completed_refusals
-                                    .lock()
-                                    .unwrap()
-                                    .insert(model_key.to_owned(), LLAMA_WORKS);
-                            }
-                            let on_accel = completed_accel.contains(model_key);
-                            let mut state = completed_trouble.lock().unwrap();
-                            state.refused_in_a_row = 0;
-                            let (clean, well) = state.trouble.completed(on_accel);
-                            state.recovered |= well;
-                            if clean && completed_progress.capacity_ceiling().is_some() {
-                                completed_progress.raise_capacity();
-                                follow_limits();
-                            }
-                        }),
-                        on_dropped: Arc::new(move |model_key, code| {
-                            if crate::native_predictor::may_withdraw_grant(code) {
-                                let now = std::time::Instant::now();
-                                dropped_regrant.lock().unwrap().doubt(now);
-                            }
-                            let on_accel = dropped_accel.contains(model_key);
-                            let mut state = dropped_trouble.lock().unwrap();
-                            state.trouble.refused(on_accel);
-                            state.dropped = Some(code.to_owned());
-                            if dropped_llama.contains(model_key)
-                                && llama_cannot_run(
-                                    &mut dropped_refusals.lock().unwrap(),
-                                    model_key,
-                                    code,
-                                )
-                            {
-                                state.unusable = model_key.split(':').next().map(str::to_owned);
-                                let _ = give_up.send(true);
-                            }
-                            state.refused_in_a_row = match code {
-                                "runtime_prediction_refused" => state.refused_in_a_row + 1,
-                                _ => 0,
-                            };
-                            let _following = dropped_limits.lock().unwrap();
-                            let current = dropped_at_once.load(Ordering::Acquire) as u32;
-                            if state.refused_in_a_row >= 2 && current > 1 {
+            let run_result = if resume_interrupted {
+                Ok(())
+            } else {
+                progress.set("working", None);
+                predictor.set_turn((waves.len() > 1).then(|| {
+                    wave_turn(
+                        worker.clone(),
+                        model_keys
+                            .iter()
+                            .filter(|key| !wave_keys.contains(key))
+                            .cloned()
+                            .collect(),
+                        idle_claims(sets_without_a_task, waves.len()),
+                    )
+                }));
+                predictor
+                    .run_pipelined(
+                        worker.clone(),
+                        wave_keys.clone(),
+                        live_at_once,
+                        watch.cancel_rx.clone(),
+                        watch.pause_rx.clone(),
+                        crate::native_predictor::DirectHooks {
+                            on_state: Arc::new(move |state| state_progress.set(state, None)),
+                            on_activity: Arc::new(move |workload| {
+                                activity_progress.active(workload)
+                            }),
+                            on_running: Arc::new(move |count| running_progress.running(count)),
+                            on_completed: Arc::new(move |model_key, took| {
+                                completed_progress.completed(Some(took));
+                                if completed_llama.contains(model_key) {
+                                    completed_refusals
+                                        .lock()
+                                        .unwrap()
+                                        .insert(model_key.to_owned(), LLAMA_WORKS);
+                                }
+                                let on_accel = completed_accel.contains(model_key);
+                                let mut state = completed_trouble.lock().unwrap();
                                 state.refused_in_a_row = 0;
-                                let fewer = (current / 2).max(1);
-                                dropped_at_once.store(fewer as usize, Ordering::Release);
-                                dropped_progress.lower_capacity(fewer);
-                            }
-                        }),
-                    },
-                )
-                .await;
+                                let (clean, well) = state.trouble.completed(on_accel);
+                                state.recovered |= well;
+                                if clean && completed_progress.capacity_ceiling().is_some() {
+                                    completed_progress.raise_capacity();
+                                    follow_limits();
+                                }
+                            }),
+                            on_dropped: Arc::new(move |model_key, code| {
+                                if crate::native_predictor::may_withdraw_grant(code) {
+                                    let now = std::time::Instant::now();
+                                    dropped_regrant.lock().unwrap().doubt(now);
+                                }
+                                let on_accel = dropped_accel.contains(model_key);
+                                let mut state = dropped_trouble.lock().unwrap();
+                                state.trouble.refused(on_accel);
+                                state.dropped = Some(code.to_owned());
+                                if dropped_llama.contains(model_key)
+                                    && llama_cannot_run(
+                                        &mut dropped_refusals.lock().unwrap(),
+                                        model_key,
+                                        code,
+                                    )
+                                {
+                                    state.unusable = model_key.split(':').next().map(str::to_owned);
+                                    let _ = give_up.send(true);
+                                }
+                                state.refused_in_a_row = match code {
+                                    "runtime_prediction_refused" => state.refused_in_a_row + 1,
+                                    _ => 0,
+                                };
+                                let _following = dropped_limits.lock().unwrap();
+                                let current = dropped_at_once.load(Ordering::Acquire) as u32;
+                                if state.refused_in_a_row >= 2 && current > 1 {
+                                    state.refused_in_a_row = 0;
+                                    let fewer = (current / 2).max(1);
+                                    dropped_at_once.store(fewer as usize, Ordering::Release);
+                                    dropped_progress.lower_capacity(fewer);
+                                }
+                            }),
+                        },
+                    )
+                    .await
+            };
             let (stop_reason, restart_models) = watch.finish().await;
             let turn_ended = predictor.turn_ended();
             let (exit_report, failed_lane, in_hand_at_crash) =
