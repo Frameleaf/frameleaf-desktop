@@ -4819,9 +4819,10 @@ async fn serve(
             let dropped_accel = accelerated_models.clone();
             let dropped_regrant = ready_offer.regrant.clone();
             let mut resume_interrupted = false;
-            if waves.len() > 1 && worker.is_protocol_v3().await {
-                // Wake deferred server jobs for this wave right as the runtime becomes warm,
-                // while staying immediately interruptible on cancel or pause.
+            if worker.is_protocol_v3().await {
+                // Wake deferred server jobs for this wave right as the runtime becomes warm
+                // (including single-wave machines where CoreML/runtime startup exceeds the server's
+                // unclaimed window), while staying immediately interruptible on cancel or pause.
                 let mut resume_cancel = watch.cancel_rx.clone();
                 let mut resume_pause = watch.pause_rx.clone();
                 tokio::select! {
