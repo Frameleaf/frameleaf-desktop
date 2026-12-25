@@ -230,6 +230,56 @@ pub(crate) fn counts_against_grant(code: &str) -> bool {
             WorkerFailure::InferenceFailed | WorkerFailure::ModelUnavailable
         )
 }
+
+/// Whether this dropped task may eventually cause the server to withdraw the model grant.
+/// In addition to direct failure codes (`counts_against_grant`), repeated `cancelled` hand-backs
+/// from an overloaded runtime (`runtime_prediction_overloaded`) count toward the server's cancel
+/// budget and can withdraw the model after sustained overload; scheduling a re-offer ensures the
+/// model recovers once the cooldown ends.
+pub(crate) fn may_withdraw_grant(code: &str) -> bool {
+    counts_against_grant(code) || code == "runtime_prediction_overloaded"
+}
+
+/// Per-model failure streak and cooldown tracker so one failing model cools down without stalling
+/// healthy models in the same wave.
+#[derive(Default)]
+struct ModelFailureBackoff {
+    entries: std::collections::HashMap<String, (u32, tokio::time::Instant)>,
+}
+
+impl ModelFailureBackoff {
+    fn record_success(&mut self, model_key: &str) {
+        self.entries.remove(model_key);
+    }
+
+    fn record_failure(&mut self, model_key: &str, now: tokio::time::Instant) {
+        let (streak, until) = self.entries.entry(model_key.to_owned()).or_insert((0, now));
+        *streak = streak.saturating_add(1);
+        if *streak >= 3 {
+            let backoff = Duration::from_secs(1u64 << streak.saturating_sub(3).min(4));
+            *until = now + backoff;
+        }
+    }
+
+    fn eligible_models(
+        &self,
+        model_keys: &[String],
+        now: tokio::time::Instant,
+    ) -> (Vec<String>, Option<Duration>) {
+        let mut ready = Vec::with_capacity(model_keys.len());
+        let mut min_wait: Option<Duration> = None;
+        for key in model_keys {
+            match self.entries.get(key) {
+                Some((streak, until)) if *streak >= 3 && *until > now => {
+                    let wait = until.duration_since(now);
+                    min_wait = Some(min_wait.map_or(wait, |cur| cur.min(wait)));
+                }
+                _ => ready.push(key.clone()),
+            }
+        }
+        (ready, min_wait)
+    }
+}
 struct TaskFailure {
     code: String,
     /// The local model may still be running this input.
@@ -2759,8 +2809,8 @@ impl DirectPredictor {
         let submit_cancel = cancel.clone();
         let submit_deadline = cleanup_deadline.clone();
         let submit_scratches = lane_scratches.clone();
-        let task_failure_streak = Arc::new(AtomicU32::new(0));
-        let submit_failure_streak = task_failure_streak.clone();
+        let model_failure_backoff = Arc::new(std::sync::Mutex::new(ModelFailureBackoff::default()));
+        let submit_failure_backoff = model_failure_backoff.clone();
         let submit_handle = tokio::spawn(async move {
             let mut in_flight = FuturesUnordered::new();
             let mut fatal_seen = false;
@@ -2893,17 +2943,26 @@ impl DirectPredictor {
                         submit_running(left);
                         match settled {
                             Ok(Ok(true)) => {
-                                submit_failure_streak.store(0, Ordering::Release);
+                                submit_failure_backoff
+                                    .lock()
+                                    .unwrap()
+                                    .record_success(&model_key);
                                 submit_completed(&model_key, took);
                             }
                             Ok(Ok(false)) => {
                                 submit_dropped(&model_key, "worker_result_refused");
-                                submit_failure_streak.fetch_add(1, Ordering::AcqRel);
+                                submit_failure_backoff
+                                    .lock()
+                                    .unwrap()
+                                    .record_failure(&model_key, tokio::time::Instant::now());
                             }
                             Ok(Err(code)) if code == "worker_cancelled" => {}
                             Ok(Err(code)) => {
                                 submit_dropped(&model_key, &code);
-                                submit_failure_streak.fetch_add(1, Ordering::AcqRel);
+                                submit_failure_backoff
+                                    .lock()
+                                    .unwrap()
+                                    .record_failure(&model_key, tokio::time::Instant::now());
                                 if !fatal_seen && !task_scoped(&code) {
                                     fatal_seen = true;
                                     submit_crash_in_hand.fetch_max(before, Ordering::AcqRel);
@@ -2919,7 +2978,10 @@ impl DirectPredictor {
                             Err(code) if code == "worker_cancelled" => {}
                             Err(code) => {
                                 submit_dropped(&model_key, &code);
-                                submit_failure_streak.fetch_add(1, Ordering::AcqRel);
+                                submit_failure_backoff
+                                    .lock()
+                                    .unwrap()
+                                    .record_failure(&model_key, tokio::time::Instant::now());
                                 if !fatal_seen && !task_scoped(&code) {
                                     fatal_seen = true;
                                     submit_crash_in_hand.fetch_max(before, Ordering::AcqRel);
@@ -2988,19 +3050,24 @@ impl DirectPredictor {
                 stop_notify.notify_waiters();
                 break;
             }
-            let failure_streak = task_failure_streak.load(Ordering::Acquire);
-            if failure_streak >= 3 {
-                let backoff = Duration::from_secs(1u64 << failure_streak.saturating_sub(3).min(4));
-                tokio::select! {
-                    biased;
-                    _ = wait_stop_or_pause(
-                        &mut loop_cancel,
-                        &mut loop_pause,
-                        &stop_flag,
-                        &stop_notify,
-                    ) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+            let (claim_keys, cooldown_wait) = {
+                let guard = model_failure_backoff.lock().unwrap();
+                guard.eligible_models(&model_keys, tokio::time::Instant::now())
+            };
+            if claim_keys.is_empty() {
+                if let Some(backoff) = cooldown_wait {
+                    tokio::select! {
+                        biased;
+                        _ = wait_stop_or_pause(
+                            &mut loop_cancel,
+                            &mut loop_pause,
+                            &stop_flag,
+                            &stop_notify,
+                        ) => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
                 }
+                continue;
             }
             let max_in_hand = max_batch.load(Ordering::Acquire).max(1);
             let current_in_hand = in_hand.load(Ordering::Acquire) as usize;
@@ -3046,7 +3113,7 @@ impl DirectPredictor {
                 live_limit.saturating_sub(live_in_hand)
             };
             let claim_fut = transport.claim_batch_tracked(
-                &model_keys,
+                &claim_keys,
                 claim_size,
                 Some(remaining),
                 wait_ms,
@@ -3110,7 +3177,9 @@ impl DirectPredictor {
                         stop_notify.notify_waiters();
                         break;
                     }
-                    empty_claims = empty_claims.saturating_add(1);
+                    if claim_keys.len() == model_keys.len() {
+                        empty_claims = empty_claims.saturating_add(1);
+                    }
                     if let Some(turn) = &turn {
                         // Out of work: give way now if other models have some, else ask again
                         // after a while.
@@ -4069,6 +4138,24 @@ mod tests {
         ] {
             assert!(!counts_against_grant(code), "{code}");
         }
+        assert!(may_withdraw_grant("runtime_prediction_overloaded"));
+        assert!(may_withdraw_grant("worker_execution_deadline"));
+        assert!(!may_withdraw_grant("worker_cancelled"));
+        assert!(!may_withdraw_grant("worker_input_invalid"));
+
+        // Per-model failure backoff isolates a failing model without stalling healthy models.
+        let mut backoff = ModelFailureBackoff::default();
+        let now = tokio::time::Instant::now();
+        let keys = vec!["clip:a".to_owned(), "face-eye-score:b".to_owned()];
+        backoff.record_failure("face-eye-score:b", now);
+        backoff.record_failure("face-eye-score:b", now);
+        assert_eq!(backoff.eligible_models(&keys, now).0, keys);
+        backoff.record_failure("face-eye-score:b", now);
+        let (ready, wait) = backoff.eligible_models(&keys, now);
+        assert_eq!(ready, vec!["clip:a".to_owned()]);
+        assert_eq!(wait, Some(Duration::from_secs(1)));
+        backoff.record_success("face-eye-score:b");
+        assert_eq!(backoff.eligible_models(&keys, now).0, keys);
         // What the server hears about a task given up.
         for (code, report) in [
             ("worker_cancelled", "cancelled"),
