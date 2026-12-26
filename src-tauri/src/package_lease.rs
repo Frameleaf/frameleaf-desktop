@@ -367,7 +367,12 @@ mod tests {
         assert!(Maintenance::acquire(&f.0).is_err());
         child.0.kill().unwrap();
         child.0.wait().unwrap();
-        Maintenance::acquire(&f.0).unwrap();
+        // A child that another test is starting holds a copy of the lease until its exec closes it.
+        let start = std::time::Instant::now();
+        while Maintenance::acquire(&f.0).is_err() {
+            assert!(start.elapsed().as_secs() < 10, "the lease is still held");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     #[test]
     fn profile_provisioning_never_clears_an_installers_persistent_fence() {
