@@ -929,7 +929,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    The commit to release is `<commit>`; `node tools/release_inputs.mjs v<version>`
    on it prints the tag.
 4. **Build the runtime packs** on `main`, at or before `<commit>`, with the next
-   epoch ([Runtime epoch](#runtime-epoch): 28), for every platform being
+   epoch ([Runtime epoch](#runtime-epoch): 29), for every platform being
    released. Separate runs per platform are fine; note each run id. A run is
    only accepted by the release when every platform in it succeeded, so build
    Intel by itself until it has succeeded once.

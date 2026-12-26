@@ -387,7 +387,7 @@ fn persisted_controls_survive_reload_and_do_not_cross_associations() {
         token: "synthetic".into(),
         device_name: "Synthetic".into(),
         mode: "client-worker".into(),
-        network_id: None,
+        network: None,
         signed_in_at: None,
     };
     assert_eq!(

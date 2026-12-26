@@ -186,7 +186,7 @@ impl Fixture {
             device_name: "Fixture".into(),
             mode: "client-worker".into(),
             device_id: Some("device".into()),
-            network_id: None,
+            network: None,
             signed_in_at: None,
         };
         let identity = DeviceIdentity::generate();

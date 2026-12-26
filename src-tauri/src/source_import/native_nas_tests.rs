@@ -51,7 +51,7 @@ fn actual_native_folder_copy() {
             device_name: "Synthetic copy desktop".into(),
             mode: "client-worker".into(),
             device_id: None,
-            network_id: None,
+            network: None,
             signed_in_at: None,
         };
         let capabilities = transport::capabilities(&client, &saved)

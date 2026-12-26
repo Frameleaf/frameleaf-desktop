@@ -149,9 +149,6 @@ async fn secure_or(
     id: &str,
     config: Option<&PublicConfig>,
 ) -> Url {
-    if own_provider(config) {
-        return base;
-    }
     let secure = config
         .and_then(|config| config.frameleaf.as_ref()?.local_https.as_ref())
         .and_then(|local| crate::connection::secure_home_origin(&base, &local.suffix, local.port));
@@ -163,15 +160,6 @@ async fn secure_or(
         Ok(Ok(ping)) if ping.id == id => secure,
         _ => base,
     }
-}
-
-/// Whether the server has a sign-in provider of its own. Such a provider only sends people back to
-/// addresses registered with it, and the secure one may not be: the server keeps the address that
-/// was asked for.
-fn own_provider(config: Option<&PublicConfig>) -> bool {
-    config
-        .and_then(|config| config.oauth.as_ref())
-        .is_some_and(|oauth| oauth.enabled)
 }
 
 /// `secure_or` for a server reached at `base` whose config has not been read yet. Only a plain
@@ -226,7 +214,17 @@ pub(crate) async fn server_sign_in_options(
     let client = transport::client()?;
     // The ping proves who answered; a missing or older config only narrows to the defaults.
     let config = get(&client, &base, "api/public/config").await.ok();
-    let base = secure_or(&client, base, &ping.id, config.as_ref()).await;
+    // The server's own provider only sends people back to addresses registered with it, and the
+    // secure one may not be: a server with such a sign-in keeps the address that was asked for.
+    let own_provider = config
+        .as_ref()
+        .and_then(|config: &PublicConfig| config.oauth.as_ref())
+        .is_some_and(|oauth| oauth.enabled);
+    let base = if own_provider {
+        base
+    } else {
+        secure_or(&client, base, &ping.id, config.as_ref()).await
+    };
     options(&base, ping, config)
 }
 
@@ -513,10 +511,6 @@ mod tests {
         let kept = secure_or(&client, base.clone(), "inst-1", config.as_ref()).await;
         assert_eq!(kept, base);
         assert_eq!(secure_or(&client, base.clone(), "inst-1", None).await, base);
-        // A provider of the server's own knows only the address that was asked for.
-        assert!(!own_provider(config.as_ref()));
-        let own = r#"{"oauth":{"enabled":true},"frameleaf":{"signInAvailable":true}}"#;
-        assert!(own_provider(self::config(own).as_ref()));
         // A name has no secure address: its server is not asked for one.
         let (asked, seen) = crate::server_steps::fixture::server(|_| (200, serde_json::json!({})));
         let named = Url::parse(&format!("http://localhost:{}/", asked.port().unwrap())).unwrap();

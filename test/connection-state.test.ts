@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { savedSignInState, savedSignInView } from '../src/connection-state.ts';
+import { atNewAddress, savedSignInState, savedSignInView } from '../src/connection-state.ts';
 
 test('an unreachable server shows the reconnecting screen, not the signed-out one', () => {
   const state = savedSignInState('server_unreachable_or_certificate_invalid');
@@ -52,4 +52,14 @@ test('the window renders the kept sign-in panel in place of the sign-in form and
   assert.match(reconnect, /crate::restore_saved\(&app, None, false\)/);
   assert.match(reconnect, /pub\(crate\) const EVENT: &str = "connection-restored";/);
   assert.match(app, /ononline=\{networkBack\}/);
+});
+
+test('a connection in use takes only the new address of the same sign-in', () => {
+  const current = { navigationScope: 'a', server: 'http://192.168.1.20:2283/', state: 'ready' };
+  const moved = { ...current, server: 'http://192.168.1.40:2283/', state: 'preparing' };
+  assert.deepEqual(atNewAddress(current, moved), { ...current, server: moved.server });
+  assert.equal(atNewAddress(current, { ...moved, navigationScope: 'b' }), current);
+  assert.equal(atNewAddress(current, null), current);
+  const unknown = { ...current, navigationScope: null };
+  assert.equal(atNewAddress(unknown, { ...moved, navigationScope: null }), unknown);
 });

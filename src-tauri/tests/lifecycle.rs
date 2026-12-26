@@ -12,7 +12,7 @@ fn saved() -> SavedConnection {
         device_name: "Mac".into(),
         mode: "client-worker".into(),
         device_id: None,
-        network_id: None,
+        network: None,
         signed_in_at: None,
     }
 }

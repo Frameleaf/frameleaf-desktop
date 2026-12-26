@@ -113,7 +113,7 @@ fn navigation_scope_binds_server_origin_identity_and_account_without_using_crede
         device_name: "Mac".into(),
         mode: "client".into(),
         device_id: None,
-        network_id: None,
+        network: None,
         signed_in_at: None,
     };
     let scope = |saved: &SavedConnection, state: &str| {

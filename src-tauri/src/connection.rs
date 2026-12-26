@@ -564,13 +564,23 @@ pub struct SavedConnection {
     pub device_name: String,
     pub mode: String,
     pub device_id: Option<String>,
-    /// The id the server shows on the network before any sign-in (its ping and its DNS-SD
-    /// record). A server linked to Frameleaf Cloud shows another one there than `server_id`.
+    /// How the server is known on the network, by which it is found again when its address
+    /// changes (`discovery::follow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_id: Option<String>,
+    #[zeroize(skip)]
+    pub network: Option<NetworkIdentity>,
     /// The address signed in at, once the server moved from there (`moved_to`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_in_at: Option<String>,
+}
+/// The id a server shows before any sign-in (its ping and its DNS-SD record; another one than
+/// `server_id` while it is linked to Frameleaf Cloud), and the public keys it signs as that with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkIdentity {
+    pub instance_id: String,
+    #[serde(rename = "identityKeys")]
+    pub(crate) keys: Vec<crate::server_identity::PinnedKey>,
 }
 impl SavedConnection {
     /// The address that names this sign-in in what is kept for it (offline copies, approved

@@ -19,7 +19,7 @@
   import { initials, hostOf } from './ui-state';
   import { connectionError, errorCopy } from './errors';
   import StepUp from './StepUp.svelte';
-  import { keptVerification, savedSignInState, savedSignInView, type Restored } from './connection-state';
+  import { atNewAddress, keptVerification, savedSignInState, savedSignInView, type Restored } from './connection-state';
   import type { Connection, SetupStatus, ServerSummary, CloudAccount } from './server-types';
   import { noStepUp, stepUpDismissed, summaryStepUpAfter, verificationRequired, type StepOffer, type StepUpState } from './sign-in-steps';
   import { availablePage, pages, restoredPage, shortcutPage, type Page } from './navigation';
@@ -295,7 +295,9 @@
         }));
         unlisten.push(await listen<Restored<Connection>>('connection-restored', event => {
           // Signed in or out since the backend started trying: its answer is about a sign-in that is gone.
-          if (connection || keptSignIn !== 'reconnecting') return;
+          // The one in use may have followed its server to a new address.
+          if (connection) { connection = atNewAddress(connection, event.payload.connection); return; }
+          if (keptSignIn !== 'reconnecting') return;
           if (event.payload.error) showRestoreFailure(event.payload.error);
           else void showRestored(event.payload.connection).catch(error => { failure = explain(error); });
         }));

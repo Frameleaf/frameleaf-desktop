@@ -624,7 +624,7 @@ mod tests {
             device_name: "Desktop".into(),
             mode: "client-worker".into(),
             device_id: None,
-            network_id: None,
+            network: None,
             signed_in_at: None,
         }
     }

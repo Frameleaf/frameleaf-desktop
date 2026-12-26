@@ -567,7 +567,7 @@ impl FakeServer {
                 device_name: "Fixture".into(),
                 mode: "client-worker".into(),
                 device_id: Some(id.clone()),
-                network_id: None,
+                network: None,
                 signed_in_at: None,
             },
             identity: DeviceIdentity::generate(),

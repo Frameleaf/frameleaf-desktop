@@ -415,7 +415,7 @@ mod tests {
             device_name: "Synthetic Desktop".into(),
             mode: "client-worker".into(),
             device_id: Some("desktop".into()),
-            network_id: None,
+            network: None,
             signed_in_at: None,
         }
     }

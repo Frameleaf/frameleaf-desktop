@@ -781,7 +781,8 @@ fn export_need(
 /// loaded. Every change of set starts the runtime again, so there are as few sets as possible,
 /// but a set is not filled to the brim: memory for `tasks` at once stays free beside its models
 /// (`task_need`), or they would work on one task at a time. A model that leaves less than that
-/// free is loaded alone. `beside` is what else is in memory the whole time (a Studio export).
+/// free is loaded alone, and models that all fit are never split: they are loaded once and no set
+/// is ever changed. `beside` is what else is in memory the whole time (a Studio export).
 fn memory_waves(
     needs: &[(bool, u64, Option<u64>)],
     tasks: u64,
@@ -7164,7 +7165,7 @@ mod tests {
             device_name: "Test".into(),
             mode: "client-worker".into(),
             device_id: Some(uuid::Uuid::new_v4().to_string()),
-            network_id: None,
+            network: None,
             signed_in_at: None,
         };
         // An older macOS, and (FD-64) one whose version could not be read.
@@ -7258,7 +7259,7 @@ mod tests {
             device_name: "Test".into(),
             mode: "client-worker".into(),
             device_id: Some(uuid::Uuid::new_v4().to_string()),
-            network_id: None,
+            network: None,
             signed_in_at: None,
         };
         let paths = SetupPaths {
@@ -7306,7 +7307,7 @@ mod tests {
             device_name: "Test".into(),
             mode: "client-worker".into(),
             device_id: Some(uuid::Uuid::new_v4().to_string()),
-            network_id: None,
+            network: None,
             signed_in_at: None,
         };
         // Not the macOS this suite happens to run on: an older one is refused before the pack.
