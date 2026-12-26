@@ -481,8 +481,8 @@ replaces a newer active runtime. Epochs still go up with each release and are
 never reused for different bytes, so packs stay easy to tell apart.
 
 `runtime/factory-epochs.json` records `highestUsedEpoch`: the highest epoch any
-pack was built with for a release or a draft. It is 28 (the 1.4.5
-release), so the next epoch to use is **29**. The factory workflow
+pack was built with for a release or a draft. It is 29 (the 1.4.6
+release), so the next epoch to use is **30**. The factory workflow
 has no default epoch: `epoch` must be given and must be above the record, and a
 tagged release refuses a pack whose epoch is not above it. Every platform of one
 release uses the same new epoch, in one factory run or several. After the
@@ -492,7 +492,7 @@ with the same epoch reached a draft or a tester needs the next epoch: raise the
 record first.
 
 ```sh
-gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=29 -f accelerated=default
+gh workflow run factory-runtime.yml --ref main -f platforms=all -f epoch=30 -f accelerated=default
 ```
 
 The app installs the accelerated manifest in its own store and qualifies each
