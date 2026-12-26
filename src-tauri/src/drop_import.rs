@@ -697,6 +697,8 @@ mod tests {
             device_name: "Fixture".into(),
             mode: "client-worker".into(),
             device_id: Some("device".into()),
+            network: None,
+            signed_in_at: None,
         };
         assert_eq!(
             Consent::dropped(

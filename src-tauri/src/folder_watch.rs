@@ -472,9 +472,12 @@ fn job<'a>(app: &'a AppHandle, slot: &str) -> Result<&'a SourceJobs, String> {
 }
 
 /// Stops the watched folders after the first (the first is stopped where it always was).
-pub(crate) async fn stop_watches(app: &AppHandle) {
-    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
-        *timed = None;
+/// `keep_pause`: Pause for 1 Hour goes on, for the same sign-in at another address.
+pub(crate) async fn stop_watches(app: &AppHandle, keep_pause: bool) {
+    if !keep_pause {
+        if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
+            *timed = None;
+        }
     }
     for job in &app.state::<FolderWatches>().jobs {
         job.stop().await;

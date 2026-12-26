@@ -168,6 +168,25 @@ pub(crate) fn secure_home_origin(base: &Url, suffix: &str, port: u16) -> Option<
     (secure_home_address(&secure) == Some(address)).then_some(secure)
 }
 
+/// Whether a home router may give the server at `base` another address: `base` is an address on
+/// the home network, or a secure home name, which spells one out.
+pub(crate) fn may_move(base: &Url) -> bool {
+    let address = match base.host() {
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
+        _ => return secure_home_address(base).is_some(),
+    };
+    address && base.host().is_some_and(is_local_network)
+}
+
+/// `base`, a secure home name, for the same server at another home address.
+pub(crate) fn secure_home_at(base: &Url, address: std::net::Ipv4Addr) -> Option<Url> {
+    secure_home_address(base)?;
+    let (_, suffix) = base.host_str()?.split_once('.')?;
+    let plain = Url::parse(&format!("http://{address}")).ok()?;
+    secure_home_origin(&plain, suffix, base.port_or_known_default()?)
+}
+
 /// As `is_home_server`, telling a name that leads elsewhere from one that can't be found right
 /// now: the first needs HTTPS, the second is a network problem and says nothing about HTTPS.
 pub(crate) fn home_server(url: &Url) -> Leads {
@@ -545,13 +564,44 @@ pub struct SavedConnection {
     pub device_name: String,
     pub mode: String,
     pub device_id: Option<String>,
+    /// How the server is known on the network, by which it is found again when its address
+    /// changes (`discovery::follow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub network: Option<NetworkIdentity>,
+    /// The address signed in at, once the server moved from there (`moved_to`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in_at: Option<String>,
+}
+/// The id a server shows before any sign-in (its ping and its DNS-SD record; another one than
+/// `server_id` while it is linked to Frameleaf Cloud), and the public keys it signs as that with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkIdentity {
+    pub instance_id: String,
+    #[serde(rename = "identityKeys")]
+    pub(crate) keys: Vec<crate::server_identity::PinnedKey>,
+}
+impl SavedConnection {
+    /// The address that names this sign-in in what is kept for it (offline copies, approved
+    /// folders, import history). It stays when the router gives the server another address.
+    pub(crate) fn scope_server(&self) -> &str {
+        self.signed_in_at.as_deref().unwrap_or(&self.server)
+    }
+    /// The same sign-in, with its server at another address.
+    pub(crate) fn moved_to(&self, base: &Url) -> Self {
+        let mut moved = self.clone();
+        moved.signed_in_at = Some(self.scope_server().to_owned());
+        moved.server = base.to_string();
+        moved
+    }
 }
 
 /// Binds local authority and browsing data to a single approved Photos sign-in.
 pub(crate) fn photo_session_scope(saved: &SavedConnection) -> String {
     let mut scope = Sha256::new();
     for field in [
-        &saved.server,
+        saved.scope_server(),
         &saved.server_id,
         &saved.account_id,
         &saved.token,
@@ -647,6 +697,8 @@ pub struct Enrollment {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionView {
+    /// Which sign-in this is: another one for every new session, the same one when its server moves.
+    pub session: String,
     pub navigation_scope: Option<String>,
     pub server: String,
     pub name: String,
@@ -669,11 +721,13 @@ impl ConnectionView {
                     | "credential-store-unavailable"
             ))
         .then(|| {
-            let binding = serde_json::to_vec(&(&saved.server, &saved.server_id, &saved.account_id))
-                .expect("serializing strings cannot fail");
+            let binding =
+                serde_json::to_vec(&(saved.scope_server(), &saved.server_id, &saved.account_id))
+                    .expect("serializing strings cannot fail");
             format!("{:x}", Sha256::digest(binding))
         });
         Self {
+            session: photo_session_scope(saved),
             navigation_scope,
             server: saved.server.clone(),
             name: saved.name.clone(),
@@ -840,6 +894,24 @@ mod local_http_tests {
             secure(home, "abcd2345.frameleaf.net", 2443).unwrap(),
             "https://192-168-1-20.abcd2345.frameleaf.net:2443/"
         );
+        // Its server at another home address: the same name and port, never one that is not home.
+        let named = Url::parse("https://192-168-1-20.abcd2345.frameleaf.net:2443").unwrap();
+        let at = |ip: [u8; 4]| secure_home_at(&named, ip.into()).map(|url| url.to_string());
+        assert_eq!(
+            at([192, 168, 1, 40]).unwrap(),
+            "https://192-168-1-40.abcd2345.frameleaf.net:2443/"
+        );
+        assert_eq!(at([203, 0, 113, 9]), None);
+        // Only an address a home router hands out may move.
+        let moves = |url: &str| may_move(&Url::parse(url).unwrap());
+        assert!(moves(home) && moves(named.as_str()));
+        for stays in [
+            "http://127.0.0.1:2283",
+            "http://nas.local:2283",
+            "https://photos.example.com",
+        ] {
+            assert!(!moves(stays), "{stays}");
+        }
         // A plain-HTTP answer can't send the sign-in anywhere else.
         for suffix in [
             "",

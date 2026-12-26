@@ -96,6 +96,8 @@ fn worker_session_response_is_bound_locally_and_cannot_expand_scope() {
         device_name: "Fixture".into(),
         mode: "client-worker".into(),
         device_id: Some("445bc2b6-f4cd-439e-b8bb-7e84d7ee0550".into()),
+        network: None,
+        signed_in_at: None,
     };
     let mut response: SessionResponse = serde_json::from_value(serde_json::json!({"sessionId":"1117c1ca-0495-46e9-b579-f321520c2b1a", "authorizationEpoch":3, "workerToken":"a".repeat(64), "expiresAt":"2026-10-15T20:00:00Z", "scopes":["library-inference"], "modelKeys":[]})).unwrap();
     let bound = bind_session(&saved, &response).unwrap();

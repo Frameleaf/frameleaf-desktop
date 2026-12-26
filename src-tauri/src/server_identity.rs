@@ -2,9 +2,10 @@
 //! a server-audience token is sent there. The server signs `frameleaf-lan-identity-v1|<id>|<nonce>|
 //! <iat>|<origin>` with its Ed25519 identity key; the keys come from the account's Frameleaf Cloud
 //! instance list (a trusted path), never from the server itself.
+use crate::connection::NetworkIdentity;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -13,12 +14,12 @@ const PAYLOAD_PREFIX: &str = "frameleaf-lan-identity-v1";
 /// How far a proof's signing time may sit from this computer's clock.
 const CLOCK_SKEW_SECS: i64 = 300;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct PinnedKey {
     kid: String,
     jwk: Jwk,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Jwk {
     kty: String,
     crv: String,
@@ -173,10 +174,48 @@ pub(crate) async fn verify(
     }
 }
 
+/// How the server at `base` is known on the network, read where it is signed in to. `known` is what
+/// was kept before. Over plain HTTP the first answer is believed: the session was just used at that
+/// very address, so nothing is trusted with more than it already had. After that, new keys take
+/// the place of the kept ones only over HTTPS or when the server proves it still holds one of them.
+pub(crate) async fn learn(
+    client: &reqwest::Client,
+    base: &Url,
+    known: Option<&NetworkIdentity>,
+) -> Option<NetworkIdentity> {
+    let answer = client
+        .get(base.join("api/server/identity").ok()?)
+        .send()
+        .await
+        .ok()?;
+    let seen: NetworkIdentity = crate::transport::json(answer).await.ok()?;
+    if let (Some(known), "http") = (known, base.scheme()) {
+        verify(client, base, &seen.instance_id, &known.keys)
+            .await
+            .ok()?;
+    }
+    Some(seen)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    /// A server's answers to `identity` and `identity/challenge`, signed with the fixture key.
+    pub(crate) fn identity(id: &str) -> Value {
+        let (_, pinned) = key();
+        serde_json::json!({"instanceId": id, "linked": true, "identityKeys": [pinned]})
+    }
+    pub(crate) fn challenge(id: &str, body: &Value, origin: &str) -> Value {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nonce = body["nonce"].as_str().unwrap();
+        let payload = format!("{PAYLOAD_PREFIX}|{id}|{nonce}|{now}|{origin}");
+        serde_json::json!({"proof": proof(&key().0, "k1", &payload)})
+    }
 
     const ID: &str = "018f5e7a-6b1e-7f6e-9c2e-1a2b3c4d5e6f";
 

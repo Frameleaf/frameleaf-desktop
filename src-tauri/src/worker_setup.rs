@@ -760,20 +760,35 @@ fn fits_beside_export(
     mut needs: Vec<(bool, u64, Option<u64>)>,
     hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
 ) -> bool {
+    needs.push(export_need(hardware_profile));
+    fits_together(&needs)
+}
+
+/// What a Studio export here needs, counted as `wave_need` counts models.
+fn export_need(
+    hardware_profile: &crate::hardware_profile::DesktopHardwareProfile,
+) -> (bool, u64, Option<u64>) {
     // ponytail: an export's own use of a graphics card's memory is not counted; nothing reports it.
-    needs.push((
+    (
         false,
         crate::studio_renderer::working_memory(hardware_profile.system_memory_bytes).unwrap_or(0),
         hardware_profile.usable_memory_bytes(crate::provider_selection::CPU),
-    ));
-    fits_together(&needs)
+    )
 }
 
 /// FD-100: which workloads are loaded together, in the order the server offered them. All of
 /// them when they fit; otherwise as many as fit in each set, each set put away before the next is
-/// loaded. Every change of set starts the runtime again, so there are as few sets as possible.
-fn memory_waves(needs: &[(bool, u64, Option<u64>)]) -> Vec<Vec<usize>> {
-    if fits_together(needs) {
+/// loaded. Every change of set starts the runtime again, so there are as few sets as possible,
+/// but a set is not filled to the brim: memory for `tasks` at once stays free beside its models
+/// (`task_need`), or they would work on one task at a time. A model that leaves less than that
+/// free is loaded alone, and models that all fit are never split: they are loaded once and no set
+/// is ever changed. `beside` is what else is in memory the whole time (a Studio export).
+fn memory_waves(
+    needs: &[(bool, u64, Option<u64>)],
+    tasks: u64,
+    beside: Option<(bool, u64, Option<u64>)>,
+) -> Vec<Vec<usize>> {
+    if fits_together(&needs.iter().copied().chain(beside).collect::<Vec<_>>()) {
         return vec![(0..needs.len()).collect()];
     }
     let mut left: Vec<usize> = (0..needs.len()).collect();
@@ -781,7 +796,11 @@ fn memory_waves(needs: &[(bool, u64, Option<u64>)]) -> Vec<Vec<usize>> {
     while !left.is_empty() {
         let mut set = vec![left.remove(0)];
         left.retain(|&other| {
-            let together: Vec<_> = set.iter().chain([&other]).map(|&at| needs[at]).collect();
+            let mut together: Vec<_> = set.iter().chain([&other]).map(|&at| needs[at]).collect();
+            let largest = together.iter().map(|need| need.1).max().unwrap_or(0);
+            let room = tasks * task_need(largest);
+            together.extend([(true, room, None), (false, room, None)]);
+            together.extend(beside);
             let fits = fits_together(&together);
             if fits {
                 set.push(other);
@@ -812,6 +831,28 @@ fn wave_beside_export(fits: &[bool], has_work: &[bool], current: usize) -> usize
         .unwrap_or(current)
 }
 
+/// The set to load when a turn ends. The first `whole` sets are the ordinary ones; those after
+/// them are smaller, for while a Studio export runs. During an export: the next one round that
+/// fits beside it and has work, else `current`. Otherwise the next ordinary one.
+fn next_set(
+    has_work: &[bool],
+    fits: &[bool],
+    whole: usize,
+    current: usize,
+    exporting: bool,
+) -> usize {
+    if !exporting || !fits.contains(&true) {
+        return next_wave(&has_work[..whole], current);
+    }
+    let ready: Vec<bool> = std::iter::zip(has_work, fits)
+        .map(|(work, fits)| *work && *fits)
+        .collect();
+    match ready.contains(&true) {
+        true => next_wave(&ready, current),
+        false => current,
+    }
+}
+
 /// For each set of models, whether the server has tasks waiting for any of them (every set,
 /// when it cannot say).
 fn waves_with_work(
@@ -824,11 +865,10 @@ fn waves_with_work(
         .map(|set| {
             set.iter().flat_map(|&index| &groups[index]).any(|profile| {
                 pending.is_none_or(|pending| {
-                    // Left out of an answer that has others: the server is not giving it work now.
-                    pending.is_empty()
-                        || pending
-                            .get(profile.model_key())
-                            .is_some_and(|&count| count > 0)
+                    // Left out of the answer: the server is not giving it work now.
+                    pending
+                        .get(profile.model_key())
+                        .is_some_and(|&count| count > 0)
                 })
             })
         })
@@ -852,17 +892,18 @@ fn idle_claims(sets_without_a_task: usize, sets: usize) -> u32 {
 
 fn wave_turn(
     worker: Arc<crate::ml_transport::WorkerTransport>,
-    others: Vec<String>,
+    others: impl Fn() -> Vec<String> + Send + Sync + 'static,
     idle_claims: u32,
 ) -> crate::native_predictor::WaveTurn {
-    let others = Arc::new(others);
     let failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
     crate::native_predictor::WaveTurn {
         idle_claims,
         slice: WAVE_SLICE,
         others_waiting: Arc::new(move || {
-            let (worker, others, failures) = (worker.clone(), others.clone(), failures.clone());
-            Box::pin(async move { others_waiting(worker.pending(&others).await, &failures) })
+            let (worker, others, failures) = (worker.clone(), others(), failures.clone());
+            Box::pin(async move {
+                !others.is_empty() && others_waiting(worker.pending(&others).await, &failures)
+            })
         }),
     }
 }
@@ -877,8 +918,8 @@ fn others_waiting(
     match answer {
         Ok(pending) => {
             failures.store(0, Relaxed);
-            // An older server may count nothing: take turns anyway (bounded by `idle_claims`).
-            pending.is_empty() || pending.values().any(|&count| count > 0)
+            // No counts at all: the server is holding every one of them back, so no work.
+            pending.values().any(|&count| count > 0)
         }
         Err(code) => {
             matches!(code.as_str(), "server_http_404" | "server_http_405")
@@ -935,14 +976,28 @@ fn task_memory<'a>(
     });
     (left, needs.values().map(|need| need.1).max().unwrap_or(0))
 }
+/// The working memory one task in hand takes beside loaded models, the largest of which needs
+/// `model_memory`.
+fn task_need(model_memory: u64) -> u64 {
+    (model_memory / 4).max(256 * 1024 * 1024)
+}
+/// How many tasks at once a set of models leaves memory for (`memory_waves`).
+// ponytail: a guess between reloading less and working wider; raise it if measured tasks per
+// minute on a 32 GB Mac say so.
+fn tasks_with_room(several_leases: bool, accelerated: bool) -> u64 {
+    match (several_leases, accelerated) {
+        (false, _) => 0,
+        (true, false) => 2,
+        (true, true) => 4,
+    }
+}
 fn local_limit(
     accelerated: bool,
     cores: usize,
     memory_left: Option<u64>,
     model_memory: u64,
 ) -> (u32, &'static str) {
-    let per_task = (model_memory / 4).max(256 * 1024 * 1024);
-    let by_memory = memory_left.map_or(1, |left| left / per_task);
+    let by_memory = memory_left.map_or(1, |left| left / task_need(model_memory));
     let (by_device, device) = if accelerated {
         (8, "graphics")
     } else {
@@ -4327,19 +4382,57 @@ async fn serve(
             hardware_profile.runtime_epoch,
         );
         // FD-100: the models this computer cannot hold all at once are loaded a set at a time.
-        let waves = memory_waves(
-            &direct_groups
+        let needs: Vec<_> = direct_groups
+            .iter()
+            .map(|group| wave_need(group, &hardware_profile))
+            .collect();
+        let room = tasks_with_room(
+            several_leases,
+            providers
                 .iter()
-                .map(|group| wave_need(group, &hardware_profile))
-                .collect::<Vec<_>>(),
+                .any(|provider| provider != crate::provider_selection::CPU),
         );
+        let mut waves = memory_waves(&needs, room, None);
+        let whole = waves.len();
+        let beside_export = |set: &[usize]| {
+            fits_beside_export(
+                set.iter().map(|&index| needs[index]).collect(),
+                &hardware_profile,
+            )
+        };
+        // FD-107: models in a set too large to stay beside a Studio export get smaller ones, used
+        // only while an export runs, so AI work goes on with whatever fits.
+        let crowded: Vec<usize> = waves
+            .iter()
+            .filter(|set| !beside_export(set))
+            .flatten()
+            .copied()
+            .collect();
+        let smaller = memory_waves(
+            &crowded.iter().map(|&at| needs[at]).collect::<Vec<_>>(),
+            room,
+            Some(export_need(&hardware_profile)),
+        );
+        waves.extend(
+            smaller
+                .into_iter()
+                .map(|set| set.into_iter().map(|at| crowded[at]).collect::<Vec<_>>())
+                .filter(|set| !set.is_empty() && beside_export(set)),
+        );
+        let fits: Vec<bool> = waves.iter().map(|set| beside_export(set)).collect();
+        let fitting_keys: std::collections::BTreeSet<String> = std::iter::zip(&waves, &fits)
+            .filter(|(_, fits)| **fits)
+            .flat_map(|(set, _)| set)
+            .flat_map(|&index| &direct_groups[index])
+            .map(|profile| profile.model_key().to_owned())
+            .collect();
         // The first set loaded is the first the server has work for.
         let mut wave = 0usize;
         let mut sets_without_a_task = 0usize;
-        if waves.len() > 1 {
+        if whole > 1 {
             if let Ok(pending) = worker.pending(&model_keys).await {
-                let has_work = waves_with_work(&waves, &direct_groups, Some(&pending));
-                wave = next_wave(&has_work, waves.len() - 1);
+                let has_work = waves_with_work(&waves[..whole], &direct_groups, Some(&pending));
+                wave = next_wave(&has_work, whole - 1);
             }
         }
         // Every model this computer can run is offered, loaded or not: work for a set that is not
@@ -4430,17 +4523,6 @@ async fn serve(
             checked: models_checked,
             limits: limits.clone(),
         }));
-        let fits: Vec<bool> = waves
-            .iter()
-            .map(|set| {
-                fits_beside_export(
-                    set.iter()
-                        .map(|&index| wave_need(&direct_groups[index], &hardware_profile))
-                        .collect(),
-                    &hardware_profile,
-                )
-            })
-            .collect();
         loop {
             crate::resource_policy::models_fit_beside_export(fits[wave]);
             // Looked at again for as long as it waits: work for a set that fits may come later.
@@ -4799,15 +4881,27 @@ async fn serve(
                 Ok(())
             } else {
                 progress.set("working", None);
-                predictor.set_turn((waves.len() > 1).then(|| {
+                let sets = if wave < whole { whole } else { waves.len() };
+                predictor.set_turn((sets > 1).then(|| {
+                    let others: Vec<String> = model_keys
+                        .iter()
+                        .filter(|key| !wave_keys.contains(key))
+                        .cloned()
+                        .collect();
+                    let fitting_keys = fitting_keys.clone();
                     wave_turn(
                         worker.clone(),
-                        model_keys
-                            .iter()
-                            .filter(|key| !wave_keys.contains(key))
-                            .cloned()
-                            .collect(),
-                        idle_claims(sets_without_a_task, waves.len()),
+                        // Asked each time: a Studio export may start or end meanwhile, and models
+                        // that cannot be loaded beside one are not worth a change of set.
+                        move || {
+                            let exporting = crate::resource_policy::studio_export_running();
+                            others
+                                .iter()
+                                .filter(|key| !exporting || fitting_keys.contains(*key))
+                                .cloned()
+                                .collect()
+                        },
+                        idle_claims(sets_without_a_task, sets),
                     )
                 }));
                 predictor
@@ -4982,9 +5076,12 @@ async fn serve(
                     if turn_ended {
                         // These models are put away; the next set with work takes their place.
                         let pending = worker.pending(&model_keys).await.ok();
-                        wave = next_wave(
+                        wave = next_set(
                             &waves_with_work(&waves, &direct_groups, pending.as_ref()),
+                            &fits,
+                            whole,
                             wave,
+                            crate::resource_policy::studio_export_running(),
                         );
                     }
                     if let Some(AfterCrash::Again(_) | AfterCrash::Fewer(_)) = crash {
@@ -7068,6 +7165,8 @@ mod tests {
             device_name: "Test".into(),
             mode: "client-worker".into(),
             device_id: Some(uuid::Uuid::new_v4().to_string()),
+            network: None,
+            signed_in_at: None,
         };
         // An older macOS, and (FD-64) one whose version could not be read.
         for (running, code) in [
@@ -7160,6 +7259,8 @@ mod tests {
             device_name: "Test".into(),
             mode: "client-worker".into(),
             device_id: Some(uuid::Uuid::new_v4().to_string()),
+            network: None,
+            signed_in_at: None,
         };
         let paths = SetupPaths {
             data: root.clone(),
@@ -7206,6 +7307,8 @@ mod tests {
             device_name: "Test".into(),
             mode: "client-worker".into(),
             device_id: Some(uuid::Uuid::new_v4().to_string()),
+            network: None,
+            signed_in_at: None,
         };
         // Not the macOS this suite happens to run on: an older one is refused before the pack.
         let result = prepare_on(
@@ -8217,8 +8320,8 @@ mod tests {
         assert!(!others_waiting(failed(), &failures));
         assert!(!others_waiting(count(0), &failures)); // an answer starts the count again
         assert!(others_waiting(count(1), &failures));
-        // An older server that counts nothing still lets them take turns.
-        assert!(others_waiting(
+        // No counts at all: the server holds every one of them back, so nothing to load them for.
+        assert!(!others_waiting(
             Ok(std::collections::BTreeMap::new()),
             &failures
         ));
@@ -8256,34 +8359,52 @@ mod tests {
         let ram = |need: u64| (false, need * GB, Some(24 * GB));
         // Everything fits: one set, as before.
         assert_eq!(
-            memory_waves(&[card(4), card(2), ram(8)]),
+            memory_waves(&[card(4), card(2), ram(8)], 4, None),
             vec![vec![0, 1, 2]]
         );
         // A 12 GB card: CLIP (4), faces (2) and 6 more fit beside each other, the 12 GB describer
         // alone. Work on the processor's memory is counted apart from work on the card.
         assert_eq!(
-            memory_waves(&[card(12), card(4), card(2), card(6)]),
+            memory_waves(&[card(12), card(4), card(2), card(6)], 0, None),
             vec![vec![0], vec![1, 2, 3]]
         );
         assert_eq!(
-            memory_waves(&[card(12), ram(16), card(8)]),
+            memory_waves(&[card(12), ram(16), card(8)], 0, None),
             vec![vec![0, 1], vec![2]]
         );
         // As many as fit in each set: every change of set starts the runtime again.
         assert_eq!(
-            memory_waves(&[card(4), card(4), card(4), card(4)]),
+            memory_waves(&[card(4), card(4), card(4), card(4)], 0, None),
             vec![vec![0, 1, 2], vec![3]]
         );
-        // A 32 GB Mac with nine kinds of work: two sets, with search, faces and descriptions
-        // together in the first.
-        let mac = |need: u64| (false, need * GB, Some(22 * GB));
+        // A 32 GB Mac with nine kinds of work: three sets, each with memory left for four tasks
+        // at once. The describer takes over half, so it is loaded alone.
+        let mac = [4, 2, 2, 12, 8, 6, 3, 1, 2].map(|need| (false, need * GB, Some(22 * GB)));
+        let sets = memory_waves(&mac, 4, None);
+        assert_eq!(sets, vec![vec![0, 1, 2, 5, 7], vec![3], vec![4, 6, 8]]);
+        for set in sets.iter().filter(|set| set.len() > 1) {
+            let models: u64 = set.iter().map(|&at| mac[at].1).sum();
+            let largest = set.iter().map(|&at| mac[at].1).max().unwrap();
+            assert!(local_limit(true, 8, Some(22 * GB - models), largest).0 >= 4);
+        }
+        // One task at a time needs no such room: as many as fit.
         assert_eq!(
-            memory_waves(&[4, 2, 2, 12, 8, 6, 3, 1, 2].map(mac)),
+            memory_waves(&mac, 0, None),
             vec![vec![0, 1, 2, 3, 7], vec![4, 5, 6, 8]]
         );
+        // Beside a Studio export (8 GB) the first of them is split, and each part fits.
+        let export = (false, 8 * GB, Some(22 * GB));
+        let first = [0, 1, 2, 5, 7].map(|at: usize| mac[at]);
+        let smaller = memory_waves(&first, 4, Some(export));
+        assert_eq!(smaller, vec![vec![0, 1, 2, 4], vec![3]]);
+        for set in smaller {
+            let mut needs: Vec<_> = set.iter().map(|&at| first[at]).collect();
+            needs.push(export);
+            assert!(fits_together(&needs));
+        }
         // An unknown budget never holds work back.
         assert_eq!(
-            memory_waves(&[(true, 40 * GB, None), ram(4)]),
+            memory_waves(&[(true, 40 * GB, None), ram(4)], 4, None),
             vec![vec![0, 1]]
         );
         // The next set is the next round from this one with work, so none waits forever.
@@ -8305,6 +8426,23 @@ mod tests {
         // None can run: its turn is kept until the export is over.
         assert_eq!(wave_beside_export(&[false, true], &[true, false], 0), 0);
         assert_eq!(wave_beside_export(&[false, false], &[true, true], 1), 1);
+    }
+
+    #[test]
+    fn the_smaller_sets_take_turns_during_an_export_and_are_left_when_it_ends() {
+        // Two ordinary sets, neither of which fits beside an export, and two smaller ones.
+        let fits = [false, false, true, true];
+        let next =
+            |work: [bool; 4], current, exporting| next_set(&work, &fits, 2, current, exporting);
+        assert_eq!(next([true; 4], 2, true), 3);
+        assert_eq!(next([true; 4], 3, true), 2);
+        // Only work that cannot be done beside the export: nothing is loaded again for it.
+        assert_eq!(next([true, true, false, false], 3, true), 3);
+        // The export is over: back to the ordinary sets, never the smaller ones.
+        assert_eq!(next([false, true, true, true], 2, false), 1);
+        assert_eq!(next([false; 4], 3, false), 0);
+        // Nothing fits beside one: the ordinary turn goes on, and waits for the export's end.
+        assert_eq!(next_set(&[true, true], &[false, false], 2, 0, true), 1);
     }
 
     #[test]

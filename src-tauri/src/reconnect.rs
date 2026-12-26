@@ -101,21 +101,57 @@ impl Reconnect {
                 }
             };
             let settled = run(|| crate::restore_saved(&app, None, false), sleep, wanted).await;
-            let Some(result) = settled else { return };
-            let restored = match result {
-                Ok(connection) => Restored {
-                    connection,
-                    error: None,
-                },
-                Err(error) => Restored {
-                    connection: None,
-                    error: Some(error),
-                },
-            };
-            if let Ok(restored) = serde_json::to_value(restored) {
-                let _ = app.emit_to("main", EVENT, restored);
+            if let Some(result) = settled {
+                tell(&app, result);
             }
         });
+    }
+}
+
+/// Tells the window what a background attempt led to.
+fn tell(app: &AppHandle, result: Result<Option<ConnectionView>, String>) {
+    let restored = match result {
+        Ok(connection) => Restored {
+            connection,
+            error: None,
+        },
+        Err(error) => Restored {
+            connection: None,
+            error: Some(error),
+        },
+    };
+    if let Ok(restored) = serde_json::to_value(restored) {
+        let _ = app.emit_to("main", EVENT, restored);
+    }
+}
+
+/// How often the server in use is looked at, in case its address changed.
+const ADDRESS_CHECK: Duration = Duration::from_secs(300);
+
+/// Frameleaf stays open for weeks, and a home router may give the server another address in that
+/// time: when the one in use stops answering and the server is found at another, the connection
+/// is restored there. Nothing else in use waits while this looks.
+pub(crate) async fn follow_server(app: AppHandle) {
+    loop {
+        tokio::time::sleep(ADDRESS_CHECK).await;
+        let held = app.state::<crate::DesktopState>().0.lock().await.clone();
+        let Some(saved) = held else { continue };
+        let (Ok(client), Ok(base)) = (
+            crate::transport::client(),
+            crate::connection::server_origin(&saved.server),
+        ) else {
+            continue;
+        };
+        if !crate::connection::may_move(&base)
+            || !retry_after(&crate::cloud_account::probe(client, base).await)
+            || crate::discovery::follow(&saved).await.is_none()
+        {
+            continue;
+        }
+        let result = crate::restore_saved(&app, None, false).await;
+        if !retry_after(&result) {
+            tell(&app, result);
+        }
     }
 }
 

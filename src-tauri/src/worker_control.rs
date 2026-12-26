@@ -114,6 +114,8 @@ mod tests {
             token: "synthetic".into(),
             device_name: "Synthetic".into(),
             mode: "client-worker".into(),
+            network: None,
+            signed_in_at: None,
         };
         let original = key(&saved).unwrap();
         saved.server_id = "server-b".into();

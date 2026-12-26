@@ -193,6 +193,20 @@ async fn prepare_checked(
     (view, kept)
 }
 
+/// Keeps how a server saved by its home address is known on the network, by which it is found
+/// again when that address changes (`discovery::follow`).
+async fn learn_network(client: &reqwest::Client, saved: &mut SavedConnection) {
+    let Ok(base) = normalize_server(&saved.server) else {
+        return;
+    };
+    if !connection::may_move(&base) {
+        return;
+    }
+    if let Some(seen) = server_identity::learn(client, &base, saved.network.as_ref()).await {
+        saved.network = Some(seen);
+    }
+}
+
 async fn prepare_view(
     client: &reqwest::Client,
     saved: &mut SavedConnection,
@@ -220,6 +234,7 @@ async fn prepare_view(
             match transport::enroll(client, saved, &caps).await {
                 Ok(enrollment) => {
                     saved.device_id = Some(enrollment.id);
+                    learn_network(client, saved).await;
                     if credentials::save("connection", saved).is_err() {
                         return ConnectionView::new(
                             saved,
@@ -541,6 +556,8 @@ fn saved_login(base: &url::Url, login: LoginResponse, device_name: &str) -> Save
         device_name: device_name.trim().into(),
         mode: "client-worker".into(),
         device_id: None,
+        network: None,
+        signed_in_at: None,
     }
 }
 
@@ -635,7 +652,7 @@ pub(crate) async fn restore_saved(
     let Some(mut saved) = loaded? else {
         // The saved sign-in is gone: drop any connection still held so the window and the
         // background agree.
-        stop_connection_work(app).await;
+        stop_connection_work(app, false).await;
         let held = current.take();
         // Only the offline copies of the library that was signed in are cleared.
         let offline = app.state::<offline_albums::OfflineAlbums>();
@@ -650,18 +667,41 @@ pub(crate) async fn restore_saved(
         }
         return Ok(None);
     };
-    // Restoring the connection already in use is only a check: it must not interrupt its work.
-    let checking = current
-        .as_ref()
-        .is_some_and(|held| saved_sign_in::same_session(held, &saved));
     // The saved server is taken into use before its first client is built: a plain-HTTP home
     // name is held to the home network, and reached directly, from the first request.
     let _ = normalize_server(&saved.server);
-    let plan = saved_sign_in::check(&transport::client()?, &saved)
-        .await
-        .plan();
+    let client = transport::client()?;
+    let mut answer = saved_sign_in::check(&client, &saved).await;
+    let mut moved = false;
+    if answer == saved_sign_in::AccountCheck::Unreachable {
+        if let Some(there) = discovery::follow(&saved).await {
+            // Only an address that takes this sign-in is used. A refusal there ends nothing: the
+            // server signed in to has not answered.
+            if saved_sign_in::check(&client, &there).await == saved_sign_in::AccountCheck::Verified
+            {
+                answer = saved_sign_in::AccountCheck::Verified;
+                saved = there;
+                moved = true;
+                // Not saved: it is found again the next time.
+                let _ = credentials::save("connection", &saved);
+                // An open Photos window shows the address that no longer answers. One that cannot
+                // be closed is not used again.
+                if clear_photos_window(app).is_err() {
+                    if let Ok(mut scope) = state.1.lock() {
+                        *scope = None;
+                    }
+                }
+            }
+        }
+    }
+    let plan = answer.plan();
+    // Restoring the connection already in use is only a check: it must not interrupt its work.
+    // One whose server moved starts its work again, at the new address.
+    let checking = current
+        .as_ref()
+        .is_some_and(|held| saved_sign_in::same_session(held, &saved));
     if !checking || plan.stop_work {
-        stop_connection_work(app).await;
+        stop_connection_work(app, moved).await;
     }
     if plan.purge_albums {
         let offline = app.state::<offline_albums::OfflineAlbums>();
@@ -732,10 +772,11 @@ async fn verify_photo_account(
 }
 
 /// Ends the imports, media copy and worker that belong to a connection no longer in use.
-async fn stop_connection_work(app: &AppHandle) {
+/// `moved`: the same sign-in goes on at another address, so Pause for 1 Hour still ends by itself.
+async fn stop_connection_work(app: &AppHandle, moved: bool) {
     app.state::<media_copy::MediaCopy>().cancel();
     app.state::<source_import::SourceJobs>().stop().await;
-    folder_watch::stop_watches(app).await;
+    folder_watch::stop_watches(app, moved).await;
     keep_offline::stop(app);
     app.state::<drop_import::DropImport>()
         .reset_for_restore()
@@ -754,7 +795,7 @@ async fn sign_out(
     let mut current = state.0.lock().await;
     app.state::<media_copy::MediaCopy>().cancel();
     app.state::<source_import::SourceJobs>().stop().await;
-    folder_watch::stop_watches(&app).await;
+    folder_watch::stop_watches(&app, false).await;
     // The offline copies are the person's own files and stay; only the mirror stops.
     keep_offline::stop(&app);
     app.state::<drop_import::DropImport>().stop().await;
@@ -1098,6 +1139,7 @@ pub fn run() {
             }
             // FL-1038: catalogs are read in from here, whichever page is open.
             catalogs::start(app.handle());
+            tauri::async_runtime::spawn(reconnect::follow_server(app.handle().clone()));
             updates::observe_restart(app.handle());
             #[cfg(target_os = "macos")]
             if let Err(error) = native_chrome::install_app_menu(app.handle()) {
@@ -2138,6 +2180,8 @@ mod worker_session_tests {
             device_name: "Desk".into(),
             mode: "client-worker".into(),
             device_id: Some("device".into()),
+            network: None,
+            signed_in_at: None,
         }
     }
     fn worker() -> worker::SavedWorker {

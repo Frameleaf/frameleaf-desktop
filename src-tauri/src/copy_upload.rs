@@ -81,7 +81,7 @@ fn session_signature(
     binding: &FolderUploadBinding,
 ) -> Result<String, String> {
     let value = serde_json_canonicalizer::to_vec(&(
-        normalize_server(&saved.server)?.as_str(),
+        normalize_server(saved.scope_server())?.as_str(),
         &saved.server_id,
         &saved.account_id,
         &saved.device_id,

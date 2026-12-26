@@ -113,7 +113,7 @@ mod native {
         let copy = app.state::<crate::media_copy::MediaCopy>();
         copy.cancel();
         app.state::<crate::source_import::SourceJobs>().stop().await;
-        crate::folder_watch::stop_watches(app).await;
+        crate::folder_watch::stop_watches(app, false).await;
         crate::keep_offline::stop(app);
         app.state::<crate::drop_import::DropImport>().stop().await;
         app.state::<crate::worker_setup::WorkerSetup>().stop().await;
