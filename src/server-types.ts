@@ -24,7 +24,7 @@ export type CloudServer = {
 
 // ---- the photo connection (connect_server / restore_connection / connect_cloud_server) ------------
 export type ConnectionFeatures = { worker: boolean; workerSession: boolean; enrollment: boolean; nativeHost: boolean; sources: boolean };
-export type Connection = { navigationScope?: string | null; server: string; name: string; mode: string; state: string; features: ConnectionFeatures; code?: string | null };
+export type Connection = { session?: string; navigationScope?: string | null; server: string; name: string; mode: string; state: string; features: ConnectionFeatures; code?: string | null };
 /** connect_server / connect_server_step: signed in, or the step that would complete the sign-in. */
 /** `server`: Sign in with Frameleaf only, the address of the server that asked for the step. */
 export type SignInOutcome = { status: 'done'; connection: Connection } | { status: 'next'; transaction: string; methods: string[]; sentTo: string | null; server?: string };

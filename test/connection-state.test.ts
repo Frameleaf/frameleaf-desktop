@@ -55,11 +55,13 @@ test('the window renders the kept sign-in panel in place of the sign-in form and
 });
 
 test('a connection in use takes only the new address of the same sign-in', () => {
-  const current = { navigationScope: 'a', server: 'http://192.168.1.20:2283/', state: 'ready' };
+  const current = { session: 'first', navigationScope: 'a', server: 'http://192.168.1.20:2283/', state: 'ready' };
   const moved = { ...current, server: 'http://192.168.1.40:2283/', state: 'preparing' };
   assert.deepEqual(atNewAddress(current, moved), { ...current, server: moved.server });
-  assert.equal(atNewAddress(current, { ...moved, navigationScope: 'b' }), current);
   assert.equal(atNewAddress(current, null), current);
-  const unknown = { ...current, navigationScope: null };
-  assert.equal(atNewAddress(unknown, { ...moved, navigationScope: null }), unknown);
+  // Signed out and in again to the same account: a late answer about the sign-in before is ignored.
+  const again = { ...current, session: 'second' };
+  assert.equal(atNewAddress(again, moved), again);
+  const unknown = { ...current, session: undefined };
+  assert.equal(atNewAddress(unknown, { ...moved, session: undefined }), unknown);
 });

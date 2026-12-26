@@ -697,6 +697,8 @@ pub struct Enrollment {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionView {
+    /// Which sign-in this is: another one for every new session, the same one when its server moves.
+    pub session: String,
     pub navigation_scope: Option<String>,
     pub server: String,
     pub name: String,
@@ -725,6 +727,7 @@ impl ConnectionView {
             format!("{:x}", Sha256::digest(binding))
         });
         Self {
+            session: photo_session_scope(saved),
             navigation_scope,
             server: saved.server.clone(),
             name: saved.name.clone(),

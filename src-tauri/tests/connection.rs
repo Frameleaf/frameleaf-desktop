@@ -116,7 +116,7 @@ fn navigation_scope_binds_server_origin_identity_and_account_without_using_crede
         network: None,
         signed_in_at: None,
     };
-    let scope = |saved: &SavedConnection, state: &str| {
+    let view = |saved: &SavedConnection, state: &str| {
         ConnectionView::new(
             saved,
             state.into(),
@@ -131,12 +131,17 @@ fn navigation_scope_binds_server_origin_identity_and_account_without_using_crede
                 native_host: false,
             },
         )
-        .navigation_scope
     };
+    let scope = |saved: &SavedConnection, state: &str| view(saved, state).navigation_scope;
+    let session = view(&saved, "ready").session;
     let original = scope(&saved, "ready");
     assert_eq!(original.as_ref().unwrap().len(), 64);
     saved.token = "new secret".into();
     assert_eq!(scope(&saved, "ready"), original);
+    // Signing in again is another session, and the session itself is never in the view.
+    let again = view(&saved, "ready").session;
+    assert_ne!(again, session);
+    assert!(!again.contains("secret"));
     assert_eq!(scope(&saved, "identity-changed"), None);
     for change in [
         ("https://other.example/", "library", "person"),

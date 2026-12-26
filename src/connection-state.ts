@@ -69,9 +69,9 @@ export function keptVerification(offer: StepOffer | null, asked: boolean): { ver
   return { verifyHere, signOutFirst, hint: asked && !offer ? 'To verify, sign out, then sign in again.' : '' };
 }
 
-/** The connection in use at its server's new address, when `restored` is the same sign-in moved there; else unchanged. */
-export function atNewAddress<C extends { navigationScope?: string | null; server: string }>(current: C, restored: C | null): C {
-  const same = !!current.navigationScope && current.navigationScope === restored?.navigationScope;
+/** The connection in use at its server's new address, when `restored` is that very sign-in moved there; else unchanged. */
+export function atNewAddress<C extends { session?: string; server: string }>(current: C, restored: C | null): C {
+  const same = !!current.session && current.session === restored?.session;
   return same && restored.server !== current.server ? { ...current, server: restored.server } : current;
 }
 
