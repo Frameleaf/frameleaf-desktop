@@ -972,6 +972,8 @@ mod tests {
             device_name: "Laptop".into(),
             mode: "client-worker".into(),
             device_id: None,
+            network_id: None,
+            signed_in_at: None,
         };
         assert_eq!(server_label(Some(&saved)), "nas.home.arpa");
     }

@@ -50,7 +50,7 @@ struct Credential {
 }
 
 fn scope(saved: &SavedConnection) -> Result<[u8; 32], String> {
-    let server = crate::connection::normalize_server(&saved.server)?;
+    let server = crate::connection::normalize_server(saved.scope_server())?;
     let binding = Zeroizing::new(
         serde_json::to_vec(&(
             &saved.server_id,
@@ -1092,6 +1092,8 @@ mod tests {
                 device_name: "Fixture".into(),
                 mode: "client-worker".into(),
                 device_id: None,
+                network_id: None,
+                signed_in_at: None,
             };
             let album = Uuid::new_v4();
             let item = Uuid::new_v4();

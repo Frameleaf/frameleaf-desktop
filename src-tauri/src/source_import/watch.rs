@@ -690,6 +690,8 @@ mod tests {
             device_name: "Fixture".into(),
             mode: "client-worker".into(),
             device_id: Some("device".into()),
+            network_id: None,
+            signed_in_at: None,
         };
         let identity = DeviceIdentity::generate();
         let picker = crate::source_consent::SourceConsent::default();

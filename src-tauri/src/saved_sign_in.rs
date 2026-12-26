@@ -134,6 +134,8 @@ mod tests {
             device_name: "Fixture".into(),
             mode: "client-worker".into(),
             device_id: None,
+            network_id: None,
+            signed_in_at: None,
         }
     }
 

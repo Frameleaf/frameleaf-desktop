@@ -711,7 +711,7 @@ impl CopyApproval {
         let scope = CopyScope {
             version: 1,
             source_id: Uuid::new_v4().to_string(),
-            server: saved.server.clone(),
+            server: saved.scope_server().to_owned(),
             server_id: saved.server_id.clone(),
             account_id: saved.account_id.clone(),
             device_id: saved.device_id.clone().unwrap(),
@@ -733,7 +733,7 @@ impl CopyApproval {
         if scope.version != 1
             || scope.max_item_bytes == 0
             || scope.max_item_bytes > UNLIMITED_ITEM_BYTES
-            || scope.server != saved.server
+            || scope.server != saved.scope_server()
             || scope.server_id != saved.server_id
             || scope.account_id != saved.account_id
             || Some(&scope.device_id) != saved.device_id.as_ref()

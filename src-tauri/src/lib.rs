@@ -193,6 +193,20 @@ async fn prepare_checked(
     (view, kept)
 }
 
+/// Keeps the id a server saved by its home address shows on the network, by which it is found
+/// again when that address changes (`discovery::follow`).
+async fn learn_network_id(client: &reqwest::Client, saved: &mut SavedConnection) {
+    let Ok(base) = normalize_server(&saved.server) else {
+        return;
+    };
+    if !connection::may_move(&base) {
+        return;
+    }
+    if let Ok(id) = cloud_account::probe(client.clone(), base).await {
+        saved.network_id = Some(id);
+    }
+}
+
 async fn prepare_view(
     client: &reqwest::Client,
     saved: &mut SavedConnection,
@@ -220,6 +234,7 @@ async fn prepare_view(
             match transport::enroll(client, saved, &caps).await {
                 Ok(enrollment) => {
                     saved.device_id = Some(enrollment.id);
+                    learn_network_id(client, saved).await;
                     if credentials::save("connection", saved).is_err() {
                         return ConnectionView::new(
                             saved,
@@ -541,6 +556,8 @@ fn saved_login(base: &url::Url, login: LoginResponse, device_name: &str) -> Save
         device_name: device_name.trim().into(),
         mode: "client-worker".into(),
         device_id: None,
+        network_id: None,
+        signed_in_at: None,
     }
 }
 
@@ -650,16 +667,27 @@ pub(crate) async fn restore_saved(
         }
         return Ok(None);
     };
-    // Restoring the connection already in use is only a check: it must not interrupt its work.
-    let checking = current
-        .as_ref()
-        .is_some_and(|held| saved_sign_in::same_session(held, &saved));
     // The saved server is taken into use before its first client is built: a plain-HTTP home
     // name is held to the home network, and reached directly, from the first request.
     let _ = normalize_server(&saved.server);
-    let plan = saved_sign_in::check(&transport::client()?, &saved)
-        .await
-        .plan();
+    let client = transport::client()?;
+    let mut answer = saved_sign_in::check(&client, &saved).await;
+    if answer == saved_sign_in::AccountCheck::Unreachable {
+        if let Some(moved) = discovery::follow(&saved).await {
+            answer = saved_sign_in::check(&client, &moved).await;
+            saved = moved;
+            // Not saved: it is found again the next time.
+            let _ = credentials::save("connection", &saved);
+            // An open Photos window shows the address that no longer answers.
+            let _ = clear_photos_window(app);
+        }
+    }
+    let plan = answer.plan();
+    // Restoring the connection already in use is only a check: it must not interrupt its work.
+    // One whose server moved starts its work again, at the new address.
+    let checking = current
+        .as_ref()
+        .is_some_and(|held| saved_sign_in::same_session(held, &saved));
     if !checking || plan.stop_work {
         stop_connection_work(app).await;
     }
@@ -1098,6 +1126,7 @@ pub fn run() {
             }
             // FL-1038: catalogs are read in from here, whichever page is open.
             catalogs::start(app.handle());
+            tauri::async_runtime::spawn(reconnect::follow_server(app.handle().clone()));
             updates::observe_restart(app.handle());
             #[cfg(target_os = "macos")]
             if let Err(error) = native_chrome::install_app_menu(app.handle()) {
@@ -2138,6 +2167,8 @@ mod worker_session_tests {
             device_name: "Desk".into(),
             mode: "client-worker".into(),
             device_id: Some("device".into()),
+            network_id: None,
+            signed_in_at: None,
         }
     }
     fn worker() -> worker::SavedWorker {

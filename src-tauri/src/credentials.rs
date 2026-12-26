@@ -392,6 +392,8 @@ mod library_switch_source_scope_tests {
             device_name: "Desktop".into(),
             mode: "client-worker".into(),
             device_id: None,
+            network_id: None,
+            signed_in_at: None,
         };
         let account = crate::source_consent::CREDENTIAL;
         let original_key = scoped_source_account(account, &original);
@@ -421,6 +423,8 @@ mod library_switch_source_scope_tests {
             device_name: "Desktop".into(),
             mode: "client-worker".into(),
             device_id: None,
+            network_id: None,
+            signed_in_at: None,
         };
         let account = crate::source_consent::CREDENTIAL;
         let approval = scoped_source_account(account, &saved);

@@ -454,14 +454,19 @@ pub(crate) async fn activate_approved_library(
     }
     let mut approved = index()?;
     retry_cleanup(&app, &window, &mut approved, &id).await?;
-    let target = stored_library(&window, &approved, &id)?.ok_or("library_not_approved")?;
+    let mut target = stored_library(&window, &approved, &id)?.ok_or("library_not_approved")?;
     let client = crate::transport::client()?;
-    let caps = verify(&client, &target)
-        .await
-        .map_err(|error| match error.as_str() {
-            "server_http_401" => "library_sign_in_expired".into(),
-            _ => error,
-        })?;
+    let mut verified = verify(&client, &target).await;
+    if matches!(&verified, Err(code) if code == crate::saved_sign_in::UNREACHABLE) {
+        if let Some(moved) = crate::discovery::follow(&target).await {
+            verified = verify(&client, &moved).await;
+            target = moved;
+        }
+    }
+    let caps = verified.map_err(|error| match error.as_str() {
+        "server_http_401" => "library_sign_in_expired".into(),
+        _ => error,
+    })?;
     if let Some(previous) = previous.as_ref().filter(|saved| library_id(saved) != id) {
         park(&window, &mut approved, previous, None)?;
     }
@@ -619,6 +624,8 @@ mod tests {
             device_name: "Desktop".into(),
             mode: "client-worker".into(),
             device_id: None,
+            network_id: None,
+            signed_in_at: None,
         }
     }
 

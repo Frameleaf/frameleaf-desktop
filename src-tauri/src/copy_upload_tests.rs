@@ -186,6 +186,8 @@ impl Fixture {
             device_name: "Fixture".into(),
             mode: "client-worker".into(),
             device_id: Some("device".into()),
+            network_id: None,
+            signed_in_at: None,
         };
         let identity = DeviceIdentity::generate();
         let copy = CopyApproval::approve(&saved, &identity, &root.join("source"), 1024, true)

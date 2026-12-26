@@ -119,7 +119,7 @@ struct Archive {
 
 fn scope(saved: &SavedConnection, identity: &DeviceIdentity) -> Result<String, String> {
     digest(&(
-        &saved.server,
+        saved.scope_server(),
         &saved.server_id,
         &saved.account_id,
         &saved.device_id,
@@ -415,6 +415,8 @@ mod tests {
             device_name: "Synthetic Desktop".into(),
             mode: "client-worker".into(),
             device_id: Some("desktop".into()),
+            network_id: None,
+            signed_in_at: None,
         }
     }
 

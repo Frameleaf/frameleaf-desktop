@@ -2,6 +2,7 @@
 //! server advertises in `server/src/services/lan-discovery.service.ts`: TXT keys `id`, `name`,
 //! `scheme`, `setup`, `linked` and `cloud`; the port lives in the SRV record only.
 
+use crate::connection::{may_move, SavedConnection};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::Serialize;
 use std::{
@@ -10,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::WebviewWindow;
+use url::Url;
 
 pub(crate) const SERVICE_TYPE: &str = "_frameleaf._tcp.local.";
 /// How long one browse listens before answering; a record usually arrives well within a second.
@@ -191,6 +193,58 @@ async fn with_answering_address(mut server: DiscoveredServer) -> DiscoveredServe
     server
 }
 
+/// The saved sign-in at the address its server has now, when the one it was saved with no longer
+/// answers: a home router hands out addresses anew. Only for a server saved by address, and only
+/// where a server found on this network shows the same id and then takes the sign-in as the
+/// server it was issued by. An HTTPS address is only ever followed to one of the same name.
+pub(crate) async fn follow(saved: &SavedConnection) -> Option<SavedConnection> {
+    let base = crate::connection::server_origin(&saved.server).ok()?;
+    if saved.network_id.is_none() || saved.server_id.is_empty() || !may_move(&base) {
+        return None;
+    }
+    let found = tauri::async_runtime::spawn_blocking(browse)
+        .await
+        .ok()?
+        .ok()?;
+    follow_among(found, &base, saved).await
+}
+
+async fn follow_among(
+    found: Vec<DiscoveredServer>,
+    base: &Url,
+    saved: &SavedConnection,
+) -> Option<SavedConnection> {
+    let server = found
+        .into_iter()
+        .find(|server| Some(&server.id) == saved.network_id.as_ref())?;
+    let client = crate::transport::client().ok()?;
+    let address = if base.scheme() == "https" {
+        let mut answering = None;
+        for ip in server.addresses.iter().filter_map(|ip| ip.parse().ok()) {
+            let Some(secure) = crate::connection::secure_home_at(base, ip) else {
+                continue;
+            };
+            let id = crate::cloud_account::probe(client.clone(), secure.clone()).await;
+            if id.is_ok_and(|id| id == server.id) {
+                answering = Some(secure);
+                break;
+            }
+        }
+        answering?
+    } else {
+        let url = Url::parse(&with_answering_address(server).await.url).ok()?;
+        // Still its name: no address of it answered.
+        (url.scheme() == "http" && !matches!(url.host()?, url::Host::Domain(_))).then_some(url)?
+    };
+    if address.origin() == base.origin() {
+        return None;
+    }
+    let moved = saved.moved_to(&address);
+    // Reads which server this is and compares it with the one signed in to.
+    let known = crate::transport::capabilities(&client, &moved).await;
+    matches!(known, Ok(Some(_))).then_some(moved)
+}
+
 #[tauri::command]
 pub(crate) async fn discover_servers(
     window: WebviewWindow,
@@ -331,6 +385,68 @@ mod tests {
                 format!("{scheme}://frameleaf-unresolvable.local:{port}")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_sign_in_follows_its_server_to_a_new_address_and_keeps_its_scope() {
+        // Linked to Frameleaf Cloud: the id on the network is not the one signed in to.
+        let (at, seen) = crate::server_steps::fixture::server(|request| {
+            match request.path.as_str() {
+                "/api/server/ping" => (200, serde_json::json!({"res": "pong", "id": "instance"})),
+                _ => (
+                    200,
+                    serde_json::json!({
+                        "protocolVersion": 1, "serverId": "server",
+                        "features": {"enrollment": true, "worker": false, "sources": false, "nativeHost": false}
+                    }),
+                ),
+            }
+        });
+        let port = at.port().unwrap();
+        let found = |id: &str| {
+            vec![parse_record(
+                &txt(&[("id", id), ("name", "Home")]),
+                "frameleaf-x.local.",
+                port,
+                &["127.0.0.1".parse().unwrap()],
+            )
+            .unwrap()]
+        };
+        let base = Url::parse("http://192.168.1.20:2283/").unwrap();
+        let saved = |server_id: &str| SavedConnection {
+            server: base.to_string(),
+            server_id: server_id.into(),
+            account_id: "account".into(),
+            name: "Home".into(),
+            token: "session".into(),
+            device_name: "Mac".into(),
+            mode: "client-worker".into(),
+            device_id: None,
+            network_id: Some("instance".into()),
+            signed_in_at: None,
+        };
+        // Another server on the network is never sent the session.
+        assert!(follow_among(found("other"), &base, &saved("server"))
+            .await
+            .is_none());
+        assert!(seen.lock().unwrap().is_empty());
+        // The right id, but not the server that issued the session.
+        assert!(follow_among(found("instance"), &base, &saved("another"))
+            .await
+            .is_none());
+        let before = saved("server");
+        let moved = follow_among(found("instance"), &base, &before)
+            .await
+            .unwrap();
+        assert_eq!(moved.server, format!("http://127.0.0.1:{port}/"));
+        let scope = crate::connection::photo_session_scope;
+        assert_eq!(scope(&moved), scope(&before));
+        // It moves again: still the scope of the address signed in at.
+        let again = moved.moved_to(&Url::parse("http://192.168.1.40:2283/").unwrap());
+        assert_eq!(scope(&again), scope(&before));
+        let kept: SavedConnection =
+            serde_json::from_str(&serde_json::to_string(&again).unwrap()).unwrap();
+        assert_eq!(scope(&kept), scope(&before));
     }
 
     #[test]
