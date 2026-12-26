@@ -899,7 +899,7 @@ struct Ping {
 }
 
 /// `GET /api/server/ping` on one candidate: the id it answers with.
-async fn probe(client: Client, base: Url) -> Result<String, String> {
+pub(crate) async fn probe(client: Client, base: Url) -> Result<String, String> {
     let url = base
         .join("api/server/ping")
         .map_err(|_| "server_address_invalid")?;
@@ -1002,7 +1002,7 @@ pub(crate) async fn connect_cloud_server(
     let issuer = Url::parse(&credential.issuer).map_err(|_| "cloud_address_invalid")?;
 
     // 1. Where the server answers.
-    let listed = async {
+    let listed = || async {
         let listed = cloud_get(
             &client,
             &issuer,
@@ -1017,8 +1017,7 @@ pub(crate) async fn connect_cloud_server(
             .ok_or("cloud_response_invalid")?;
         Ok::<_, String>(order_candidates(candidates))
     };
-    let verify_identity = requested.is_some();
-    let base = match requested {
+    let (base, verify_identity) = match requested {
         // A server found on this network or typed in: an address on this network or one the account
         // lists for this instance, answering as that instance.
         Some(raw_base) => {
@@ -1028,20 +1027,32 @@ pub(crate) async fn connect_cloud_server(
             })
             .await
             .unwrap_or(false);
-            if !is_home && !address_listed(&listed.await?, &raw_base) {
+            if !is_home && !address_listed(&listed().await?, &raw_base) {
                 return Err("cloud_server_address_unlisted".into());
             }
             let base = normalize_server(raw_base.as_str())?;
-            if probe(client.clone(), base.clone()).await? != instance {
-                return Err("server_identity_changed".into());
+            match probe(client.clone(), base.clone()).await {
+                Ok(id) if id == instance => (base, true),
+                Ok(_) => return Err("server_identity_changed".into()),
+                // Not reached there: the addresses the account lists may still work.
+                Err(code) if code == "server_unreachable_or_certificate_invalid" => {
+                    let listed = listed().await?;
+                    let other = choose_listed(&client, listed, &instance).await;
+                    (other.map_err(|_| code)?, false)
+                }
+                Err(code) => return Err(code),
             }
-            base
         }
-        None => choose_listed(&client, listed.await?, &instance).await?,
+        None => (
+            choose_listed(&client, listed().await?, &instance).await?,
+            false,
+        ),
     };
     // FL-430: before a server token goes to an address the account didn't hand us, or over plain
     // http, the address proves it holds the server's pinned identity key.
-    if verify_identity || base.scheme() == "http" {
+    let verify_identity = verify_identity || base.scheme() == "http";
+    let base = crate::server_login::prefer_secure(&client, base, &instance).await;
+    if verify_identity {
         // The keys this account's instance list pins for the server: only a listed server can prove
         // who it is, and an unlisted one could not take the account's token anyway.
         let instances = cloud_get(&client, &issuer, "v1/instances", &app_token).await?;

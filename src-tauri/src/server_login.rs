@@ -47,6 +47,14 @@ struct OAuth {
 #[serde(rename_all = "camelCase")]
 struct FrameleafConfig {
     sign_in_available: bool,
+    #[serde(default)]
+    local_https: Option<LocalHttps>,
+}
+/// The secure address on the home network: `https://<a-b-c-d>.<suffix>:<port>` for a.b.c.d.
+#[derive(Deserialize)]
+struct LocalHttps {
+    suffix: String,
+    port: u16,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -132,6 +140,37 @@ async fn get<T: serde::de::DeserializeOwned>(
     .map_err(|_| "server_unreachable_or_certificate_invalid")?
 }
 
+/// The server's secure address on the home network when it answers from this computer as `id`,
+/// else `base`: a router may refuse to look up a public name for a home address, and plain HTTP
+/// at home must keep working. The same move the server's own sign-in page makes.
+async fn secure_or(
+    client: &reqwest::Client,
+    base: Url,
+    id: &str,
+    config: Option<&PublicConfig>,
+) -> Url {
+    let secure = config
+        .and_then(|config| config.frameleaf.as_ref()?.local_https.as_ref())
+        .and_then(|local| crate::connection::secure_home_origin(&base, &local.suffix, local.port));
+    let Some(secure) = secure else {
+        return base;
+    };
+    let ping = get::<Ping>(client, &secure, "api/server/ping");
+    match tokio::time::timeout(PROBE_TIMEOUT, ping).await {
+        Ok(Ok(ping)) if ping.id == id => secure,
+        _ => base,
+    }
+}
+
+/// `secure_or` for a server reached at `base` whose config has not been read yet.
+pub(crate) async fn prefer_secure(client: &reqwest::Client, base: Url, id: &str) -> Url {
+    if base.scheme() != "http" {
+        return base;
+    }
+    let config = get(client, &base, "api/public/config").await.ok();
+    secure_or(client, base, id, config.as_ref()).await
+}
+
 /// The ways to sign in to the server at `server`. Nothing secret is sent.
 #[tauri::command]
 pub(crate) async fn server_sign_in_options(
@@ -174,6 +213,7 @@ pub(crate) async fn server_sign_in_options(
     let client = transport::client()?;
     // The ping proves who answered; a missing or older config only narrows to the defaults.
     let config = get(&client, &base, "api/public/config").await.ok();
+    let base = secure_or(&client, base, &ping.id, config.as_ref()).await;
     options(&base, ping, config)
 }
 
@@ -438,6 +478,28 @@ mod tests {
         assert!(found.local && !found.needs_setup);
         assert_eq!(found.name, "Tower");
         assert_eq!(found.login_message, None);
+    }
+
+    #[tokio::test]
+    async fn a_secure_home_address_that_does_not_answer_keeps_the_plain_one() {
+        let config = config(
+            r#"{"frameleaf":{"signInAvailable":true,"localHttps":{"suffix":"abcd2345.frameleaf.net","port":9}}}"#,
+        );
+        let base = Url::parse("http://192.168.1.20:2283/").unwrap();
+        let local = config.as_ref().unwrap().frameleaf.as_ref().unwrap();
+        assert_eq!(local.local_https.as_ref().unwrap().port, 9);
+        // Looked up here, not on the network: nothing listens on the port.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(
+                "192-168-1-20.abcd2345.frameleaf.net",
+                ([127, 0, 0, 1], 9).into(),
+            )
+            .build()
+            .unwrap();
+        let kept = secure_or(&client, base.clone(), "inst-1", config.as_ref()).await;
+        assert_eq!(kept, base);
+        assert_eq!(secure_or(&client, base.clone(), "inst-1", None).await, base);
     }
 
     #[test]
