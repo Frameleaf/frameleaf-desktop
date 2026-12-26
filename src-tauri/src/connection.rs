@@ -136,10 +136,42 @@ static LAST_SEEN: std::sync::Mutex<std::collections::BTreeMap<String, (std::time
 pub fn is_home_server(url: &Url) -> bool {
     home_server(url) == Leads::Home
 }
+/// Where every server's secure home names live (frameleaf-app FL-2371).
+const SECURE_HOME_DOMAIN: &str = ".frameleaf.net";
+
+/// The home address a server's secure home name stands for: `192-168-1-10.<label>.frameleaf.net`
+/// always leads to 192.168.1.10. `None` for any other address.
+fn secure_home_address(url: &Url) -> Option<std::net::Ipv4Addr> {
+    let url::Host::Domain(name) = url.host()? else {
+        return None;
+    };
+    if url.scheme() != "https" {
+        return None;
+    }
+    let (address, label) = name.strip_suffix(SECURE_HOME_DOMAIN)?.split_once('.')?;
+    let address: std::net::Ipv4Addr = address.replace('-', ".").parse().ok()?;
+    (!label.is_empty() && !label.contains('.') && address.is_private()).then_some(address)
+}
+
+/// The secure (HTTPS) origin of the server at the plain home address `base`, from the name suffix
+/// and port its public config gives. The config came over plain HTTP, so it can only ever name
+/// the same address under Frameleaf's own domain.
+pub(crate) fn secure_home_origin(base: &Url, suffix: &str, port: u16) -> Option<Url> {
+    let url::Host::Ipv4(address) = base.host()? else {
+        return None;
+    };
+    if base.scheme() != "http" {
+        return None;
+    }
+    let name = address.to_string().replace('.', "-");
+    let secure = server_origin(&format!("https://{name}.{suffix}:{port}")).ok()?;
+    (secure_home_address(&secure) == Some(address)).then_some(secure)
+}
+
 /// As `is_home_server`, telling a name that leads elsewhere from one that can't be found right
 /// now: the first needs HTTPS, the second is a network problem and says nothing about HTTPS.
 pub(crate) fn home_server(url: &Url) -> Leads {
-    if url.host().is_some_and(is_local_network) {
+    if url.host().is_some_and(is_local_network) || secure_home_address(url).is_some() {
         return Leads::Home;
     }
     if url.scheme() != "http" {
@@ -796,6 +828,51 @@ mod local_http_tests {
         assert!(leads_home_now(
             &Url::parse("http://192.168.1.20:2283").unwrap()
         ));
+    }
+
+    #[test]
+    fn a_plain_home_address_has_a_secure_name_only_under_frameleafs_domain() {
+        let secure = |base: &str, suffix: &str, port: u16| {
+            secure_home_origin(&Url::parse(base).unwrap(), suffix, port).map(|url| url.to_string())
+        };
+        let home = "http://192.168.1.20:2283";
+        assert_eq!(
+            secure(home, "abcd2345.frameleaf.net", 2443).unwrap(),
+            "https://192-168-1-20.abcd2345.frameleaf.net:2443/"
+        );
+        // A plain-HTTP answer can't send the sign-in anywhere else.
+        for suffix in [
+            "",
+            "frameleaf.net",
+            "evil.example",
+            "abcd.frameleaf.net.evil.example",
+            "evil.example/.frameleaf.net",
+            "u@evil.example#.abcd.frameleaf.net",
+            "a.b.frameleaf.net",
+        ] {
+            assert_eq!(secure(home, suffix, 2443), None, "{suffix}");
+        }
+        for base in [
+            "https://192.168.1.20:2283",
+            "http://203.0.113.9:2283",
+            "http://127.0.0.1:2283",
+            "http://nas.local:2283",
+        ] {
+            assert_eq!(secure(base, "abcd2345.frameleaf.net", 2443), None, "{base}");
+        }
+        // The secure name is the home network, wherever a sign-in asks; other names are not.
+        for (address, home) in [
+            ("https://192-168-1-20.abcd2345.frameleaf.net:2443", true),
+            ("https://203-0-113-9.abcd2345.frameleaf.net:2443", false),
+            ("https://r.abcd2345.frameleaf.net", false),
+            ("https://192-168-1-20.example.com", false),
+        ] {
+            assert_eq!(
+                is_home_server(&Url::parse(address).unwrap()),
+                home,
+                "{address}"
+            );
+        }
     }
 
     #[test]

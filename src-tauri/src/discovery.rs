@@ -14,6 +14,8 @@ use tauri::WebviewWindow;
 pub(crate) const SERVICE_TYPE: &str = "_frameleaf._tcp.local.";
 /// How long one browse listens before answering; a record usually arrives well within a second.
 const BROWSE_FOR: Duration = Duration::from_millis(2500);
+/// How long an advertised address may take to answer for its server before the name is kept.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 /// A TXT value longer than this is not one of ours.
 const MAX_VALUE: usize = 255;
 
@@ -151,14 +153,61 @@ fn browse() -> Result<Vec<DiscoveredServer>, String> {
     Ok(found)
 }
 
+/// The address to connect to: the first advertised one that answers as this server. The
+/// advertised name (`frameleaf-<id>.local`) exists only in multicast DNS, which many computers
+/// look up slowly or not at all, while the record already carries the addresses. An address is
+/// asked first because a host also lists ones that lead nowhere from here (Docker bridges).
+/// HTTPS keeps the name its certificate is for, and so does a server no address answered for.
+async fn with_answering_address(mut server: DiscoveredServer) -> DiscoveredServer {
+    if !server.url.starts_with("http://") {
+        return server;
+    }
+    let Ok(client) = crate::transport::client() else {
+        return server;
+    };
+    let asked: Vec<_> = server
+        .addresses
+        .iter()
+        .filter_map(|address| address.parse::<IpAddr>().ok())
+        .filter_map(|ip| {
+            let origin = std::net::SocketAddr::new(ip, server.port);
+            url::Url::parse(&format!("http://{origin}")).ok()
+        })
+        .filter(|base| base.host().is_some_and(crate::connection::is_local_network))
+        .map(|base| {
+            let answer = tokio::time::timeout(
+                ANSWER_WITHIN,
+                crate::cloud_account::probe(client.clone(), base.clone()),
+            );
+            (base, tauri::async_runtime::spawn(answer))
+        })
+        .collect();
+    for (base, answer) in asked {
+        if matches!(answer.await, Ok(Ok(Ok(id))) if id == server.id) {
+            server.url = base.origin().ascii_serialization();
+            break;
+        }
+    }
+    server
+}
+
 #[tauri::command]
 pub(crate) async fn discover_servers(
     window: WebviewWindow,
 ) -> Result<Vec<DiscoveredServer>, String> {
     crate::require_local(&window)?;
-    tauri::async_runtime::spawn_blocking(browse)
+    let found = tauri::async_runtime::spawn_blocking(browse)
         .await
-        .map_err(|_| "discovery_failed")?
+        .map_err(|_| "discovery_failed")??;
+    let asked: Vec<_> = found
+        .into_iter()
+        .map(|server| tauri::async_runtime::spawn(with_answering_address(server)))
+        .collect();
+    let mut servers = Vec::with_capacity(asked.len());
+    for server in asked {
+        servers.push(server.await.map_err(|_| "discovery_failed")?);
+    }
+    Ok(servers)
 }
 
 #[cfg(test)]
@@ -252,6 +301,36 @@ mod tests {
         let v6 = parse_record(&txt(&[("id", "x"), ("name", "x")]), ".", 80, &only_v6).unwrap();
         assert_eq!(v6.url, "http://[fd00::7]:80");
         assert!(parse_record(&txt(&[("id", "x"), ("name", "x")]), "", 80, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_found_server_is_reached_at_the_address_that_answers_as_it_not_at_its_mdns_name() {
+        let (base, _) = crate::server_steps::fixture::server(|_| {
+            (200, serde_json::json!({"res": "pong", "id": "mine"}))
+        });
+        let port = base.port().unwrap();
+        let found = |id: &str, scheme: &str| {
+            parse_record(
+                &txt(&[("id", id), ("name", "Home"), ("scheme", scheme)]),
+                "frameleaf-unresolvable.local.",
+                port,
+                &["127.0.0.1".parse().unwrap()],
+            )
+            .unwrap()
+        };
+        let mut mine = found("mine", "http");
+        // The first one leads nowhere, like a Docker bridge address.
+        mine.addresses.insert(0, "::1".into());
+        let reached = with_answering_address(mine).await;
+        assert_eq!(reached.url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(reached.host, "frameleaf-unresolvable.local");
+        // Another server at the address, or a certificate made for the name: the name stands.
+        for (id, scheme) in [("other", "http"), ("mine", "https")] {
+            assert_eq!(
+                with_answering_address(found(id, scheme)).await.url,
+                format!("{scheme}://frameleaf-unresolvable.local:{port}")
+            );
+        }
     }
 
     #[test]
