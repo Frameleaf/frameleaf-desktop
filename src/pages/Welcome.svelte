@@ -171,7 +171,11 @@
     catch (error) {
       if (savedSignInNeedsRecovery(error)) onlocked();
       // Cloud has no approval on record for this server: its own sign-in screen is the way on.
-      if (String(error) === 'cloud_exchange_interaction_required') await openServer(entry.nearby?.url ?? entry.cloud?.connections?.[0]?.uri ?? '');
+      // Connect may have got there at a listed address, so that one is tried when the found one fails.
+      if (String(error) === 'cloud_exchange_interaction_required') {
+        const near = entry.nearby?.url, listed = entry.cloud?.connections?.[0]?.uri;
+        if (!near || (!(await openServer(near)) && listed)) await openServer(listed ?? '');
+      }
       if (!failure) failure = explain(error);
       if (String(error) === 'cloud_sign_in_required') { oncloudaccount(null); cloudServers = []; }
     }

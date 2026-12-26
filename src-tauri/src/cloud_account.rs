@@ -1036,7 +1036,7 @@ pub(crate) async fn connect_cloud_server(
                 Ok(_) => return Err("server_identity_changed".into()),
                 // Not reached there: the addresses the account lists may still work.
                 Err(code) if code == "server_unreachable_or_certificate_invalid" => {
-                    let listed = listed().await?;
+                    let listed = no_less_secure(listed().await?, &raw_base);
                     let other = choose_listed(&client, listed, &instance).await;
                     (other.map_err(|_| code)?, false)
                 }
@@ -1149,6 +1149,12 @@ pub(crate) async fn connect_cloud_server_step(
         crate::tray::refresh(&app).await;
     }
     outcome
+}
+
+/// The listed addresses that may stand in for `asked`: never plain HTTP for an HTTPS one.
+fn no_less_secure(mut listed: Vec<Candidate>, asked: &Url) -> Vec<Candidate> {
+    listed.retain(|candidate| asked.scheme() == "http" || candidate.uri.starts_with("https://"));
+    listed
 }
 
 /// Whether the account's addresses for an instance include `base`'s origin.
@@ -1302,6 +1308,19 @@ mod tests {
             custom,
             verified: true,
         }
+    }
+
+    #[test]
+    fn an_https_address_is_never_replaced_by_a_plain_one() {
+        let kept = |asked: &str| {
+            let listed = vec![
+                candidate("local", "http://192.168.1.20:2283/", false),
+                candidate("relay", "https://r.abcd.frameleaf.net/", false),
+            ];
+            no_less_secure(listed, &Url::parse(asked).unwrap()).len()
+        };
+        assert_eq!(kept("https://nas.local:2443"), 1);
+        assert_eq!(kept("http://nas.local:2283"), 2);
     }
 
     #[test]

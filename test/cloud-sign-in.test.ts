@@ -56,7 +56,7 @@ test('the account screen has every step state and none of the old wording', () =
   for (const words of ['Send a new Verification Code', 'aria-label="Verification Code"', 'Enter the Verification Code to finish.', 'Continue in my browser', 'Use a Passkey in my browser']) assert.ok(screen.includes(words), words);
   // The proof goes to the app with its method, and a refused server token opens the server's own sign-in.
   assert.match(screen, /invoke<Completed>\('cloud_email_complete', \{ method: using, proof: given \}\)/);
-  assert.match(read('../src/pages/Welcome.svelte'), /'cloud_exchange_interaction_required'\) await openServer\(/);
+  assert.match(read('../src/pages/Welcome.svelte'), /'cloud_exchange_interaction_required'\) \{[^}]*await openServer\(near\)[^}]*await openServer\(listed/);
   for (const source of [screen, read('../src/errors.ts'), read('../src/cloud-sign-in.ts'), read('../src/pages/Welcome.svelte')]) {
     for (const old of ['Email code', 'email code', 'Send a New Code', 'Enter the code to finish', 'That code ', '>Code<']) assert.ok(!source.includes(old), old);
   }

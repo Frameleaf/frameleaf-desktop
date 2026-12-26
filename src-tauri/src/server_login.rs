@@ -162,9 +162,10 @@ async fn secure_or(
     }
 }
 
-/// `secure_or` for a server reached at `base` whose config has not been read yet.
+/// `secure_or` for a server reached at `base` whose config has not been read yet. Only a plain
+/// IPv4 address has a secure name, so nothing else waits for the config.
 pub(crate) async fn prefer_secure(client: &reqwest::Client, base: Url, id: &str) -> Url {
-    if base.scheme() != "http" {
+    if base.scheme() != "http" || !matches!(base.host(), Some(url::Host::Ipv4(_))) {
         return base;
     }
     let config = get(client, &base, "api/public/config").await.ok();
@@ -213,7 +214,17 @@ pub(crate) async fn server_sign_in_options(
     let client = transport::client()?;
     // The ping proves who answered; a missing or older config only narrows to the defaults.
     let config = get(&client, &base, "api/public/config").await.ok();
-    let base = secure_or(&client, base, &ping.id, config.as_ref()).await;
+    // The server's own provider only sends people back to addresses registered with it, and the
+    // secure one may not be: a server with such a sign-in keeps the address that was asked for.
+    let own_provider = config
+        .as_ref()
+        .and_then(|config: &PublicConfig| config.oauth.as_ref())
+        .is_some_and(|oauth| oauth.enabled);
+    let base = if own_provider {
+        base
+    } else {
+        secure_or(&client, base, &ping.id, config.as_ref()).await
+    };
     options(&base, ping, config)
 }
 
@@ -500,6 +511,11 @@ mod tests {
         let kept = secure_or(&client, base.clone(), "inst-1", config.as_ref()).await;
         assert_eq!(kept, base);
         assert_eq!(secure_or(&client, base.clone(), "inst-1", None).await, base);
+        // A name has no secure address: its server is not asked for one.
+        let (asked, seen) = crate::server_steps::fixture::server(|_| (200, serde_json::json!({})));
+        let named = Url::parse(&format!("http://localhost:{}/", asked.port().unwrap())).unwrap();
+        assert_eq!(prefer_secure(&client, named.clone(), "inst-1").await, named);
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]
