@@ -338,6 +338,7 @@ impl ProfileData {
                     | "interpolation"
                     | "generative-edit"
                     | "semantic-mask"
+                    | "object-removal"
             )
         } else {
             matches!(
