@@ -183,7 +183,7 @@ test('platform classes and worker pills are derived from strings only', () => {
     'inpaint', 'scan-split', 'video-moment-captions', 'subject-matte',
     'voice-cleanup', 'music-gen', 'speech-transcribe', 'speech-translate',
     'assistant-plan', 'restoration-faithful', 'restoration-creative',
-    'photo-repair', 'colourise', 'interpolation', 'generative-edit', 'semantic-mask',
+    'photo-repair', 'colourise', 'interpolation', 'generative-edit', 'semantic-mask', 'object-removal',
   ]) {
     assert.ok(Object.hasOwn(workloadNames, key), `missing display name for ${key}`);
     assert.notEqual(workloadName(key), key, `display name for ${key} should be human-readable`);

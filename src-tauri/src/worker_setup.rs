@@ -565,6 +565,7 @@ pub(crate) fn valid_v3_inventory_workload(workload: &str) -> bool {
             | "interpolation"
             | "generative-edit"
             | "semantic-mask"
+            | "object-removal"
     )
 }
 
@@ -9170,6 +9171,13 @@ mod tests {
         assert_ne!(sig_before, sig_after);
         assert_ne!(conc_before, conc_after);
         assert_eq!(conc_after.get("inpaint"), Some(&4));
+
+        // The high version of Remove. One workload this app does not know refuses the whole list,
+        // so the server names a new one only to a runtime whose profiles have it.
+        additive_v3["v3Workloads"][4]["workload"] = serde_json::json!("object-removal");
+        assert!(inventory_profiles(&additive_v3, source, "CPUExecutionProvider").is_ok());
+        additive_v3["v3Workloads"][4]["workload"] = serde_json::json!("not-known-yet");
+        assert!(inventory_profiles(&additive_v3, source, "CPUExecutionProvider").is_err());
     }
 
     #[test]

@@ -703,6 +703,7 @@ pub(crate) fn validate_runtime_options(task: &DirectTask) -> Result<(), String> 
         | "interpolation"
         | "generative-edit"
         | "semantic-mask"
+        | "object-removal"
         | "inpaint" => {
             check_keys(
                 obj,

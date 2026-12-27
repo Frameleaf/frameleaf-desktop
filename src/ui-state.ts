@@ -269,6 +269,7 @@ export const workloadNames: Record<string, string> = {
   interpolation: 'Video frame interpolation',
   'generative-edit': 'Generative photo edit',
   'semantic-mask': 'Smart selection masks',
+  'object-removal': 'Object and shadow removal',
   restoration: 'Photo restoration',
   video: 'Video restoration',
   transcription: 'Speech to text',
