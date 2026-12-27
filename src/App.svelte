@@ -531,7 +531,7 @@
       <div class="drag" data-tauri-drag-region></div>
       <div class="brand" data-tauri-drag-region>
         <img src={mark} alt="" />
-        <span>Frameleaf</span>
+        <span class="brand-name">Frameleaf<sup class="brand-reg" aria-hidden="true">®</sup></span>
         <button class="icon-btn sidebar-inspect-btn" type="button" title="Toggle Inspector ({modKey}I)" aria-label="Toggle Inspector" aria-pressed={studio.inspectorOpen} onclick={() => studio.toggleInspector()}>
           <Icon name="inspector" size={14} />
         </button>

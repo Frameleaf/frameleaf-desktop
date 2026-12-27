@@ -5,7 +5,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Icon from '../Icon.svelte';
-  import heroAlpine from '../assets/hero-alpine.jpg';
+  import WelcomeMosaic from '../studio/WelcomeMosaic.svelte';
   import AiLibrary from './AiLibrary.svelte';
   import StepUp from '../StepUp.svelte';
   import StorageMap from '../studio/StorageMap.svelte';
@@ -393,7 +393,7 @@
     {#if section === 'all'}
       <!-- Photographic Library Hero Banner -->
       <div class="studio-hero photo-hero" class:warn={heroState.warn}>
-        <img class="photo-hero-bg" src={heroAlpine} alt="" aria-hidden="true" />
+        <WelcomeMosaic variant="banner" />
         <div class="photo-hero-scrim" aria-hidden="true"></div>
         <div class="studio-hero-top">
           <div class="studio-hero-copy">
