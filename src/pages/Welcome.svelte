@@ -4,7 +4,7 @@
   import { onMount, type Component } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import mark from '../mark.svg';
-  import heroAlpine from '../assets/hero-alpine.jpg';
+  import WelcomeMosaic from '../studio/WelcomeMosaic.svelte';
   import logoDark from '../assets/frameleaf-logo-dark.svg';
   import Icon from '../Icon.svelte';
   import Sheet from '../Sheet.svelte';
@@ -204,7 +204,7 @@
 {:else}
 <div class="welcome welcome-split">
   <aside class="welcome-art" aria-hidden="true" data-tauri-drag-region>
-    <img class="welcome-art-bg" src={heroAlpine} alt="" />
+    <WelcomeMosaic variant="welcome" />
     <div class="welcome-art-scrim"></div>
     <div class="welcome-art-content">
       <div class="welcome-art-brand">

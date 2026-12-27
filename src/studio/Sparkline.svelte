@@ -34,7 +34,7 @@
     const match = raw.match(/^var\(\s*(--[^,\s)]+)/);
     if (!match) return raw;
     const value = getComputedStyle(el).getPropertyValue(match[1]!).trim();
-    return value || '#22c55e';
+    return value || '#3da87a';
   }
 
   $effect(() => {

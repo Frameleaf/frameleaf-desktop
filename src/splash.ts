@@ -1,4 +1,4 @@
-import heroAlpine from './assets/hero-alpine.jpg';
+import { WELCOME_MOSAIC_PHOTOS } from './assets/welcome/mosaic';
 import logoDark from './assets/frameleaf-logo-dark.svg';
 import { platformFromUserAgent } from './ui-state';
 import './splash.css';
@@ -13,11 +13,30 @@ if (root) {
   const card = document.createElement('div');
   card.className = 'splash-card';
 
-  const bg = document.createElement('img');
-  bg.className = 'splash-bg';
-  bg.src = heroAlpine;
-  bg.alt = '';
-  bg.decoding = 'async';
+  const mosaic = document.createElement('div');
+  mosaic.className = 'splash-mosaic';
+  mosaic.setAttribute('aria-hidden', 'true');
+
+  const tilt = document.createElement('div');
+  tilt.className = 'splash-mosaic-tilt';
+
+  const columns = 7;
+  const rows = 4;
+  for (let col = 0; col < columns; col++) {
+    const colEl = document.createElement('div');
+    colEl.className = col % 2 === 1 ? 'splash-mosaic-col stagger' : 'splash-mosaic-col';
+    for (let row = 0; row < rows; row++) {
+      const tile = document.createElement('img');
+      tile.className = 'splash-mosaic-tile';
+      tile.src = WELCOME_MOSAIC_PHOTOS[(row * columns + col) % WELCOME_MOSAIC_PHOTOS.length]!;
+      tile.alt = '';
+      tile.decoding = 'sync';
+      tile.draggable = false;
+      colEl.append(tile);
+    }
+    tilt.append(colEl);
+  }
+  mosaic.append(tilt);
 
   const scrim = document.createElement('div');
   scrim.className = 'splash-scrim';
@@ -58,6 +77,6 @@ if (root) {
   const spec = document.createElement('div');
   spec.className = 'splash-spec';
 
-  card.append(bg, scrim, lockup, meta, spec);
+  card.append(mosaic, scrim, lockup, meta, spec);
   root.replaceChildren(card);
 }
