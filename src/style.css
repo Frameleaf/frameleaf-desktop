@@ -2,6 +2,14 @@
    Dark is default (:root); light applies via OS preference or [data-theme="light"].
    Platform classes on <html> (platform-mac | platform-windows | platform-linux) adapt native
    materials, window chrome, radii, and controls to each OS. */
+@font-face {
+  font-family: 'Instrument Sans';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('./assets/fonts/instrument-sans-latin.woff2') format('woff2');
+}
+
 :root {
   color-scheme: dark light;
   --canvas: #0b1115;
@@ -97,8 +105,8 @@
     --accent-ink: #1f6b4b;
     --teal: #0b7a8a;
     --teal-soft: rgba(11, 122, 138, 0.11);
-    --blue: #0077b6;
-    --blue-soft: rgba(0, 119, 182, 0.11);
+    --blue: #005f99;
+    --blue-soft: rgba(0, 95, 153, 0.11);
     --ai: #5e5ce6;
     --ai-ink: #4b48c9;
     --ai-soft: rgba(94, 92, 230, 0.11);
@@ -159,8 +167,8 @@
   --accent-ink: #1f6b4b;
   --teal: #0b7a8a;
   --teal-soft: rgba(11, 122, 138, 0.11);
-  --blue: #0077b6;
-  --blue-soft: rgba(0, 119, 182, 0.11);
+  --blue: #005f99;
+  --blue-soft: rgba(0, 95, 153, 0.11);
   --ai: #5e5ce6;
   --ai-ink: #4b48c9;
   --ai-soft: rgba(94, 92, 230, 0.11);
