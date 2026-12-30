@@ -323,11 +323,7 @@ pub(crate) fn record_task(model_key: &str, took: Duration, skip_workload_aggrega
     let _ = guard.record_sample(model_key, ms, skip_workload_aggregate, false);
 }
 
-pub(crate) fn record_qualification(
-    model_key: &str,
-    report: &Value,
-    skip_workload_aggregate: bool,
-) {
+pub(crate) fn record_qualification(model_key: &str, report: &Value, skip_workload_aggregate: bool) {
     let mut guard = global_store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -411,12 +407,18 @@ mod tests {
         let text_key = format!("clip:{}", "b".repeat(64));
 
         // Text query should only update its exact model key, not the bare `clip` aggregate.
-        assert_eq!(store.record_sample(&text_key, 10.0, true, false), Some(360_000));
+        assert_eq!(
+            store.record_sample(&text_key, 10.0, true, false),
+            Some(360_000)
+        );
         assert!(store.snapshot().contains_key(&text_key));
         assert!(!store.snapshot().contains_key("clip"));
 
         // Image embedding updates both its exact model key and the bare `clip` workload rate.
-        assert_eq!(store.record_sample(&image_key, 400.0, false, false), Some(9_000));
+        assert_eq!(
+            store.record_sample(&image_key, 400.0, false, false),
+            Some(9_000)
+        );
         assert_eq!(store.snapshot().get(&image_key), Some(&9_000));
         assert_eq!(store.snapshot().get("clip"), Some(&9_000));
     }
@@ -428,7 +430,10 @@ mod tests {
             let mut store = WorkloadRateStore::load(path.clone());
             let key = format!("face:{}", "c".repeat(64));
             let report = json!({ "warmMilliseconds": 200.0 });
-            assert_eq!(store.record_qualification(&key, &report, false), Some(18_000));
+            assert_eq!(
+                store.record_qualification(&key, &report, false),
+                Some(18_000)
+            );
             assert_eq!(store.record_sample(&key, 600.0, false, true), Some(9_000));
         }
         let reloaded = WorkloadRateStore::load(path.clone());

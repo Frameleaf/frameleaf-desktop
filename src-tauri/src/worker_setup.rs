@@ -4761,7 +4761,7 @@ async fn serve(
                 }
                 Ok(false) => {
                     let (stop_reason, restart_models) = watch.finish().await;
-            crate::workload_rates::flush();
+                    crate::workload_rates::flush();
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         let _ = predictor.stop();
                         drop(predictor);
@@ -4778,7 +4778,7 @@ async fn serve(
                 }
                 Err(code) => {
                     let (stop_reason, restart_models) = watch.finish().await;
-            crate::workload_rates::flush();
+                    crate::workload_rates::flush();
                     let (exit_report, failed_lane) =
                         tauri::async_runtime::spawn_blocking(move || {
                             let exit_report = predictor.exit_report();
