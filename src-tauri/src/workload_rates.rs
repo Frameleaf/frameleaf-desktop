@@ -276,7 +276,7 @@ pub(crate) fn rates_meaningfully_changed(
     for (key, &now) in current {
         match previous.get(key) {
             None => return true,
-            Some(&before) if before == 0 => return true,
+            Some(&0) => return true,
             Some(&before) => {
                 let diff = (now as f64 - before as f64).abs();
                 if diff / (before as f64) >= 0.15 {
