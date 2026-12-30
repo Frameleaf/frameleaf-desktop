@@ -62,6 +62,7 @@ const UNREACHABLE: &str = "keep_offline_library_unreachable";
 const REMOVE: &str = "keep_offline_remove_failed";
 const LISTED: &str = "keep_offline_leftovers_changed";
 const BROKEN: &str = "keep_offline_record_unreadable";
+const BACKED_UP: &str = "keep_offline_folder_backed_up";
 /// The mirror's own folder inside the target for downloads in progress, one `<asset id>.part`
 /// each: no copy's name can clash with one, and nothing else in the target is ever a part file.
 const PARTIAL: &str = ".frameleaf-partial";
@@ -74,9 +75,188 @@ fn part_of(id: Uuid) -> PathBuf {
 fn refused(access: Access) -> &'static str {
     match access {
         Access::Offline => UNREACHABLE,
-        Access::Denied => DENIED,
+        Access::Denied | Access::Elevated => DENIED,
         Access::Invalid => REPLY,
     }
+}
+
+// --------------------------------------------------------------------------- path overlap checks
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            let mut resolved = strip_verbatim_prefix(&canonical);
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return normalize_lexical(&resolved);
+        }
+        match current.components().next_back() {
+            Some(Component::Normal(name)) => tail.push(name.to_os_string()),
+            Some(Component::ParentDir) => tail.push(std::ffi::OsString::from("..")),
+            Some(Component::CurDir) => {}
+            _ => break,
+        }
+        cursor = current.parent();
+    }
+    normalize_lexical(&strip_verbatim_prefix(path))
+}
+
+/// Canonicalizes the deepest existing ancestor (resolving symlinks) while preserving `..` in
+/// non-existent tails, then re-canonicalizes once if lexical normalization collapsed `..` back
+/// onto an existing (possibly symlinked) directory.
+fn normalize_path(path: &Path) -> PathBuf {
+    let first = canonicalize_deepest_existing(path);
+    canonicalize_deepest_existing(&first)
+}
+
+fn normalized_components(path: &Path, case_insensitive: bool) -> Vec<String> {
+    normalize_path(path)
+        .components()
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy();
+            if case_insensitive {
+                text.to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect()
+}
+
+fn path_enclosed_by_with_case(inner: &Path, outer: &Path, case_insensitive: bool) -> bool {
+    let inner = normalized_components(inner, case_insensitive);
+    let outer = normalized_components(outer, case_insensitive);
+    !outer.is_empty() && inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
+}
+
+fn paths_overlap_with_case(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    path_enclosed_by_with_case(a, b, case_insensitive)
+        || path_enclosed_by_with_case(b, a, case_insensitive)
+}
+
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    paths_overlap_with_case(a, b, cfg!(any(target_os = "macos", windows)))
+}
+
+fn validate_copies_folder_against(
+    target: &Path,
+    backed_up_roots: &[PathBuf],
+    case_insensitive: bool,
+) -> Result<(), &'static str> {
+    if backed_up_roots
+        .iter()
+        .any(|root| paths_overlap_with_case(target, root, case_insensitive))
+    {
+        return Err(BACKED_UP);
+    }
+    Ok(())
+}
+
+fn backed_up_folders(_app: &AppHandle, saved: &SavedConnection) -> Vec<PathBuf> {
+    let mut roots = crate::folder_watch::all_configured_paths(saved);
+    let settings = crate::computer_backup::load_settings();
+    let backup_configured = settings.enabled
+        || settings.key_saved_at.is_some()
+        || crate::computer_backup::link().ok().flatten().is_some();
+    if backup_configured {
+        roots.extend(
+            settings
+                .folders
+                .into_iter()
+                .filter(|folder| folder.on)
+                .map(|folder| PathBuf::from(folder.path)),
+        );
+    }
+    roots
+}
+
+fn configured_targets_in(base: &Path, fallback: Option<&Path>) -> Vec<PathBuf> {
+    let root = base.join(DIR);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(config) = read::<Config>(&dir.join(CONFIG)) else {
+            continue;
+        };
+        let Some(target) = config
+            .target
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| fallback.map(Path::to_path_buf))
+        else {
+            continue;
+        };
+        let has_manifest_items = read::<Manifest>(&manifest_path(&dir, &target))
+            .map(|manifest| !manifest.items.is_empty())
+            .unwrap_or(false);
+        if config.target.is_some() || !config.rules.is_empty() || has_manifest_items {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// All configured Keep offline copies folders across libraries on this computer.
+pub(crate) fn configured_targets(app: &AppHandle) -> Vec<PathBuf> {
+    let Ok(base) = crate::import_base(app) else {
+        return Vec::new();
+    };
+    let fallback = app
+        .path()
+        .picture_dir()
+        .ok()
+        .map(|pictures| pictures.join("Frameleaf Offline"));
+    configured_targets_in(&base, fallback.as_deref())
+}
+
+/// True when `candidate` equals, encloses, or sits inside any configured Keep offline copies folder.
+pub(crate) fn overlaps_configured_target(app: &AppHandle, candidate: &Path) -> bool {
+    configured_targets(app)
+        .iter()
+        .any(|target| paths_overlap(target, candidate))
 }
 
 // --------------------------------------------------------------------------- rules
@@ -427,19 +607,24 @@ fn search_body(
     body
 }
 
-async fn album_list(library: &Library<'_>) -> Result<Vec<AlbumChoice>, Access> {
+async fn album_list(library: &Library<'_>) -> Result<(Vec<AlbumChoice>, HashSet<Uuid>), Access> {
     let rows: Vec<AlbumRow> = library.fetch("api/albums?isOwned=true", None).await?;
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            row.is_locked != Some(true) && row.kind.as_deref().is_none_or(|kind| kind == "album")
-        })
-        .map(|row| AlbumChoice {
-            id: row.id,
-            name: clean(&row.album_name),
-            items: row.asset_count.unwrap_or(0),
-        })
-        .collect())
+    let mut choices = Vec::new();
+    let mut locked = HashSet::new();
+    for row in rows {
+        if row.is_locked == Some(true) {
+            locked.insert(row.id);
+            continue;
+        }
+        if row.kind.as_deref().is_none_or(|kind| kind == "album") {
+            choices.push(AlbumChoice {
+                id: row.id,
+                name: clean(&row.album_name),
+                items: row.asset_count.unwrap_or(0),
+            });
+        }
+    }
+    Ok((choices, locked))
 }
 
 /// A photo or video the rules want, where its copy goes and which rules want it.
@@ -457,6 +642,8 @@ struct Plan {
     items: BTreeMap<Uuid, Wanted>,
     /// How many photos and videos each rule matches, and their bytes.
     stats: BTreeMap<String, (u64, u64)>,
+    /// Owned album ids the server explicitly reported as Locked.
+    locked_albums: HashSet<Uuid>,
 }
 impl Plan {
     /// A photo that matches several rules is kept once, in the first rule's folder.
@@ -490,10 +677,11 @@ impl Plan {
 /// until the server has no more: an album of thousands is read in full.
 async fn plan(library: &Library<'_>, config: &Config) -> Result<Plan, Access> {
     let mut plan = Plan::default();
-    let albums = match config.rules.iter().any(|rule| !rule.albums.is_empty()) {
+    let (albums, locked_albums) = match config.rules.iter().any(|rule| !rule.albums.is_empty()) {
         true => album_list(library).await?,
-        false => Vec::new(),
+        false => (Vec::new(), HashSet::new()),
     };
+    plan.locked_albums = locked_albums;
     for rule in &config.rules {
         plan.stats.entry(rule.id.clone()).or_default();
         let label = rule.label();
@@ -638,7 +826,10 @@ enum Reason {
     Left,
     /// It was deleted from the library.
     Deleted,
-    /// The library still has it, but no longer lets this account copy it.
+    /// Confirmed Locked or hidden in the library (isLocked, hidden visibility, 403, or Locked album).
+    Locked,
+    /// Withheld by the server with HTTP 400 (non-disclosure response for Locked, rule-hidden, or
+    /// permanently removed items); stays listed for manual removal.
     Unavailable,
 }
 
@@ -736,7 +927,11 @@ fn merge(
             }
         }
     }
-    let rules: HashSet<&str> = config.rules.iter().map(|rule| rule.id.as_str()).collect();
+    let rules: BTreeMap<&str, &Rule> = config
+        .rules
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect();
     let mut merged = Merged::default();
     manifest.items.retain(|id, entry| {
         if plan.items.contains_key(id) {
@@ -751,10 +946,25 @@ fn merge(
             return false;
         }
         if entry.leftover.is_none() {
+            let active_rules: Vec<&Rule> = entry
+                .rules
+                .iter()
+                .filter_map(|id| rules.get(id.as_str()).copied())
+                .collect();
             if entry.video && !config.include_videos {
                 entry.leftover = Some(Reason::Videos);
-            } else if !entry.rules.iter().any(|rule| rules.contains(rule.as_str())) {
+            } else if active_rules.is_empty() {
                 entry.leftover = Some(Reason::Rule);
+            } else if !plan.locked_albums.is_empty()
+                && active_rules.iter().all(|rule| {
+                    !rule.albums.is_empty()
+                        && rule
+                            .albums
+                            .iter()
+                            .all(|album| plan.locked_albums.contains(&album.id))
+                })
+            {
+                entry.leftover = Some(Reason::Locked);
             } else {
                 merged.orphans.push(*id);
             }
@@ -768,15 +978,68 @@ fn merge(
 async fn why_gone(library: &Library<'_>, id: Uuid) -> Option<Reason> {
     match library.look(&format!("api/assets/{id}")).await {
         Ok((StatusCode::OK, Some(seen))) if seen["isTrashed"] == true => Some(Reason::Deleted),
-        Ok((StatusCode::OK, Some(seen))) if seen["isTrashed"] == false => Some(Reason::Left),
-        // Only "not found" means it is gone from the library.
+        Ok((StatusCode::OK, Some(seen))) if seen["isTrashed"] == false => {
+            let locked_or_hidden = seen["isLocked"] == true
+                || !matches!(seen["visibility"].as_str(), Some("timeline" | "archive"))
+                || seen["ownerId"]
+                    .as_str()
+                    .is_some_and(|owner| owner != library.account());
+            Some(if locked_or_hidden {
+                Reason::Locked
+            } else {
+                Reason::Left
+            })
+        }
+        // Only "not found" / "gone" definitively means deleted from the library.
         Ok((StatusCode::NOT_FOUND | StatusCode::GONE, _)) => Some(Reason::Deleted),
-        // Still in the library, but no longer this account's to copy.
-        Ok((StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN, _)) => Some(Reason::Unavailable),
+        // Explicitly forbidden (not owner / hidden).
+        Ok((StatusCode::FORBIDDEN, _)) => Some(Reason::Locked),
+        // HTTP 400 is the server's non-disclosure response for BOTH Locked/rule-hidden items and
+        // permanently deleted items; never mislabel permanently deleted items as definitively Locked.
+        Ok((StatusCode::BAD_REQUEST, _)) => Some(Reason::Unavailable),
         // The server can't say now, or said it in a way that can't be read: it is asked again at
         // the next look.
         _ => None,
     }
+}
+
+const MAX_ORPHAN_PROBES: usize = 200;
+
+/// Orders orphan ids so at least one representative per distinct source is probed first, preventing
+/// one large rule from starving another album's probe budget.
+fn prioritize_orphans(orphans: &[Uuid], manifest: &Manifest) -> Vec<Uuid> {
+    let mut seen_sources = HashSet::new();
+    let mut first_per_source = Vec::new();
+    let mut rest = Vec::new();
+    for &id in orphans {
+        let source = manifest
+            .items
+            .get(&id)
+            .map(|entry| entry.source.as_str())
+            .unwrap_or("");
+        if seen_sources.insert(source) {
+            first_per_source.push(id);
+        } else {
+            rest.push(id);
+        }
+    }
+    first_per_source.extend(rest);
+    first_per_source
+}
+
+/// For orphans past `MAX_ORPHAN_PROBES`, infer from reasons observed for the same source rather
+/// than blindly stamping `Reason::Left` (which would mislabel >200 copies from a Locked album).
+fn fallback_orphan_reason(probed: &[Reason]) -> Reason {
+    if probed.is_empty() {
+        return Reason::Left;
+    }
+    if probed.iter().all(|reason| *reason == probed[0]) {
+        return probed[0];
+    }
+    if probed.contains(&Reason::Left) {
+        return Reason::Left;
+    }
+    Reason::Unavailable
 }
 
 /// A record path the mirror wrote: exactly `folder/file`, each one plain name.
@@ -1595,23 +1858,10 @@ impl Download<'_> {
     }
 }
 
-/// Whether the sign-in is unlocked with the PIN just now. While it is, the server's search
-/// leaves the person's hide rules out of its filtering, so a look made then is not used.
-///
-/// ponytail: asked twice a look, before the search and after its last page. Upgrade path: a
-/// grant of its own for the mirror that is never unlocked (as offline albums have), so it needn't
-/// ask. Every signed-in request near the end of an unlock makes the server extend it, so this
-/// is asked no more often than that.
+/// Whether the sign-in is unlocked with the PIN just now (used only on older servers that do not
+/// issue a non-elevatable offline read grant).
 async fn unlocked(library: &Library<'_>) -> Result<bool, Access> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct AuthStatus {
-        is_elevated: bool,
-    }
-    Ok(library
-        .fetch::<AuthStatus>("api/auth/status", None)
-        .await?
-        .is_elevated)
+    library.is_elevated().await
 }
 
 /// One look: ask the server what the rules match, bring the record in line, then copy what is
@@ -1619,6 +1869,7 @@ async fn unlocked(library: &Library<'_>) -> Result<bool, Access> {
 async fn pass(
     handle: &Handle,
     saved: &SavedConnection,
+    backed_up: &[PathBuf],
     changed: &(dyn Fn(bool) + Sync),
 ) -> Duration {
     let generation = handle.generation.load(Ordering::Acquire);
@@ -1629,6 +1880,18 @@ async fn pass(
             return REPLAN;
         }
         let target = shared.target();
+        if !shared.config.rules.is_empty()
+            && validate_copies_folder_against(
+                &target,
+                backed_up,
+                cfg!(any(target_os = "macos", windows)),
+            )
+            .is_err()
+        {
+            shared.live.phase = Phase::Idle;
+            shared.live.code = Some(BACKED_UP.into());
+            return REPLAN;
+        }
         // A folder that held copies and is gone is on a drive that isn't connected: nothing is
         // made in its place, and every record is kept for when it is back.
         if !shared.manifest.items.is_empty() && !target.is_dir() {
@@ -1648,6 +1911,7 @@ async fn pass(
             set(Phase::Away);
             RETRY
         }
+        Access::Elevated => UNLOCKED,
         other => {
             let mut shared = handle.lock();
             shared.live.phase = Phase::Idle;
@@ -1667,20 +1931,26 @@ async fn pass(
     let wanted = match &library {
         None => Plan::default(),
         Some(library) => {
-            match unlocked(library).await {
-                Ok(false) => {}
-                Ok(true) => return UNLOCKED,
-                Err(access) => return fail(access),
+            if !library.using_grant() {
+                match unlocked(library).await {
+                    Ok(false) => {}
+                    Ok(true) => return UNLOCKED,
+                    Err(access) => return fail(access),
+                }
             }
             let wanted = match plan(library, &config).await {
                 Ok(plan) => plan,
                 Err(access) => return fail(access),
             };
-            // Unlocked while it searched: the answer may hold what the person hides.
-            match unlocked(library).await {
-                Ok(false) => wanted,
-                Ok(true) => return UNLOCKED,
-                Err(access) => return fail(access),
+            if library.using_grant() {
+                wanted
+            } else {
+                // Unlocked while it searched on an older server: the answer may hold rule-hidden items.
+                match unlocked(library).await {
+                    Ok(false) => wanted,
+                    Ok(true) => return UNLOCKED,
+                    Err(access) => return fail(access),
+                }
             }
         }
     };
@@ -1730,23 +2000,67 @@ async fn pass(
         let _ = dir.remove_file(part_of(*id));
     }
     if let Some(library) = &library {
-        // ponytail: one request per copy that left a rule, the first 200 in a look; the rest are
-        // listed as no longer matching. Ask in batches if whole albums are often emptied.
-        for (index, id) in merged.orphans.iter().enumerate() {
-            let reason = match index < 200 {
-                true => why_gone(library, *id).await,
-                false => Some(Reason::Left),
-            };
-            let mut shared = handle.lock();
-            if handle.interrupted(generation) {
-                return Duration::ZERO;
-            }
-            if let (Some(reason), Some(entry)) = (reason, shared.manifest.items.get_mut(id)) {
-                entry.leftover = Some(reason);
-            }
-        }
         if !merged.orphans.is_empty() {
-            let _ = handle.lock().save_manifest();
+            if !library.using_grant() {
+                match unlocked(library).await {
+                    Ok(false) => {}
+                    Ok(true) => return UNLOCKED,
+                    Err(access) => return fail(access),
+                }
+            }
+            let prioritized = {
+                let shared = handle.lock();
+                prioritize_orphans(&merged.orphans, &shared.manifest)
+            };
+            let mut probed_by_source: BTreeMap<String, Vec<Reason>> = BTreeMap::new();
+            let mut classified: Vec<(Uuid, Reason)> = Vec::new();
+            for (index, id) in prioritized.iter().enumerate() {
+                if handle.interrupted(generation) {
+                    return Duration::ZERO;
+                }
+                let source = handle
+                    .lock()
+                    .manifest
+                    .items
+                    .get(id)
+                    .map(|entry| entry.source.clone())
+                    .unwrap_or_default();
+                let reason = if index < MAX_ORPHAN_PROBES {
+                    let probed = why_gone(library, *id).await;
+                    if let Some(reason) = probed {
+                        probed_by_source.entry(source).or_default().push(reason);
+                    }
+                    probed
+                } else {
+                    let observed = probed_by_source
+                        .get(&source)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    Some(fallback_orphan_reason(observed))
+                };
+                if let Some(reason) = reason {
+                    classified.push((*id, reason));
+                }
+            }
+            if !library.using_grant() {
+                match unlocked(library).await {
+                    Ok(false) => {}
+                    Ok(true) => return UNLOCKED,
+                    Err(access) => return fail(access),
+                }
+            }
+            {
+                let mut shared = handle.lock();
+                if handle.interrupted(generation) {
+                    return Duration::ZERO;
+                }
+                for (id, reason) in classified {
+                    if let Some(entry) = shared.manifest.items.get_mut(&id) {
+                        entry.leftover = Some(reason);
+                    }
+                }
+                let _ = shared.save_manifest();
+            }
         }
     }
     changed(true);
@@ -1838,7 +2152,39 @@ async fn pass(
                 drop(shared);
                 changed(false);
             };
+            if !library.using_grant() {
+                match unlocked(&library).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let mut shared = handle.lock();
+                        shared.live.phase = Phase::Idle;
+                        shared.live.part = 0;
+                        shared.live.since = None;
+                        let _ = shared.save_manifest();
+                        return UNLOCKED;
+                    }
+                    Err(access) => return fail(access),
+                }
+            }
             let mut result = download.fetch(id, &path, item, &mut progress).await;
+            if result.is_ok() && !library.using_grant() {
+                match unlocked(&library).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = dir.remove_file(part_of(id));
+                        let mut shared = handle.lock();
+                        shared.live.phase = Phase::Idle;
+                        shared.live.part = 0;
+                        shared.live.since = None;
+                        let _ = shared.save_manifest();
+                        return UNLOCKED;
+                    }
+                    Err(access) => {
+                        let _ = dir.remove_file(part_of(id));
+                        return fail(access);
+                    }
+                }
+            }
             if result.is_ok() && handle.interrupted(generation) {
                 // A pause or a change came in while it was checked: it is not placed.
                 result = Err(Halt::Stopped);
@@ -1986,7 +2332,8 @@ async fn run(app: AppHandle, handle: Handle, saved: SavedConnection) {
             handle.wake.notified().await;
             continue;
         }
-        let wait = pass(&handle, &saved, &changed).await;
+        let backed_up = backed_up_folders(&app, &saved);
+        let wait = pass(&handle, &saved, &backed_up, &changed).await;
         changed(true);
         tokio::select! {
             _ = handle.wake.notified() => {}
@@ -2034,6 +2381,7 @@ pub(crate) fn resume(app: &AppHandle, saved: &SavedConnection) {
 /// At sign-out, quit or a change of library: the mirror stops. The copies are the person's own
 /// files and stay where they are.
 pub(crate) fn stop(app: &AppHandle) {
+    crate::offline_albums::remote::clear_all_grants();
     let session = app
         .state::<KeepOffline>()
         .0
@@ -2131,7 +2479,7 @@ pub(crate) async fn keep_offline_choose_folder(
     state: State<'_, DesktopState>,
 ) -> Result<Status, String> {
     use tauri_plugin_dialog::DialogExt;
-    let (handle, _) = session(&window, &app, &state).await?;
+    let (handle, saved) = session(&window, &app, &state).await?;
     let current = handle.lock().target();
     let picker = app.clone();
     let chosen = tauri::async_runtime::spawn_blocking(move || {
@@ -2152,6 +2500,12 @@ pub(crate) async fn keep_offline_choose_folder(
         if !folder.is_absolute() || !folder.is_dir() {
             return Err(FOLDER.into());
         }
+        let backed_up = backed_up_folders(&app, &saved);
+        validate_copies_folder_against(
+            &folder,
+            &backed_up,
+            cfg!(any(target_os = "macos", windows)),
+        )?;
         let chosen = folder.to_string_lossy().into_owned();
         // The new folder's record is read before anything changes: if it can't be, the copies
         // keep going where they were.
@@ -2203,7 +2557,14 @@ pub(crate) async fn keep_offline_albums(
 ) -> Result<Vec<AlbumChoice>, String> {
     let (_, saved) = session(&window, &app, &state).await?;
     let library = Library::connect(&saved).await.map_err(refused)?;
-    Ok(album_list(&library).await.map_err(refused)?)
+    if !library.using_grant() && unlocked(&library).await.map_err(refused)? {
+        return Err(DENIED.into());
+    }
+    let (choices, _) = album_list(&library).await.map_err(refused)?;
+    if !library.using_grant() && unlocked(&library).await.map_err(refused)? {
+        return Err(DENIED.into());
+    }
+    Ok(choices)
 }
 
 #[derive(Serialize)]
@@ -2227,7 +2588,13 @@ pub(crate) async fn keep_offline_preview(
         ..handle.lock().config.clone()
     };
     let library = Library::connect(&saved).await.map_err(refused)?;
+    if !library.using_grant() && unlocked(&library).await.map_err(refused)? {
+        return Err(DENIED.into());
+    }
     let wanted = plan(&library, &config).await.map_err(refused)?;
+    if !library.using_grant() && unlocked(&library).await.map_err(refused)? {
+        return Err(DENIED.into());
+    }
     let shared = handle.lock();
     let mut preview = Preview { items: 0, bytes: 0 };
     for (id, wanted) in &wanted.items {

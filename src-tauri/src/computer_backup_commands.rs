@@ -381,15 +381,25 @@ pub struct Choice {
 #[tauri::command]
 pub async fn computer_backup_set_folders(
     window: WebviewWindow,
+    app: tauri::AppHandle,
     folders: Vec<Choice>,
 ) -> Result<(), String> {
     crate::require_local(&window)?;
-    let settings = backup::update_settings(|settings| {
+    let settings = backup::try_update_settings(|settings| {
         for folder in &mut settings.folders {
             if let Some(choice) = folders.iter().find(|choice| choice.id == folder.id) {
+                if choice.on
+                    && crate::keep_offline::overlaps_configured_target(
+                        &app,
+                        std::path::Path::new(&folder.path),
+                    )
+                {
+                    return Err("computer_backup_contains_keep_offline".into());
+                }
                 folder.on = choice.on;
             }
         }
+        Ok(())
     })?;
     backup::update_state(|state| backup::forget_mounts(state, &settings));
     emit_status(&window);
@@ -416,6 +426,9 @@ pub async fn computer_backup_add_folder(
         let path = folder
             .into_path()
             .map_err(|_| "computer_backup_folder_invalid")?;
+        if crate::keep_offline::overlaps_configured_target(&app, &path) {
+            return Err("computer_backup_contains_keep_offline".into());
+        }
         backup::try_update_settings(|settings| backup::add_folder(settings, &path)).map(|_| true)
     })
     .await?;
@@ -550,16 +563,28 @@ pub async fn computer_backup_set_schedule(
 
 /// The end of set-up: backups on, the agent installed, and the first backup started.
 #[tauri::command]
-pub async fn computer_backup_finish(window: WebviewWindow) -> Result<(), String> {
+pub async fn computer_backup_finish(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     crate::require_local(&window)?;
     no_restore()?;
-    blocking(|| {
+    blocking(move || {
         if backup::link()?.is_none() || backup::recovery_key()?.is_none() {
             return Err("computer_backup_not_connected".into());
         }
         backup::try_update_settings(|settings| {
             if settings.restoring.as_ref().is_some_and(|r| r.locked()) {
                 return Err("computer_backup_key_missing".into());
+            }
+            if settings.folders.iter().any(|folder| {
+                folder.on
+                    && crate::keep_offline::overlaps_configured_target(
+                        &app,
+                        std::path::Path::new(&folder.path),
+                    )
+            }) {
+                return Err("computer_backup_contains_keep_offline".into());
             }
             settings.restoring = None;
             settings.enabled = true;
@@ -958,8 +983,24 @@ pub async fn computer_backup_delete(window: WebviewWindow) -> Result<(), String>
 
 /// Keep My Backups: calls off a held deletion and turns backups back on.
 #[tauri::command]
-pub async fn computer_backup_keep(window: WebviewWindow) -> Result<(), String> {
+pub async fn computer_backup_keep(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     crate::require_local(&window)?;
+    if backup::load_settings()
+        .folders
+        .iter()
+        .filter(|folder| folder.on)
+        .any(|folder| {
+            crate::keep_offline::overlaps_configured_target(
+                &app,
+                std::path::Path::new(&folder.path),
+            )
+        })
+    {
+        return Err("computer_backup_contains_keep_offline".into());
+    }
     blocking(|| {
         let cloud = Cloud::try_new(backup::link()?.ok_or("computer_backup_not_connected")?)?;
         cloud

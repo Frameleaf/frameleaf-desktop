@@ -78,11 +78,13 @@ pub(crate) struct Status {
 impl OfflineAlbums {
     pub async fn deactivate(&self) {
         self.cancelled.send_replace(());
+        remote::clear_all_grants();
         self.clear_playback();
         if let Ok(mut session) = self.session.lock() {
             *session = None;
         }
         let _permit = self.operation.lock().await;
+        remote::clear_all_grants();
         self.clear_playback();
         if let Ok(mut session) = self.session.lock() {
             *session = None;
@@ -656,6 +658,9 @@ fn message(code: &str) -> &'static str {
         }
         "offline_album_no_originals" => "This album has no eligible originals to keep offline.",
         "offline_library_unreachable" => "Connect to your Library before keeping an album offline.",
+        "offline_album_session_elevated" => {
+            "Lock your Photos window before keeping an album offline on this older server."
+        }
         _ => "Frameleaf could not keep this album offline.",
     }
 }

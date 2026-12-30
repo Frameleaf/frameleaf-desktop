@@ -1588,6 +1588,9 @@ async fn add(
             if existing_paths.iter().any(|path| path == &candidate) {
                 return Err("folder_already_watched".into());
             }
+            if crate::keep_offline::overlaps_configured_target(app, Path::new(&candidate)) {
+                return Err("folder_contains_keep_offline".into());
+            }
             credentials::register_watch_slot(&slot)?;
             credentials::save(&slot, value)
         },
@@ -1674,6 +1677,79 @@ pub(crate) struct Watched {
     /// Files the server has verified.
     pub(crate) files: u64,
 }
+/// FL-2038: every watched folder path configured across ALL approved libraries on this computer,
+/// covering legacy slots (`SLOTS`) and dynamic slots (> 8) via `credentials::watch_slots_for` /
+/// `watch_slots_for_scope` / `watch_slots`, falling back cleanly to `SLOTS` if any index read fails.
+pub(crate) fn all_configured_paths(saved: &SavedConnection) -> Vec<PathBuf> {
+    use std::collections::HashSet;
+
+    let legacy_slots = || -> Vec<String> { SLOTS.into_iter().map(str::to_owned).collect() };
+    let mut paths = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_scopes: HashSet<Option<String>> = HashSet::new();
+
+    let mut push_consent = |consent: Option<Consent>| {
+        if let Some(consent) = consent.filter(|consent| consent.watch) {
+            let path = PathBuf::from(consent.view().path);
+            if seen_paths.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+    };
+
+    // 1. Active library (`saved`), including dynamic slots > 8 (falling back to legacy `SLOTS`).
+    let active_scope =
+        (!saved.server_id.is_empty()).then(|| crate::connection::photo_session_scope(saved));
+    seen_scopes.insert(active_scope.clone());
+    let active_slots = credentials::watch_slots_for(saved).unwrap_or_else(|_| legacy_slots());
+    for slot in std::iter::once(source_consent::CREDENTIAL.to_owned()).chain(active_slots) {
+        push_consent(
+            credentials::load_source::<Consent>(&slot, saved)
+                .ok()
+                .flatten(),
+        );
+    }
+
+    // 2. All other approved libraries recorded in the local approved-libraries index (without
+    //    opening user-presence credentials).
+    for scope in crate::library_switch::approved_source_scopes() {
+        if !seen_scopes.insert(Some(scope.clone())) {
+            continue;
+        }
+        let slots =
+            credentials::watch_slots_for_scope(Some(&scope)).unwrap_or_else(|_| legacy_slots());
+        for slot in std::iter::once(source_consent::CREDENTIAL.to_owned()).chain(slots) {
+            push_consent(
+                credentials::load_source_for_scope::<Consent>(&slot, Some(&scope))
+                    .ok()
+                    .flatten(),
+            );
+        }
+    }
+
+    // 3. Any legacy unscoped watched-folder approvals (pre-multi-library installs).
+    if seen_scopes.insert(None) {
+        let slots = credentials::watch_slots_for_scope(None).unwrap_or_else(|_| legacy_slots());
+        for slot in std::iter::once(source_consent::CREDENTIAL.to_owned()).chain(slots) {
+            push_consent(
+                credentials::load_source_for_scope::<Consent>(&slot, None)
+                    .ok()
+                    .flatten(),
+            );
+        }
+    }
+
+    // 4. Active session dynamic slots via `credentials::watch_slots()` in case the active
+    //    `"connection"` record differs from `saved`.
+    if let Ok(slots) = credentials::watch_slots() {
+        for slot in std::iter::once(source_consent::CREDENTIAL.to_owned()).chain(slots) {
+            push_consent(load(&slot).ok().flatten());
+        }
+    }
+
+    paths
+}
+
 /// FL-1038: every watched folder, read once, without changing what the page shows (a read can
 /// outlast a switch to another library).
 pub(crate) fn watched(app: &AppHandle, saved: &SavedConnection) -> Vec<Watched> {

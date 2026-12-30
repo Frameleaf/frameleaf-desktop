@@ -285,6 +285,13 @@ pub(crate) fn watch_slots_for(saved: &SavedConnection) -> Result<Vec<String>, St
     Ok(merged_watch_slots(dynamic))
 }
 
+/// Every watched-folder slot for a known session scope (or legacy unscoped records when `None`),
+/// without reading user-presence connection items.
+pub(crate) fn watch_slots_for_scope(scope: Option<&str>) -> Result<Vec<String>, String> {
+    let dynamic = load_watch_index_for_scope(scope)?;
+    Ok(merged_watch_slots(dynamic))
+}
+
 /// Record a dynamic watched-folder slot (> legacy 8) before writing its consent approval so
 /// startup, sign-out, library removal, and abandoned-stage sweeps always discover it.
 pub(crate) fn register_watch_slot(slot: &str) -> Result<(), String> {
@@ -341,6 +348,21 @@ pub(crate) fn load_source<T: DeserializeOwned>(
         return load_record(account);
     }
     load_record(&scoped_source_account(account, saved))
+}
+
+/// Re-read a source approval for a known session scope (or legacy unscoped slot when `None`),
+/// without opening user-presence connection credentials.
+pub(crate) fn load_source_for_scope<T: DeserializeOwned>(
+    account: &str,
+    scope: Option<&str>,
+) -> Result<Option<T>, String> {
+    match scope {
+        Some(scope) if crate::native_runtime::digest_valid(scope, 64) => {
+            load_record(&format!("{account}-{scope}"))
+        }
+        Some(_) => Ok(None),
+        None => load_record(account),
+    }
 }
 
 fn source_account(account: &str) -> Result<Cow<'_, str>, String> {
@@ -703,5 +725,121 @@ mod save_confirmed_tests {
             .borrow()
             .keys()
             .any(|key| key.starts_with("photo-folder-watch-")));
+    }
+
+    #[test]
+    fn all_configured_paths_covers_dynamic_slots_other_libraries_and_legacy_fallback() {
+        let _store = use_test_store();
+        let active = SavedConnection {
+            server: "https://nas-a.test/".into(),
+            server_id: "server-a".into(),
+            account_id: "account-a".into(),
+            name: "Active".into(),
+            token: "token-a".into(),
+            device_name: "Desktop".into(),
+            mode: "client-worker".into(),
+            device_id: Some("device-1".into()),
+            network: None,
+            signed_in_at: None,
+        };
+        let other = SavedConnection {
+            server: "https://nas-b.test/".into(),
+            server_id: "server-b".into(),
+            account_id: "account-b".into(),
+            name: "Other".into(),
+            token: "token-b".into(),
+            device_name: "Desktop".into(),
+            mode: "client-worker".into(),
+            device_id: Some("device-1".into()),
+            network: None,
+            signed_in_at: None,
+        };
+        let other_scope = photo_session_scope(&other);
+        let mut third = other.clone();
+        third.token = "token-c".into();
+        let legacy_scope = photo_session_scope(&third);
+        let consent_json = |path: &str, watch: bool| {
+            serde_json::json!({
+                "approval": {
+                    "scope": {
+                        "version": 1,
+                        "sourceId": "source-1",
+                        "server": "https://nas-a.test/",
+                        "serverId": "server-a",
+                        "accountId": "account-a",
+                        "deviceId": "device-1",
+                        "installationId": "install-1",
+                        "root": path,
+                        "rootIdentity": "root-id",
+                        "maxItemBytes": 1024,
+                        "allowDownload": false
+                    },
+                    "signature": "sig"
+                },
+                "sessionSignature": "sess-sig",
+                "name": "Folder",
+                "allowDownload": false,
+                "registered": true,
+                "watch": watch
+            })
+        };
+
+        // Active library: dynamic slot 9 (watched) + legacy slot 3 (not watched).
+        save_record("connection", &active).unwrap();
+        register_watch_slot("photo-folder-watch-9").unwrap();
+        save(
+            "photo-folder-watch-9",
+            &consent_json("/Users/test/ActiveDynamic9", true),
+        )
+        .unwrap();
+        save(
+            "photo-folder-watch-3",
+            &consent_json("/Users/test/OneTimeImportOnly", false),
+        )
+        .unwrap();
+
+        // Second approved library: dynamic slot 11 (watched).
+        let other_index_key = format!("{WATCH_INDEX}-{other_scope}");
+        save_record(&other_index_key, &vec!["photo-folder-watch-11"]).unwrap();
+        save_record(
+            &format!("photo-folder-watch-11-{other_scope}"),
+            &consent_json("/Users/test/OtherLibraryDynamic11", true),
+        )
+        .unwrap();
+
+        // Third approved library: corrupt watch index falls back to legacy SLOTS (slot 2).
+        let legacy_index_key = format!("{WATCH_INDEX}-{legacy_scope}");
+        save_record(&legacy_index_key, &"not-a-slot-array").unwrap();
+        save_record(
+            &format!("photo-folder-watch-2-{legacy_scope}"),
+            &consent_json("/Users/test/CorruptIndexLegacy2", true),
+        )
+        .unwrap();
+
+        // Record the other two libraries in the non-secret approved-libraries index.
+        let other_cleanup = crate::offline_albums::CleanupScope::from_saved(&other).unwrap();
+        let third_cleanup = crate::offline_albums::CleanupScope::from_saved(&third).unwrap();
+        save_record(
+            "approved-libraries",
+            &serde_json::json!([
+                {
+                    "display": { "id": "b".repeat(64), "server": "https://nas-b.test/", "name": "Other" },
+                    "cleanup_scope": other_cleanup
+                },
+                {
+                    "display": { "id": "c".repeat(64), "server": "https://nas-b.test/", "name": "Third" },
+                    "cleanup_scope": third_cleanup
+                }
+            ]),
+        )
+        .unwrap();
+
+        let paths = crate::folder_watch::all_configured_paths(&active);
+        assert!(paths.contains(&std::path::PathBuf::from("/Users/test/ActiveDynamic9")));
+        assert!(paths.contains(&std::path::PathBuf::from(
+            "/Users/test/OtherLibraryDynamic11"
+        )));
+        assert!(paths.contains(&std::path::PathBuf::from("/Users/test/CorruptIndexLegacy2")));
+        assert!(!paths.contains(&std::path::PathBuf::from("/Users/test/OneTimeImportOnly")));
     }
 }
