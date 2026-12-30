@@ -130,6 +130,24 @@ pub(crate) fn has_other_approved_libraries() -> bool {
     }
 }
 
+/// Non-secret photo-session scopes of all approved libraries recorded in the local index.
+/// Reads only the index entry metadata, never opening user-presence credentials.
+pub(crate) fn approved_source_scopes() -> Vec<String> {
+    let Ok(Some(entries)) = credentials::load::<Vec<IndexEntry>>(INDEX) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            IndexEntry::Display {
+                cleanup_scope: Some(scope),
+                ..
+            } => Some(scope.id().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn slot(id: &str) -> Result<String, String> {
     if id.len() != 64
         || !id

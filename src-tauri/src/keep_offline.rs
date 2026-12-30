@@ -189,8 +189,8 @@ fn validate_copies_folder_against(
     Ok(())
 }
 
-fn backed_up_folders(_app: &AppHandle, _saved: &SavedConnection) -> Vec<PathBuf> {
-    let mut roots = crate::folder_watch::all_configured_paths();
+fn backed_up_folders(_app: &AppHandle, saved: &SavedConnection) -> Vec<PathBuf> {
+    let mut roots = crate::folder_watch::all_configured_paths(saved);
     let settings = crate::computer_backup::load_settings();
     let backup_configured = settings.enabled
         || settings.key_saved_at.is_some()
