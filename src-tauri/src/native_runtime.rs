@@ -57,6 +57,7 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
     "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
+    "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];

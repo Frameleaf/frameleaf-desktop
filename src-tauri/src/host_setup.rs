@@ -2075,8 +2075,9 @@ impl CarryPlan {
         if runtime.epoch() <= source.epoch() {
             return Err("host_upgrade_downgrade_refused".into());
         }
-        // After the move this library's backups come from the previous package. Only a Manager
-        // that says it restores those may receive the library.
+        // Only a Manager that knows the cross-package restore boundary may receive a carried
+        // library (FD-58 / FL-1611; per owner decision A4, Desktop leaves crossPackageRestore
+        // unset so earlier-package backups stay refused cleanly and users take a fresh backup).
         if !crate::manager_local::package_declares(&layout.runtime, crate::host_carry::CAPABILITY) {
             return Err("host_carry_manager_unsupported".into());
         }

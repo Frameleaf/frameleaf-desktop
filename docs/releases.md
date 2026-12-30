@@ -136,7 +136,12 @@ from `windows-host-database.yml` at frameleaf-app `dec858c`. Assembly checks its
 pins against the database image at `DATABASE_REVISION` (`dec858c`) and fetches
 that revision for the check. The server accepts PostgreSQL 19.0 GA, and moving an
 existing Windows library between incompatible PostgreSQL builds uses FD-58
-carry-forward, which Windows has too (#340). FFmpeg, HDR codecs and darktable
+carry-forward, which Windows has too (#340). Per owner decision A4 (FL-1611 /
+FD-58), after a local library carries forward to a newer companion package the
+user must take a fresh backup — backups from the earlier companion package do
+not become restorable in Manager after the move. `runtime/host-carry-forward.json`
+remains `"from": []` until a signed PostgreSQL 19.0 GA companion package exists
+to pair with the prior 19beta4 build. FFmpeg, HDR codecs and darktable
 are unchanged and their components are reused.
 
 To move to another revision, update `SOURCE_REVISION`, the five
@@ -448,7 +453,7 @@ admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
 The CPU and accelerated profiles build the pinned revisions in `runtime/profiles.json`
-(currently synced to catalogue epoch 40), with the CPU pack also carrying the pinned
+(currently synced to catalogue epoch 45 at `efe40ba972`), with the CPU pack also carrying the pinned
 `llama-server` for photo descriptions built by `.github/workflows/factory-runtime.yml`.
 Every accelerated profile verifies the model bytes a session loads.
 
@@ -461,14 +466,15 @@ default`; choose `none` for the processor pack alone), and signs both manifests
 (`manifest-accelerated.sig`) after Apple code signing; packaging ships the second
 manifest beside the first. Both manifests of that pack name the accelerated
 profile's source, so the server's catalogue must have profiles for that source.
-The current one (`64eae8b8`) has been there since epoch 32: against a server
-older than that, neither manifest is known and that Mac has no AI processing
-until the server is updated. Epochs 33 to 40 added profiles only for the server's own
-AI build, so an epoch 32 server still knows the current runtimes.
+The current one (`efe40ba9`) has been there since epoch 45 (adding `object-removal`
+via `objectclear` on `ProGpuCuda` and `ProGpuMps`, alongside all epoch 32 workloads):
+against a server older than epoch 45, neither manifest is known and that Mac has no AI
+processing until the server is updated. Epochs 33 to 44 added profiles only for the
+server's own AI build, so an epoch 32 server still knows the earlier `64eae8b8` runtimes.
 
 The release check is stricter and compares only epochs. Release the server first:
 a tagged release run stops in `prepare` with `catalogue_ahead_of_server` when
-`runtime/model-catalogue.json` (epoch 40 today) has a higher epoch than the
+`runtime/model-catalogue.json` (epoch 45 today) has a higher epoch than the
 catalogue in the latest published `frameleaf-v<version>` release of
 `Frameleaf/frameleaf-app`, unless `allow_unreleased_catalogue` is set.
 
@@ -922,7 +928,7 @@ Steps 1 to 4 can be done ahead of time. Releases run on GitHub Actions.
    before any platform builds. macOS and Linux can be released without them.
 2. **Release the server first** when `runtime/model-catalogue.json` has a higher
    epoch than the latest `frameleaf-v<version>` server release (Desktop is
-   currently at epoch 40). The
+   currently at epoch 45). The
    release only refuses a catalogue ahead of the server; one behind it still
    fails the parity check above, so copy the server's catalogue first.
 3. **Merge everything that ships, including the version change**, to `main`.
