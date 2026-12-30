@@ -147,7 +147,11 @@ test('popover folder helpers summarize uploads, timed pause, and progress rows',
 
 test('Add Folder sheet supports inline album creation and popover wires upload bars + pause controls', () => {
   const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
-  assert.match(read('src/FoldersToBackUp.svelte'), /<PhotoImportDestination checkbox allowCreate/);
+  const foldersPage = read('src/FoldersToBackUp.svelte');
+  assert.match(foldersPage, /<PhotoImportDestination checkbox allowCreate[^>]*bind:creating=\{creatingAlbum\}/);
+  assert.match(foldersPage, /disabled=\{busy \|\| creatingAlbum \|\| !chosen \|\| \(albumMode && !album\)\}/);
+  assert.match(foldersPage, /function setFolders\(next: WatchedFolder\[\]\) \{\s*nowSecs = Math\.floor\(Date\.now\(\) \/ 1000\);/);
+  assert.match(read('src/PhotoImportDestination.svelte'), /creating = \$bindable\(false\)/);
   assert.match(read('src/PhotoImportDestination.svelte'), /invoke<AlbumDestination>\('create_photo_import_album'/);
   assert.match(read('src/Popover.svelte'), /role="progressbar"/);
   assert.match(read('src/Popover.svelte'), /control_all_folders/);

@@ -34,7 +34,8 @@ pub(crate) const SLOTS: [&str; 7] = [
     "photo-folder-watch-8",
 ];
 const OPTIONS: &str = "folder-options.json";
-const TIMED_PAUSE: &str = "folder-timed-pause.json";
+const TIMED_PAUSE_PREFIX: &str = "folder-timed-pause-";
+const TIMED_PAUSE_SUFFIX: &str = ".json";
 const HOUR_SECS: u64 = 3_600;
 
 /// Extracts the numeric suffix (`>= 2`) of a canonical watched-folder slot name.
@@ -858,22 +859,35 @@ pub(crate) fn popover_overview_folders(app: &AppHandle) -> PopoverFolders {
 
 // ------------------------------------------------------------------------------- timed pause
 
+fn timed_pause_path(base: &Path, scope: &str) -> PathBuf {
+    let key = if crate::native_runtime::digest_valid(scope, 64) {
+        scope.to_owned()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(scope.as_bytes()))
+    };
+    base.join(format!("{TIMED_PAUSE_PREFIX}{key}{TIMED_PAUSE_SUFFIX}"))
+}
+
 fn save_timed_pause(base: &Path, record: &TimedPause) -> Result<(), String> {
     use std::io::Write;
-    std::fs::create_dir_all(base).map_err(|_| "folder_options_unavailable")?;
-    let bytes = serde_json::to_vec(record).map_err(|_| "folder_options_unavailable")?;
-    let path = base.join(TIMED_PAUSE);
-    let tmp = base.join(format!(".{TIMED_PAUSE}.tmp.{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(base).map_err(|_| "folder_timed_pause_save_failed")?;
+    let bytes = serde_json::to_vec(record).map_err(|_| "folder_timed_pause_save_failed")?;
+    let path = timed_pause_path(base, &record.scope);
+    let tmp = base.join(format!(
+        ".{TIMED_PAUSE_PREFIX}tmp.{}{TIMED_PAUSE_SUFFIX}",
+        uuid::Uuid::new_v4()
+    ));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .map_err(|_| "folder_options_unavailable")?;
+            .map_err(|_| "folder_timed_pause_save_failed")?;
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
-            .map_err(|_| "folder_options_unavailable")?;
-        std::fs::rename(&tmp, &path).map_err(|_| "folder_options_unavailable")?;
+            .map_err(|_| "folder_timed_pause_save_failed")?;
+        std::fs::rename(&tmp, &path).map_err(|_| "folder_timed_pause_save_failed")?;
         Ok(())
     })();
     if result.is_err() {
@@ -882,10 +896,11 @@ fn save_timed_pause(base: &Path, record: &TimedPause) -> Result<(), String> {
     result
 }
 
-fn load_timed_pause(base: &Path) -> Option<TimedPause> {
-    let bytes = std::fs::read(base.join(TIMED_PAUSE)).ok()?;
+fn load_timed_pause(base: &Path, scope: &str) -> Option<TimedPause> {
+    let bytes = std::fs::read(timed_pause_path(base, scope)).ok()?;
     let mut record: TimedPause = serde_json::from_slice(&bytes).ok()?;
-    if record.scope.is_empty()
+    if record.scope != scope
+        || record.scope.is_empty()
         || record.slots.is_empty()
         || !record.slots.iter().all(|slot| is_valid_folder_slot(slot))
     {
@@ -901,25 +916,64 @@ fn load_timed_pause(base: &Path) -> Option<TimedPause> {
     Some(record)
 }
 
-fn clear_timed_pause(base: &Path) {
-    let _ = std::fs::remove_file(base.join(TIMED_PAUSE));
+fn clear_timed_pause(base: &Path, scope: &str) -> Result<(), String> {
+    match std::fs::remove_file(timed_pause_path(base, scope)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("folder_timed_pause_save_failed".into()),
+    }
 }
 
-fn clear_timed_pause_matching(base: &Path, scope: Option<&str>) {
-    match scope {
-        None => clear_timed_pause(base),
-        Some(expected) => match load_timed_pause(base) {
-            Some(record) if record.scope != expected => {}
-            _ => clear_timed_pause(base),
-        },
+fn clear_all_timed_pauses(base: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("folder_timed_pause_save_failed".into()),
+    };
+    let mut first_err = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(TIMED_PAUSE_PREFIX) && name.ends_with(TIMED_PAUSE_SUFFIX) {
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                if error.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
+                    first_err = Some("folder_timed_pause_save_failed".to_string());
+                }
+            }
+        }
     }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn clear_timed_pause_matching(base: &Path, scope: Option<&str>) -> Result<(), String> {
+    match scope {
+        Some(scope) => clear_timed_pause(base, scope),
+        None => clear_all_timed_pauses(base),
+    }
+}
+
+/// Whether a slot's persisted `watch_paused` flag was cleared after a `resume()` attempt.
+/// A `start()` failure after `watch_paused = false` was already saved still counts as cleared;
+/// a credential-store failure or a still-paused flag keeps the slot retryable.
+fn slot_pause_cleared(
+    resume_ok: bool,
+    read_paused: impl FnOnce() -> Result<Option<bool>, String>,
+) -> bool {
+    if resume_ok {
+        return true;
+    }
+    matches!(read_paused(), Ok(None | Some(false)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum TimedPauseAction {
     None,
-    OtherScope,
-    ResumeNow(Vec<String>),
+    ResumeNow(TimedPause),
     ClearStale,
     Schedule {
         record: TimedPause,
@@ -937,14 +991,14 @@ fn evaluate_timed_pause(
         return TimedPauseAction::None;
     };
     if record.scope != scope {
-        return TimedPauseAction::OtherScope;
+        return TimedPauseAction::None;
     }
     record.slots.retain(|slot| paused_slots.contains(slot));
     if record.slots.is_empty() {
         return TimedPauseAction::ClearStale;
     }
     if now >= record.resume_at {
-        TimedPauseAction::ResumeNow(record.slots)
+        TimedPauseAction::ResumeNow(record)
     } else {
         let remaining_secs = record.resume_at - now;
         TimedPauseAction::Schedule {
@@ -969,8 +1023,7 @@ pub(crate) fn timed_pause_remaining_secs(app: &AppHandle) -> Option<u64> {
     active_timed_pause(app).map(|record| record.resume_at.saturating_sub(now))
 }
 
-/// Clears any in-memory and persisted timed pause matching `scope` (or any scope when `None`).
-pub(crate) fn clear_timed_pause_for_scope(app: &AppHandle, scope: Option<&str>) {
+fn clear_in_memory_timed_pause(app: &AppHandle, scope: Option<&str>) {
     let watches = app.state::<FolderWatches>();
     if let Ok(mut state) = watches.timed.lock() {
         let should_clear = match (scope, state.active.as_ref()) {
@@ -982,13 +1035,50 @@ pub(crate) fn clear_timed_pause_for_scope(app: &AppHandle, scope: Option<&str>) 
             state.active = None;
             watches.timed_notify.notify_waiters();
         }
-    }
+    };
+}
+
+/// Clears any in-memory and persisted timed pause matching `scope` (or all scopes when `None`).
+pub(crate) fn clear_timed_pause_for_scope(app: &AppHandle, scope: Option<&str>) {
+    clear_in_memory_timed_pause(app, scope);
     if let Ok(base) = crate::import_base(app) {
-        clear_timed_pause_matching(&base, scope);
+        let _ = clear_timed_pause_matching(&base, scope);
     }
 }
 
-fn schedule_timed_resume(app: &AppHandle, record: TimedPause) {
+/// Attempts to resume each slot in `record.slots` and persists any slots whose `watch_paused`
+/// flag could not be confirmed cleared so later reconciliation can retry them.
+async fn resume_timed_slots(
+    app: &AppHandle,
+    base: &Path,
+    saved: &SavedConnection,
+    record: &TimedPause,
+) -> Vec<String> {
+    let mut still_paused = Vec::new();
+    for slot in &record.slots {
+        let result = resume(app, saved, slot).await;
+        let cleared = slot_pause_cleared(result.is_ok(), || {
+            credentials::load_source::<Consent>(slot, saved)
+                .map(|consent| consent.map(|consent| consent.watch_paused))
+        });
+        if !cleared {
+            still_paused.push(slot.clone());
+        }
+    }
+    if still_paused.is_empty() {
+        let _ = clear_timed_pause(base, &record.scope);
+    } else {
+        let retry = TimedPause {
+            resume_at: record.resume_at,
+            scope: record.scope.clone(),
+            slots: still_paused.clone(),
+        };
+        let _ = save_timed_pause(base, &retry);
+    }
+    still_paused
+}
+
+fn schedule_timed_resume(app: &AppHandle, mut record: TimedPause) {
     let watches = app.state::<FolderWatches>();
     let seq = {
         let Ok(mut state) = watches.timed.lock() else {
@@ -1010,62 +1100,114 @@ fn schedule_timed_resume(app: &AppHandle, record: TimedPause) {
 
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let sleep_while_current = |wait: Duration| {
+            let app = app.clone();
+            async move {
+                let watches = app.state::<FolderWatches>();
+                let notified = watches.timed_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !watches
+                    .timed
+                    .lock()
+                    .is_ok_and(|state| state.active.as_ref().is_some_and(|(id, _)| *id == seq))
+                {
+                    return false;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                watches
+                    .timed
+                    .lock()
+                    .is_ok_and(|state| state.active.as_ref().is_some_and(|(id, _)| *id == seq))
+            }
+        };
         loop {
             let remaining = record.resume_at.saturating_sub(now_secs());
             if remaining == 0 {
                 break;
             }
-            let wait = Duration::from_secs(remaining.min(60));
-            let watches = app.state::<FolderWatches>();
-            let notified = watches.timed_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !watches
-                .timed
-                .lock()
-                .is_ok_and(|state| state.active.as_ref().is_some_and(|(id, _)| *id == seq))
-            {
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut notified => {}
-                _ = tokio::time::sleep(wait) => {}
-            }
-            if !watches
-                .timed
-                .lock()
-                .is_ok_and(|state| state.active.as_ref().is_some_and(|(id, _)| *id == seq))
-            {
+            if !sleep_while_current(Duration::from_secs(remaining.min(60))).await {
                 return;
             }
         }
-        let taken = {
-            let watches = app.state::<FolderWatches>();
-            let Ok(mut state) = watches.timed.lock() else {
+        loop {
+            let active = {
+                let watches = app.state::<FolderWatches>();
+                watches.timed.lock().ok().and_then(|state| {
+                    state
+                        .active
+                        .as_ref()
+                        .filter(|(id, _)| *id == seq)
+                        .map(|(_, current)| current.clone())
+                })
+            };
+            let Some(current_record) = active else {
                 return;
             };
-            match state.active.take() {
-                Some((id, current)) if id == seq => current,
-                other => {
-                    state.active = other;
+            record = current_record;
+            let desktop = app.state::<DesktopState>();
+            let current = desktop.0.lock().await;
+            let still_paused = if let Some(saved) = current.as_ref() {
+                if crate::connection::photo_session_scope(saved) == record.scope {
+                    let retry = match crate::import_base(&app) {
+                        Ok(base) => resume_timed_slots(&app, &base, saved, &record).await,
+                        Err(_) => record.slots.clone(),
+                    };
+                    let _ = reload(&app, saved);
+                    Some(retry)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(current);
+            changed(&app);
+            match still_paused {
+                None => {
+                    let watches = app.state::<FolderWatches>();
+                    if let Ok(mut state) = watches.timed.lock() {
+                        if state.active.as_ref().is_some_and(|(id, _)| *id == seq) {
+                            state.active = None;
+                        }
+                    }
                     return;
                 }
-            }
-        };
-        let desktop = app.state::<DesktopState>();
-        let current = desktop.0.lock().await;
-        if let Some(saved) = current.as_ref() {
-            if crate::connection::photo_session_scope(saved) == taken.scope {
-                if let Ok(base) = crate::import_base(&app) {
-                    clear_timed_pause_matching(&base, Some(&taken.scope));
+                Some(retry) if retry.is_empty() => {
+                    let watches = app.state::<FolderWatches>();
+                    if let Ok(mut state) = watches.timed.lock() {
+                        if state.active.as_ref().is_some_and(|(id, _)| *id == seq) {
+                            state.active = None;
+                        }
+                    }
+                    return;
                 }
-                resume_every(&app, saved, Some(&taken.slots)).await;
-                let _ = reload(&app, saved);
+                Some(retry) => {
+                    record.slots = retry.clone();
+                    let watches = app.state::<FolderWatches>();
+                    let still_current = watches
+                        .timed
+                        .lock()
+                        .map(|mut state| {
+                            if let Some((id, active)) = state.active.as_mut() {
+                                if *id == seq {
+                                    active.slots = retry;
+                                    return true;
+                                }
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
+                    if !still_current || !sleep_while_current(Duration::from_secs(60)).await {
+                        return;
+                    }
+                }
             }
         }
-        drop(current);
-        changed(&app);
     });
 }
 
@@ -1298,35 +1440,50 @@ pub(crate) async fn resume_all(app: &AppHandle, saved: &SavedConnection, checkin
         return;
     };
     let scope = crate::connection::photo_session_scope(saved);
+    // Clear any in-memory timer belonging to a previously active library without touching its
+    // per-library file on disk.
+    {
+        let watches = app.state::<FolderWatches>();
+        if let Ok(mut state) = watches.timed.lock() {
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|(_, record)| record.scope != scope)
+            {
+                state.active = None;
+                watches.timed_notify.notify_waiters();
+            }
+        };
+    }
     let paused_slots: Vec<String> = known
         .iter()
         .filter(|folder| folder.paused)
         .map(|folder| folder.slot.clone())
         .collect();
-    match evaluate_timed_pause(load_timed_pause(&base), &scope, &paused_slots, now_secs()) {
+    match evaluate_timed_pause(
+        load_timed_pause(&base, &scope),
+        &scope,
+        &paused_slots,
+        now_secs(),
+    ) {
         TimedPauseAction::None => {}
-        TimedPauseAction::OtherScope => {
-            // Leave the other library's persisted pause intact on disk, but clear any stale
-            // in-memory timer belonging to a different scope.
-            let watches = app.state::<FolderWatches>();
-            if let Ok(mut state) = watches.timed.lock() {
-                if state
-                    .active
-                    .as_ref()
-                    .is_some_and(|(_, record)| record.scope != scope)
-                {
-                    state.active = None;
-                    watches.timed_notify.notify_waiters();
-                }
-            };
-        }
         TimedPauseAction::ClearStale => {
             clear_timed_pause_for_scope(app, Some(&scope));
         }
-        TimedPauseAction::ResumeNow(slots) => {
-            clear_timed_pause_for_scope(app, Some(&scope));
-            resume_every(app, saved, Some(&slots)).await;
+        TimedPauseAction::ResumeNow(record) => {
+            clear_in_memory_timed_pause(app, Some(&scope));
+            let still_paused = resume_timed_slots(app, &base, saved, &record).await;
             known = reload(app, saved);
+            if !still_paused.is_empty() {
+                schedule_timed_resume(
+                    app,
+                    TimedPause {
+                        resume_at: record.resume_at,
+                        scope: record.scope,
+                        slots: still_paused,
+                    },
+                );
+            }
         }
         TimedPauseAction::Schedule { record, .. } => {
             let _ = save_timed_pause(&base, &record);
@@ -1590,7 +1747,7 @@ fn forget_timed_slot(app: &AppHandle, slot: &str) {
                 let _ = save_timed_pause(&base, &record);
             }
             Err(scope) => {
-                clear_timed_pause_matching(&base, Some(&scope));
+                let _ = clear_timed_pause(&base, &scope);
             }
         }
     }
@@ -1724,30 +1881,75 @@ pub(crate) async fn pause_all(app: &AppHandle, hour: bool) -> Result<(), String>
     let current = desktop.0.lock().await;
     let saved = current.as_ref().ok_or("sign_in_required")?;
     let scope = crate::connection::photo_session_scope(saved);
-    let mut paused = pause_every(app, saved).await;
-    if hour {
-        if let Some(existing) = active_timed_pause(app).filter(|record| record.scope == scope) {
-            for slot in existing.slots {
-                if !paused.contains(&slot) {
-                    paused.push(slot);
+    let base = crate::import_base(app)?;
+    if !hour {
+        // Clear any persisted 1-hour deadline before pausing folders so a removal failure cannot
+        // leave a stale deadline that would later undo the user's indefinite pause.
+        clear_timed_pause(&base, &scope)?;
+        clear_in_memory_timed_pause(app, Some(&scope));
+        let _ = pause_every(app, saved).await;
+    } else {
+        let newly_paused = pause_every(app, saved).await;
+        let mut slots = newly_paused.clone();
+        let prior = active_timed_pause(app)
+            .filter(|record| record.scope == scope)
+            .or_else(|| load_timed_pause(&base, &scope));
+        if let Some(existing) = prior.as_ref() {
+            for slot in &existing.slots {
+                if !slots.contains(slot) {
+                    slots.push(slot.clone());
                 }
             }
         }
-        if paused.is_empty() {
-            clear_timed_pause_for_scope(app, Some(&scope));
+        if slots.is_empty() {
+            clear_timed_pause(&base, &scope)?;
+            clear_in_memory_timed_pause(app, Some(&scope));
         } else {
             let record = TimedPause {
                 resume_at: now_secs().saturating_add(HOUR_SECS),
                 scope: scope.clone(),
-                slots: paused,
+                slots,
             };
-            if let Ok(base) = crate::import_base(app) {
-                let _ = save_timed_pause(&base, &record);
+            if let Err(err) = save_timed_pause(&base, &record) {
+                // Roll back the slots paused by this call so a failed persistence never silently
+                // strands folders paused across a restart. If any rollback fails, keep an in-memory
+                // timer so same-session resume still runs, while surfacing the error either way.
+                if !newly_paused.is_empty() {
+                    resume_every(app, saved, Some(&newly_paused)).await;
+                }
+                let known = reload(app, saved);
+                let stuck: Vec<String> = newly_paused
+                    .into_iter()
+                    .filter(|slot| {
+                        !known
+                            .iter()
+                            .any(|folder| folder.slot == *slot && !folder.paused)
+                    })
+                    .collect();
+                if !stuck.is_empty() {
+                    let mut fallback_slots = stuck;
+                    if let Some(existing) = prior {
+                        for slot in existing.slots {
+                            if !fallback_slots.contains(&slot) {
+                                fallback_slots.push(slot);
+                            }
+                        }
+                    }
+                    schedule_timed_resume(
+                        app,
+                        TimedPause {
+                            resume_at: record.resume_at,
+                            scope: scope.clone(),
+                            slots: fallback_slots,
+                        },
+                    );
+                }
+                drop(current);
+                changed(app);
+                return Err(err);
             }
             schedule_timed_resume(app, record);
         }
-    } else {
-        clear_timed_pause_for_scope(app, Some(&scope));
     }
     let _ = reload(app, saved);
     drop(current);
@@ -2253,24 +2455,65 @@ mod tests {
     }
 
     #[test]
-    fn timed_pause_persists_atomically_and_handles_expired_future_and_manual_clear() {
+    fn timed_pause_persists_per_library_handles_errors_and_keeps_failed_resumes_retryable() {
         let base = std::env::temp_dir().join(format!("folder-timed-pause-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
-        assert_eq!(load_timed_pause(&base), None);
+        assert_eq!(load_timed_pause(&base, "scope-library-a"), None);
 
-        let record = TimedPause {
+        let record_a = TimedPause {
             resume_at: 2_000,
             scope: "scope-library-a".into(),
             slots: vec!["photo-folder-watch-2".into(), "photo-folder-watch-9".into()],
         };
-        save_timed_pause(&base, &record).unwrap();
-        assert_eq!(load_timed_pause(&base), Some(record.clone()));
+        let record_b = TimedPause {
+            resume_at: 5_000,
+            scope: "scope-library-b".into(),
+            slots: vec!["photo-folder-watch-3".into()],
+        };
+        save_timed_pause(&base, &record_a).unwrap();
+        save_timed_pause(&base, &record_b).unwrap();
+
+        // Pausing library B never overwrites library A's schedule, and clearing B preserves A.
+        assert_eq!(
+            load_timed_pause(&base, "scope-library-a"),
+            Some(record_a.clone())
+        );
+        assert_eq!(
+            load_timed_pause(&base, "scope-library-b"),
+            Some(record_b.clone())
+        );
+        clear_timed_pause(&base, "scope-library-b").unwrap();
+        assert_eq!(load_timed_pause(&base, "scope-library-b"), None);
+        assert_eq!(
+            load_timed_pause(&base, "scope-library-a"),
+            Some(record_a.clone())
+        );
+
+        // Clearing a non-existent record ignores NotFound and succeeds.
+        clear_timed_pause(&base, "scope-library-b").unwrap();
+
+        // Clearing an unremovable path (e.g. directory where file expected) surfaces an error.
+        let blocked_path = timed_pause_path(&base, "scope-blocked");
+        std::fs::create_dir_all(&blocked_path).unwrap();
+        assert_eq!(
+            clear_timed_pause(&base, "scope-blocked").unwrap_err(),
+            "folder_timed_pause_save_failed"
+        );
+        std::fs::remove_dir_all(&blocked_path).unwrap();
+
+        // Saving into a file-as-directory path surfaces an error instead of succeeding silently.
+        let not_a_dir = base.join("not-a-dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        assert_eq!(
+            save_timed_pause(&not_a_dir, &record_a).unwrap_err(),
+            "folder_timed_pause_save_failed"
+        );
 
         // Future resume: reschedule for the exact remaining time and drop manually resumed slots.
         let paused_only_first = vec!["photo-folder-watch-2".to_string()];
         assert_eq!(
             evaluate_timed_pause(
-                load_timed_pause(&base),
+                load_timed_pause(&base, "scope-library-a"),
                 "scope-library-a",
                 &paused_only_first,
                 1_400,
@@ -2292,30 +2535,43 @@ mod tests {
             "photo-folder-watch-3".to_string(), // manually paused separately
         ];
         assert_eq!(
-            evaluate_timed_pause(load_timed_pause(&base), "scope-library-a", &paused_both, 2_000),
-            TimedPauseAction::ResumeNow(vec![
-                "photo-folder-watch-2".into(),
-                "photo-folder-watch-9".into(),
-            ])
+            evaluate_timed_pause(
+                load_timed_pause(&base, "scope-library-a"),
+                "scope-library-a",
+                &paused_both,
+                2_000,
+            ),
+            TimedPauseAction::ResumeNow(TimedPause {
+                resume_at: 2_000,
+                scope: "scope-library-a".into(),
+                slots: vec!["photo-folder-watch-2".into(), "photo-folder-watch-9".into()],
+            })
         );
 
-        // Different library scope: never resumes and leaves the persisted file untouched.
-        assert_eq!(
-            evaluate_timed_pause(load_timed_pause(&base), "scope-library-b", &paused_both, 2_500),
-            TimedPauseAction::OtherScope
-        );
-        clear_timed_pause_matching(&base, Some("scope-library-b"));
-        assert_eq!(load_timed_pause(&base), Some(record.clone()));
+        // Failed resume keeps slot retryable when watch_paused stays true or store fails,
+        // but drops it once watch_paused is confirmed false (e.g. only start() failed) or gone.
+        assert!(slot_pause_cleared(true, || Err("unused".into())));
+        assert!(slot_pause_cleared(false, || Ok(Some(false))));
+        assert!(slot_pause_cleared(false, || Ok(None)));
+        assert!(!slot_pause_cleared(false, || Ok(Some(true))));
+        assert!(!slot_pause_cleared(false, || Err(
+            "credential_store_locked_or_unavailable".into()
+        )));
 
         // All affected slots manually resumed already: mark stale so the record gets cleared.
         assert_eq!(
-            evaluate_timed_pause(load_timed_pause(&base), "scope-library-a", &[], 1_500),
+            evaluate_timed_pause(
+                load_timed_pause(&base, "scope-library-a"),
+                "scope-library-a",
+                &[],
+                1_500,
+            ),
             TimedPauseAction::ClearStale
         );
 
         // Clearing matching scope removes the persisted record cleanly.
-        clear_timed_pause_matching(&base, Some("scope-library-a"));
-        assert_eq!(load_timed_pause(&base), None);
+        clear_timed_pause_matching(&base, Some("scope-library-a")).unwrap();
+        assert_eq!(load_timed_pause(&base, "scope-library-a"), None);
         std::fs::remove_dir_all(base).unwrap();
     }
 

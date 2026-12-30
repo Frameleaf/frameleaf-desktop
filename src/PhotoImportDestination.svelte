@@ -8,11 +8,12 @@
   let {
     albumMode = $bindable(false),
     destination = $bindable<AlbumDestination | null>(null),
+    creating = $bindable(false),
     disabled = false,
     checkbox = false,
     allowCreate = false,
     onchange,
-  }: { albumMode?: boolean; destination?: AlbumDestination | null; disabled?: boolean; checkbox?: boolean; allowCreate?: boolean; onchange?: () => void } = $props();
+  }: { albumMode?: boolean; destination?: AlbumDestination | null; creating?: boolean; disabled?: boolean; checkbox?: boolean; allowCreate?: boolean; onchange?: () => void } = $props();
 
   let query = $state('');
   let albums = $state<AlbumDestination[]>([]);
@@ -20,7 +21,6 @@
   let loaded = $state(false);
   let error = $state('');
   let creatingOpen = $state(false);
-  let creating = $state(false);
   let newName = $state('');
   let createError = $state('');
 

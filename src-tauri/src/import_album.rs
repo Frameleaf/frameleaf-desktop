@@ -436,6 +436,11 @@ mod tests {
             validate_album_name(&"a".repeat(201)).unwrap_err(),
             "source_album_name_invalid"
         );
+        assert!(validate_album_name(&"界".repeat(170)).is_ok());
+        assert_eq!(
+            validate_album_name(&"界".repeat(171)).unwrap_err(),
+            "source_album_name_invalid"
+        );
     }
 
     #[tokio::test]
