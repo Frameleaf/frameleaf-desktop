@@ -417,13 +417,20 @@ fn copying_stops_before_the_disk_is_95_percent_full() {
     );
 }
 
-/// A library that answers the sign-in checks, then `reply` for everything else.
+/// An older-server library (404 on `/api/desktop/offline-grant`) that answers the sign-in checks,
+/// then `reply` for everything else.
 fn library(
     mut reply: impl FnMut(&str, &[u8]) -> String + Send + 'static,
 ) -> (Server, SavedConnection) {
     let server = Server::handle(move |headers, body| {
         let json = "Content-Type: application/json\r\n";
-        if headers.starts_with("GET /api/desktop/capabilities ") {
+        if headers.starts_with("POST /api/desktop/offline-grant ") {
+            protocol(
+                404,
+                json,
+                r#"{"message":"Cannot POST /api/desktop/offline-grant"}"#,
+            )
+        } else if headers.starts_with("GET /api/desktop/capabilities ") {
             protocol(
                 200,
                 json,
@@ -699,7 +706,7 @@ async fn nothing_is_copied_from_a_look_made_while_the_sign_in_is_unlocked() {
         });
         let handle = Handle::new(Shared::load(root.join("state"), target.clone()).unwrap());
         handle.lock().config = summer_stars();
-        let wait = pass(&handle, &saved, &|_: bool| {}).await;
+        let wait = pass(&handle, &saved, &[], &|_: bool| {}).await;
         assert_eq!(wait, UNLOCKED);
         assert!(handle.lock().manifest.items.is_empty());
         assert!(!target.exists(), "nothing was made");
@@ -729,5 +736,429 @@ fn a_record_that_cannot_be_read_is_set_aside_before_starting_afresh() {
     assert_eq!(aside.len(), 1);
     assert!(aside[0].starts_with("copies-0123.") && aside[0].ends_with(".broken"));
     assert_eq!(std::fs::read(root.join(&aside[0])).unwrap(), b"{ not json");
+    tidy(root);
+}
+
+#[tokio::test]
+async fn copies_that_become_locked_or_rule_hidden_get_their_own_manual_removal_reason_and_stay_on_disk(
+) {
+    let locked_by_status = Uuid::new_v4();
+    let forbidden_by_status = Uuid::new_v4();
+    let hidden_visibility = Uuid::new_v4();
+    let locked_flag = Uuid::new_v4();
+    let other_owner = Uuid::new_v4();
+    let ordinary_left = Uuid::new_v4();
+    let trashed = Uuid::new_v4();
+    let gone = Uuid::new_v4();
+
+    let (_server, saved) = library(move |headers, _| {
+        let json = "Content-Type: application/json\r\n";
+        if headers.starts_with(&format!("get /api/assets/{locked_by_status} ")) {
+            protocol(
+                400,
+                json,
+                r#"{"message":"Not found or no asset.read access"}"#,
+            )
+        } else if headers.starts_with(&format!("get /api/assets/{forbidden_by_status} ")) {
+            protocol(403, json, r#"{"message":"Forbidden"}"#)
+        } else if headers.starts_with(&format!("get /api/assets/{hidden_visibility} ")) {
+            protocol(
+                200,
+                json,
+                r#"{"isTrashed":false,"visibility":"hidden","ownerId":"owner"}"#,
+            )
+        } else if headers.starts_with(&format!("get /api/assets/{locked_flag} ")) {
+            protocol(
+                200,
+                json,
+                r#"{"isTrashed":false,"visibility":"timeline","isLocked":true,"ownerId":"owner"}"#,
+            )
+        } else if headers.starts_with(&format!("get /api/assets/{other_owner} ")) {
+            protocol(
+                200,
+                json,
+                r#"{"isTrashed":false,"visibility":"timeline","ownerId":"partner"}"#,
+            )
+        } else if headers.starts_with(&format!("get /api/assets/{ordinary_left} ")) {
+            protocol(
+                200,
+                json,
+                r#"{"isTrashed":false,"visibility":"timeline","ownerId":"owner"}"#,
+            )
+        } else if headers.starts_with(&format!("get /api/assets/{trashed} ")) {
+            protocol(200, json, r#"{"isTrashed":true}"#)
+        } else if headers.starts_with(&format!("get /api/assets/{gone} ")) {
+            protocol(404, json, r#"{"message":"Not Found"}"#)
+        } else {
+            panic!("unexpected request: {headers}");
+        }
+    });
+    let client = Library::connect(&saved).await.ok().unwrap();
+    assert_eq!(
+        why_gone(&client, locked_by_status).await,
+        Some(Reason::Locked)
+    );
+    assert_eq!(
+        why_gone(&client, forbidden_by_status).await,
+        Some(Reason::Locked)
+    );
+    assert_eq!(
+        why_gone(&client, hidden_visibility).await,
+        Some(Reason::Locked)
+    );
+    assert_eq!(why_gone(&client, locked_flag).await, Some(Reason::Locked));
+    assert_eq!(why_gone(&client, other_owner).await, Some(Reason::Locked));
+    assert_eq!(why_gone(&client, ordinary_left).await, Some(Reason::Left));
+    assert_eq!(why_gone(&client, trashed).await, Some(Reason::Deleted));
+    assert_eq!(why_gone(&client, gone).await, Some(Reason::Deleted));
+
+    // Legacy manifests that recorded `"unavailable"` deserialize directly to `Reason::Locked`.
+    let legacy: Reason = serde_json::from_str(r#""unavailable""#).unwrap();
+    assert_eq!(legacy, Reason::Locked);
+
+    // Copies belonging solely to a Locked album are classified immediately as `Reason::Locked`.
+    let album_id = Uuid::new_v4();
+    let photo_id = Uuid::new_v4();
+    let mut manifest = Manifest::default();
+    manifest
+        .items
+        .insert(photo_id, entry("Private/2026-06-02 a.jpg", &["priv"], true));
+    let mut rule_item = rule("priv");
+    rule_item.albums = vec![AlbumRef {
+        id: album_id,
+        name: "Private".into(),
+    }];
+    let config = Config {
+        rules: vec![rule_item],
+        ..Config::default()
+    };
+    let mut plan = Plan::default();
+    plan.locked_albums.insert(album_id);
+    let merged = merge(&mut manifest, &plan, &config, &|_| true);
+    assert!(merged.orphans.is_empty());
+    assert_eq!(manifest.items[&photo_id].leftover, Some(Reason::Locked));
+
+    // End-to-end pass(): a copy whose photo later becomes Locked stays on disk and shows up
+    // under its own `Reason::Locked` row for manual removal.
+    let root = scratch();
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let target = root.join("target");
+    std::fs::create_dir_all(target.join("Italy")).unwrap();
+    std::fs::write(target.join(PATH), b"keep-on-disk").unwrap();
+    let locked_photo = Uuid::new_v4();
+    let (_server2, saved2) = library(move |headers, _| {
+        let json = "Content-Type: application/json\r\n";
+        if headers.starts_with("get /api/auth/status ") {
+            protocol(200, json, r#"{"isElevated":false}"#)
+        } else if headers.starts_with("post /api/search/metadata ") {
+            protocol(200, json, r#"{"assets":{"items":[],"nextCursor":null}}"#)
+        } else if headers.starts_with(&format!("get /api/assets/{locked_photo} ")) {
+            protocol(
+                400,
+                json,
+                r#"{"message":"Not found or no asset.read access"}"#,
+            )
+        } else {
+            panic!("unexpected request: {headers}");
+        }
+    });
+    let handle = Handle::new(Shared::load(state_dir, target.clone()).unwrap());
+    {
+        let mut shared = handle.lock();
+        shared.config = summer_stars();
+        shared
+            .manifest
+            .items
+            .insert(locked_photo, entry(PATH, &["summer"], true));
+    }
+    let _ = pass(&handle, &saved2, &[], &|_: bool| {}).await;
+    assert!(
+        target.join(PATH).exists(),
+        "Keep offline must never auto-delete a copy on disk"
+    );
+    let view = status(
+        &handle.lock(),
+        Some((10_000, 100_000)),
+        target.display().to_string(),
+        "Macintosh HD".into(),
+    );
+    assert_eq!(view.leftovers.len(), 1);
+    assert_eq!(view.leftovers[0].reason, Reason::Locked);
+    assert_eq!(view.leftovers[0].items, 1);
+    tidy(root);
+}
+
+#[test]
+fn copies_folder_overlap_with_backed_up_folders_is_refused_across_nesting_symlinks_and_case() {
+    let root = scratch();
+    let pictures = root.join("Pictures");
+    let camera = pictures.join("Camera");
+    let nested = camera.join("Frameleaf Offline");
+    let sibling = pictures.join("Frameleaf Offline");
+    let similar_prefix = pictures.join("CameraRoll");
+    std::fs::create_dir_all(&camera).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(&similar_prefix).unwrap();
+
+    let backed_up = vec![camera.clone()];
+    // Equal, nested (even if not yet created), and enclosing folders are all refused.
+    assert_eq!(
+        validate_copies_folder_against(&camera, &backed_up, false),
+        Err(BACKED_UP)
+    );
+    assert_eq!(
+        validate_copies_folder_against(&nested, &backed_up, false),
+        Err(BACKED_UP)
+    );
+    assert_eq!(
+        validate_copies_folder_against(&pictures, &backed_up, false),
+        Err(BACKED_UP)
+    );
+    // Relative `..` components cannot hide an overlap.
+    let dotdot = sibling.join("..").join("Camera").join("Offline");
+    assert_eq!(
+        validate_copies_folder_against(&dotdot, &backed_up, false),
+        Err(BACKED_UP)
+    );
+    // Sibling and prefix-similar directories are allowed.
+    assert_eq!(
+        validate_copies_folder_against(&sibling, &backed_up, false),
+        Ok(())
+    );
+    assert_eq!(
+        validate_copies_folder_against(&similar_prefix, &backed_up, false),
+        Ok(())
+    );
+
+    // Case-insensitive overlap detection (macOS / Windows semantics).
+    let case_variant = PathBuf::from("/Users/Example/pictures/camera/Frameleaf Offline");
+    let upper_root = vec![PathBuf::from("/Users/Example/Pictures/Camera")];
+    assert_eq!(
+        validate_copies_folder_against(&case_variant, &upper_root, true),
+        Err(BACKED_UP)
+    );
+    assert_eq!(
+        validate_copies_folder_against(&case_variant, &upper_root, false),
+        Ok(())
+    );
+
+    // Symlink pointing into a backed-up folder is resolved and refused.
+    #[cfg(unix)]
+    {
+        let alias = root.join("camera-link");
+        std::os::unix::fs::symlink(&camera, &alias).unwrap();
+        assert_eq!(
+            validate_copies_folder_against(&alias.join("Offline"), &backed_up, false),
+            Err(BACKED_UP)
+        );
+    }
+
+    // `configured_targets_in` ignores untouched default state, and detects configured targets.
+    let import_base = root.join("import-base");
+    let default_target = root.join("Default Offline");
+    let untouched = import_base.join(DIR).join("scope-untouched");
+    std::fs::create_dir_all(&untouched).unwrap();
+    write(&untouched.join(CONFIG), &Config::default()).unwrap();
+    assert!(configured_targets_in(&import_base, Some(&default_target)).is_empty());
+
+    let with_rule = import_base.join(DIR).join("scope-with-rule");
+    std::fs::create_dir_all(&with_rule).unwrap();
+    write(&with_rule.join(CONFIG), &summer_stars()).unwrap();
+
+    let custom_dir = root.join("Custom Copies");
+    let with_custom = import_base.join(DIR).join("scope-custom");
+    std::fs::create_dir_all(&with_custom).unwrap();
+    write(
+        &with_custom.join(CONFIG),
+        &Config {
+            target: Some(custom_dir.to_string_lossy().into_owned()),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+
+    let detected = configured_targets_in(&import_base, Some(&default_target));
+    assert!(detected.contains(&default_target));
+    assert!(detected.contains(&custom_dir));
+    tidy(root);
+}
+
+#[tokio::test]
+async fn pass_refuses_to_copy_or_create_folder_when_target_overlaps_backed_up_folder() {
+    let root = scratch();
+    let watched = root.join("Watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let target = watched.join("Frameleaf Offline");
+    let (server, saved) = library(|headers, _| panic!("no server calls expected: {headers}"));
+    let handle = Handle::new(Shared::load(root.join("state"), target.clone()).unwrap());
+    handle.lock().config = summer_stars();
+
+    let wait = pass(&handle, &saved, &[watched], &|_: bool| {}).await;
+    assert_eq!(wait, REPLAN);
+    assert_eq!(handle.lock().live.code.as_deref(), Some(BACKED_UP));
+    assert!(
+        !target.exists(),
+        "overlapping target folder must not be created"
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+    drop(server);
+    tidy(root);
+}
+
+#[tokio::test]
+async fn keep_offline_uses_non_elevatable_grant_and_refreshes_once_on_unauthorized() {
+    let root = scratch();
+    let target = root.join("target");
+    let grant_one = format!("flo_{}", "A".repeat(43));
+    let grant_two = format!("flo_{}", "B".repeat(43));
+    let g1 = grant_one.clone();
+    let g2 = grant_two.clone();
+    let asset_id = Uuid::new_v4();
+    let issued_count = Arc::new(Mutex::new(0usize));
+    let issued_count_srv = issued_count.clone();
+    let saw_search_with_g1 = Arc::new(Mutex::new(false));
+    let saw_search_with_g1_srv = saw_search_with_g1.clone();
+
+    let server = Server::handle(move |headers, _| {
+        let json = "Content-Type: application/json\r\n";
+        let lower = headers.to_ascii_lowercase();
+        let auth_ok = |token: &str| {
+            headers.contains(&format!("\r\nauthorization: Bearer {token}\r\n"))
+                || headers.contains(&format!("\r\nAuthorization: Bearer {token}\r\n"))
+        };
+        if headers.starts_with("POST /api/desktop/offline-grant ") {
+            assert!(
+                auth_ok("synthetic-token"),
+                "grant issuance must authenticate with interactive session token: {headers}"
+            );
+            let mut count = issued_count_srv.lock().unwrap();
+            *count += 1;
+            let token = if *count == 1 {
+                g1.as_str()
+            } else {
+                g2.as_str()
+            };
+            let reply = json!({
+                "token": token,
+                "expiresAt": "2099-01-01T00:00:00.000Z",
+                "serverId": "nas",
+                "userId": OWNER,
+            });
+            return protocol(200, json, &reply.to_string());
+        }
+        assert!(
+            !lower.starts_with("get /api/auth/status "),
+            "grant-authenticated Keep offline must never query /api/auth/status"
+        );
+        assert!(
+            !auth_ok("synthetic-token"),
+            "after acquiring a grant, read endpoints must not send the interactive session token: {headers}"
+        );
+        if headers.starts_with("GET /api/desktop/capabilities ") {
+            assert!(auth_ok(&g1) || auth_ok(&g2), "{headers}");
+            protocol(
+                200,
+                json,
+                r#"{"protocolVersion":1,"serverId":"nas","features":{"enrollment":true,"worker":true,"sources":false,"nativeHost":false}}"#,
+            )
+        } else if headers.starts_with("GET /api/users/me ") {
+            assert!(auth_ok(&g1) || auth_ok(&g2), "{headers}");
+            protocol(200, json, r#"{"id":"owner"}"#)
+        } else if headers.starts_with("POST /api/search/metadata ") {
+            // Force a single 401 on the first grant token so Desktop refreshes to grant_two.
+            if auth_ok(&g1) {
+                *saw_search_with_g1_srv.lock().unwrap() = true;
+                return protocol(401, json, r#"{"message":"Grant expired"}"#);
+            }
+            assert!(auth_ok(&g2), "retry must use refreshed grant: {headers}");
+            let reply = json!({
+                "assets": {
+                    "items": [{
+                        "id": asset_id,
+                        "ownerId": OWNER,
+                        "originalFileName": "IMG_0001.jpg",
+                        "checksum": sha1(b"grant-photo"),
+                        "visibility": "timeline",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "localDateTime": "2026-06-02T10:00:00.000Z",
+                        "exifInfo": { "fileSizeInByte": 11, "rating": 5 },
+                        "libraryId": null,
+                    }],
+                    "nextCursor": null,
+                }
+            });
+            protocol(200, json, &reply.to_string())
+        } else if headers.starts_with(&format!(
+            "GET /api/assets/{asset_id}/original?edited=false "
+        )) {
+            assert!(auth_ok(&g2), "download must use refreshed grant: {headers}");
+            protocol(200, "Content-Type: image/jpeg\r\n", "grant-photo")
+        } else {
+            panic!("unexpected request: {headers}");
+        }
+    });
+
+    let saved = SavedConnection {
+        server: server.base.to_string(),
+        server_id: "nas".into(),
+        account_id: OWNER.into(),
+        name: "Fixture".into(),
+        token: "synthetic-token".into(),
+        device_name: "Fixture".into(),
+        mode: "client-worker".into(),
+        device_id: None,
+        network: None,
+        signed_in_at: None,
+    };
+
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let handle = Handle::new(Shared::load(state_dir, target.clone()).unwrap());
+    handle.lock().config = summer_stars();
+    let wait = pass(&handle, &saved, &[], &|_: bool| {}).await;
+    assert_eq!(wait, REPLAN);
+    assert_eq!(*issued_count.lock().unwrap(), 2);
+    assert!(*saw_search_with_g1.lock().unwrap());
+    let entry = handle
+        .lock()
+        .manifest
+        .items
+        .get(&asset_id)
+        .cloned()
+        .unwrap();
+
+    // Also verify original download uses the cached refreshed grant deterministically even if
+    // the test host's disk is above the 95% `pass()` space guard.
+    if !entry.verified {
+        let client = Library::connect(&saved).await.ok().unwrap();
+        assert!(client.using_grant());
+        let dir = Dir::open_ambient_dir(&target, ambient_authority()).unwrap();
+        let download = Download {
+            library: &client,
+            dir: &dir,
+            handle: &handle,
+            generation: 0,
+            edited: false,
+        };
+        let fetched = download
+            .fetch(
+                asset_id,
+                &entry.path,
+                &photo(b"grant-photo"),
+                &mut |_: u64| {},
+            )
+            .await;
+        assert!(matches!(fetched, Ok(11)));
+        assert!(matches!(download.finish(asset_id, &entry.path), Ok(true)));
+        drop(dir);
+    }
+    assert_eq!(
+        std::fs::read(target.join(rel(&entry.path))).unwrap(),
+        b"grant-photo"
+    );
+    assert_eq!(*issued_count.lock().unwrap(), 2);
+    drop(server);
     tidy(root);
 }

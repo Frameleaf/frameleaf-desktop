@@ -7,23 +7,114 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error as _,
     future::Future,
     io::{self, ErrorKind},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub(super) const MAX_ITEMS: usize = 1_000;
 pub(super) const CHUNK: usize = 1024 * 1024;
+const GRANT_PREFIX: &str = "flo_";
+const GRANT_TOKEN_LEN: usize = GRANT_PREFIX.len() + 43;
+const GRANT_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+const GRANT_MIN_TTL: Duration = Duration::from_secs(60);
+const GRANT_MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+#[derive(Clone)]
+struct CachedGrant {
+    token: Zeroizing<String>,
+    expires_at: Instant,
+}
+
+static GRANTS: Mutex<Option<HashMap<String, CachedGrant>>> = Mutex::new(None);
+
+fn grant_scope(saved: &SavedConnection) -> String {
+    let mut scope = Sha256::new();
+    for field in [
+        &saved.server,
+        &saved.server_id,
+        &saved.account_id,
+        &saved.token,
+    ] {
+        scope.update((field.len() as u64).to_be_bytes());
+        scope.update(field.as_bytes());
+    }
+    format!("{:x}", scope.finalize())
+}
+
+fn cached_grant(scope: &str) -> Option<Zeroizing<String>> {
+    let mut guard = GRANTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = guard.as_mut()?;
+    let now = Instant::now();
+    if let Some(entry) = map.get(scope) {
+        if entry.expires_at > now + GRANT_REFRESH_MARGIN {
+            return Some(entry.token.clone());
+        }
+    }
+    map.remove(scope);
+    None
+}
+
+fn store_grant(scope: String, token: Zeroizing<String>, ttl: Duration) {
+    let mut guard = GRANTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    map.retain(|_, grant| grant.expires_at > now);
+    map.insert(
+        scope,
+        CachedGrant {
+            token,
+            expires_at: now + ttl,
+        },
+    );
+}
+
+fn forget_grant(scope: &str) {
+    let mut guard = GRANTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(scope);
+    }
+}
+
+/// Discards all cached non-elevatable offline read grants (e.g. on sign-out or library switch).
+pub(crate) fn clear_all_grants() {
+    let mut guard = GRANTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.clear();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GrantReply {
+    token: String,
+    expires_at: String,
+    server_id: String,
+    user_id: String,
+}
+
+#[derive(Debug)]
 pub(crate) enum Access {
     Offline,
     Denied,
     Invalid,
+    /// Older server without a non-elevatable offline grant whose shared session is PIN-unlocked.
+    Elevated,
 }
 impl From<Access> for String {
     fn from(value: Access) -> Self {
@@ -31,6 +122,7 @@ impl From<Access> for String {
             Access::Offline => "offline_library_unreachable",
             Access::Denied => "offline_album_access_changed",
             Access::Invalid => "offline_album_response_invalid",
+            Access::Elevated => "offline_album_session_elevated",
         }
         .into()
     }
@@ -133,20 +225,85 @@ fn shared_client() -> Result<Client, Access> {
         .map_err(|_| Access::Invalid)
 }
 
+async fn acquire_grant(
+    client: &Client,
+    base: &Url,
+    saved: &SavedConnection,
+) -> Result<Option<(Zeroizing<String>, Duration)>, Access> {
+    let url = base
+        .join("api/desktop/offline-grant")
+        .map_err(|_| Access::Invalid)?;
+    let timeout = Duration::from_secs(8);
+    let response = tokio::time::timeout(timeout, client.post(url).bearer_auth(&saved.token).send())
+        .await
+        .map_err(|_| Access::Offline)?
+        .map_err(|error| classify_connection(&error))?;
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) {
+        return Ok(None);
+    }
+    classify_status(response.status())?;
+    let reply: GrantReply =
+        tokio::time::timeout(timeout, transport::json_limit(response, 64 * 1024))
+            .await
+            .map_err(|_| Access::Offline)?
+            .map_err(|_| Access::Invalid)?;
+    if reply.server_id != saved.server_id || reply.user_id != saved.account_id {
+        return Err(Access::Denied);
+    }
+    if !reply.token.starts_with(GRANT_PREFIX)
+        || reply.token.len() != GRANT_TOKEN_LEN
+        || !reply.token[GRANT_PREFIX.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(Access::Invalid);
+    }
+    let parsed_expiry =
+        OffsetDateTime::parse(&reply.expires_at, &Rfc3339).map_err(|_| Access::Invalid)?;
+    let remaining = parsed_expiry - OffsetDateTime::now_utc();
+    if remaining.is_negative() || remaining.is_zero() {
+        return Err(Access::Invalid);
+    }
+    let ttl = Duration::from_secs(remaining.whole_seconds().max(0) as u64)
+        .clamp(GRANT_MIN_TTL, GRANT_MAX_TTL);
+    Ok(Some((Zeroizing::new(reply.token), ttl)))
+}
+
 pub(crate) struct Library<'a> {
     client: Client,
     base: Url,
     saved: &'a SavedConnection,
+    scope: String,
+    grant: Mutex<Option<Zeroizing<String>>>,
 }
 impl<'a> Library<'a> {
     pub(crate) async fn connect(saved: &'a SavedConnection) -> Result<Self, Access> {
         if saved.server_id.is_empty() || saved.account_id.is_empty() {
             return Err(Access::Denied);
         }
+        let client = shared_client()?;
+        let base =
+            crate::connection::normalize_server(&saved.server).map_err(|_| Access::Denied)?;
+        let scope = grant_scope(saved);
+        let initial_grant = match cached_grant(&scope) {
+            Some(token) => Some(token),
+            None => match acquire_grant(&client, &base, saved).await? {
+                Some((token, ttl)) => {
+                    store_grant(scope.clone(), token.clone(), ttl);
+                    Some(token)
+                }
+                None => None,
+            },
+        };
         let library = Self {
-            client: shared_client()?,
-            base: crate::connection::normalize_server(&saved.server).map_err(|_| Access::Denied)?,
+            client,
+            base,
             saved,
+            scope,
+            grant: Mutex::new(initial_grant),
         };
         let caps: crate::connection::Capabilities = library
             .json("api/desktop/capabilities", &[])
@@ -165,38 +322,110 @@ impl<'a> Library<'a> {
         Ok(library)
     }
 
+    /// True when authenticated with the server's non-elevatable offline read grant.
+    pub(crate) fn using_grant(&self) -> bool {
+        self.grant
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    fn bearer(&self) -> Zeroizing<String> {
+        self.grant
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| Zeroizing::new(self.saved.token.clone()))
+    }
+
+    async fn refresh_grant(&self) -> Result<bool, Access> {
+        forget_grant(&self.scope);
+        match acquire_grant(&self.client, &self.base, self.saved).await {
+            Ok(Some((token, ttl))) => {
+                store_grant(self.scope.clone(), token.clone(), ttl);
+                *self
+                    .grant
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+                Ok(true)
+            }
+            Ok(None) => {
+                *self
+                    .grant
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Ok(false)
+            }
+            Err(access) => {
+                *self
+                    .grant
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Err(access)
+            }
+        }
+    }
+
     async fn request(
         &self,
         path: &str,
         query: &[(&str, &str)],
         header_timeout: Duration,
     ) -> Result<Response, Access> {
-        let request = self
-            .client
-            .get(self.base.join(path).map_err(|_| Access::Invalid)?)
-            .query(query);
-        let response = self.send(request, header_timeout).await?;
+        let url = self.base.join(path).map_err(|_| Access::Invalid)?;
+        let response = self
+            .send(
+                || Ok(self.client.get(url.clone()).query(query)),
+                header_timeout,
+            )
+            .await?;
         classify_status(response.status())?;
         Ok(response)
     }
 
     async fn send(
         &self,
-        request: reqwest::RequestBuilder,
+        build: impl Fn() -> Result<reqwest::RequestBuilder, Access>,
         header_timeout: Duration,
     ) -> Result<Response, Access> {
-        tokio::time::timeout(
-            header_timeout,
-            request.bearer_auth(&self.saved.token).send(),
-        )
-        .await
-        .map_err(|_| Access::Offline)?
-        .map_err(|error| classify_connection(&error))
+        let used_grant = self.using_grant();
+        let token = self.bearer();
+        let response = tokio::time::timeout(header_timeout, build()?.bearer_auth(&*token).send())
+            .await
+            .map_err(|_| Access::Offline)?
+            .map_err(|error| classify_connection(&error))?;
+        if used_grant && response.status() == StatusCode::UNAUTHORIZED {
+            if self.refresh_grant().await? {
+                let refreshed = self.bearer();
+                return tokio::time::timeout(
+                    header_timeout,
+                    build()?.bearer_auth(&*refreshed).send(),
+                )
+                .await
+                .map_err(|_| Access::Offline)?
+                .map_err(|error| classify_connection(&error));
+            }
+            return Err(Access::Denied);
+        }
+        Ok(response)
     }
 
     /// The account this library was checked against.
     pub(crate) fn account(&self) -> &str {
         &self.saved.account_id
+    }
+
+    /// Whether the shared desktop session is PIN-unlocked on an older server without a grant.
+    pub(crate) async fn is_elevated(&self) -> Result<bool, Access> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AuthStatus {
+            is_elevated: bool,
+        }
+        Ok(self
+            .fetch::<AuthStatus>("api/auth/status", None)
+            .await?
+            .is_elevated)
     }
 
     /// FL-868: a list or a search (with `body`), whose reply can be far larger than an album page.
@@ -206,12 +435,18 @@ impl<'a> Library<'a> {
         body: Option<&serde_json::Value>,
     ) -> Result<T, Access> {
         let url = self.base.join(path).map_err(|_| Access::Invalid)?;
-        let request = match body {
-            Some(body) => self.client.post(url).json(body),
-            None => self.client.get(url),
-        };
         let timeout = Duration::from_secs(30);
-        let response = self.send(request, timeout).await?;
+        let response = self
+            .send(
+                || {
+                    Ok(match body {
+                        Some(body) => self.client.post(url.clone()).json(body),
+                        None => self.client.get(url.clone()),
+                    })
+                },
+                timeout,
+            )
+            .await?;
         classify_status(response.status())?;
         tokio::time::timeout(timeout, transport::json_limit(response, 16 * 1024 * 1024))
             .await
@@ -226,7 +461,9 @@ impl<'a> Library<'a> {
     ) -> Result<(StatusCode, Option<serde_json::Value>), Access> {
         let url = self.base.join(path).map_err(|_| Access::Invalid)?;
         let timeout = Duration::from_secs(30);
-        let response = self.send(self.client.get(url), timeout).await?;
+        let response = self
+            .send(|| Ok(self.client.get(url.clone())), timeout)
+            .await?;
         let status = response.status();
         if status != StatusCode::OK {
             return Ok((status, None));
@@ -249,17 +486,22 @@ impl<'a> Library<'a> {
         from: u64,
         if_range: Option<&str>,
     ) -> Result<Response, Access> {
-        let mut request = self
-            .client
-            .get(self.base.join(path).map_err(|_| Access::Invalid)?)
-            .query(query);
-        if from > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
-            if let Some(version) = if_range {
-                request = request.header(reqwest::header::IF_RANGE, version);
-            }
-        }
-        let response = self.send(request, Duration::from_secs(30)).await?;
+        let url = self.base.join(path).map_err(|_| Access::Invalid)?;
+        let response = self
+            .send(
+                || {
+                    let mut request = self.client.get(url.clone()).query(query);
+                    if from > 0 {
+                        request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+                        if let Some(version) = if_range {
+                            request = request.header(reqwest::header::IF_RANGE, version);
+                        }
+                    }
+                    Ok(request)
+                },
+                Duration::from_secs(30),
+            )
+            .await?;
         if !matches!(
             response.status(),
             StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
@@ -283,6 +525,10 @@ impl<'a> Library<'a> {
     }
 
     pub async fn plan(&self, id: Uuid) -> Result<Plan, Access> {
+        // Older servers without a non-elevatable offline grant must not plan while PIN-unlocked.
+        if !self.using_grant() && self.is_elevated().await? {
+            return Err(Access::Elevated);
+        }
         let album: Album = self.json(&format!("api/albums/{id}"), &[]).await?;
         if album.id != id
             || album.kind != "album"
@@ -328,6 +574,9 @@ impl<'a> Library<'a> {
                 }
                 Some(cursor) if cursor.kind != "bookmark" => return Err(Access::Invalid),
                 _ => {
+                    if !self.using_grant() && self.is_elevated().await? {
+                        return Err(Access::Elevated);
+                    }
                     return Ok(Plan {
                         id,
                         name: album
@@ -636,5 +885,195 @@ mod tests {
             &STANDARD.encode(sha1::Sha1::digest(b"original"))
         ));
         assert!(!matches_checksum(b"altered!", &checksum));
+    }
+
+    #[tokio::test]
+    async fn library_acquires_non_elevatable_grant_and_refreshes_on_401() {
+        use crate::copy_upload::tests::{protocol, Server};
+        use serde_json::json;
+
+        let owner = Uuid::new_v4().to_string();
+        let album_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+        let checksum = STANDARD.encode(Sha256::digest(b"original"));
+        let grant_one = format!("flo_{}", "C".repeat(43));
+        let grant_two = format!("flo_{}", "D".repeat(43));
+        let issued = Arc::new(Mutex::new(0usize));
+        let issued_srv = issued.clone();
+        let owner_srv = owner.clone();
+        let g1 = grant_one.clone();
+        let g2 = grant_two.clone();
+
+        let server = Server::handle(move |headers, _| {
+            let json = "Content-Type: application/json\r\n";
+            let has_bearer = |token: &str| {
+                headers.contains(&format!("\r\nauthorization: Bearer {token}\r\n"))
+                    || headers.contains(&format!("\r\nAuthorization: Bearer {token}\r\n"))
+            };
+            if headers.starts_with("POST /api/desktop/offline-grant ") {
+                assert!(has_bearer("session-token"), "{headers}");
+                let mut count = issued_srv.lock().unwrap();
+                *count += 1;
+                let token = if *count == 1 {
+                    g1.as_str()
+                } else {
+                    g2.as_str()
+                };
+                return protocol(
+                    200,
+                    json,
+                    &json!({
+                        "token": token,
+                        "expiresAt": "2099-01-01T00:00:00.000Z",
+                        "serverId": "nas-grant",
+                        "userId": owner_srv,
+                    })
+                    .to_string(),
+                );
+            }
+            assert!(!headers.starts_with("GET /api/auth/status "), "{headers}");
+            assert!(!has_bearer("session-token"), "{headers}");
+            if headers.starts_with("GET /api/desktop/capabilities ") {
+                protocol(
+                    200,
+                    json,
+                    r#"{"protocolVersion":1,"serverId":"nas-grant","features":{"enrollment":false,"worker":false,"sources":false,"nativeHost":false}}"#,
+                )
+            } else if headers.starts_with("GET /api/users/me ") {
+                protocol(200, json, &json!({ "id": owner_srv }).to_string())
+            } else if headers.starts_with(&format!("GET /api/albums/{album_id} ")) {
+                if has_bearer(&g1) {
+                    return protocol(401, json, r#"{"message":"expired"}"#);
+                }
+                assert!(has_bearer(&g2), "{headers}");
+                protocol(
+                    200,
+                    json,
+                    &json!({
+                        "id": album_id,
+                        "albumName": "Trip",
+                        "kind": "album",
+                        "isLocked": false,
+                        "albumUsers": [{ "user": { "id": owner_srv }, "role": "owner" }],
+                    })
+                    .to_string(),
+                )
+            } else if headers.starts_with(&format!("GET /api/albums/{album_id}/items")) {
+                assert!(has_bearer(&g2), "{headers}");
+                protocol(
+                    200,
+                    json,
+                    &json!({
+                        "items": [{
+                            "kind": "asset",
+                            "asset": {
+                                "id": item_id,
+                                "ownerId": owner_srv,
+                                "type": "IMAGE",
+                                "originalFileName": "photo.jpg",
+                                "originalMimeType": "image/jpeg",
+                                "visibility": "timeline",
+                                "isTrashed": false,
+                                "checksum": checksum,
+                            }
+                        }],
+                        "nextCursor": null,
+                    })
+                    .to_string(),
+                )
+            } else {
+                panic!("unexpected request: {headers}");
+            }
+        });
+
+        let saved = SavedConnection {
+            server: server.base.to_string(),
+            server_id: "nas-grant".into(),
+            account_id: owner,
+            name: "Grant Fixture".into(),
+            token: "session-token".into(),
+            device_name: "Fixture".into(),
+            mode: "client-worker".into(),
+            device_id: None,
+            network: None,
+            signed_in_at: None,
+        };
+        let library = Library::connect(&saved).await.ok().unwrap();
+        assert!(library.using_grant());
+        let plan = library.plan(album_id).await.ok().unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].id, item_id);
+        assert_eq!(*issued.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn older_server_fallback_refuses_offline_album_plan_while_elevated() {
+        use crate::copy_upload::tests::{protocol, Server};
+        use serde_json::json;
+
+        for (grant_status, elevated_at) in [(404u16, 0usize), (405u16, 1usize)] {
+            let owner = Uuid::new_v4().to_string();
+            let album_id = Uuid::new_v4();
+            let owner_srv = owner.clone();
+            let asked = Arc::new(Mutex::new(0usize));
+            let asked_srv = asked.clone();
+
+            let server = Server::handle(move |headers, _| {
+                let json = "Content-Type: application/json\r\n";
+                if headers.starts_with("POST /api/desktop/offline-grant ") {
+                    protocol(grant_status, json, r#"{"message":"not supported"}"#)
+                } else if headers.starts_with("GET /api/desktop/capabilities ") {
+                    protocol(
+                        200,
+                        json,
+                        r#"{"protocolVersion":1,"serverId":"nas-old","features":{"enrollment":false,"worker":false,"sources":false,"nativeHost":false}}"#,
+                    )
+                } else if headers.starts_with("GET /api/users/me ") {
+                    protocol(200, json, &json!({ "id": owner_srv }).to_string())
+                } else if headers.starts_with("GET /api/auth/status ") {
+                    let mut count = asked_srv.lock().unwrap();
+                    *count += 1;
+                    let elevated = *count > elevated_at;
+                    protocol(200, json, &json!({ "isElevated": elevated }).to_string())
+                } else if headers.starts_with(&format!("GET /api/albums/{album_id} ")) {
+                    protocol(
+                        200,
+                        json,
+                        &json!({
+                            "id": album_id,
+                            "albumName": "Trip",
+                            "kind": "album",
+                            "isLocked": false,
+                            "albumUsers": [{ "user": { "id": owner_srv }, "role": "owner" }],
+                        })
+                        .to_string(),
+                    )
+                } else if headers.starts_with(&format!("GET /api/albums/{album_id}/items")) {
+                    protocol(200, json, r#"{"items":[],"nextCursor":null}"#)
+                } else {
+                    panic!("unexpected request: {headers}");
+                }
+            });
+
+            let saved = SavedConnection {
+                server: server.base.to_string(),
+                server_id: "nas-old".into(),
+                account_id: owner,
+                name: "Old Fixture".into(),
+                token: "session-token".into(),
+                device_name: "Fixture".into(),
+                mode: "client-worker".into(),
+                device_id: None,
+                network: None,
+                signed_in_at: None,
+            };
+            let library = Library::connect(&saved).await.ok().unwrap();
+            assert!(!library.using_grant());
+            assert!(matches!(
+                library.plan(album_id).await,
+                Err(Access::Elevated)
+            ));
+            assert_eq!(*asked.lock().unwrap(), elevated_at + 1);
+        }
     }
 }

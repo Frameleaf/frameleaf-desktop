@@ -414,7 +414,15 @@ mod tests {
                         }
                     }
                     let locked = server_mode.load(Ordering::SeqCst) == 2;
+                    let mut status = 200;
                     let body = match path {
+                        "/api/desktop/offline-grant" => {
+                            status = 404;
+                            Vec::new()
+                        }
+                        "/api/auth/status" => serde_json::json!({"isElevated": false})
+                            .to_string()
+                            .into_bytes(),
                         "/api/desktop/capabilities" => serde_json::json!({
                             "protocolVersion": 1,
                             "serverId": "fixture-library",
@@ -453,7 +461,7 @@ mod tests {
                         _ => Vec::new(),
                     };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = socket

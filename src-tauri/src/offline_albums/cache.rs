@@ -724,7 +724,9 @@ impl Cache {
                 self.remove(manifest.plan.id)?;
                 Ok(None)
             }
-            Err(remote::Access::Offline) => Ok(manifest.valid_at(now()?).then_some(manifest)),
+            Err(remote::Access::Offline | remote::Access::Elevated) => {
+                Ok(manifest.valid_at(now()?).then_some(manifest))
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -762,7 +764,7 @@ impl Cache {
                 Ok(verified_at) => RemoteCheck::Verified { plan, verified_at },
                 Err(_) => RemoteCheck::StorageUnavailable,
             },
-            Err(remote::Access::Offline) => RemoteCheck::Offline,
+            Err(remote::Access::Offline | remote::Access::Elevated) => RemoteCheck::Offline,
             Err(remote::Access::Denied) => RemoteCheck::AlbumDenied,
             Err(remote::Access::Invalid) => RemoteCheck::Invalid,
         }
@@ -771,7 +773,7 @@ impl Cache {
     pub async fn check_remote(saved: &SavedConnection, album: Uuid) -> RemoteCheck {
         let library = match Library::connect(saved).await {
             Ok(library) => library,
-            Err(remote::Access::Offline) => return RemoteCheck::Offline,
+            Err(remote::Access::Offline | remote::Access::Elevated) => return RemoteCheck::Offline,
             Err(remote::Access::Denied) => return RemoteCheck::SessionDenied,
             Err(remote::Access::Invalid) => return RemoteCheck::Invalid,
         };
@@ -990,7 +992,7 @@ impl Cache {
     async fn connect<'a>(&self, saved: &'a SavedConnection) -> Result<Option<Library<'a>>, String> {
         match Library::connect(saved).await {
             Ok(library) => Ok(Some(library)),
-            Err(remote::Access::Offline) => Ok(None),
+            Err(remote::Access::Offline | remote::Access::Elevated) => Ok(None),
             Err(remote::Access::Denied) => {
                 for id in self.album_ids()? {
                     self.remove(id)?;
@@ -1140,6 +1142,15 @@ mod tests {
                     let state = server_mode.load(Ordering::SeqCst);
                     let mut status = 200;
                     let body = match path {
+                        "/api/desktop/offline-grant" => {
+                            status = 404;
+                            Vec::new()
+                        }
+                        "/api/auth/status" => {
+                            serde_json::json!({"isElevated": state == 7})
+                                .to_string()
+                                .into_bytes()
+                        }
                         "/api/users/me" if state == 6 => {
                             status = 401;
                             Vec::new()
@@ -1623,5 +1634,31 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p.starts_with("/api/albums/")));
+    }
+
+    #[tokio::test]
+    async fn elevated_older_server_defers_revalidation_without_purging_cached_album() {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let library = Library::connect(&fixture.saved).await.ok().unwrap();
+        let plan = library.plan(fixture.album).await.ok().unwrap();
+        cache.download(&library, plan, |_, _| {}).await.unwrap();
+
+        // Simulate PIN unlock on an older server (no offline grant): new planning is refused,
+        // while already-cached albums remain playable within their existing grace window.
+        fixture.mode.store(7, Ordering::SeqCst);
+        assert!(matches!(
+            library.plan(fixture.album).await,
+            Err(remote::Access::Elevated)
+        ));
+        let listed = cache.list(&fixture.saved).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, fixture.album);
+        let access = cache
+            .authorize(&fixture.saved, fixture.album, fixture.item)
+            .await
+            .unwrap();
+        assert!(access.current());
+        assert_eq!(cache.album_ids().unwrap(), vec![fixture.album]);
     }
 }

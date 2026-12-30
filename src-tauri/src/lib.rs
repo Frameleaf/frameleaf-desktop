@@ -2016,7 +2016,17 @@ async fn approve_photo_folder(
             allow_download,
             watch.unwrap_or(false),
             destination,
-            |value| credentials::save(source_consent::CREDENTIAL, value),
+            |value| {
+                if watch.unwrap_or(false)
+                    && keep_offline::overlaps_configured_target(
+                        &app,
+                        std::path::Path::new(&value.view().path),
+                    )
+                {
+                    return Err("folder_contains_keep_offline".into());
+                }
+                credentials::save(source_consent::CREDENTIAL, value)
+            },
         )?
     } else {
         if album.is_some() {

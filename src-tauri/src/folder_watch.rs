@@ -1588,6 +1588,9 @@ async fn add(
             if existing_paths.iter().any(|path| path == &candidate) {
                 return Err("folder_already_watched".into());
             }
+            if crate::keep_offline::overlaps_configured_target(app, Path::new(&candidate)) {
+                return Err("folder_contains_keep_offline".into());
+            }
             credentials::register_watch_slot(&slot)?;
             credentials::save(&slot, value)
         },
@@ -1674,6 +1677,14 @@ pub(crate) struct Watched {
     /// Files the server has verified.
     pub(crate) files: u64,
 }
+/// FL-2038: every configured watched folder path (active or paused) for this library.
+pub(crate) fn configured_paths(app: &AppHandle, saved: &SavedConnection) -> Vec<PathBuf> {
+    read_known(app, saved)
+        .into_iter()
+        .map(|known| PathBuf::from(known.path))
+        .collect()
+}
+
 /// FL-1038: every watched folder, read once, without changing what the page shows (a read can
 /// outlast a switch to another library).
 pub(crate) fn watched(app: &AppHandle, saved: &SavedConnection) -> Vec<Watched> {

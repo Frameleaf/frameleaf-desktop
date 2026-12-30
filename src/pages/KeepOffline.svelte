@@ -199,7 +199,14 @@
   <div class="body">
     <AppBanners />
     {#if message && !sheet}<div class="inline-msg" role="status"><p><ErrorText text={message} /></p><button class="btn small quiet" onclick={() => { message = ''; }}>Dismiss</button></div>{/if}
-    {#if status.code && status.state !== 'away'}<div class="inline-msg error" role="status"><p><ErrorText text={explain(status.code)} /></p></div>{/if}
+    {#if status.code && status.state !== 'away'}
+      <div class="inline-msg error" role="status">
+        <p><ErrorText text={explain(status.code)} /></p>
+        {#if status.code === 'keep_offline_folder_backed_up'}
+          <button class="btn small" disabled={busy || !native} onclick={() => update(() => invoke<OfflineStatus>('keep_offline_choose_folder'))}>Choose Another Folder…</button>
+        {/if}
+      </div>
+    {/if}
     {#if status.state === 'nospace'}
       <div class="inline-msg error" role="alert">
         <p>Your rules need {formatBytes(status.bytes)}, and this disk has {formatBytes(status.free)} free. Nothing more is copied until they fit. Remove a rule, or keep the copies on a bigger drive.</p>
@@ -261,7 +268,7 @@
             </div>
           {/each}
         </div>
-        <p class="foot">A photo that matches more than one rule is kept once. Locked photos are never kept offline.</p>
+        <p class="foot">A photo that matches more than one rule is kept once. New Locked or hidden photos are never copied; anything locked or hidden later stays listed below so you can remove its copy yourself.</p>
       </div>
     {/if}
     <div>
@@ -334,7 +341,7 @@
       </div>
       <div class="group">
         {#if !status.leftovers.length}
-          <div class="empty">Nothing here. When a photo stops matching your rules, its copy stays on this computer and is listed here until you remove it.</div>
+          <div class="empty">Nothing here. When a photo stops matching your rules, or becomes Locked or hidden in your library, its copy stays on this computer and is listed here until you remove it.</div>
         {:else}
           {#each status.leftovers as leftover, index (index)}
             {@const row = leftoverRow(leftover)}
