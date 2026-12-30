@@ -988,6 +988,11 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
         "08a984882342b8972859eef2752ebaa3bdd8363f",
         "08a984882342b8972859eef2752ebaa3bdd8363f",
     ),
+    (
+        "objectclear",
+        "759aeb0888c2700d725add70e7e2640f91d299b6",
+        "759aeb0888c2700d725add70e7e2640f91d299b6",
+    ),
 ];
 /// The tests' stand-in model: catalogue revision `1…1`, served at commit `2…2`.
 #[cfg(test)]
@@ -1010,6 +1015,7 @@ const DECISIVE_RUNTIMES: &[&str] = &[
     "da044eba26913a6ee8339ac51071cc03bd244479",
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
     "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
+    "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -2394,9 +2400,10 @@ mod tests {
                 commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{name}: {commit} is not a commit"
             );
-            // Expanded (protocol 3) profiles name the Hugging Face commit itself, in epoch 32 and in
-            // their epoch 33 to 37 twins for the server's own AI build.
+            // Expanded (protocol 3) profiles and Epoch 32/45 desktop packs name the Hugging Face
+            // commit itself, as do their twins for the server's own AI build.
             if profile["runtimeSourceRevision"] != "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+                && profile["runtimeSourceRevision"] != "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
                 && profile["spec"]["protocolVersion"] != 3
             {
                 assert_ne!(commit, revision, "{name}");
@@ -2411,7 +2418,7 @@ mod tests {
                 !decisive || !artifacts.keys().any(|file| non_deciding(file)),
                 "{name} {runtime}"
             );
-            // Epochs 33 to 40 are the server's own AI build: no desktop runtime has these sources, so
+            // Epochs 33 to 44 are the server's own AI build: no desktop runtime has these sources, so
             // Desktop never stages these profiles and carries no card for the models only they keep
             // one for.
             let server_only = [
@@ -2423,6 +2430,10 @@ mod tests {
                 "53aab4832ed3549baf6cf3fdd405b891e5436576",
                 "ae95e1bcd8ef5d3d2edafb3670be9b6a6f5a842e",
                 "13be975a95ae220a92cd5792340b2d27b3db7252",
+                "22cb89e0d7e35c37706dce81e08a4a4043456b58",
+                "761e1a283974a38fdcc4095c3a591208dca76cfe",
+                "6e528585c9c998a722d177336172f4b117131eae",
+                "4e54a3244556ca5036e40a6a0dc0c992f51b0326",
             ]
             .contains(&runtime);
             for file in artifacts.keys().filter(|file| non_deciding(file)) {
@@ -2453,8 +2464,8 @@ mod tests {
         );
         // FL-1839 (epoch 22: 77 profiles) + direct-mode port (epoch 29: 77 profiles) +
         // concurrent CoreML accelerated runtime (epoch 31: 60 profiles) +
-        // Epoch 32 GPU expansion (337 profiles).
-        assert_eq!(decisive_profiles, 551);
+        // Epoch 32 GPU expansion (337 profiles) + Epoch 45 efe40ba972 + objectclear (339 profiles).
+        assert_eq!(decisive_profiles, 890);
         assert_eq!(hugging_face_revision("buffalo_l", &"0".repeat(40)), None);
         assert_eq!(
             hugging_face_revision("buffalo_s", "d09715916a0778919a770c343533641e250b8699"),

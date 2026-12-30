@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: true
 env:
   # `sourceRevision` in runtime/profiles.json, which the factory builds.
-  SOURCE_REVISION: 64eae8b8b2d8ef62db65f75bcc863f36667dd598
+  SOURCE_REVISION: efe40ba9722bc39d1bb79ebc7764197e60c8e5cf
 jobs:
   render:
     strategy:

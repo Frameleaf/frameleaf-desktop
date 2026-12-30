@@ -1874,7 +1874,8 @@ mod tests {
         let (epoch29, rest) = rest.split_at(77);
         let (epoch30, rest) = rest.split_at(9);
         let (epoch31, rest) = rest.split_at(60);
-        let (epoch32, server_only) = rest.split_at(337);
+        let (epoch32, rest) = rest.split_at(337);
+        let (server_only, epoch45) = rest.split_at(228);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1965,7 +1966,8 @@ mod tests {
             - epoch30.len()
             - epoch31.len()
             - epoch32.len()
-            - server_only.len()]
+            - server_only.len()
+            - epoch45.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -2092,10 +2094,9 @@ mod tests {
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
                 .is_ok());
         }
-        // Epochs 33 to 40 (FL-2208, FL-2207, FL-2212, FL-2220, FL-2221, FL-2276, FL-2375, FL-2374): the
-        // server's own AI build again, 19 smart-search profiles each. No desktop runtime is built from these
-        // sources.
-        const SERVER_ONLY_SOURCES: [&str; 8] = [
+        // Epochs 33 to 44: the server's own AI build again, 19 smart-search profiles each. No
+        // desktop runtime is built from these sources.
+        const SERVER_ONLY_SOURCES: [&str; 12] = [
             "5485717d8e1191260ee0b90eb29ac628d97fa36f",
             "ef88a7d78f77e21470ceab5ecef17ad9525439e8",
             "4bf4c47776a0e7a045f4d39a3c4229a96ef51b2a",
@@ -2104,6 +2105,10 @@ mod tests {
             "53aab4832ed3549baf6cf3fdd405b891e5436576",
             "ae95e1bcd8ef5d3d2edafb3670be9b6a6f5a842e",
             "13be975a95ae220a92cd5792340b2d27b3db7252",
+            "22cb89e0d7e35c37706dce81e08a4a4043456b58",
+            "761e1a283974a38fdcc4095c3a591208dca76cfe",
+            "6e528585c9c998a722d177336172f4b117131eae",
+            "4e54a3244556ca5036e40a6a0dc0c992f51b0326",
         ];
         assert_eq!(server_only.len(), 19 * SERVER_ONLY_SOURCES.len());
         for (index, profile) in server_only.iter().enumerate() {
@@ -2117,6 +2122,24 @@ mod tests {
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
                 .is_ok());
         }
+        // Epoch 45 (FD-128 + runtime sync): 339 profiles for efe40ba972 (337 full-matrix
+        // multi-workload twins plus 2 ProGpu object-removal profiles for objectclear).
+        assert_eq!(epoch45.len(), 339);
+        let mut object_removal_providers = Vec::new();
+        for profile in epoch45 {
+            assert_eq!(
+                profile.runtime_source_revision,
+                "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
+            );
+            if profile.workload == "object-removal" {
+                assert_eq!(profile.model_name, "objectclear");
+                object_removal_providers.push(profile.spec["provider"].as_str().unwrap());
+            }
+            assert!(profile
+                .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
+                .is_ok());
+        }
+        assert_eq!(object_removal_providers, ["ProGpuCuda", "ProGpuMps"]);
     }
     #[test]
     fn current_profiles_preserve_all_released_bindings_and_select_only_the_qualified_source() {

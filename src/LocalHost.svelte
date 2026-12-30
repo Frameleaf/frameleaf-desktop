@@ -154,7 +154,7 @@
     }, 1000);
     try {
       show(await invoke<View>('carry_local_host_library', { manifestSha256 }));
-      if (!disposed) notice = 'Your library has been moved to the new database. Choose Start local management to carry on.';
+      if (!disposed) notice = 'Your library has been moved to the new database. Choose Start local management to carry on, and take a fresh backup once your library is running — backups from the earlier version cannot be restored after the move.';
     } catch (error) {
       if (!disposed) failure = explain(error);
       const current = await invoke<View>('local_host_status').catch(() => null); if (current) show(current);
@@ -345,7 +345,7 @@
     <!-- Its own row, outside the chain below: the library still has to be started, with Prepare, before anyone can look. -->
     {#if !carrying && carry?.previousDatabase && carry.stage === 'switched'}
       <div class="row">
-        <span class="l" role="status"><b>Your library now uses a new database</b><small>The earlier database was not changed and is kept{carry.keepUntil ? ` until at least ${new Date(carry.keepUntil * 1000).toLocaleDateString()}` : ''}, so the move can be undone with help from Frameleaf support. Frameleaf does not delete it. Start your library and check that your photos, albums and people are all here, then choose My library is all here.</small>
+        <span class="l" role="status"><b>Your library now uses a new database</b><small>The earlier database was not changed and is kept{carry.keepUntil ? ` until at least ${new Date(carry.keepUntil * 1000).toLocaleDateString()}` : ''}, so the move can be undone with help from Frameleaf support. Frameleaf does not delete it. Take a fresh backup once your library starts — backups from the earlier version cannot be restored after the move. Start your library and check that your photos, albums and people are all here, then choose My library is all here.</small>
           <details class="more"><summary>Details</summary><p>Moved from Postgres {carry.previousPostgres} to Postgres {carry.nextPostgres}. The earlier database folder is kept at {carry.previousDatabase}, together with the earlier Companion Server.</p></details></span>
         <button class="btn" disabled={busy || !native} onclick={confirmCarry}>My library is all here</button>
       </div>
@@ -405,6 +405,7 @@
   <Sheet title="Move this library to the new database?" kind="warning" onclose={() => { carryReview = false; }} onsubmit={moveLibrary}>
     <p>Frameleaf starts the earlier version once, only to copy your library’s database. Photos cannot be opened, nobody can sign in, and nothing can connect from other devices while it runs. The new version then builds a new database from that copy and checks it against the original.</p>
     <p>Only when every check passes does your library switch to the new database. If anything fails before that, nothing changes and your library still opens with the version of Frameleaf it last ran with. Your photo files are never copied, moved or changed. The earlier database and the earlier version are kept afterwards.</p>
+    <p>After the move finishes, take a fresh backup of your library — backups taken with the earlier version cannot be restored after the move.</p>
     <p>This needs {gigabytes(carry.requiredBytes)} of free space; this computer has {gigabytes(carry.availableBytes)}. It can take a while for a large library, and Frameleaf cannot be updated until it finishes.</p>
     <details class="more"><summary>Details</summary><p>Postgres {carry.previousPostgres} → Postgres {carry.nextPostgres}. The checks cover every table, the people and search indexes, and the database’s own checksums. The earlier database folder and the earlier Companion Server stay on this computer.</p></details>
     {#snippet actions()}

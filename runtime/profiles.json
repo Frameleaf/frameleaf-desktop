@@ -13,7 +13,7 @@
         "linux-x86_64",
         "linux-aarch64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf",
       "targetPins": {
         "macos-x86_64": {
           "onnxruntime": {
@@ -45,7 +45,7 @@
       "targets": [
         "macos-aarch64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
     },
     "cuda-ort": {
       "python": "3.12.13",
@@ -56,7 +56,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
     },
     "openvino-ort": {
       "python": "3.12.13",
@@ -67,7 +67,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
     },
     "rocm-ort": {
       "python": "3.12.13",
@@ -78,7 +78,7 @@
       "targets": [
         "linux-x86_64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
     },
     "pro-gpu-cuda": {
       "python": "3.12.13",
@@ -90,7 +90,7 @@
         "windows-x86_64",
         "linux-x86_64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
     },
     "pro-gpu-mps": {
       "python": "3.12.13",
@@ -102,7 +102,7 @@
       "targets": [
         "macos-aarch64"
       ],
-      "sourceRevision": "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
+      "sourceRevision": "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
     }
   }
 }

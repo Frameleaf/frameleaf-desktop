@@ -20,9 +20,12 @@ use std::{
     path::Path,
 };
 
-/// What a package's Manager must declare before a library is carried to it: after the move the
-/// library's existing backups come from the previous package, and only such a Manager restores
-/// them.
+/// What a package's Manager must declare before a library is carried to it (FD-58 / FL-1611).
+/// Owner decision A4: after a local library carries forward to a newer companion package, the
+/// user must take a fresh backup — earlier-package backups do not become restorable in Manager
+/// after the move (Desktop leaves `crossPackageRestore` unset in the bootstrap, and only a
+/// Manager declaring this capability knows the cross-package boundary and refuses earlier-package
+/// backups cleanly before creating a restore lock).
 pub(crate) const CAPABILITY: &str = "cross-package-restore";
 /// How long after the move the previous database directory is described as kept for going
 /// back. Nothing here removes it when that passes.
