@@ -1520,6 +1520,7 @@ pub(crate) async fn open(
                         pro_gpu_pack: Some(pro_gpu_status),
                         runtime_epoch: u32::try_from(lane.installed.epoch()).ok(),
                         catalogue_epoch: None,
+                        workload_rates: Default::default(),
                     });
                 // A runtime from before direct starts checks its models by its own name only.
                 let llama = crate::native_runtime::llama_provider(lane.installed.provider())
@@ -2363,6 +2364,7 @@ pub(crate) mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: Default::default(),
             reported_at: String::new(),
             nvidia_card: None,
         };

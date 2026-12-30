@@ -1924,6 +1924,11 @@ async fn renew_loaded(
             );
         }
         keep_qualification(paths, profile, accepted.id(), &qualified);
+        crate::workload_rates::record_qualification(
+            profile.model_key(),
+            qualified.report(),
+            is_clip_text_profile(profile),
+        );
         fresh.push((qualified, accepted));
     }
     Ok((installed, Some(fresh)))
@@ -2130,15 +2135,23 @@ struct ReadyOffer {
     hardware: Option<crate::hardware_profile::DesktopHardwareProfile>,
     regrant: Arc<Mutex<Regrant>>,
 }
+fn is_clip_text_profile(profile: &crate::model_catalogue::ApprovedProfile) -> bool {
+    profile.model_key().starts_with("clip:") && profile.fixture_kind() == Some("text")
+}
+
 impl ReadyOffer {
     async fn again(&self, worker: &crate::ml_transport::WorkerTransport) {
         let now = std::time::Instant::now();
         self.regrant.lock().unwrap().offered(now);
+        let hardware = self
+            .hardware
+            .as_ref()
+            .map(|profile| profile.clone().with_current_rates());
         let missing = worker
             .register_ready_v3(
                 &self.model_keys,
                 Some(&self.providers),
-                self.hardware.as_ref(),
+                hardware.as_ref(),
                 None,
             )
             .await;
@@ -2239,6 +2252,12 @@ impl DirectWatch {
         let on_limits = config.on_limits;
         let sample_fast = config.sample_fast;
         let ready_offer = config.ready_offer;
+        let mut last_reported_rates = ready_offer
+            .hardware
+            .as_ref()
+            .map(|profile| profile.workload_rates.clone())
+            .unwrap_or_default();
+        let mut last_rate_push = std::time::Instant::now();
         let mut watch_stop_rx = watcher_stop_rx;
         let watcher = tokio::spawn(async move {
             loop {
@@ -2318,10 +2337,17 @@ impl DirectWatch {
                             break;
                         }
                         res = async {
-                            let hardware = watch_hardware.as_ref();
+                            let refreshed = watch_hardware
+                                .as_ref()
+                                .map(|profile| profile.clone().with_current_rates());
+                            let hardware = refreshed.as_ref();
                             let latest = watch_worker
                                 .model_inventory_v3(&watch_source, &watch_provider, hardware)
                                 .await?;
+                            if let Some(ref hw) = refreshed {
+                                last_reported_rates = hw.workload_rates.clone();
+                                last_rate_push = std::time::Instant::now();
+                            }
                             let before = server_limits.lock().unwrap().limits.clone();
                             let limits =
                                 current_limits(&watch_worker, hardware, &gpu_only, &latest, &before)
@@ -2340,8 +2366,16 @@ impl DirectWatch {
                     }
                 }
                 let now = std::time::Instant::now();
+                let current_rates = crate::workload_rates::snapshot();
+                let rates_due = !watch_progress.user_paused.load(Ordering::Acquire)
+                    && crate::workload_rates::rates_meaningfully_changed(
+                        &last_reported_rates,
+                        &current_rates,
+                    )
+                    && (last_reported_rates.is_empty()
+                        || last_rate_push.elapsed() >= Duration::from_secs(30));
                 if !watch_progress.user_paused.load(Ordering::Acquire)
-                    && ready_offer.regrant.lock().unwrap().due(now)
+                    && (ready_offer.regrant.lock().unwrap().due(now) || rates_due)
                 {
                     tokio::select! {
                         biased;
@@ -2350,7 +2384,10 @@ impl DirectWatch {
                             let _ = watch_tx.send(true);
                             break;
                         }
-                        () = ready_offer.again(&watch_worker) => {}
+                        () = ready_offer.again(&watch_worker) => {
+                            last_reported_rates = crate::workload_rates::snapshot();
+                            last_rate_push = std::time::Instant::now();
+                        }
                     }
                 }
                 tokio::select! {
@@ -2988,6 +3025,7 @@ async fn prepare_on(
             pro_gpu_pack: Some(pro_gpu_status),
             runtime_epoch: u32::try_from(installed.epoch()).ok(),
             catalogue_epoch: None,
+            workload_rates: Default::default(),
         });
     let render_admission_enabled = caps.render_admission;
     let pack_ffmpeg = installed.ffmpeg();
@@ -3955,6 +3993,7 @@ async fn serve(
         pro_gpu_pack: Some(pro_gpu_status),
         runtime_epoch: u32::try_from(installed.epoch()).ok(),
         catalogue_epoch: None,
+        workload_rates: Default::default(),
     };
     let hardware_profile = crate::hardware_profile::probe_live(hw_context);
     let inventory = cancellable(
@@ -3969,8 +4008,9 @@ async fn serve(
     let mut limits = inventory_concurrency(&inventory);
     // A question that fails changes nothing; the claims report a server in trouble.
     let latest_inventory = || async {
+        let refreshed = hardware_profile.clone().with_current_rates();
         worker
-            .model_inventory_v3(&source, &provider, Some(&hardware_profile))
+            .model_inventory_v3(&source, &provider, Some(&refreshed))
             .await
             .ok()
     };
@@ -4377,7 +4417,8 @@ async fn serve(
         let ready_profile = crate::hardware_profile::DesktopHardwareProfile {
             installed_engines: providers.clone(),
             ..hardware_profile.clone()
-        };
+        }
+        .with_current_rates();
         crate::hardware_profile::register_active_engines(
             providers.clone(),
             hardware_profile.runtime_epoch,
@@ -4720,6 +4761,7 @@ async fn serve(
                 }
                 Ok(false) => {
                     let (stop_reason, restart_models) = watch.finish().await;
+            crate::workload_rates::flush();
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         let _ = predictor.stop();
                         drop(predictor);
@@ -4736,6 +4778,7 @@ async fn serve(
                 }
                 Err(code) => {
                     let (stop_reason, restart_models) = watch.finish().await;
+            crate::workload_rates::flush();
                     let (exit_report, failed_lane) =
                         tauri::async_runtime::spawn_blocking(move || {
                             let exit_report = predictor.exit_report();
@@ -4848,6 +4891,12 @@ async fn serve(
                 })
                 .map(|profile| profile.model_key().to_owned())
                 .collect();
+            let completed_text_clip: std::collections::BTreeSet<String> = wave_groups
+                .iter()
+                .flatten()
+                .filter(|profile| is_clip_text_profile(profile))
+                .map(|profile| profile.model_key().to_owned())
+                .collect();
             let (completed_llama, dropped_llama) = (llama_on_card.clone(), llama_on_card);
             let (completed_refusals, dropped_refusals) =
                 (llama_refusals.clone(), llama_refusals.clone());
@@ -4866,6 +4915,7 @@ async fn serve(
                 // unclaimed window), while staying immediately interruptible on cancel or pause.
                 let mut resume_cancel = watch.cancel_rx.clone();
                 let mut resume_pause = watch.pause_rx.clone();
+                let resume_profile = ready_profile.clone().with_current_rates();
                 tokio::select! {
                     biased;
                     _ = wait_watch_true(&mut resume_cancel) => {
@@ -4874,7 +4924,7 @@ async fn serve(
                     _ = wait_watch_true(&mut resume_pause) => {
                         resume_interrupted = true;
                     }
-                    _ = worker.resume(Some(&wave_keys), Some(&ready_profile)) => {}
+                    _ = worker.resume(Some(&wave_keys), Some(&resume_profile)) => {}
                 }
             }
             let completed_before = progress.completed_tasks();
@@ -4920,6 +4970,11 @@ async fn serve(
                             on_running: Arc::new(move |count| running_progress.running(count)),
                             on_completed: Arc::new(move |model_key, took| {
                                 completed_progress.completed(Some(took));
+                                crate::workload_rates::record_task(
+                                    model_key,
+                                    took,
+                                    completed_text_clip.contains(model_key),
+                                );
                                 if completed_llama.contains(model_key) {
                                     completed_refusals
                                         .lock()
@@ -4973,6 +5028,7 @@ async fn serve(
                     .await
             };
             let (stop_reason, restart_models) = watch.finish().await;
+            crate::workload_rates::flush();
             let turn_ended = predictor.turn_ended();
             let (exit_report, failed_lane, in_hand_at_crash) =
                 tauri::async_runtime::spawn_blocking(move || {
@@ -5415,6 +5471,11 @@ async fn serve(
                     eprintln!("worker_qualification_evidence_failed: {code}");
                 }
                 keep_qualification(&paths, profile, accepted.id(), &qualified);
+                crate::workload_rates::record_qualification(
+                    profile.model_key(),
+                    qualified.report(),
+                    is_clip_text_profile(profile),
+                );
                 group_prepared.push((qualified, accepted));
             }
             // FD-56: an accelerated provider keeps a workload only where it measured faster than
@@ -5843,6 +5904,11 @@ async fn serve(
                 let mut recovered = false;
                 // The models the graphics card or neural engine is working on in this plan.
                 let accelerated_models = plan.accelerated_models();
+                let qualified_text_clip: std::collections::BTreeSet<String> = loaded_profiles
+                    .iter()
+                    .filter(|profile| is_clip_text_profile(profile))
+                    .map(|profile| profile.model_key().to_owned())
+                    .collect();
                 let (limits_now, ready_now) = (&limits, &ready);
                 let mut on_task = |task: crate::native_predictor::TaskStep| match task.step {
                     Step::Completed => {
@@ -5850,6 +5916,13 @@ async fn serve(
                         held_off = None;
                         strikes.completed(task.model.as_deref());
                         progress.completed(task.took);
+                        if let (Some(model_key), Some(took)) = (task.model.as_deref(), task.took) {
+                            crate::workload_rates::record_task(
+                                model_key,
+                                took,
+                                qualified_text_clip.contains(model_key),
+                            );
+                        }
                         refused_in_a_row = 0;
                         // A long run without trouble: one more at once than it last ran
                         // short at, up to what the server allows and this computer can take.
@@ -8547,6 +8620,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: Default::default(),
             reported_at: String::new(),
             nvidia_card: None,
         };
@@ -9630,6 +9704,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: Default::default(),
             reported_at: "2026-12-18T00:00:00Z".into(),
             nvidia_card: None,
         };

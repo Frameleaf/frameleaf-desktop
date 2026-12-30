@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -23,6 +23,8 @@ pub struct DesktopHardwareProfile {
     pub runtime_epoch: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalogue_epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workload_rates: BTreeMap<String, u32>,
     pub reported_at: String,
     /// The NVIDIA card the AI runtimes use (`largest_card`), as its driver described it.
     #[serde(skip)]
@@ -30,6 +32,12 @@ pub struct DesktopHardwareProfile {
 }
 
 impl DesktopHardwareProfile {
+    /// Return a copy updated with the latest measured per-workload throughput rates.
+    pub(crate) fn with_current_rates(mut self) -> Self {
+        self.workload_rates = crate::workload_rates::snapshot();
+        self
+    }
+
     /// Graphics cards with memory of their own.
     pub(crate) fn cards(&self) -> impl Iterator<Item = &DesktopGpuInfo> {
         self.gpus.iter().filter(|gpu| !gpu.integrated)
@@ -287,6 +295,7 @@ pub struct HardwareContext {
     pub pro_gpu_pack: Option<DesktopProGpuPackStatus>,
     pub runtime_epoch: Option<u32>,
     pub catalogue_epoch: Option<u32>,
+    pub workload_rates: BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,6 +433,11 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
     let answered = nvidia_answered(&hardware);
     *cached = answered.then(|| hardware.clone());
     drop(cached);
+    let workload_rates = if ctx.workload_rates.is_empty() {
+        crate::workload_rates::snapshot()
+    } else {
+        ctx.workload_rates
+    };
     DesktopHardwareProfile {
         pro_gpu_pack: ctx
             .pro_gpu_pack
@@ -431,6 +445,7 @@ pub fn probe_live(ctx: HardwareContext) -> DesktopHardwareProfile {
         installed_engines: ctx.installed_engines,
         runtime_epoch: ctx.runtime_epoch,
         catalogue_epoch: ctx.catalogue_epoch,
+        workload_rates,
         reported_at: LiveHardwareProbe.now_rfc3339(),
         ..hardware
     }
@@ -473,6 +488,7 @@ static ACTIVE_HARDWARE_ENGINES: std::sync::Mutex<Option<(Vec<String>, Option<u32
     std::sync::Mutex::new(None);
 
 pub(crate) fn register_worker_paths(bundle: std::path::PathBuf, data: std::path::PathBuf) {
+    crate::workload_rates::init(&data);
     let _ = WORKER_HARDWARE_PATHS.set((bundle, data));
 }
 
@@ -501,6 +517,7 @@ pub fn probe_live_installed() -> Option<DesktopHardwareProfile> {
         pro_gpu_pack: Some(pro_gpu_pack),
         runtime_epoch,
         catalogue_epoch: None,
+        workload_rates: crate::workload_rates::snapshot(),
     }))
 }
 
@@ -848,6 +865,7 @@ pub(crate) fn probe_with(
         hardware_encoders: encoders.into_iter().collect(),
         runtime_epoch: ctx.runtime_epoch,
         catalogue_epoch: ctx.catalogue_epoch,
+        workload_rates: ctx.workload_rates,
         reported_at: probe.now_rfc3339(),
         nvidia_card,
     }
@@ -1871,6 +1889,7 @@ mod tests {
                 }),
                 runtime_epoch: Some(21),
                 catalogue_epoch: Some(32),
+                workload_rates: BTreeMap::new(),
             },
         );
         assert_eq!(profile.schema_version, 1);
@@ -2244,6 +2263,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: BTreeMap::new(),
             reported_at: "2026-12-18T00:00:00Z".into(),
             nvidia_card: None,
         };
@@ -2308,6 +2328,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: BTreeMap::new(),
             reported_at: "2026-12-18T00:00:00Z".into(),
             nvidia_card: None,
         };
@@ -2359,6 +2380,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: BTreeMap::new(),
             reported_at: "2026-12-18T00:00:00Z".into(),
             nvidia_card: None,
         };
@@ -2448,6 +2470,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: BTreeMap::new(),
             reported_at: "2026-12-18T00:00:00Z".into(),
             nvidia_card: None,
         };
@@ -2459,5 +2482,35 @@ mod tests {
             profile.total_memory_bytes_for_provider("OpenVINOExecutionProvider"),
             Some(32 * GIB)
         );
+    }
+
+    #[test]
+    fn workload_rates_is_omitted_when_empty_and_roundtrips_in_camel_case() {
+        let probe = FakeProbe::new("macos", "aarch64");
+        let empty = probe_with(&probe, HardwareContext::default());
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        assert!(empty_json.get("workloadRates").is_none());
+
+        // Older payloads without workloadRates still deserialize cleanly.
+        let decoded_empty: DesktopHardwareProfile = serde_json::from_value(empty_json).unwrap();
+        assert!(decoded_empty.workload_rates.is_empty());
+
+        let mut rates = BTreeMap::new();
+        rates.insert("clip".into(), 9_600);
+        rates.insert(format!("clip:{}", "a".repeat(64)), 9_600);
+        rates.insert("face".into(), 6_400);
+        let populated = probe_with(
+            &probe,
+            HardwareContext {
+                workload_rates: rates.clone(),
+                ..HardwareContext::default()
+            },
+        );
+        let value = serde_json::to_value(&populated).unwrap();
+        assert_eq!(value["workloadRates"]["clip"], 9_600);
+        assert_eq!(value["workloadRates"]["face"], 6_400);
+
+        let roundtrip: DesktopHardwareProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip.workload_rates, rates);
     }
 }

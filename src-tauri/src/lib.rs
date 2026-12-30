@@ -90,6 +90,7 @@ mod windows_protection;
 pub mod worker;
 mod worker_control;
 mod worker_setup;
+mod workload_rates;
 
 use connection::{normalize_server, ConnectionView, Features, SavedConnection};
 use serde::Deserialize;
@@ -1598,6 +1599,7 @@ async fn hardware_profile_status(
             pro_gpu_pack: Some(pro_gpu_pack),
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: Default::default(),
         },
     ))
 }
