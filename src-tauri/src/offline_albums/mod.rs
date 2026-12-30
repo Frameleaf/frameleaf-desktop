@@ -84,6 +84,7 @@ impl OfflineAlbums {
             *session = None;
         }
         let _permit = self.operation.lock().await;
+        remote::clear_all_grants();
         self.clear_playback();
         if let Ok(mut session) = self.session.lock() {
             *session = None;

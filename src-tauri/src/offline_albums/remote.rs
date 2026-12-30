@@ -33,7 +33,15 @@ struct CachedGrant {
     expires_at: Instant,
 }
 
-static GRANTS: Mutex<Option<HashMap<String, CachedGrant>>> = Mutex::new(None);
+struct GrantCache {
+    epoch: u64,
+    entries: Option<HashMap<String, CachedGrant>>,
+}
+
+static GRANTS: Mutex<GrantCache> = Mutex::new(GrantCache {
+    epoch: 0,
+    entries: None,
+});
 
 fn grant_scope(saved: &SavedConnection) -> String {
     let mut scope = Sha256::new();
@@ -49,11 +57,18 @@ fn grant_scope(saved: &SavedConnection) -> String {
     format!("{:x}", scope.finalize())
 }
 
+fn grant_epoch() -> u64 {
+    GRANTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .epoch
+}
+
 fn cached_grant(scope: &str) -> Option<Zeroizing<String>> {
     let mut guard = GRANTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let map = guard.as_mut()?;
+    let map = guard.entries.as_mut()?;
     let now = Instant::now();
     if let Some(entry) = map.get(scope) {
         if entry.expires_at > now + GRANT_REFRESH_MARGIN {
@@ -64,11 +79,20 @@ fn cached_grant(scope: &str) -> Option<Zeroizing<String>> {
     None
 }
 
-fn store_grant(scope: String, token: Zeroizing<String>, ttl: Duration) {
+/// Stores a newly acquired grant only if no `clear_all_grants()` ran since `expected_epoch`.
+fn store_grant(
+    expected_epoch: u64,
+    scope: String,
+    token: Zeroizing<String>,
+    ttl: Duration,
+) -> bool {
     let mut guard = GRANTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
+    if guard.epoch != expected_epoch {
+        return false;
+    }
+    let map = guard.entries.get_or_insert_with(HashMap::new);
     let now = Instant::now();
     map.retain(|_, grant| grant.expires_at > now);
     map.insert(
@@ -78,23 +102,26 @@ fn store_grant(scope: String, token: Zeroizing<String>, ttl: Duration) {
             expires_at: now + ttl,
         },
     );
+    true
 }
 
 fn forget_grant(scope: &str) {
     let mut guard = GRANTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(map) = guard.as_mut() {
+    if let Some(map) = guard.entries.as_mut() {
         map.remove(scope);
     }
 }
 
-/// Discards all cached non-elevatable offline read grants (e.g. on sign-out or library switch).
+/// Discards all cached non-elevatable offline read grants and invalidates any in-flight grant
+/// acquisition (e.g. on sign-out or library switch).
 pub(crate) fn clear_all_grants() {
     let mut guard = GRANTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(map) = guard.as_mut() {
+    guard.epoch = guard.epoch.wrapping_add(1);
+    if let Some(map) = guard.entries.as_mut() {
         map.clear();
     }
 }
@@ -272,12 +299,19 @@ async fn acquire_grant(
     Ok(Some((Zeroizing::new(reply.token), ttl)))
 }
 
+/// Explicitly distinguishes grant-authenticated libraries from older servers so a failed grant
+/// refresh can NEVER fall back to sending the interactive (potentially PIN-elevated) session token.
+enum AuthMode {
+    Grant(Mutex<Option<Zeroizing<String>>>),
+    LegacySession,
+}
+
 pub(crate) struct Library<'a> {
     client: Client,
     base: Url,
     saved: &'a SavedConnection,
     scope: String,
-    grant: Mutex<Option<Zeroizing<String>>>,
+    auth: AuthMode,
 }
 impl<'a> Library<'a> {
     pub(crate) async fn connect(saved: &'a SavedConnection) -> Result<Self, Access> {
@@ -288,14 +322,17 @@ impl<'a> Library<'a> {
         let base =
             crate::connection::normalize_server(&saved.server).map_err(|_| Access::Denied)?;
         let scope = grant_scope(saved);
-        let initial_grant = match cached_grant(&scope) {
-            Some(token) => Some(token),
+        let started_epoch = grant_epoch();
+        let auth = match cached_grant(&scope) {
+            Some(token) => AuthMode::Grant(Mutex::new(Some(token))),
             None => match acquire_grant(&client, &base, saved).await? {
                 Some((token, ttl)) => {
-                    store_grant(scope.clone(), token.clone(), ttl);
-                    Some(token)
+                    if !store_grant(started_epoch, scope.clone(), token.clone(), ttl) {
+                        return Err(Access::Denied);
+                    }
+                    AuthMode::Grant(Mutex::new(Some(token)))
                 }
-                None => None,
+                None => AuthMode::LegacySession,
             },
         };
         let library = Self {
@@ -303,7 +340,7 @@ impl<'a> Library<'a> {
             base,
             saved,
             scope,
-            grant: Mutex::new(initial_grant),
+            auth,
         };
         let caps: crate::connection::Capabilities = library
             .json("api/desktop/capabilities", &[])
@@ -324,45 +361,37 @@ impl<'a> Library<'a> {
 
     /// True when authenticated with the server's non-elevatable offline read grant.
     pub(crate) fn using_grant(&self) -> bool {
-        self.grant
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
+        matches!(self.auth, AuthMode::Grant(_))
     }
 
-    fn bearer(&self) -> Zeroizing<String> {
-        self.grant
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .unwrap_or_else(|| Zeroizing::new(self.saved.token.clone()))
+    fn bearer(&self) -> Result<Zeroizing<String>, Access> {
+        match &self.auth {
+            AuthMode::Grant(slot) => slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .ok_or(Access::Denied),
+            AuthMode::LegacySession => Ok(Zeroizing::new(self.saved.token.clone())),
+        }
     }
 
-    async fn refresh_grant(&self) -> Result<bool, Access> {
+    async fn refresh_grant(&self) -> Result<(), Access> {
+        let AuthMode::Grant(slot) = &self.auth else {
+            return Err(Access::Denied);
+        };
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         forget_grant(&self.scope);
+        let started_epoch = grant_epoch();
         match acquire_grant(&self.client, &self.base, self.saved).await {
             Ok(Some((token, ttl))) => {
-                store_grant(self.scope.clone(), token.clone(), ttl);
-                *self
-                    .grant
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
-                Ok(true)
+                if !store_grant(started_epoch, self.scope.clone(), token.clone(), ttl) {
+                    return Err(Access::Denied);
+                }
+                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+                Ok(())
             }
-            Ok(None) => {
-                *self
-                    .grant
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                Ok(false)
-            }
-            Err(access) => {
-                *self
-                    .grant
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                Err(access)
-            }
+            Ok(None) => Err(Access::Denied),
+            Err(access) => Err(access),
         }
     }
 
@@ -389,23 +418,18 @@ impl<'a> Library<'a> {
         header_timeout: Duration,
     ) -> Result<Response, Access> {
         let used_grant = self.using_grant();
-        let token = self.bearer();
+        let token = self.bearer()?;
         let response = tokio::time::timeout(header_timeout, build()?.bearer_auth(&*token).send())
             .await
             .map_err(|_| Access::Offline)?
             .map_err(|error| classify_connection(&error))?;
         if used_grant && response.status() == StatusCode::UNAUTHORIZED {
-            if self.refresh_grant().await? {
-                let refreshed = self.bearer();
-                return tokio::time::timeout(
-                    header_timeout,
-                    build()?.bearer_auth(&*refreshed).send(),
-                )
+            self.refresh_grant().await?;
+            let refreshed = self.bearer()?;
+            return tokio::time::timeout(header_timeout, build()?.bearer_auth(&*refreshed).send())
                 .await
                 .map_err(|_| Access::Offline)?
                 .map_err(|error| classify_connection(&error));
-            }
-            return Err(Access::Denied);
         }
         Ok(response)
     }
@@ -1075,5 +1099,118 @@ mod tests {
             ));
             assert_eq!(*asked.lock().unwrap(), elevated_at + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_grant_refresh_fails_closed_and_never_falls_back_to_session_token() {
+        use crate::copy_upload::tests::{protocol, Server};
+        use serde_json::json;
+
+        for refresh_status in [500u16, 404u16] {
+            let owner = Uuid::new_v4().to_string();
+            let album_id = Uuid::new_v4();
+            let grant_one = format!("flo_{}", "E".repeat(43));
+            let issued = Arc::new(Mutex::new(0usize));
+            let issued_srv = issued.clone();
+            let album_requests = Arc::new(Mutex::new(0usize));
+            let album_requests_srv = album_requests.clone();
+            let owner_srv = owner.clone();
+            let g1 = grant_one.clone();
+
+            let server = Server::handle(move |headers, _| {
+                let json = "Content-Type: application/json\r\n";
+                let has_bearer = |token: &str| {
+                    headers.contains(&format!("\r\nauthorization: Bearer {token}\r\n"))
+                        || headers.contains(&format!("\r\nAuthorization: Bearer {token}\r\n"))
+                };
+                if headers.starts_with("POST /api/desktop/offline-grant ") {
+                    let mut count = issued_srv.lock().unwrap();
+                    *count += 1;
+                    if *count == 1 {
+                        return protocol(
+                            200,
+                            json,
+                            &json!({
+                                "token": g1,
+                                "expiresAt": "2099-01-01T00:00:00.000Z",
+                                "serverId": "nas-failclosed",
+                                "userId": owner_srv,
+                            })
+                            .to_string(),
+                        );
+                    }
+                    return protocol(refresh_status, json, r#"{"message":"refresh failed"}"#);
+                }
+                assert!(
+                    !has_bearer("session-token"),
+                    "grant-mode Library must NEVER downgrade to raw session token: {headers}"
+                );
+                if headers.starts_with("GET /api/desktop/capabilities ") {
+                    protocol(
+                        200,
+                        json,
+                        r#"{"protocolVersion":1,"serverId":"nas-failclosed","features":{"enrollment":false,"worker":false,"sources":false,"nativeHost":false}}"#,
+                    )
+                } else if headers.starts_with("GET /api/users/me ") {
+                    protocol(200, json, &json!({ "id": owner_srv }).to_string())
+                } else if headers.starts_with(&format!("GET /api/albums/{album_id} ")) {
+                    *album_requests_srv.lock().unwrap() += 1;
+                    protocol(401, json, r#"{"message":"revoked"}"#)
+                } else {
+                    panic!("unexpected request: {headers}");
+                }
+            });
+
+            let saved = SavedConnection {
+                server: server.base.to_string(),
+                server_id: "nas-failclosed".into(),
+                account_id: owner,
+                name: "Fail-Closed Fixture".into(),
+                token: "session-token".into(),
+                device_name: "Fixture".into(),
+                mode: "client-worker".into(),
+                device_id: None,
+                network: None,
+                signed_in_at: None,
+            };
+            let library = Library::connect(&saved).await.ok().unwrap();
+            assert!(library.using_grant());
+            // First plan triggers 401 -> refresh fails -> error.
+            assert!(library.plan(album_id).await.is_err());
+            assert_eq!(*album_requests.lock().unwrap(), 1);
+            // Reusing the same Library instance fails closed immediately without hitting the server
+            // with `saved.token`.
+            assert!(matches!(library.plan(album_id).await, Err(Access::Denied)));
+            assert_eq!(*album_requests.lock().unwrap(), 1);
+            assert!(library.using_grant());
+        }
+    }
+
+    #[test]
+    fn clear_all_grants_epoch_prevents_stale_grant_from_repopulating_cache() {
+        let scope = format!("epoch-test-{}", Uuid::new_v4());
+        let started_epoch = grant_epoch();
+        clear_all_grants();
+        let stale_stored = store_grant(
+            started_epoch,
+            scope.clone(),
+            Zeroizing::new(format!("flo_{}", "Z".repeat(43))),
+            Duration::from_secs(3600),
+        );
+        assert!(
+            !stale_stored,
+            "stale in-flight grant must not repopulate cache after clear"
+        );
+        assert!(cached_grant(&scope).is_none());
+
+        let current_epoch = grant_epoch();
+        assert!(store_grant(
+            current_epoch,
+            scope.clone(),
+            Zeroizing::new(format!("flo_{}", "Y".repeat(43))),
+            Duration::from_secs(3600),
+        ));
+        assert!(cached_grant(&scope).is_some());
+        forget_grant(&scope);
     }
 }

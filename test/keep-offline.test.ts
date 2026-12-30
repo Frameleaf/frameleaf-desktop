@@ -72,9 +72,11 @@ test('each leftover says what it is and why it is still here', () => {
     { title: '1 photo from “Italy 2026”', reason: 'Locked or hidden in your library — remove copy from this computer' });
   assert.deepEqual(leftoverRow({ reason: 'locked', source: 'Italy 2026', album: true, folder: 'Italy 2026', items: 3, bytes: 1 }),
     { title: '3 photos from “Italy 2026”', reason: 'Locked or hidden in your library — remove copies from this computer' });
-  // Legacy manifests saved as "unavailable" map to the same manual-removal copy.
+  // HTTP 400 non-disclosure responses ("unavailable") honestly say locked, hidden, or permanently removed.
+  assert.deepEqual(leftoverRow({ reason: 'unavailable', source: 'Italy 2026', album: true, folder: 'Italy 2026', items: 1, bytes: 1 }),
+    { title: '1 photo from “Italy 2026”', reason: 'Locked, hidden, or permanently removed from your library — remove copy from this computer' });
   assert.deepEqual(leftoverRow({ reason: 'unavailable', source: 'Italy 2026', album: true, folder: 'Italy 2026', items: 3, bytes: 1 }),
-    { title: '3 photos from “Italy 2026”', reason: 'Locked or hidden in your library — remove copies from this computer' });
+    { title: '3 photos from “Italy 2026”', reason: 'Locked, hidden, or permanently removed from your library — remove copies from this computer' });
   assert.equal(leftoverRow({ reason: 'videos', source: 'Italy 2026', album: true, folder: 'Italy 2026', items: 2, bytes: 1 }).title, '2 videos from “Italy 2026”');
 });
 

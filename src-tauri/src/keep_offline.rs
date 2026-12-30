@@ -115,9 +115,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalizes the deepest existing ancestor (resolving symlinks) and appends any non-existing
-/// tail lexically so even a not-yet-created copies folder compares accurately against backup roots.
-fn normalize_path(path: &Path) -> PathBuf {
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    use std::path::Component;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = Some(path);
     while let Some(current) = cursor {
@@ -128,12 +127,23 @@ fn normalize_path(path: &Path) -> PathBuf {
             }
             return normalize_lexical(&resolved);
         }
-        if let Some(name) = current.file_name() {
-            tail.push(name.to_os_string());
+        match current.components().next_back() {
+            Some(Component::Normal(name)) => tail.push(name.to_os_string()),
+            Some(Component::ParentDir) => tail.push(std::ffi::OsString::from("..")),
+            Some(Component::CurDir) => {}
+            _ => break,
         }
         cursor = current.parent();
     }
     normalize_lexical(&strip_verbatim_prefix(path))
+}
+
+/// Canonicalizes the deepest existing ancestor (resolving symlinks) while preserving `..` in
+/// non-existent tails, then re-canonicalizes once if lexical normalization collapsed `..` back
+/// onto an existing (possibly symlinked) directory.
+fn normalize_path(path: &Path) -> PathBuf {
+    let first = canonicalize_deepest_existing(path);
+    canonicalize_deepest_existing(&first)
 }
 
 fn normalized_components(path: &Path, case_insensitive: bool) -> Vec<String> {
@@ -179,8 +189,8 @@ fn validate_copies_folder_against(
     Ok(())
 }
 
-fn backed_up_folders(app: &AppHandle, saved: &SavedConnection) -> Vec<PathBuf> {
-    let mut roots = crate::folder_watch::configured_paths(app, saved);
+fn backed_up_folders(_app: &AppHandle, _saved: &SavedConnection) -> Vec<PathBuf> {
+    let mut roots = crate::folder_watch::all_configured_paths();
     let settings = crate::computer_backup::load_settings();
     let backup_configured = settings.enabled
         || settings.key_saved_at.is_some()
@@ -229,10 +239,10 @@ fn configured_targets_in(base: &Path, fallback: Option<&Path>) -> Vec<PathBuf> {
     targets
 }
 
-/// True when `candidate` equals, encloses, or sits inside any configured Keep offline copies folder.
-pub(crate) fn overlaps_configured_target(app: &AppHandle, candidate: &Path) -> bool {
+/// All configured Keep offline copies folders across libraries on this computer.
+pub(crate) fn configured_targets(app: &AppHandle) -> Vec<PathBuf> {
     let Ok(base) = crate::import_base(app) else {
-        return false;
+        return Vec::new();
     };
     let fallback = app
         .path()
@@ -240,6 +250,11 @@ pub(crate) fn overlaps_configured_target(app: &AppHandle, candidate: &Path) -> b
         .ok()
         .map(|pictures| pictures.join("Frameleaf Offline"));
     configured_targets_in(&base, fallback.as_deref())
+}
+
+/// True when `candidate` equals, encloses, or sits inside any configured Keep offline copies folder.
+pub(crate) fn overlaps_configured_target(app: &AppHandle, candidate: &Path) -> bool {
+    configured_targets(app)
         .iter()
         .any(|target| paths_overlap(target, candidate))
 }
@@ -811,9 +826,11 @@ enum Reason {
     Left,
     /// It was deleted from the library.
     Deleted,
-    /// It became Locked or hidden by library rules after it was copied; stays listed for manual removal.
-    #[serde(alias = "unavailable")]
+    /// Confirmed Locked or hidden in the library (isLocked, hidden visibility, 403, or Locked album).
     Locked,
+    /// Withheld by the server with HTTP 400 (non-disclosure response for Locked, rule-hidden, or
+    /// permanently removed items); stays listed for manual removal.
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -973,14 +990,56 @@ async fn why_gone(library: &Library<'_>, id: Uuid) -> Option<Reason> {
                 Reason::Left
             })
         }
-        // Only "not found" means it is gone from the library.
+        // Only "not found" / "gone" definitively means deleted from the library.
         Ok((StatusCode::NOT_FOUND | StatusCode::GONE, _)) => Some(Reason::Deleted),
-        // Locked, rule-hidden, or otherwise withheld from non-elevated reads.
-        Ok((StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN, _)) => Some(Reason::Locked),
+        // Explicitly forbidden (not owner / hidden).
+        Ok((StatusCode::FORBIDDEN, _)) => Some(Reason::Locked),
+        // HTTP 400 is the server's non-disclosure response for BOTH Locked/rule-hidden items and
+        // permanently deleted items; never mislabel permanently deleted items as definitively Locked.
+        Ok((StatusCode::BAD_REQUEST, _)) => Some(Reason::Unavailable),
         // The server can't say now, or said it in a way that can't be read: it is asked again at
         // the next look.
         _ => None,
     }
+}
+
+const MAX_ORPHAN_PROBES: usize = 200;
+
+/// Orders orphan ids so at least one representative per distinct source is probed first, preventing
+/// one large rule from starving another album's probe budget.
+fn prioritize_orphans(orphans: &[Uuid], manifest: &Manifest) -> Vec<Uuid> {
+    let mut seen_sources = HashSet::new();
+    let mut first_per_source = Vec::new();
+    let mut rest = Vec::new();
+    for &id in orphans {
+        let source = manifest
+            .items
+            .get(&id)
+            .map(|entry| entry.source.as_str())
+            .unwrap_or("");
+        if seen_sources.insert(source) {
+            first_per_source.push(id);
+        } else {
+            rest.push(id);
+        }
+    }
+    first_per_source.extend(rest);
+    first_per_source
+}
+
+/// For orphans past `MAX_ORPHAN_PROBES`, infer from reasons observed for the same source rather
+/// than blindly stamping `Reason::Left` (which would mislabel >200 copies from a Locked album).
+fn fallback_orphan_reason(probed: &[Reason]) -> Reason {
+    if probed.is_empty() {
+        return Reason::Left;
+    }
+    if probed.iter().all(|reason| *reason == probed[0]) {
+        return probed[0];
+    }
+    if probed.contains(&Reason::Left) {
+        return Reason::Left;
+    }
+    Reason::Unavailable
 }
 
 /// A record path the mirror wrote: exactly `folder/file`, each one plain name.
@@ -1941,23 +2000,67 @@ async fn pass(
         let _ = dir.remove_file(part_of(*id));
     }
     if let Some(library) = &library {
-        // ponytail: one request per copy that left a rule, the first 200 in a look; the rest are
-        // listed as no longer matching. Ask in batches if whole albums are often emptied.
-        for (index, id) in merged.orphans.iter().enumerate() {
-            let reason = match index < 200 {
-                true => why_gone(library, *id).await,
-                false => Some(Reason::Left),
-            };
-            let mut shared = handle.lock();
-            if handle.interrupted(generation) {
-                return Duration::ZERO;
-            }
-            if let (Some(reason), Some(entry)) = (reason, shared.manifest.items.get_mut(id)) {
-                entry.leftover = Some(reason);
-            }
-        }
         if !merged.orphans.is_empty() {
-            let _ = handle.lock().save_manifest();
+            if !library.using_grant() {
+                match unlocked(library).await {
+                    Ok(false) => {}
+                    Ok(true) => return UNLOCKED,
+                    Err(access) => return fail(access),
+                }
+            }
+            let prioritized = {
+                let shared = handle.lock();
+                prioritize_orphans(&merged.orphans, &shared.manifest)
+            };
+            let mut probed_by_source: BTreeMap<String, Vec<Reason>> = BTreeMap::new();
+            let mut classified: Vec<(Uuid, Reason)> = Vec::new();
+            for (index, id) in prioritized.iter().enumerate() {
+                if handle.interrupted(generation) {
+                    return Duration::ZERO;
+                }
+                let source = handle
+                    .lock()
+                    .manifest
+                    .items
+                    .get(id)
+                    .map(|entry| entry.source.clone())
+                    .unwrap_or_default();
+                let reason = if index < MAX_ORPHAN_PROBES {
+                    let probed = why_gone(library, *id).await;
+                    if let Some(reason) = probed {
+                        probed_by_source.entry(source).or_default().push(reason);
+                    }
+                    probed
+                } else {
+                    let observed = probed_by_source
+                        .get(&source)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    Some(fallback_orphan_reason(observed))
+                };
+                if let Some(reason) = reason {
+                    classified.push((*id, reason));
+                }
+            }
+            if !library.using_grant() {
+                match unlocked(library).await {
+                    Ok(false) => {}
+                    Ok(true) => return UNLOCKED,
+                    Err(access) => return fail(access),
+                }
+            }
+            {
+                let mut shared = handle.lock();
+                if handle.interrupted(generation) {
+                    return Duration::ZERO;
+                }
+                for (id, reason) in classified {
+                    if let Some(entry) = shared.manifest.items.get_mut(&id) {
+                        entry.leftover = Some(reason);
+                    }
+                }
+                let _ = shared.save_manifest();
+            }
         }
     }
     changed(true);
@@ -2049,7 +2152,39 @@ async fn pass(
                 drop(shared);
                 changed(false);
             };
+            if !library.using_grant() {
+                match unlocked(&library).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let mut shared = handle.lock();
+                        shared.live.phase = Phase::Idle;
+                        shared.live.part = 0;
+                        shared.live.since = None;
+                        let _ = shared.save_manifest();
+                        return UNLOCKED;
+                    }
+                    Err(access) => return fail(access),
+                }
+            }
             let mut result = download.fetch(id, &path, item, &mut progress).await;
+            if result.is_ok() && !library.using_grant() {
+                match unlocked(&library).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = dir.remove_file(part_of(id));
+                        let mut shared = handle.lock();
+                        shared.live.phase = Phase::Idle;
+                        shared.live.part = 0;
+                        shared.live.since = None;
+                        let _ = shared.save_manifest();
+                        return UNLOCKED;
+                    }
+                    Err(access) => {
+                        let _ = dir.remove_file(part_of(id));
+                        return fail(access);
+                    }
+                }
+            }
             if result.is_ok() && handle.interrupted(generation) {
                 // A pause or a change came in while it was checked: it is not placed.
                 result = Err(Halt::Stopped);
@@ -2422,7 +2557,14 @@ pub(crate) async fn keep_offline_albums(
 ) -> Result<Vec<AlbumChoice>, String> {
     let (_, saved) = session(&window, &app, &state).await?;
     let library = Library::connect(&saved).await.map_err(refused)?;
-    Ok(album_list(&library).await.map_err(refused)?.0)
+    if !library.using_grant() && unlocked(&library).await.map_err(refused)? {
+        return Err(DENIED.into());
+    }
+    let (choices, _) = album_list(&library).await.map_err(refused)?;
+    if !library.using_grant() && unlocked(&library).await.map_err(refused)? {
+        return Err(DENIED.into());
+    }
+    Ok(choices)
 }
 
 #[derive(Serialize)]

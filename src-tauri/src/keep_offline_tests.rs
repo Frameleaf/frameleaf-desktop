@@ -794,9 +794,11 @@ async fn copies_that_become_locked_or_rule_hidden_get_their_own_manual_removal_r
         }
     });
     let client = Library::connect(&saved).await.ok().unwrap();
+    // HTTP 400 is the server's non-disclosure response (Locked, rule-hidden, OR permanently deleted),
+    // so it maps to `Reason::Unavailable` rather than falsely claiming permanently deleted items are Locked.
     assert_eq!(
         why_gone(&client, locked_by_status).await,
-        Some(Reason::Locked)
+        Some(Reason::Unavailable)
     );
     assert_eq!(
         why_gone(&client, forbidden_by_status).await,
@@ -812,9 +814,9 @@ async fn copies_that_become_locked_or_rule_hidden_get_their_own_manual_removal_r
     assert_eq!(why_gone(&client, trashed).await, Some(Reason::Deleted));
     assert_eq!(why_gone(&client, gone).await, Some(Reason::Deleted));
 
-    // Legacy manifests that recorded `"unavailable"` deserialize directly to `Reason::Locked`.
+    // Legacy manifests that recorded `"unavailable"` remain `Reason::Unavailable` with dedicated copy.
     let legacy: Reason = serde_json::from_str(r#""unavailable""#).unwrap();
-    assert_eq!(legacy, Reason::Locked);
+    assert_eq!(legacy, Reason::Unavailable);
 
     // Copies belonging solely to a Locked album are classified immediately as `Reason::Locked`.
     let album_id = Uuid::new_v4();
@@ -884,8 +886,36 @@ async fn copies_that_become_locked_or_rule_hidden_get_their_own_manual_removal_r
         "Macintosh HD".into(),
     );
     assert_eq!(view.leftovers.len(), 1);
-    assert_eq!(view.leftovers[0].reason, Reason::Locked);
+    assert_eq!(view.leftovers[0].reason, Reason::Unavailable);
     assert_eq!(view.leftovers[0].items, 1);
+
+    // >200 orphans from a Locked/withheld album must never be mislabeled as `Reason::Left`, and
+    // distinct sources each get at least one probe before the 200-probe budget fills up.
+    let mut bulk_manifest = Manifest::default();
+    let mut bulk_orphans = Vec::new();
+    for i in 0..205 {
+        let id = Uuid::new_v4();
+        bulk_manifest
+            .items
+            .insert(id, entry(&format!("AlbumA/photo-{i}.jpg"), &["a"], true));
+        bulk_orphans.push(id);
+    }
+    let album_b_id = Uuid::new_v4();
+    bulk_manifest
+        .items
+        .insert(album_b_id, entry("AlbumB/secret.jpg", &["b"], true));
+    bulk_orphans.push(album_b_id);
+    let prioritized = prioritize_orphans(&bulk_orphans, &bulk_manifest);
+    assert!(
+        prioritized[..2].contains(&album_b_id),
+        "each distinct source must receive a probe before the 200-probe cap is exhausted"
+    );
+    assert_eq!(
+        fallback_orphan_reason(&[Reason::Unavailable, Reason::Unavailable]),
+        Reason::Unavailable
+    );
+    assert_eq!(fallback_orphan_reason(&[Reason::Locked]), Reason::Locked);
+    assert_eq!(fallback_orphan_reason(&[Reason::Left]), Reason::Left);
     tidy(root);
 }
 
@@ -915,10 +945,19 @@ fn copies_folder_overlap_with_backed_up_folders_is_refused_across_nesting_symlin
         validate_copies_folder_against(&pictures, &backed_up, false),
         Err(BACKED_UP)
     );
-    // Relative `..` components cannot hide an overlap.
+    // Relative `..` components cannot hide an overlap — including through a non-existent segment.
     let dotdot = sibling.join("..").join("Camera").join("Offline");
     assert_eq!(
         validate_copies_folder_against(&dotdot, &backed_up, false),
+        Err(BACKED_UP)
+    );
+    let missing_dotdot = pictures
+        .join("does-not-exist")
+        .join("..")
+        .join("Camera")
+        .join("Offline");
+    assert_eq!(
+        validate_copies_folder_against(&missing_dotdot, &backed_up, false),
         Err(BACKED_UP)
     );
     // Sibling and prefix-similar directories are allowed.
@@ -943,13 +982,22 @@ fn copies_folder_overlap_with_backed_up_folders_is_refused_across_nesting_symlin
         Ok(())
     );
 
-    // Symlink pointing into a backed-up folder is resolved and refused.
+    // Symlink pointing into a backed-up folder is resolved and refused (even after non-existent `..`).
     #[cfg(unix)]
     {
         let alias = root.join("camera-link");
         std::os::unix::fs::symlink(&camera, &alias).unwrap();
         assert_eq!(
             validate_copies_folder_against(&alias.join("Offline"), &backed_up, false),
+            Err(BACKED_UP)
+        );
+        let missing_then_symlink = root
+            .join("missing-dir")
+            .join("..")
+            .join("camera-link")
+            .join("Offline");
+        assert_eq!(
+            validate_copies_folder_against(&missing_then_symlink, &backed_up, false),
             Err(BACKED_UP)
         );
     }
@@ -1159,6 +1207,48 @@ async fn keep_offline_uses_non_elevatable_grant_and_refreshes_once_on_unauthoriz
         b"grant-photo"
     );
     assert_eq!(*issued_count.lock().unwrap(), 2);
+    drop(server);
+    tidy(root);
+}
+
+#[tokio::test]
+async fn older_server_pass_aborts_before_why_gone_if_elevated_mid_pass() {
+    let root = scratch();
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let target = root.join("target");
+    std::fs::create_dir_all(target.join("Italy")).unwrap();
+    std::fs::write(target.join(PATH), b"keep-on-disk").unwrap();
+    let orphan_id = Uuid::new_v4();
+    let status_checks = Arc::new(Mutex::new(0usize));
+    let status_checks_srv = status_checks.clone();
+    let (server, saved) = library(move |headers, _| {
+        let json = "Content-Type: application/json\r\n";
+        if headers.starts_with("get /api/auth/status ") {
+            let mut count = status_checks_srv.lock().unwrap();
+            *count += 1;
+            // Checks 1 & 2 (before/after plan) see not elevated; check 3 (before why_gone) sees elevated!
+            let elevated = *count >= 3;
+            return protocol(200, json, &json!({ "isElevated": elevated }).to_string());
+        } else if headers.starts_with("post /api/search/metadata ") {
+            return protocol(200, json, r#"{"assets":{"items":[],"nextCursor":null}}"#);
+        }
+        panic!("must not probe assets once elevated: {headers}");
+    });
+    let handle = Handle::new(Shared::load(state_dir, target.clone()).unwrap());
+    {
+        let mut shared = handle.lock();
+        shared.config = summer_stars();
+        shared
+            .manifest
+            .items
+            .insert(orphan_id, entry(PATH, &["summer"], true));
+    }
+    let wait = pass(&handle, &saved, &[], &|_: bool| {}).await;
+    assert_eq!(wait, UNLOCKED);
+    assert_eq!(*status_checks.lock().unwrap(), 3);
+    assert_eq!(handle.lock().manifest.items[&orphan_id].leftover, None);
+    assert!(target.join(PATH).exists());
     drop(server);
     tidy(root);
 }

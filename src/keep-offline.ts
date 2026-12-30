@@ -91,12 +91,18 @@ export function leftoverRow(leftover: Leftover): { title: string; reason: string
         ? { title: `${photos} from “${leftover.source}”`, reason: 'Removed from the album in your library' }
         : { title: `${photos} from “${leftover.source}”`, reason: 'No longer match this rule in your library' };
     case 'locked':
-    case 'unavailable':
       return {
         title: `${photos} from “${leftover.source}”`,
         reason: leftover.items === 1
           ? 'Locked or hidden in your library — remove copy from this computer'
           : 'Locked or hidden in your library — remove copies from this computer',
+      };
+    case 'unavailable':
+      return {
+        title: `${photos} from “${leftover.source}”`,
+        reason: leftover.items === 1
+          ? 'Locked, hidden, or permanently removed from your library — remove copy from this computer'
+          : 'Locked, hidden, or permanently removed from your library — remove copies from this computer',
       };
     default:
       return { title: photos, reason: 'Deleted from your library. The copies here stay until you remove them' };

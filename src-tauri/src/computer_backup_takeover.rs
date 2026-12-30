@@ -397,6 +397,7 @@ pub(crate) fn put_back(
     key: &str,
     names: &[String],
     picked: &HashMap<String, PathBuf>,
+    keep_offline_targets: &[PathBuf],
 ) -> Result<engine::RestoreResult, String> {
     let folders = backup::load_settings().folders;
     let chosen = names
@@ -406,6 +407,12 @@ pub(crate) fn put_back(
             // A place picked earlier is checked again against the folders here now.
             if picked.contains_key(name) && !may_go(name, &path, &folders, picked) {
                 return Err("computer_backup_folder_invalid".into());
+            }
+            if keep_offline_targets
+                .iter()
+                .any(|target| crate::keep_offline::paths_overlap(target, &path))
+            {
+                return Err("computer_backup_contains_keep_offline".into());
             }
             Ok(Folder {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -557,8 +564,9 @@ pub async fn computer_backup_takeover_pick(
 ) -> Result<bool, String> {
     use tauri_plugin_dialog::DialogExt;
     crate::require_local(&window)?;
+    let picker_app = app.clone();
     let Some(path) = blocking(move || {
-        Ok(app
+        Ok(picker_app
             .dialog()
             .file()
             .set_title("Choose where it goes on this computer")
@@ -569,6 +577,9 @@ pub async fn computer_backup_takeover_pick(
     else {
         return Ok(false);
     };
+    if crate::keep_offline::overlaps_configured_target(&app, &path) {
+        return Err("computer_backup_contains_keep_offline".into());
+    }
     let folders = backup::load_settings().folders;
     let mut picked = lock(&state.picked)?;
     if !may_go(&name, &path, &folders, &picked) {
@@ -581,14 +592,16 @@ pub async fn computer_backup_takeover_pick(
 #[tauri::command]
 pub async fn computer_backup_takeover_restore(
     window: WebviewWindow,
+    app: tauri::AppHandle,
     state: State<'_, ComputerBackup>,
     backup: String,
     names: Vec<String>,
 ) -> Result<Restored, String> {
     crate::require_local(&window)?;
     let picked = lock(&state.picked)?.clone();
+    let keep_offline_targets = crate::keep_offline::configured_targets(&app);
     let result = run_restore(state.browser.clone(), backup, true, move |browser, key| {
-        put_back(browser, key, &names, &picked)
+        put_back(browser, key, &names, &picked, &keep_offline_targets)
     })
     .await?;
     crate::computer_backup_commands::emit_status(&window);
@@ -931,15 +944,26 @@ mod tests {
         );
         let names = ["Documents".to_string(), "Archive".to_string()];
         assert_eq!(
-            put_back(&browser, &newest, &names, &picked).unwrap_err(),
+            put_back(&browser, &newest, &names, &picked, &[]).unwrap_err(),
             "computer_backup_place_unknown"
         );
         fs::write(home.join("Documents/Tax.xlsx"), b"newer").unwrap();
         picked.insert("Archive".into(), home.join("Kept"));
-        let result = put_back(&browser, &newest, &names, &picked).unwrap();
+        assert_eq!(
+            put_back(
+                &browser,
+                &newest,
+                &names,
+                &picked,
+                &[home.join("Documents").join("Frameleaf Offline")],
+            )
+            .unwrap_err(),
+            "computer_backup_contains_keep_offline"
+        );
+        let result = put_back(&browser, &newest, &names, &picked, &[]).unwrap();
         assert_eq!((result.files, result.moved_aside.len()), (2, 1));
         // Tried again, what is back is left.
-        let again = put_back(&browser, &newest, &names, &picked).unwrap();
+        let again = put_back(&browser, &newest, &names, &picked, &[]).unwrap();
         assert_eq!((again.files, again.moved_aside.len()), (0, 0));
         assert_eq!(fs::read(home.join("Documents/Tax.xlsx")).unwrap(), b"taxes");
         assert_eq!(fs::read(&result.moved_aside[0].1).unwrap(), b"newer");

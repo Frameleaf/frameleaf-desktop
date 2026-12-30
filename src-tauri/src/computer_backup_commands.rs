@@ -983,8 +983,24 @@ pub async fn computer_backup_delete(window: WebviewWindow) -> Result<(), String>
 
 /// Keep My Backups: calls off a held deletion and turns backups back on.
 #[tauri::command]
-pub async fn computer_backup_keep(window: WebviewWindow) -> Result<(), String> {
+pub async fn computer_backup_keep(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     crate::require_local(&window)?;
+    if backup::load_settings()
+        .folders
+        .iter()
+        .filter(|folder| folder.on)
+        .any(|folder| {
+            crate::keep_offline::overlaps_configured_target(
+                &app,
+                std::path::Path::new(&folder.path),
+            )
+        })
+    {
+        return Err("computer_backup_contains_keep_offline".into());
+    }
     blocking(|| {
         let cloud = Cloud::try_new(backup::link()?.ok_or("computer_backup_not_connected")?)?;
         cloud

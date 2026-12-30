@@ -1677,11 +1677,15 @@ pub(crate) struct Watched {
     /// Files the server has verified.
     pub(crate) files: u64,
 }
-/// FL-2038: every configured watched folder path (active or paused) for this library.
-pub(crate) fn configured_paths(app: &AppHandle, saved: &SavedConnection) -> Vec<PathBuf> {
-    read_known(app, saved)
-        .into_iter()
-        .map(|known| PathBuf::from(known.path))
+/// FL-2038: every watched folder path configured across all approved libraries on this computer,
+/// so Keep offline never writes into a folder watched for another library either.
+pub(crate) fn all_configured_paths() -> Vec<PathBuf> {
+    std::iter::once(source_consent::CREDENTIAL)
+        .chain(SLOTS)
+        .filter_map(|slot| {
+            let consent = load(slot).ok()??;
+            consent.watch.then(|| PathBuf::from(consent.view().path))
+        })
         .collect()
 }
 
