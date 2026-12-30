@@ -428,6 +428,8 @@ pub struct ImportView {
     pub total: usize,
     pub completed: usize,
     pub logical_bytes: u64,
+    #[serde(default)]
+    pub completed_bytes: u64,
     pub upload_remaining: Option<u64>,
     pub additional_upload_allowance: u64,
     /// Items left out of the whole import so far; none of them is counted as imported.
@@ -458,6 +460,7 @@ fn view(manifest: &Manifest, cursor: &Cursor, state: &str, code: Option<String>)
         total: manifest.files.len(),
         completed: cursor.position - cursor.watch_skipped.len(),
         logical_bytes: manifest.total_bytes,
+        completed_bytes: verified_bytes(manifest, cursor),
         upload_remaining: cursor
             .upload_budget
             .as_ref()
@@ -510,7 +513,7 @@ fn skipped_reasons(manifest: &Manifest, cursor: &Cursor) -> BTreeMap<String, u64
     reasons
 }
 fn current(
-    credential: &'static str,
+    credential: &str,
     saved: &SavedConnection,
     identity: &DeviceIdentity,
     source: &str,
@@ -1589,12 +1592,16 @@ fn sweep_abandoned_sources(base: &Path) {
         return;
     }
     let mut current = Vec::new();
-    let watched = crate::folder_watch::SLOTS.iter().copied();
+    let Ok(watched) = crate::credentials::watch_slots() else {
+        // Without a certain answer about every approval, nothing is removed.
+        return;
+    };
     for credential in [CREDENTIAL, crate::drop_import::CREDENTIAL]
         .into_iter()
+        .map(str::to_owned)
         .chain(watched)
     {
-        match credentials::load::<Consent>(credential) {
+        match credentials::load::<Consent>(&credential) {
             Ok(Some(consent)) => current.push(consent.source_id().to_string()),
             Ok(None) => {}
             // Without a certain answer about every approval, nothing is removed.
@@ -1604,9 +1611,10 @@ fn sweep_abandoned_sources(base: &Path) {
     sweep_abandoned(base, &current);
 }
 
+#[derive(Clone)]
 pub(crate) struct SourceJobs {
-    credential: &'static str,
-    running: tokio::sync::Mutex<Option<Running>>,
+    credential: Arc<str>,
+    running: Arc<tokio::sync::Mutex<Option<Running>>>,
     status: Arc<Mutex<ImportView>>,
     watching: Arc<AtomicBool>,
 }
@@ -1616,9 +1624,9 @@ impl Default for SourceJobs {
     }
 }
 impl SourceJobs {
-    pub(crate) fn with_credential(credential: &'static str) -> Self {
+    pub(crate) fn with_credential(credential: impl Into<Arc<str>>) -> Self {
         Self {
-            credential,
+            credential: credential.into(),
             running: Default::default(),
             status: Default::default(),
             watching: Default::default(),
@@ -1647,8 +1655,8 @@ impl SourceJobs {
         self.watching.load(Ordering::Acquire)
     }
     /// The approval this job runs under.
-    pub(crate) fn credential(&self) -> &'static str {
-        self.credential
+    pub(crate) fn credential(&self) -> &str {
+        &self.credential
     }
     /// The last status this job published, without reading any file or credential.
     pub(crate) fn live(&self) -> Option<ImportView> {
@@ -1694,7 +1702,7 @@ impl SourceJobs {
     ) -> Result<Option<ImportView>, String> {
         let identity = credentials::identity()?;
         let consent =
-            credentials::load::<Consent>(self.credential)?.ok_or("source_approval_required")?;
+            credentials::load::<Consent>(&self.credential)?.ok_or("source_approval_required")?;
         consent.require(saved, &identity)?;
         let live = self
             .status
@@ -1731,7 +1739,7 @@ impl SourceJobs {
     ) -> Result<ImportView, String> {
         let identity = credentials::identity()?;
         let consent =
-            credentials::load::<Consent>(self.credential)?.ok_or("source_approval_required")?;
+            credentials::load::<Consent>(&self.credential)?.ok_or("source_approval_required")?;
         let approval = consent.approval(saved, &identity)?;
         if consent.watch {
             return Err("source_control_invalid".into());
@@ -1781,7 +1789,7 @@ impl SourceJobs {
             let _ = previous.task.await;
         }
         let identity = credentials::identity()?;
-        let consent = credentials::load_source::<Consent>(self.credential, &saved)?
+        let consent = credentials::load_source::<Consent>(&self.credential, &saved)?
             .ok_or("source_approval_required")?;
         consent.approval(&saved, &identity)?;
         let watch = consent.watch && !consent.watch_paused;
@@ -1801,10 +1809,10 @@ impl SourceJobs {
         let wake = Arc::new(tokio::sync::Notify::new());
         let wake_task = wake.clone();
         let watching = self.watching.clone();
-        let credential = self.credential;
+        let credential = self.credential.clone();
         // Every folder job publishes like the first; only the dropped import queues behind it.
-        let ordinary = credential != crate::drop_import::CREDENTIAL;
-        let first = credential == CREDENTIAL;
+        let ordinary = credential.as_ref() != crate::drop_import::CREDENTIAL;
+        let first = credential.as_ref() == CREDENTIAL;
         // FL-1926: a watched folder may upload on a metered connection when the person allows it.
         // FL-1926: and on battery, until the charge drops below 20%, unless the person turned that off.
         let options = crate::folder_watch::options(&base);
@@ -1875,7 +1883,7 @@ impl SourceJobs {
                 };
                 let result = async {
                     let identity = credentials::identity()?;
-                    let source = credentials::load_source::<Consent>(credential, &saved)?
+                    let source = credentials::load_source::<Consent>(&credential, &saved)?
                         .ok_or("source_approval_required")?;
                     let journal = Journal::new(&base, source.source_id())?;
                     // What the gate asks the system, at most once a second (and immediately on
@@ -1909,7 +1917,7 @@ impl SourceJobs {
                                 } else {
                                     None
                                 },
-                                current(credential, &saved, &identity, source.source_id())
+                                current(&credential, &saved, &identity, source.source_id())
                                     .map(|permission| (permission.watch, permission.watch_paused)),
                             );
                         }
@@ -1950,7 +1958,7 @@ impl SourceJobs {
                             &source,
                             &journal,
                             &base,
-                            history::Kind::for_consent(credential, &source),
+                            history::Kind::for_consent(&credential, &source),
                             &stop,
                             Some(&wake_task),
                             &gate,
@@ -1995,10 +2003,10 @@ impl SourceJobs {
         path: PathBuf,
     ) -> Result<(), String> {
         self.stop().await;
-        let credential = self.credential;
+        let credential = self.credential.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let identity = credentials::identity()?;
-            let consent = current(credential, &saved, &identity, &source_id)?;
+            let consent = current(&credential, &saved, &identity, &source_id)?;
             let journal = Journal::new(&base, consent.source_id())?;
             reconnect_camera_at(&journal, &saved, &identity, &consent, path)
         })
@@ -2013,13 +2021,13 @@ impl SourceJobs {
     ) -> Result<ImportView, String> {
         let identity = credentials::identity()?;
         let mut consent =
-            credentials::load::<Consent>(self.credential)?.ok_or("source_approval_required")?;
+            credentials::load::<Consent>(&self.credential)?.ok_or("source_approval_required")?;
         consent.approval(saved, &identity)?;
         if !consent.watch {
             return Err("source_control_invalid".into());
         }
         consent.watch_paused = true;
-        let persisted = credentials::save(self.credential, &consent);
+        let persisted = credentials::save(&self.credential, &consent);
         invalidate_consent_cache();
         self.stop().await;
         persisted?;
@@ -2038,14 +2046,14 @@ impl SourceJobs {
     ) -> Result<ImportView, String> {
         let identity = credentials::identity()?;
         let mut consent =
-            credentials::load::<Consent>(self.credential)?.ok_or("source_approval_required")?;
+            credentials::load::<Consent>(&self.credential)?.ok_or("source_approval_required")?;
         consent.approval(&saved, &identity)?;
         if !consent.watch {
             return Err("source_control_invalid".into());
         }
         if consent.watch_paused {
             consent.watch_paused = false;
-            credentials::save(self.credential, &consent)?;
+            credentials::save(&self.credential, &consent)?;
             invalidate_consent_cache();
         }
         self.start(app, base, saved).await
@@ -2058,7 +2066,7 @@ impl SourceJobs {
         self.stop().await;
         let identity = credentials::identity()?;
         let consent =
-            credentials::load::<Consent>(self.credential)?.ok_or("source_approval_required")?;
+            credentials::load::<Consent>(&self.credential)?.ok_or("source_approval_required")?;
         let journal = Journal::new(base, consent.source_id())?;
         let journal = if consent.watch {
             watch::batch(&journal)?
@@ -2083,7 +2091,7 @@ impl SourceJobs {
     ) -> Result<ImportView, String> {
         let identity = credentials::identity()?;
         let consent =
-            credentials::load::<Consent>(self.credential)?.ok_or("source_approval_required")?;
+            credentials::load::<Consent>(&self.credential)?.ok_or("source_approval_required")?;
         if consent.watch {
             return Err("source_control_invalid".into());
         }
@@ -2106,7 +2114,7 @@ impl SourceJobs {
         let base = crate::connection::normalize_server(&saved.server)?;
         let pending = AtomicBool::new(false);
         let control_gate =
-            || current(self.credential, saved, &identity, consent.source_id()).map(|_| ());
+            || current(&self.credential, saved, &identity, consent.source_id()).map(|_| ());
         let api = SourceApi {
             client: &client,
             base: &base,

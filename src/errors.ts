@@ -48,6 +48,7 @@ const messages: Record<string, string> = {
   catalog_folder_refused: 'Your server didn’t take the details for this folder’s photos. They’re sent again on the next read.',
   catalog_folder_backed_up_earlier: 'Some of this folder’s photos were backed up before Frameleaf read catalogs, so they don’t get their catalog details. Photos it backs up from now on get theirs.',
   folder_options_unavailable: 'That option couldn’t be saved on this computer. Try again.',
+  folder_timed_pause_save_failed: 'Could not save the 1-hour pause on this computer. Check free disk space and try again.',
   preferences_save_failed: 'Desktop preferences couldn’t be saved on this computer. Try again.',
   source_on_battery: 'This computer is on battery. New photos upload when it’s plugged in.',
   source_battery_low: 'The battery is below 20%. New photos upload when this computer is plugged in.',
@@ -290,6 +291,10 @@ const messages: Record<string, string> = {
   source_album_selection_invalid: 'Choose an album from your current library.',
   source_album_response_invalid: 'Your library could not confirm the album operation. Retry when it is available.',
   source_album_attachment_failed: 'Your library did not add this photo to the album. The verified copy stays in your library.',
+  source_album_name_empty: 'Enter a name for the new album.',
+  source_album_name_invalid: 'Enter a shorter album name (up to 200 characters and 512 bytes) without control characters.',
+  source_album_create_permission_required: 'Your account does not have permission to create albums in this library.',
+  source_album_create_unavailable: 'Your server could not be reached to create the album. Check the connection and try again.',
   // ---- Manager: pairing, requests, backups and restores ----
   manager_already_paired: 'Disconnect the paired Manager before authorizing another installation.',
   manager_already_claimed: 'Manager is already configured. Retry with its existing password.',

@@ -15,6 +15,7 @@
     "allow-control-worker",
     "allow-worker-setup-status",
     "allow-watched-folders",
+    "allow-control-all-folders",
     "allow-desktop-preferences-get",
     "allow-quit-desktop-app",
     "allow-tray-refresh"

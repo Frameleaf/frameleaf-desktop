@@ -278,6 +278,7 @@ async fn verify(client: &reqwest::Client, saved: &SavedConnection) -> Result<Cap
 }
 
 async fn purge_scope(app: &AppHandle, scope: &CleanupScope) -> Result<(), String> {
+    crate::folder_watch::clear_timed_pause_for_scope(app, Some(scope.id()));
     let copies = app.state::<OfflineAlbums>().purge_scope(app, scope).await;
     let approvals = credentials::delete_source_scope(scope.id());
     copies.and(approvals)

@@ -14,6 +14,10 @@ use zeroize::Zeroizing;
 
 static INSTALLATION_LOCK: Mutex<()> = Mutex::new(());
 static WORKER_LOCK: Mutex<()> = Mutex::new(());
+static WATCH_INDEX_LOCK: Mutex<()> = Mutex::new(());
+
+/// Credential store entry listing dynamic watched-folder slots beyond the legacy 7 slots.
+pub(crate) const WATCH_INDEX: &str = "photo-folder-watch-index";
 fn worker_lock(account: &str) -> Result<Option<MutexGuard<'static, ()>>, String> {
     if account == "worker-session" {
         return WORKER_LOCK
@@ -222,16 +226,106 @@ fn delete_record(account: &str) -> Result<(), String> {
     #[cfg(any(not(target_os = "macos"), test))]
     remove(account)
 }
-const SOURCE_APPROVALS: [&str; 2 + crate::folder_watch::SLOTS.len()] = {
-    let mut all = [crate::source_consent::CREDENTIAL; 2 + crate::folder_watch::SLOTS.len()];
-    all[1] = crate::drop_import::CREDENTIAL;
-    let mut index = 0;
-    while index < crate::folder_watch::SLOTS.len() {
-        all[2 + index] = crate::folder_watch::SLOTS[index];
-        index += 1;
+fn is_source_scoped(account: &str) -> bool {
+    account == crate::source_consent::CREDENTIAL
+        || account == crate::drop_import::CREDENTIAL
+        || account == WATCH_INDEX
+        || crate::folder_watch::is_watch_slot(account)
+}
+
+fn normalized_dynamic_slots(raw: Vec<String>) -> Vec<String> {
+    let mut dynamic: Vec<(u32, String)> = raw
+        .into_iter()
+        .filter_map(|slot| {
+            let number = crate::folder_watch::slot_number(&slot)?;
+            (!crate::folder_watch::SLOTS.contains(&slot.as_str())).then_some((number, slot))
+        })
+        .collect();
+    dynamic.sort_by_key(|(number, _)| *number);
+    dynamic.dedup_by(|a, b| a.0 == b.0);
+    dynamic.into_iter().map(|(_, slot)| slot).collect()
+}
+
+fn merged_watch_slots(dynamic: Vec<String>) -> Vec<String> {
+    let mut slots: Vec<String> = crate::folder_watch::SLOTS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    slots.extend(normalized_dynamic_slots(dynamic));
+    slots
+}
+
+fn source_approval_accounts(watch_slots: &[String]) -> Vec<String> {
+    let mut accounts = Vec::with_capacity(2 + watch_slots.len());
+    accounts.push(crate::source_consent::CREDENTIAL.to_owned());
+    accounts.push(crate::drop_import::CREDENTIAL.to_owned());
+    accounts.extend(watch_slots.iter().cloned());
+    accounts
+}
+
+fn load_watch_index_for_scope(scope: Option<&str>) -> Result<Vec<String>, String> {
+    let key = match scope {
+        Some(scope) => format!("{WATCH_INDEX}-{scope}"),
+        None => WATCH_INDEX.to_owned(),
+    };
+    Ok(normalized_dynamic_slots(
+        load_record::<Vec<String>>(&key)?.unwrap_or_default(),
+    ))
+}
+
+/// Every watched-folder slot for the active session: legacy slots plus any indexed dynamic slots.
+pub(crate) fn watch_slots() -> Result<Vec<String>, String> {
+    let dynamic = load::<Vec<String>>(WATCH_INDEX)?.unwrap_or_default();
+    Ok(merged_watch_slots(dynamic))
+}
+
+/// Every watched-folder slot for `saved`, without reading `"connection"`.
+pub(crate) fn watch_slots_for(saved: &SavedConnection) -> Result<Vec<String>, String> {
+    let dynamic = load_source::<Vec<String>>(WATCH_INDEX, saved)?.unwrap_or_default();
+    Ok(merged_watch_slots(dynamic))
+}
+
+/// Record a dynamic watched-folder slot (> legacy 8) before writing its consent approval so
+/// startup, sign-out, library removal, and abandoned-stage sweeps always discover it.
+pub(crate) fn register_watch_slot(slot: &str) -> Result<(), String> {
+    if !crate::folder_watch::is_watch_slot(slot) {
+        return Err("source_control_invalid".into());
     }
-    all
-};
+    if crate::folder_watch::SLOTS.contains(&slot) {
+        return Ok(());
+    }
+    let _lock = WATCH_INDEX_LOCK
+        .lock()
+        .map_err(|_| "credential_store_unavailable")?;
+    let mut slots = normalized_dynamic_slots(load::<Vec<String>>(WATCH_INDEX)?.unwrap_or_default());
+    if !slots.iter().any(|existing| existing == slot) {
+        slots.push(slot.to_owned());
+        slots = normalized_dynamic_slots(slots);
+        save(WATCH_INDEX, &slots)?;
+    }
+    Ok(())
+}
+
+/// Remove a dynamic watched-folder slot from the index after its approval has been deleted.
+pub(crate) fn unregister_watch_slot(slot: &str) -> Result<(), String> {
+    if crate::folder_watch::SLOTS.contains(&slot) {
+        return Ok(());
+    }
+    let _lock = WATCH_INDEX_LOCK
+        .lock()
+        .map_err(|_| "credential_store_unavailable")?;
+    let mut slots = normalized_dynamic_slots(load::<Vec<String>>(WATCH_INDEX)?.unwrap_or_default());
+    let before = slots.len();
+    slots.retain(|existing| existing != slot);
+    if slots.len() == before {
+        return Ok(());
+    }
+    if slots.is_empty() {
+        delete(WATCH_INDEX)
+    } else {
+        save(WATCH_INDEX, &slots)
+    }
+}
 
 fn scoped_source_account(account: &str, saved: &SavedConnection) -> String {
     // Consent is signed for the precise photo session, even when the same account signs in again.
@@ -250,7 +344,7 @@ pub(crate) fn load_source<T: DeserializeOwned>(
 }
 
 fn source_account(account: &str) -> Result<Cow<'_, str>, String> {
-    if SOURCE_APPROVALS.contains(&account) {
+    if is_source_scoped(account) {
         if let Some(saved) = load_record::<SavedConnection>("connection")? {
             if !saved.server_id.is_empty() {
                 return Ok(Cow::Owned(scoped_source_account(account, &saved)));
@@ -264,15 +358,46 @@ pub(crate) fn migrate_source_approvals(saved: &SavedConnection) -> Result<(), St
     if saved.server_id.is_empty() {
         return Ok(());
     }
-    for account in SOURCE_APPROVALS {
-        if let Some(consent) = load_record::<crate::source_consent::Consent>(account)? {
+    let legacy_dynamic = load_watch_index_for_scope(None)?;
+    let watch_slots = merged_watch_slots(legacy_dynamic.clone());
+    let mut migrated_dynamic = Vec::new();
+    for account in source_approval_accounts(&watch_slots) {
+        if let Some(consent) = load_record::<crate::source_consent::Consent>(&account)? {
             if consent.require(saved, &identity()?).is_ok() {
-                let scoped = scoped_source_account(account, saved);
+                let scoped = scoped_source_account(&account, saved);
                 if load_record::<crate::source_consent::Consent>(&scoped)?.is_none() {
                     save_record(&scoped, &consent)?;
                 }
-                delete_record(account)?;
+                if crate::folder_watch::is_watch_slot(&account)
+                    && !crate::folder_watch::SLOTS.contains(&account.as_str())
+                {
+                    migrated_dynamic.push(account.clone());
+                }
+                delete_record(&account)?;
             }
+        }
+    }
+    if !migrated_dynamic.is_empty() {
+        let _lock = WATCH_INDEX_LOCK
+            .lock()
+            .map_err(|_| "credential_store_unavailable")?;
+        let scope = photo_session_scope(saved);
+        let mut scoped_slots = load_watch_index_for_scope(Some(&scope))?;
+        scoped_slots.extend(migrated_dynamic);
+        let scoped_slots = normalized_dynamic_slots(scoped_slots);
+        save_record(&scoped_source_account(WATCH_INDEX, saved), &scoped_slots)?;
+    }
+    if !legacy_dynamic.is_empty() {
+        let mut remaining = Vec::new();
+        for slot in legacy_dynamic {
+            if load_record::<crate::source_consent::Consent>(&slot)?.is_some() {
+                remaining.push(slot);
+            }
+        }
+        if remaining.is_empty() {
+            delete_record(WATCH_INDEX)?;
+        } else {
+            save_record(WATCH_INDEX, &remaining)?;
         }
     }
     Ok(())
@@ -282,19 +407,46 @@ pub(crate) fn delete_source_scope(scope: &str) -> Result<(), String> {
     if !crate::native_runtime::digest_valid(scope, 64) {
         return Err("credential_record_invalid".into());
     }
-    for account in SOURCE_APPROVALS {
+    let dynamic = load_watch_index_for_scope(Some(scope))?;
+    let watch_slots = merged_watch_slots(dynamic);
+    for account in source_approval_accounts(&watch_slots) {
         delete_record(&format!("{account}-{scope}"))?;
     }
+    // Delete the index only after every slot approval is gone so retries never lose track.
+    delete_record(&format!("{WATCH_INDEX}-{scope}"))?;
     Ok(())
 }
 
 pub(crate) fn delete_source_approvals(saved: Option<&SavedConnection>) -> bool {
     let mut cleared = true;
-    for account in SOURCE_APPROVALS {
-        if let Some(saved) = saved {
-            cleared &= delete_record(&scoped_source_account(account, saved)).is_ok();
+    let mut dynamic = Vec::new();
+    let scope = saved
+        .filter(|saved| !saved.server_id.is_empty())
+        .map(photo_session_scope);
+    if let Some(scope) = scope.as_deref() {
+        match load_watch_index_for_scope(Some(scope)) {
+            Ok(slots) => dynamic.extend(slots),
+            Err(_) => cleared = false,
         }
-        cleared &= delete_record(account).is_ok();
+    }
+    match load_watch_index_for_scope(None) {
+        Ok(slots) => dynamic.extend(slots),
+        Err(_) => cleared = false,
+    }
+    let watch_slots = merged_watch_slots(dynamic);
+    let mut slots_cleared = true;
+    for account in source_approval_accounts(&watch_slots) {
+        if let Some(saved) = saved {
+            slots_cleared &= delete_record(&scoped_source_account(&account, saved)).is_ok();
+        }
+        slots_cleared &= delete_record(&account).is_ok();
+    }
+    cleared &= slots_cleared;
+    if slots_cleared {
+        if let Some(saved) = saved {
+            cleared &= delete_record(&scoped_source_account(WATCH_INDEX, saved)).is_ok();
+        }
+        cleared &= delete_record(WATCH_INDEX).is_ok();
     }
     cleared
 }
@@ -475,5 +627,81 @@ mod save_confirmed_tests {
 
         save_confirmed(account, &"confirmed", || Ok(())).unwrap();
         assert_eq!(saved().as_deref(), Some("confirmed"));
+    }
+
+    #[test]
+    fn dynamic_watch_slots_beyond_eight_are_indexed_discovered_and_cleaned_up() {
+        let store = use_test_store();
+        let saved = SavedConnection {
+            server: "https://nas.test/".into(),
+            server_id: "server-1".into(),
+            account_id: "account-1".into(),
+            name: "Owner".into(),
+            token: "session-token".into(),
+            device_name: "Desktop".into(),
+            mode: "client-worker".into(),
+            device_id: Some("device-1".into()),
+            network: None,
+            signed_in_at: None,
+        };
+        save_record("connection", &saved).unwrap();
+        let scope = photo_session_scope(&saved);
+
+        // Register dynamic slots 9, 10, and 15 and store scoped approvals under them.
+        for slot in [
+            "photo-folder-watch-9",
+            "photo-folder-watch-10",
+            "photo-folder-watch-15",
+        ] {
+            register_watch_slot(slot).unwrap();
+            save(slot, &format!("approval-{slot}")).unwrap();
+        }
+        let discovered = watch_slots_for(&saved).unwrap();
+        assert!(discovered.contains(&"photo-folder-watch-2".to_string()));
+        assert!(discovered.contains(&"photo-folder-watch-8".to_string()));
+        assert!(discovered.contains(&"photo-folder-watch-9".to_string()));
+        assert!(discovered.contains(&"photo-folder-watch-10".to_string()));
+        assert!(discovered.contains(&"photo-folder-watch-15".to_string()));
+        assert_eq!(
+            load_source::<String>("photo-folder-watch-15", &saved)
+                .unwrap()
+                .as_deref(),
+            Some("approval-photo-folder-watch-15")
+        );
+
+        // Unregistering one dynamic slot removes it from the index without losing the others.
+        delete("photo-folder-watch-10").unwrap();
+        unregister_watch_slot("photo-folder-watch-10").unwrap();
+        let after_remove = watch_slots_for(&saved).unwrap();
+        assert!(!after_remove.contains(&"photo-folder-watch-10".to_string()));
+        assert!(after_remove.contains(&"photo-folder-watch-9".to_string()));
+        assert!(after_remove.contains(&"photo-folder-watch-15".to_string()));
+
+        // Deleting the library scope deletes every dynamic slot AND the index itself.
+        delete_source_scope(&scope).unwrap();
+        assert_eq!(
+            load_source::<String>("photo-folder-watch-9", &saved).unwrap(),
+            None
+        );
+        assert_eq!(
+            load_source::<String>("photo-folder-watch-15", &saved).unwrap(),
+            None
+        );
+        assert_eq!(watch_slots_for(&saved).unwrap().len(), 7);
+
+        // Sign-out cleanup (`delete_source_approvals`) also clears dynamic slots + index.
+        register_watch_slot("photo-folder-watch-12").unwrap();
+        save("photo-folder-watch-12", &"approval-12").unwrap();
+        assert!(delete_source_approvals(Some(&saved)));
+        assert_eq!(
+            load_source::<String>("photo-folder-watch-12", &saved).unwrap(),
+            None
+        );
+        assert_eq!(watch_slots_for(&saved).unwrap().len(), 7);
+        assert!(!store
+            .values
+            .borrow()
+            .keys()
+            .any(|key| key.starts_with("photo-folder-watch-")));
     }
 }

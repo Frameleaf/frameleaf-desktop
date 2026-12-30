@@ -13,7 +13,7 @@
   import type { AlbumDestination } from './import-destination';
   import { formatBytes, platformFromUserAgent } from './ui-state';
   import { explainError } from './errors';
-  import { destination as whereTo, folderIcon, folderRow, pagePill, serverBanner, type Fix, type WatchedFolder } from './folder-watch';
+  import { destination as whereTo, folderIcon, folderRow, formatEta, formatPauseRemaining, pagePill, serverBanner, type Fix, type WatchedFolder } from './folder-watch';
 
   type Inventory = { selectionId: string; path: string; photos: number; logicalBytes: number; truncated: boolean };
   type Options = { metered: boolean; hideStatusIcon: boolean; battery: boolean; openAtLogin: boolean };
@@ -27,11 +27,17 @@
   let chosen = $state<Inventory | null>(null);
   let albumMode = $state(false);
   let album = $state<AlbumDestination | null>(null);
+  let creatingAlbum = $state(false);
   let removing = $state<WatchedFolder | null>(null);
+  let nowSecs = $state(Math.floor(Date.now() / 1000));
   let alive = true;
 
+  function setFolders(next: WatchedFolder[]) {
+    nowSecs = Math.floor(Date.now() / 1000);
+    folders = next;
+  }
+
   const errors: Record<string, string> = {
-    folder_watch_limit: 'Frameleaf backs up eight folders at a time. Remove one to add another.',
     source_watch_local_required: 'Choose a folder on this computer or a connected drive. Folders kept only in the cloud can be copied from Photo sources.',
   };
   const explain = (error: unknown) => errors[String(error)] ?? explainError(error, 'That didn’t work. Check the connection to your server and try again.');
@@ -46,29 +52,34 @@
     let unlisten: UnlistenFn | undefined;
     if (native) void (async () => {
       try {
-        unlisten = await listen<WatchedFolder[]>('folder-watch', event => { if (alive) folders = event.payload; });
+        unlisten = await listen<WatchedFolder[]>('folder-watch', event => { if (alive) setFolders(event.payload); });
         if (!alive) { unlisten(); return; }
       } catch { /* ignore */ }
       await run(async () => {
-        [folders, options] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<Options>('folder_options')]);
+        const [list, opts] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<Options>('folder_options')]);
+        setFolders(list);
+        options = opts;
       });
     })();
-    return () => { alive = false; unlisten?.(); };
+    const tick = setInterval(() => {
+      if (alive) nowSecs = Math.floor(Date.now() / 1000);
+    }, 30_000);
+    return () => { alive = false; clearInterval(tick); unlisten?.(); };
   });
 
   async function choose() {
     const picked = await run(() => invoke<Inventory | null>('choose_photo_folder', { oneDrive: null, camera: null }));
     if (picked) chosen = picked;
   }
-  function openAdd() { chosen = null; albumMode = false; album = null; sheet = 'add'; void choose(); }
+  function openAdd() { chosen = null; albumMode = false; album = null; creatingAlbum = false; sheet = 'add'; void choose(); }
   async function add() {
-    if (!chosen || (albumMode && !album)) return;
+    if (creatingAlbum || !chosen || (albumMode && !album)) return;
     const list = await run(() => invoke<WatchedFolder[]>('add_watched_folder', { selectionId: chosen!.selectionId, album: albumMode ? album : null }));
-    if (list) { folders = list; sheet = null; chosen = null; }
+    if (list) { setFolders(list); sheet = null; chosen = null; }
   }
   async function control(folder: WatchedFolder, action: 'pause' | 'resume') {
     const list = await run(() => invoke<WatchedFolder[]>('control_watched_folder', { slot: folder.slot, action }));
-    if (list) folders = list;
+    if (list) setFolders(list);
   }
   async function fix(folder: WatchedFolder, how: Fix) {
     if (how.action === 'resume') return control(folder, 'resume');
@@ -76,7 +87,7 @@
   }
   async function all(action: 'pause' | 'resume' | 'try') {
     const list = await run(() => invoke<WatchedFolder[]>('control_all_folders', { action }));
-    if (list) folders = list;
+    if (list) setFolders(list);
   }
   async function remove() {
     const folder = removing;
@@ -96,18 +107,25 @@
   const pill = $derived(pagePill(folders));
   const allPaused = $derived(folders.length > 0 && folders.every(folder => folder.status === 'paused'));
   function inspectFolder(folder: WatchedFolder, open = true) {
-    const row = folderRow(folder);
+    const row = folderRow(folder, nowSecs);
     const slot = folder.slot;
+    const eta = folder.status === 'uploading' ? (folder.etaText || formatEta(folder.etaSeconds)) : null;
+    const resumeIn = folder.status === 'paused' && typeof folder.pausedUntil === 'number' && folder.pausedUntil > nowSecs
+      ? formatPauseRemaining(folder.pausedUntil - nowSecs)
+      : null;
+    const facts: { label: string; value: string; tone?: 'ok' | 'ai' | 'warn' | 'bad' | 'muted' }[] = [
+      { label: 'Status', value: row.pill, tone: row.tone === 'ok' ? 'ok' : row.tone === 'bad' ? 'warn' : 'muted' },
+      { label: 'Destination', value: whereTo(folder) },
+    ];
+    if (eta) facts.push({ label: 'Time left', value: eta });
+    if (resumeIn) facts.push({ label: 'Resumes in', value: resumeIn });
     studio.inspect({
       id: `watched-folder-${slot}`,
       eyebrow: 'Watched folder',
       title: folder.name,
       subtitle: row.line,
       tone: row.tone === 'bad' ? 'warn' : 'accent',
-      facts: [
-        { label: 'Status', value: row.pill, tone: row.tone === 'ok' ? 'ok' : row.tone === 'bad' ? 'warn' : 'muted' },
-        { label: 'Destination', value: whereTo(folder) },
-      ],
+      facts,
       path: folder.path,
       note: 'Frameleaf reads this folder where it is. Deleting or moving files here never removes them from your library.',
       actions: folder.status === 'paused'
@@ -165,7 +183,7 @@
         <div class="group-head"><h2 class="group-title">Folders</h2></div>
         <div class="folder-grid">
           {#each folders as folder (folder.slot)}
-            {@const row = folderRow(folder)}
+            {@const row = folderRow(folder, nowSecs)}
             <div class="folder-card" aria-label={folder.name}>
               <button type="button" class="row-open folder-card-top" onclick={() => inspectFolder(folder)}>
                 <span class="ic" class:bad={row.tone === 'bad'} aria-hidden="true"><Icon name={folderIcon(folder.path)} /></span>
@@ -230,18 +248,18 @@
 </section>
 
 {#if sheet === 'add'}
-  <Sheet title="Add a folder to back up" wide {busy} error={message} onclose={() => { sheet = null; }} onsubmit={add}>
+  <Sheet title="Add a folder to back up" wide busy={busy || creatingAlbum} error={message} onclose={() => { if (!creatingAlbum) sheet = null; }} onsubmit={add}>
     <label for="fw-folder">Folder</label>
     <div class="with-button">
       <input id="fw-folder" readonly value={chosen?.path ?? ''} placeholder="No folder chosen" />
-      <button class="btn" type="button" disabled={busy} onclick={choose}>Choose…</button>
+      <button class="btn" type="button" disabled={busy || creatingAlbum} onclick={choose}>Choose…</button>
     </div>
     {#if chosen}<p class="muted">{chosen.photos.toLocaleString('en-US')} {chosen.photos === 1 ? 'photo or video' : 'photos and videos'}{chosen.truncated ? ' or more' : ''} · {formatBytes(chosen.logicalBytes)} · subfolders included</p>{/if}
-    <PhotoImportDestination checkbox bind:albumMode bind:destination={album} disabled={busy} />
+    <PhotoImportDestination checkbox allowCreate bind:albumMode bind:destination={album} bind:creating={creatingAlbum} disabled={busy} />
     <p>Everything in this folder is backed up now, then each new photo or video as it arrives. Deleting or moving a file here never removes it from your library.</p>
     {#snippet actions()}
-      <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; }}>Cancel</button>
-      <button class="btn primary" type="submit" disabled={busy || !chosen || (albumMode && !album)}>Back Up This Folder</button>
+      <button class="btn" type="button" disabled={busy || creatingAlbum} onclick={() => { sheet = null; }}>Cancel</button>
+      <button class="btn primary" type="submit" disabled={busy || creatingAlbum || !chosen || (albumMode && !album)}>Back Up This Folder</button>
     {/snippet}
   </Sheet>
 {:else if sheet === 'changes'}

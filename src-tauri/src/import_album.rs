@@ -236,6 +236,67 @@ pub(crate) async fn attach(
     attach_many(client, base, saved, destination, &[asset], cancel).await
 }
 
+fn create_error(error: String) -> String {
+    match error.as_str() {
+        "server_http_401" | "server_http_403" => "source_album_create_permission_required".into(),
+        "server_http_400" => "source_album_name_invalid".into(),
+        "server_response_invalid" | "server_response_too_large" => {
+            "source_album_response_invalid".into()
+        }
+        _ => error,
+    }
+}
+
+fn validate_album_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("source_album_name_empty".into());
+    }
+    if trimmed.len() > 512 || trimmed.chars().count() > 200 || trimmed.chars().any(char::is_control)
+    {
+        return Err("source_album_name_invalid".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn create(
+    client: &Client,
+    base: &Url,
+    saved: &SavedConnection,
+    name: &str,
+) -> Result<Destination, String> {
+    let name = validate_album_name(name)?;
+    let response = client
+        .post(base.join("api/albums").unwrap())
+        .bearer_auth(&saved.token)
+        .json(&serde_json::json!({ "albumName": name }))
+        .send()
+        .await
+        .map_err(|_| "source_album_create_unavailable")?;
+    let album: Album = transport::json(response).await.map_err(create_error)?;
+    album
+        .destination(&saved.account_id)
+        .ok_or_else(|| "source_album_response_invalid".into())
+}
+
+#[tauri::command]
+pub(crate) async fn create_photo_import_album(
+    window: WebviewWindow,
+    state: State<'_, DesktopState>,
+    name: String,
+) -> Result<Destination, String> {
+    crate::require_local(&window)?;
+    let name = validate_album_name(&name)?;
+    let current = state.0.lock().await;
+    let saved = current.as_ref().ok_or("sign_in_required")?;
+    let client = transport::client()?;
+    transport::capabilities(&client, saved)
+        .await?
+        .ok_or("source_server_update_required")?;
+    let base = crate::connection::normalize_server(&saved.server)?;
+    create(&client, &base, saved, &name).await
+}
+
 #[tauri::command]
 pub(crate) async fn list_photo_import_albums(
     window: WebviewWindow,
@@ -338,6 +399,152 @@ mod tests {
         assert_eq!(
             attachment_result(result("asset", "not_found"), "asset").unwrap_err(),
             "source_album_asset_missing"
+        );
+    }
+
+    fn saved() -> SavedConnection {
+        SavedConnection {
+            server: "https://nas.test/".into(),
+            server_id: "nas".into(),
+            account_id: "me".into(),
+            name: "Owner".into(),
+            token: "synthetic-token".into(),
+            device_name: "Desktop".into(),
+            mode: "client-worker".into(),
+            device_id: Some("desktop".into()),
+            network: None,
+            signed_in_at: None,
+        }
+    }
+
+    #[test]
+    fn album_name_validation_trims_and_rejects_blank_control_or_overlong_names() {
+        assert_eq!(
+            validate_album_name("  Summer 2026  ").unwrap(),
+            "Summer 2026"
+        );
+        assert_eq!(
+            validate_album_name("   ").unwrap_err(),
+            "source_album_name_empty"
+        );
+        assert_eq!(
+            validate_album_name("").unwrap_err(),
+            "source_album_name_empty"
+        );
+        assert_eq!(
+            validate_album_name("Bad\nName").unwrap_err(),
+            "source_album_name_invalid"
+        );
+        assert_eq!(
+            validate_album_name(&"a".repeat(201)).unwrap_err(),
+            "source_album_name_invalid"
+        );
+        assert!(validate_album_name(&"界".repeat(170)).is_ok());
+        assert_eq!(
+            validate_album_name(&"界".repeat(171)).unwrap_err(),
+            "source_album_name_invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_album_posts_to_api_albums_and_maps_errors_cleanly() {
+        use crate::copy_upload::tests::{protocol, Server};
+        let created_body = serde_json::json!({
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "albumName": "Summer 2026",
+            "kind": "album",
+            "shared": false,
+            "albumUsers": [{ "user": { "id": "me" }, "role": "owner" }],
+            "isLocked": false
+        })
+        .to_string();
+        let wrong_owner_body = serde_json::json!({
+            "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "albumName": "Not Mine",
+            "kind": "album",
+            "shared": false,
+            "albumUsers": [{ "user": { "id": "other" }, "role": "owner" }]
+        })
+        .to_string();
+        let server = Server::new(vec![
+            protocol(201, "", &created_body),
+            protocol(403, "", r#"{"message":"Forbidden"}"#),
+            protocol(401, "", r#"{"message":"Unauthorized"}"#),
+            protocol(400, "", r#"{"message":"Bad Request"}"#),
+            protocol(503, "", r#"{"message":"Service Unavailable"}"#),
+            protocol(201, "", &wrong_owner_body),
+        ]);
+        let client = Client::new();
+        let saved = saved();
+
+        let dest = create(&client, &server.base, &saved, "  Summer 2026  ")
+            .await
+            .unwrap();
+        assert_eq!(
+            dest,
+            Destination {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+                name: "Summer 2026".into(),
+                shared: false,
+            }
+        );
+
+        assert_eq!(
+            create(&client, &server.base, &saved, "Denied")
+                .await
+                .unwrap_err(),
+            "source_album_create_permission_required"
+        );
+        assert_eq!(
+            create(&client, &server.base, &saved, "Expired")
+                .await
+                .unwrap_err(),
+            "source_album_create_permission_required"
+        );
+        assert_eq!(
+            create(&client, &server.base, &saved, "Bad")
+                .await
+                .unwrap_err(),
+            "source_album_name_invalid"
+        );
+        assert_eq!(
+            create(&client, &server.base, &saved, "Down")
+                .await
+                .unwrap_err(),
+            "server_http_503"
+        );
+        assert_eq!(
+            create(&client, &server.base, &saved, "Wrong Owner")
+                .await
+                .unwrap_err(),
+            "source_album_response_invalid"
+        );
+
+        // Verify the HTTP method, path, auth header, and JSON payload on the first request.
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 6);
+        let (head, body) = &requests[0];
+        assert!(head.starts_with("POST /api/albums "), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer synthetic-token"),
+            "{head}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({ "albumName": "Summer 2026" })
+        );
+
+        // Blank name never touches the network; unreachable server maps to create_unavailable.
+        let base = server.base.clone();
+        drop(server);
+        assert_eq!(
+            create(&client, &base, &saved, "   ").await.unwrap_err(),
+            "source_album_name_empty"
+        );
+        assert_eq!(
+            create(&client, &base, &saved, "Offline").await.unwrap_err(),
+            "source_album_create_unavailable"
         );
     }
 }
