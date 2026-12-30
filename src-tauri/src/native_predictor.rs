@@ -1047,6 +1047,10 @@ where
         }
     }
 }
+fn is_clip_text_task(model_key: &str, input_kind: &InputKind) -> bool {
+    model_key.starts_with("clip:") && *input_kind == InputKind::Text
+}
+
 /// One claimed task, from its input to an acknowledged result.
 async fn run_claimed<F, P>(
     transport: &WorkerTransport,
@@ -1079,7 +1083,15 @@ where
             // Under the lease as the heartbeat last renewed it: a slow input can outlast
             // the expiry the claim came with.
             let held = lease.lock().unwrap().clone();
-            predict(held, input).await
+            let infer_guard = crate::workload_rates::start_inference(
+                &held.model_key,
+                is_clip_text_task(&held.model_key, &held.input_kind),
+            );
+            let result = predict(held, input).await;
+            if result.is_ok() {
+                infer_guard.complete();
+            }
+            result
         },
         hold_lease(
             || async {
@@ -2757,9 +2769,13 @@ impl DirectPredictor {
                         {
                             Err(code) => Err(code),
                             Ok(duration) => {
+                                let infer_guard = crate::workload_rates::start_inference(
+                                    &task.model_key,
+                                    is_clip_text_task(&task.model_key, &task.input_kind),
+                                );
                                 let pred = client.predict(&task, input, duration);
                                 tokio::pin!(pred);
-                                tokio::select! {
+                                let outcome = tokio::select! {
                                     biased;
                                     _ = wait_stop(
                                         &mut task_cancel,
@@ -2771,7 +2787,11 @@ impl DirectPredictor {
                                         Err("worker_execution_deadline".to_owned())
                                     }
                                     res = &mut pred => res,
+                                };
+                                if outcome.is_ok() {
+                                    infer_guard.complete();
                                 }
+                                outcome
                             }
                         };
                         let kept_lease = if outcome.is_ok() { Some(lease) } else { None };

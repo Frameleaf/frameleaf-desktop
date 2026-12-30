@@ -73,6 +73,9 @@ impl ApprovedProfile {
     pub(crate) fn engine(&self) -> Option<&str> {
         self.0.spec["engine"].as_str()
     }
+    pub(crate) fn fixture_kind(&self) -> Option<&str> {
+        self.0.spec["fixtureKind"].as_str()
+    }
     pub fn embedding_dimensions(&self) -> Option<usize> {
         self.0.embedding_dimensions()
     }

@@ -1924,6 +1924,11 @@ async fn renew_loaded(
             );
         }
         keep_qualification(paths, profile, accepted.id(), &qualified);
+        crate::workload_rates::record_qualification(
+            profile.model_key(),
+            qualified.report(),
+            is_clip_text_profile(profile),
+        );
         fresh.push((qualified, accepted));
     }
     Ok((installed, Some(fresh)))
@@ -2130,21 +2135,47 @@ struct ReadyOffer {
     hardware: Option<crate::hardware_profile::DesktopHardwareProfile>,
     regrant: Arc<Mutex<Regrant>>,
 }
+struct FlushWorkloadRatesOnDrop;
+
+impl Drop for FlushWorkloadRatesOnDrop {
+    fn drop(&mut self) {
+        crate::workload_rates::flush();
+    }
+}
+
+fn is_clip_text_profile(profile: &crate::model_catalogue::ApprovedProfile) -> bool {
+    profile.model_key().starts_with("clip:") && profile.fixture_kind() == Some("text")
+}
+
 impl ReadyOffer {
-    async fn again(&self, worker: &crate::ml_transport::WorkerTransport) {
+    async fn again(
+        &self,
+        worker: &crate::ml_transport::WorkerTransport,
+    ) -> (Option<std::collections::BTreeMap<String, u32>>, bool) {
         let now = std::time::Instant::now();
         self.regrant.lock().unwrap().offered(now);
+        let hardware = if worker.is_protocol_v3().await {
+            self.hardware
+                .as_ref()
+                .map(|profile| profile.clone().with_current_rates())
+        } else {
+            None
+        };
+        let sent_rates = hardware
+            .as_ref()
+            .map(|profile| profile.workload_rates.clone());
         let missing = worker
             .register_ready_v3(
                 &self.model_keys,
                 Some(&self.providers),
-                self.hardware.as_ref(),
+                hardware.as_ref(),
                 None,
             )
             .await;
         if !matches!(missing, Ok(Some(ref missing)) if missing.is_empty()) {
             self.regrant.lock().unwrap().doubt(now);
         }
+        (sent_rates, matches!(missing, Ok(Some(_))))
     }
 }
 struct DirectWatchConfig {
@@ -2239,6 +2270,13 @@ impl DirectWatch {
         let on_limits = config.on_limits;
         let sample_fast = config.sample_fast;
         let ready_offer = config.ready_offer;
+        let mut last_reported_rates = ready_offer
+            .hardware
+            .as_ref()
+            .map(|profile| profile.workload_rates.clone())
+            .unwrap_or_default();
+        let mut last_rate_push = std::time::Instant::now();
+        let mut last_rate_attempt: Option<std::time::Instant> = None;
         let mut watch_stop_rx = watcher_stop_rx;
         let watcher = tokio::spawn(async move {
             loop {
@@ -2318,10 +2356,18 @@ impl DirectWatch {
                             break;
                         }
                         res = async {
-                            let hardware = watch_hardware.as_ref();
+                            let refreshed = watch_hardware
+                                .as_ref()
+                                .map(|profile| profile.clone().with_current_rates());
+                            let hardware = refreshed.as_ref();
                             let latest = watch_worker
                                 .model_inventory_v3(&watch_source, &watch_provider, hardware)
                                 .await?;
+                            if let Some(ref hw) = refreshed {
+                                last_reported_rates = hw.workload_rates.clone();
+                                last_rate_push = std::time::Instant::now();
+                                last_rate_attempt = None;
+                            }
                             let before = server_limits.lock().unwrap().limits.clone();
                             let limits =
                                 current_limits(&watch_worker, hardware, &gpu_only, &latest, &before)
@@ -2340,8 +2386,20 @@ impl DirectWatch {
                     }
                 }
                 let now = std::time::Instant::now();
+                let current_rates = crate::workload_rates::snapshot();
+                let rates_due = !watch_progress.user_paused.load(Ordering::Acquire)
+                    && ready_offer.hardware.is_some()
+                    && watch_worker.is_protocol_v3().await
+                    && crate::workload_rates::rates_meaningfully_changed(
+                        &last_reported_rates,
+                        &current_rates,
+                    )
+                    && last_rate_attempt
+                        .is_none_or(|attempt| attempt.elapsed() >= Duration::from_secs(30))
+                    && (last_reported_rates.is_empty()
+                        || last_rate_push.elapsed() >= Duration::from_secs(30));
                 if !watch_progress.user_paused.load(Ordering::Acquire)
-                    && ready_offer.regrant.lock().unwrap().due(now)
+                    && (ready_offer.regrant.lock().unwrap().due(now) || rates_due)
                 {
                     tokio::select! {
                         biased;
@@ -2350,7 +2408,16 @@ impl DirectWatch {
                             let _ = watch_tx.send(true);
                             break;
                         }
-                        () = ready_offer.again(&watch_worker) => {}
+                        (sent_rates, delivered) = ready_offer.again(&watch_worker) => {
+                            let settled_at = std::time::Instant::now();
+                            last_rate_attempt = Some(settled_at);
+                            if delivered {
+                                if let Some(rates) = sent_rates {
+                                    last_reported_rates = rates;
+                                    last_rate_push = settled_at;
+                                }
+                            }
+                        }
                     }
                 }
                 tokio::select! {
@@ -2988,6 +3055,7 @@ async fn prepare_on(
             pro_gpu_pack: Some(pro_gpu_status),
             runtime_epoch: u32::try_from(installed.epoch()).ok(),
             catalogue_epoch: None,
+            workload_rates: Default::default(),
         });
     let render_admission_enabled = caps.render_admission;
     let pack_ffmpeg = installed.ffmpeg();
@@ -3955,6 +4023,7 @@ async fn serve(
         pro_gpu_pack: Some(pro_gpu_status),
         runtime_epoch: u32::try_from(installed.epoch()).ok(),
         catalogue_epoch: None,
+        workload_rates: Default::default(),
     };
     let hardware_profile = crate::hardware_profile::probe_live(hw_context);
     let inventory = cancellable(
@@ -3969,8 +4038,9 @@ async fn serve(
     let mut limits = inventory_concurrency(&inventory);
     // A question that fails changes nothing; the claims report a server in trouble.
     let latest_inventory = || async {
+        let refreshed = hardware_profile.clone().with_current_rates();
         worker
-            .model_inventory_v3(&source, &provider, Some(&hardware_profile))
+            .model_inventory_v3(&source, &provider, Some(&refreshed))
             .await
             .ok()
     };
@@ -4377,7 +4447,8 @@ async fn serve(
         let ready_profile = crate::hardware_profile::DesktopHardwareProfile {
             installed_engines: providers.clone(),
             ..hardware_profile.clone()
-        };
+        }
+        .with_current_rates();
         crate::hardware_profile::register_active_engines(
             providers.clone(),
             hardware_profile.runtime_epoch,
@@ -4466,6 +4537,7 @@ async fn serve(
         if worker.is_protocol_v3().await {
             let _ = worker.resume(Some(&model_keys), Some(&ready_profile)).await;
         }
+        let _flush_workload_rates = FlushWorkloadRatesOnDrop;
         let combined = paths.data.join("model-sets");
         let cancelled = progress.cancelled.clone();
         let cache = tauri::async_runtime::spawn_blocking(move || {
@@ -4720,6 +4792,7 @@ async fn serve(
                 }
                 Ok(false) => {
                     let (stop_reason, restart_models) = watch.finish().await;
+                    crate::workload_rates::flush();
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         let _ = predictor.stop();
                         drop(predictor);
@@ -4736,6 +4809,7 @@ async fn serve(
                 }
                 Err(code) => {
                     let (stop_reason, restart_models) = watch.finish().await;
+                    crate::workload_rates::flush();
                     let (exit_report, failed_lane) =
                         tauri::async_runtime::spawn_blocking(move || {
                             let exit_report = predictor.exit_report();
@@ -4866,6 +4940,7 @@ async fn serve(
                 // unclaimed window), while staying immediately interruptible on cancel or pause.
                 let mut resume_cancel = watch.cancel_rx.clone();
                 let mut resume_pause = watch.pause_rx.clone();
+                let resume_profile = ready_profile.clone().with_current_rates();
                 tokio::select! {
                     biased;
                     _ = wait_watch_true(&mut resume_cancel) => {
@@ -4874,7 +4949,7 @@ async fn serve(
                     _ = wait_watch_true(&mut resume_pause) => {
                         resume_interrupted = true;
                     }
-                    _ = worker.resume(Some(&wave_keys), Some(&ready_profile)) => {}
+                    _ = worker.resume(Some(&wave_keys), Some(&resume_profile)) => {}
                 }
             }
             let completed_before = progress.completed_tasks();
@@ -4973,6 +5048,7 @@ async fn serve(
                     .await
             };
             let (stop_reason, restart_models) = watch.finish().await;
+            crate::workload_rates::flush();
             let turn_ended = predictor.turn_ended();
             let (exit_report, failed_lane, in_hand_at_crash) =
                 tauri::async_runtime::spawn_blocking(move || {
@@ -5220,7 +5296,7 @@ async fn serve(
                 // refusal the server clears by itself starts this model again, not the others.
                 let mut rejected = 0u32;
                 let mut carry_tried = false;
-                let (qualified, accepted) = 'attempt: loop {
+                let (qualified, accepted, newly_qualified) = 'attempt: loop {
                     let cache = group_caches[group_caches.len() - 1].clone();
                     check_cancel(&progress.cancelled)?;
                     wait_for_capacity(&progress, || worker.maintain_session()).await?;
@@ -5283,7 +5359,7 @@ async fn serve(
                     // Tested here before, with this runtime: carried on, not tested again.
                     if !std::mem::replace(&mut carry_tried, true) {
                         let manifest = installed.runtime(profile.provider())?.manifest_sha256();
-                        if let Some(carried) = carried_qualification(
+                        if let Some((carried_qualified, carried_accepted)) = carried_qualification(
                             &worker,
                             &paths,
                             profile,
@@ -5292,7 +5368,7 @@ async fn serve(
                         )
                         .await?
                         {
-                            break carried;
+                            break (carried_qualified, carried_accepted, false);
                         }
                     }
                     let challenge = match cancellable(
@@ -5399,7 +5475,7 @@ async fn serve(
                         Err(code) if code == "worker_setup_cancelled" => return Err(code),
                         Err(code) => refused!(code),
                     };
-                    break (qualified, accepted);
+                    break (qualified, accepted, true);
                 };
                 check_cancel(&progress.cancelled)?;
                 if let Err(code) = installed.runtime(profile.provider()).and_then(|runtime| {
@@ -5415,6 +5491,13 @@ async fn serve(
                     eprintln!("worker_qualification_evidence_failed: {code}");
                 }
                 keep_qualification(&paths, profile, accepted.id(), &qualified);
+                if newly_qualified {
+                    crate::workload_rates::record_qualification(
+                        profile.model_key(),
+                        qualified.report(),
+                        is_clip_text_profile(profile),
+                    );
+                }
                 group_prepared.push((qualified, accepted));
             }
             // FD-56: an accelerated provider keeps a workload only where it measured faster than
@@ -5657,6 +5740,7 @@ async fn serve(
             // Signalled to make the step in hand give its lease back before it is dropped.
             let (stop, mut cancel) = tokio::sync::watch::channel(false);
             let clock = WakeClock::new();
+            let _flush_workload_rates = FlushWorkloadRatesOnDrop;
             loop {
                 worker.maintain_session().await?;
                 let resources =
@@ -5994,6 +6078,7 @@ async fn serve(
                     }
                     completed
                 };
+                crate::workload_rates::flush();
                 if let Some((checked, allowed)) = latest_limits.into_inner().unwrap() {
                     (models_checked, limits) = (checked, allowed);
                 }
@@ -8547,6 +8632,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: Default::default(),
             reported_at: String::new(),
             nvidia_card: None,
         };
@@ -9630,6 +9716,7 @@ mod tests {
             hardware_encoders: vec![],
             runtime_epoch: None,
             catalogue_epoch: None,
+            workload_rates: Default::default(),
             reported_at: "2026-12-18T00:00:00Z".into(),
             nvidia_card: None,
         };
@@ -9757,6 +9844,109 @@ mod tests {
         assert!(regrant.lock().unwrap().0.is_none());
         let (reason, restart) = watch.finish().await;
         assert!(reason.is_none() && !restart);
+    }
+
+    #[tokio::test]
+    async fn ready_offer_again_returns_sent_snapshot_and_delivery_status() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let first_key = format!("readytest:{}", uuid::Uuid::new_v4().simple());
+        let mid_flight_key = format!("readytest:{}", uuid::Uuid::new_v4().simple());
+        crate::workload_rates::record_qualification(
+            &first_key,
+            &serde_json::json!({ "warmMilliseconds": 500.0 }),
+            true,
+        );
+
+        // Case 1: Accepted response returns the exact snapshot sent before the request, even when
+        // another measurement arrives while the HTTP request is in flight.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (received_tx, received_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut chunk = [0u8; 4096];
+            while !request.contains("hardwareProfile") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0);
+                request.push_str(&String::from_utf8_lossy(&chunk[..read]));
+            }
+            received_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let reply = r#"{"accepted":true,"modelKeys":["clip:a"]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            request
+        });
+
+        let hardware = crate::hardware_profile::probe_live(
+            crate::hardware_profile::HardwareContext::default(),
+        );
+        let offer = ReadyOffer {
+            model_keys: vec!["clip:a".into()],
+            providers: vec!["CPUExecutionProvider".into()],
+            hardware: Some(hardware),
+            regrant: Default::default(),
+        };
+        let worker =
+            crate::ml_transport::WorkerTransport::test_direct(&format!("http://{addr}/"), true)
+                .with_protocol_v3(true);
+
+        let mid_key_clone = mid_flight_key.clone();
+        let mutator = tokio::task::spawn_blocking(move || {
+            received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            crate::workload_rates::record_qualification(
+                &mid_key_clone,
+                &serde_json::json!({ "warmMilliseconds": 250.0 }),
+                true,
+            );
+            release_tx.send(()).unwrap();
+        });
+
+        let (sent_rates, delivered) = offer.again(&worker).await;
+        mutator.await.unwrap();
+        let request = server.join().unwrap();
+        assert!(delivered);
+        let sent = sent_rates.expect("v3 hardware offer must report the sent rates snapshot");
+        assert_eq!(sent.get(&first_key), Some(&7_200));
+        assert!(
+            !sent.contains_key(&mid_flight_key),
+            "sent snapshot must reflect what went over the wire, not rates added mid-flight"
+        );
+        assert!(request.contains(&first_key));
+        assert!(!request.contains(&mid_flight_key));
+
+        // Case 2: Refused response reports delivered = false so callers do not advance baseline.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reject_server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut chunk = [0u8; 4096];
+            let _ = stream.read(&mut chunk);
+            let reply = r#"{"accepted":false}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        });
+        let worker =
+            crate::ml_transport::WorkerTransport::test_direct(&format!("http://{addr}/"), true)
+                .with_protocol_v3(true);
+        let (sent_rates, delivered) = offer.again(&worker).await;
+        reject_server.join().unwrap();
+        assert!(!delivered);
+        assert!(sent_rates
+            .expect("snapshot should still be returned on attempted v3 send")
+            .contains_key(&mid_flight_key));
     }
 
     fn server_limits() -> Arc<Mutex<ServerLimits>> {
