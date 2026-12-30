@@ -81,6 +81,7 @@
     "allow-explorer-import-shortcut",
     "allow-approve-photo-folder",
     "allow-list-photo-import-albums",
+    "allow-create-photo-import-album",
     "allow-photo-source-status",
     "allow-revoke-photo-source",
     "allow-photo-import-status",

@@ -290,6 +290,10 @@ const messages: Record<string, string> = {
   source_album_selection_invalid: 'Choose an album from your current library.',
   source_album_response_invalid: 'Your library could not confirm the album operation. Retry when it is available.',
   source_album_attachment_failed: 'Your library did not add this photo to the album. The verified copy stays in your library.',
+  source_album_name_empty: 'Enter a name for the new album.',
+  source_album_name_invalid: 'Enter an album name up to 200 characters without control characters.',
+  source_album_create_permission_required: 'Your account does not have permission to create albums in this library.',
+  source_album_create_unavailable: 'Your server could not be reached to create the album. Check the connection and try again.',
   // ---- Manager: pairing, requests, backups and restores ----
   manager_already_paired: 'Disconnect the paired Manager before authorizing another installation.',
   manager_already_claimed: 'Manager is already configured. Retry with its existing password.',

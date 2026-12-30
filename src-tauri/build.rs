@@ -120,6 +120,7 @@ fn main() {
             "explorer_import_shortcut",
             "approve_photo_folder",
             "list_photo_import_albums",
+            "create_photo_import_album",
             "photo_source_status",
             "revoke_photo_source",
             "photo_import_status",

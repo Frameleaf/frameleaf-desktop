@@ -1284,6 +1284,7 @@ pub(crate) struct PopoverOverview {
     pub completed_tasks: u64,
     pub import_active: bool,
     pub main_window_open: bool,
+    pub folders: crate::folder_watch::PopoverFolders,
 }
 
 #[tauri::command]
@@ -1295,6 +1296,7 @@ pub(crate) async fn popover_overview(
     let saved = app.state::<crate::DesktopState>().0.lock().await.clone();
     let setup = app.state::<crate::worker_setup::WorkerSetup>().status();
     let activity = crate::window_close::activity(&app);
+    let folders = crate::folder_watch::popover_overview_folders(&app);
     let main_window_open = app
         .get_webview_window("main")
         .and_then(|w| w.is_visible().ok())
@@ -1324,6 +1326,7 @@ pub(crate) async fn popover_overview(
         completed_tasks: setup.completed_tasks,
         import_active: activity.import,
         main_window_open,
+        folders,
     })
 }
 

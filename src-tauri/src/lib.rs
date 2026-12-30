@@ -828,6 +828,11 @@ async fn sign_out(
     // It is removed even when the library's offline copies could not be cleared: that clear is
     // owed on its own and reported here.
     let local = {
+        let scope = saved
+            .as_ref()
+            .filter(|saved| !saved.server_id.is_empty())
+            .map(connection::photo_session_scope);
+        folder_watch::clear_timed_pause_for_scope(&app, scope.as_deref());
         let worker = credentials::delete("worker-session").is_ok();
         let approved = saved
             .as_ref()
@@ -1248,6 +1253,7 @@ pub fn run() {
             choose_photo_folder,
             approve_photo_folder,
             import_album::list_photo_import_albums,
+            import_album::create_photo_import_album,
             photo_source_status,
             revoke_photo_source,
             photo_import_status,

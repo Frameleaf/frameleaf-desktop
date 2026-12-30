@@ -250,7 +250,7 @@ fn current_entry(
     jobs: &SourceJobs,
     active: bool,
 ) -> Result<Option<Entry>, String> {
-    let Some(consent) = credentials::load::<Consent>(jobs.credential)? else {
+    let Some(consent) = credentials::load::<Consent>(jobs.credential())? else {
         return Ok(None);
     };
     if !consent.registered {
@@ -267,7 +267,7 @@ fn current_entry(
     } else {
         snapshot(&journal, saved, &consent, identity)?
     };
-    let kind = Kind::for_consent(jobs.credential, &consent);
+    let kind = Kind::for_consent(jobs.credential(), &consent);
     Ok(run.map(|(manifest, cursor)| Entry::from_run(kind, &manifest, &cursor, active)))
 }
 
@@ -328,8 +328,8 @@ pub(crate) async fn photo_import_history(
         });
     let drops = app.state::<crate::drop_import::DropImport>();
     let mut every = crate::folder_watch::all(&app);
-    every.push(&drops.jobs);
-    for jobs in every {
+    every.push(drops.jobs.clone());
+    for jobs in &every {
         // A source may be changing while the worker checkpoints. Preserve the archive and the
         // other source if the current pair of signed files cannot be read as one run.
         if let Ok(Some(entry)) = current_entry(&base, saved, &identity, jobs, running(jobs).await) {
@@ -356,13 +356,13 @@ pub(crate) async fn retry_photo_import(
     let identity = credentials::identity()?;
     let drops = app.state::<crate::drop_import::DropImport>();
     let candidates = if kind == Kind::Drop {
-        vec![&drops.jobs]
+        vec![drops.jobs.clone()]
     } else {
         crate::folder_watch::all(&app)
     };
     // The folder job whose current run this is; every watched folder has its own.
     let mut found = None;
-    for jobs in candidates {
+    for jobs in &candidates {
         if current_entry(&base, saved, &identity, jobs, false)
             .ok()
             .flatten()

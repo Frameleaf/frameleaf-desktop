@@ -13,14 +13,17 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-/// Approvals for the watched folders after the first.
-/// ponytail: eight folders in all under fixed credential names; add names if people need more.
+/// Prefix for watched-folder approval slots (`photo-folder-watch-2`, `-3`, ...).
+pub(crate) const WATCH_SLOT_PREFIX: &str = "photo-folder-watch-";
+/// Legacy watched-folder approval slots kept for backwards compatibility with existing installs.
+/// New folders beyond these allocate `photo-folder-watch-9`, `-10`, ... tracked in the slot index.
 pub(crate) const SLOTS: [&str; 7] = [
     "photo-folder-watch-2",
     "photo-folder-watch-3",
@@ -31,19 +34,280 @@ pub(crate) const SLOTS: [&str; 7] = [
     "photo-folder-watch-8",
 ];
 const OPTIONS: &str = "folder-options.json";
-const HOUR_MS: u64 = 3_600_000;
+const TIMED_PAUSE: &str = "folder-timed-pause.json";
+const HOUR_SECS: u64 = 3_600;
+
+/// Extracts the numeric suffix (`>= 2`) of a canonical watched-folder slot name.
+pub(crate) fn slot_number(name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix(WATCH_SLOT_PREFIX)?;
+    let number: u32 = suffix.parse().ok()?;
+    (number >= 2 && format!("{WATCH_SLOT_PREFIX}{number}") == name).then_some(number)
+}
+
+pub(crate) fn is_watch_slot(name: &str) -> bool {
+    slot_number(name).is_some()
+}
+
+fn is_valid_folder_slot(name: &str) -> bool {
+    name == source_consent::CREDENTIAL || is_watch_slot(name)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Durable record of "Pause for 1 Hour", persisted atomically so restarts keep the schedule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TimedPause {
+    /// Unix timestamp in seconds when the paused folders should resume.
+    pub resume_at: u64,
+    /// Library scope (`connection::photo_session_scope(saved)`) this pause belongs to.
+    pub scope: String,
+    /// Watched-folder slots paused by this timed pause.
+    pub slots: Vec<String>,
+}
+
+#[derive(Default)]
+struct TimedState {
+    seq: u64,
+    active: Option<(u64, TimedPause)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressUnit {
+    Bytes,
+    Items,
+}
+
+#[derive(Clone, Debug)]
+struct EtaTracker {
+    unit: ProgressUnit,
+    total: u64,
+    started_ms: u64,
+    start_done: u64,
+    last_sample_ms: u64,
+    last_done: u64,
+    ema_rate: Option<f64>,
+}
+
+const ETA_MIN_ELAPSED_SECS: f64 = 3.0;
+const ETA_MIN_ITEMS_PROGRESSED: u64 = 2;
+const ETA_MIN_BYTES_PROGRESSED: u64 = 256 * 1024;
+const ETA_MIN_SAMPLE_DT_SECS: f64 = 0.5;
+const ETA_MAX_SECS: u64 = 7 * 86_400;
+const ETA_STALL_TIMEOUT_MS: u64 = 120_000;
+const ETA_EMA_ALPHA: f64 = 0.3;
+
+impl EtaTracker {
+    fn new(unit: ProgressUnit, done: u64, total: u64, now_ms: u64) -> Self {
+        Self {
+            unit,
+            total,
+            started_ms: now_ms,
+            start_done: done,
+            last_sample_ms: now_ms,
+            last_done: done,
+            ema_rate: None,
+        }
+    }
+
+    /// Updates smoothed throughput and returns estimated seconds remaining once enough data exists.
+    fn update(&mut self, unit: ProgressUnit, done: u64, total: u64, now_ms: u64) -> Option<u64> {
+        if total == 0 || done >= total {
+            *self = Self::new(unit, done, total, now_ms);
+            return None;
+        }
+        if unit != self.unit
+            || total != self.total
+            || done < self.last_done
+            || now_ms < self.started_ms
+        {
+            *self = Self::new(unit, done, total, now_ms);
+            return None;
+        }
+        if done > self.last_done {
+            let dt = now_ms.saturating_sub(self.last_sample_ms) as f64 / 1000.0;
+            if dt >= ETA_MIN_SAMPLE_DT_SECS {
+                let inst_rate = (done - self.last_done) as f64 / dt;
+                if inst_rate.is_finite() && inst_rate > 0.0 {
+                    self.ema_rate = Some(match self.ema_rate {
+                        Some(prev) => ETA_EMA_ALPHA * inst_rate + (1.0 - ETA_EMA_ALPHA) * prev,
+                        None => inst_rate,
+                    });
+                    self.last_sample_ms = now_ms;
+                    self.last_done = done;
+                }
+            }
+        }
+        if now_ms.saturating_sub(self.last_sample_ms) > ETA_STALL_TIMEOUT_MS {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(self.started_ms) as f64 / 1000.0;
+        let progressed = done.saturating_sub(self.start_done);
+        let enough = match unit {
+            ProgressUnit::Items => {
+                progressed >= ETA_MIN_ITEMS_PROGRESSED
+                    || (progressed >= 1 && elapsed >= 5.0 && total.saturating_sub(done) <= 5)
+            }
+            ProgressUnit::Bytes => {
+                progressed >= ETA_MIN_BYTES_PROGRESSED || (progressed > 0 && elapsed >= 5.0)
+            }
+        };
+        if elapsed < ETA_MIN_ELAPSED_SECS || !enough {
+            return None;
+        }
+        let avg_rate = progressed as f64 / elapsed;
+        let rate = match self.ema_rate {
+            Some(ema) if ema.is_finite() && ema > 0.0 => 0.5 * ema + 0.5 * avg_rate,
+            _ => avg_rate,
+        };
+        if !rate.is_finite() || rate <= 0.0 {
+            return None;
+        }
+        let remaining = total.saturating_sub(done);
+        let eta = (remaining as f64 / rate).round();
+        if !eta.is_finite() || eta > ETA_MAX_SECS as f64 {
+            return None;
+        }
+        Some((eta as u64).max(1))
+    }
+}
+
+fn eta_progress(view: &ImportView) -> Option<(ProgressUnit, u64, u64)> {
+    if let Some(overall) = &view.overall {
+        if overall.total_bytes > 0 {
+            return Some((
+                ProgressUnit::Bytes,
+                overall.completed_bytes,
+                overall.total_bytes.max(overall.completed_bytes),
+            ));
+        }
+        if overall.total > 0 {
+            return Some((
+                ProgressUnit::Items,
+                overall.completed,
+                overall.total.max(overall.completed),
+            ));
+        }
+    }
+    if view.logical_bytes > 0 && (view.completed == 0 || view.completed_bytes > 0) {
+        return Some((
+            ProgressUnit::Bytes,
+            view.completed_bytes,
+            view.logical_bytes.max(view.completed_bytes),
+        ));
+    }
+    if view.total > 0 {
+        return Some((
+            ProgressUnit::Items,
+            view.completed as u64,
+            view.total as u64,
+        ));
+    }
+    None
+}
+
+/// Formats an estimated time left for uploading folder rows and the popover.
+pub(crate) fn format_eta(seconds: u64) -> String {
+    if seconds < 60 {
+        return "< 1 min left".into();
+    }
+    let total_minutes = (seconds + 30) / 60;
+    if total_minutes < 60 {
+        return format!("~{total_minutes} min left");
+    }
+    if total_minutes < 24 * 60 {
+        let hours = total_minutes / 60;
+        let minutes = total_minutes % 60;
+        let unit = if hours == 1 { "hr" } else { "hrs" };
+        return if minutes == 0 {
+            format!("~{hours} {unit} left")
+        } else {
+            format!("~{hours} {unit} {minutes} min left")
+        };
+    }
+    let days = (seconds + 43_200) / 86_400;
+    if days <= 1 {
+        "~1 day left".into()
+    } else {
+        format!("~{days} days left")
+    }
+}
+
+/// Formats remaining time on a timed "Pause for 1 Hour".
+pub(crate) fn format_pause_remaining(seconds: u64) -> String {
+    if seconds < 60 {
+        return "< 1 min".into();
+    }
+    let minutes = (seconds + 30) / 60;
+    if minutes < 60 {
+        return format!("{minutes} min");
+    }
+    let hours = minutes / 60;
+    let rem = minutes % 60;
+    let unit = if hours == 1 { "hr" } else { "hrs" };
+    if rem == 0 {
+        format!("{hours} {unit}")
+    } else {
+        format!("{hours} {unit} {rem} min")
+    }
+}
 
 pub(crate) struct FolderWatches {
-    jobs: Vec<SourceJobs>,
+    jobs: Mutex<BTreeMap<String, SourceJobs>>,
     /// What each watched folder is, so progress updates never read the credential store.
     known: Mutex<Vec<Known>>,
     /// Folders "Pause for 1 Hour" paused, the library scope they belong to, and when they resume.
-    timed: Mutex<Option<(u64, String, Vec<&'static str>)>>,
+    timed: Mutex<TimedState>,
+    /// Wakes sleeping timed-pause tasks whenever the timer is replaced or cleared.
+    timed_notify: tokio::sync::Notify,
+    /// Per-source upload throughput trackers for smoothed time-left estimates.
+    etas: Mutex<BTreeMap<String, EtaTracker>>,
 }
 impl FolderWatches {
+    fn jobs_snapshot(&self) -> Vec<SourceJobs> {
+        let mut entries: Vec<(u32, SourceJobs)> = self
+            .jobs
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .map(|(slot, job)| (slot_number(slot).unwrap_or(u32::MAX), job.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.sort_by_key(|(number, _)| *number);
+        entries.into_iter().map(|(_, job)| job).collect()
+    }
+
+    fn ensure_job(&self, slot: &str) -> Result<SourceJobs, String> {
+        if !is_watch_slot(slot) {
+            return Err("source_control_invalid".into());
+        }
+        let mut jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| "source_status_unavailable".to_string())?;
+        Ok(jobs
+            .entry(slot.to_owned())
+            .or_insert_with(|| SourceJobs::with_credential(slot.to_owned()))
+            .clone())
+    }
+
+    fn remove_job(&self, slot: &str) {
+        if SLOTS.contains(&slot) {
+            return;
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(slot);
+        }
+    }
+
     pub(crate) fn live(&self) -> Option<ImportView> {
         let mut fallback = None;
-        for job in &self.jobs {
+        for job in self.jobs_snapshot() {
             if let Some(view) = job.live() {
                 if view.upload_remaining.is_some() {
                     return Some(view);
@@ -58,20 +322,23 @@ impl FolderWatches {
 }
 impl Default for FolderWatches {
     fn default() -> Self {
+        let jobs = SLOTS
+            .iter()
+            .map(|slot| ((*slot).to_owned(), SourceJobs::with_credential(*slot)))
+            .collect();
         Self {
-            jobs: SLOTS
-                .iter()
-                .map(|slot| SourceJobs::with_credential(slot))
-                .collect(),
+            jobs: Mutex::new(jobs),
             known: Default::default(),
             timed: Default::default(),
+            timed_notify: tokio::sync::Notify::new(),
+            etas: Default::default(),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Known {
-    slot: &'static str,
+    slot: String,
     id: String,
     name: String,
     path: String,
@@ -109,7 +376,7 @@ pub(crate) enum Reason {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WatchedFolder {
-    slot: &'static str,
+    slot: String,
     id: String,
     name: String,
     path: String,
@@ -122,6 +389,47 @@ pub(crate) struct WatchedFolder {
     files: Option<u64>,
     /// The upload in progress, or the last status.
     view: Option<ImportView>,
+    /// Estimated seconds remaining for an uploading folder once enough progress is measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eta_seconds: Option<u64>,
+    /// Formatted time-left string (e.g. `~2 min left`, `< 1 min left`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eta_text: Option<String>,
+    /// Unix timestamp in seconds when a timed pause on this folder will resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused_until: Option<u64>,
+}
+
+/// Active watched-folder row rendered in the menu-bar / tray companion popover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PopoverFolderRow {
+    pub slot: String,
+    pub name: String,
+    pub status: Status,
+    pub reason: Option<Reason>,
+    pub completed: u64,
+    pub total: u64,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub eta_seconds: Option<u64>,
+    pub eta_text: Option<String>,
+}
+
+/// Watched-folder summary embedded in `popover_overview`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PopoverFolders {
+    pub title: String,
+    pub sub: String,
+    pub tone: String,
+    pub total_count: usize,
+    pub uploading_count: usize,
+    pub needs_you_count: usize,
+    pub all_paused: bool,
+    pub timed_pause_remaining_secs: Option<u64>,
+    pub rows: Vec<PopoverFolderRow>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +569,7 @@ fn folders(known: &[Known], live: impl Fn(&Known) -> Option<ImportView>) -> Vec<
             };
             let (status, reason) = classify(known, view.as_ref(), exists);
             WatchedFolder {
-                slot: known.slot,
+                slot: known.slot.clone(),
                 id: known.id.clone(),
                 name: known.name.clone(),
                 path: known.path.clone(),
@@ -273,6 +581,9 @@ fn folders(known: &[Known], live: impl Fn(&Known) -> Option<ImportView>) -> Vec<
                     .flatten(),
                 files: known.files,
                 view,
+                eta_seconds: None,
+                eta_text: None,
+                paused_until: None,
             }
         })
         .collect();
@@ -363,7 +674,30 @@ fn progress(view: &ImportView) -> (u64, u64) {
     }
 }
 
+/// Bytes done and in all for an upload, when known.
+fn progress_bytes(view: &ImportView) -> (u64, u64) {
+    match &view.overall {
+        Some(overall) if overall.total_bytes > 0 => (
+            overall.completed_bytes,
+            overall.total_bytes.max(overall.completed_bytes),
+        ),
+        _ if view.logical_bytes > 0 => (
+            view.completed_bytes,
+            view.logical_bytes.max(view.completed_bytes),
+        ),
+        _ => (0, 0),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn summary(folders: &[WatchedFolder]) -> Summary {
+    summary_with_pause(folders, None)
+}
+
+pub(crate) fn summary_with_pause(
+    folders: &[WatchedFolder],
+    timed_pause_remaining_secs: Option<u64>,
+) -> Summary {
     let lines = folders
         .iter()
         .map(|folder| format!("{} — {}", folder.name, pill(folder)))
@@ -398,10 +732,14 @@ pub(crate) fn summary(folders: &[WatchedFolder]) -> Summary {
     {
         let (done, total) = folder.view.as_ref().map(progress).unwrap_or_default();
         let percent = (done * 100).checked_div(total).unwrap_or(0);
+        let sub = match folder.eta_text.as_deref() {
+            Some(eta) => format!("{} · {percent}% done · {eta}", folder.name),
+            None => format!("{} · {percent}% done", folder.name),
+        };
         (
             Tone::Busy,
             format!("Uploading {} of {}", thousands(done), thousands(total)),
-            format!("{} · {percent}% done", folder.name),
+            sub,
         )
     } else if folders
         .iter()
@@ -431,11 +769,11 @@ pub(crate) fn summary(folders: &[WatchedFolder]) -> Summary {
             "New photos are noted and upload when this computer is plugged in".to_string(),
         )
     } else if all_paused {
-        (
-            Tone::Quiet,
-            "Backing up is paused".to_string(),
-            "New photos are noted and wait until you resume".to_string(),
-        )
+        let sub = match timed_pause_remaining_secs.filter(|&secs| secs > 0) {
+            Some(secs) => format!("Resumes in {}", format_pause_remaining(secs)),
+            None => "New photos are noted and wait until you resume".to_string(),
+        };
+        (Tone::Quiet, "Backing up is paused".to_string(), sub)
     } else {
         let watched = folders.len() - count(Status::Paused);
         let sub = match watched {
@@ -455,31 +793,321 @@ pub(crate) fn summary(folders: &[WatchedFolder]) -> Summary {
     }
 }
 
+pub(crate) fn build_popover_folders(
+    list: &[WatchedFolder],
+    timed_pause_remaining_secs: Option<u64>,
+) -> PopoverFolders {
+    let sum = summary_with_pause(list, timed_pause_remaining_secs);
+    let tone = match sum.tone {
+        Tone::Clear => "clear",
+        Tone::Busy => "busy",
+        Tone::Quiet => "quiet",
+        Tone::Bad => "bad",
+    }
+    .to_owned();
+    let uploading_count = list
+        .iter()
+        .filter(|folder| folder.status == Status::Uploading)
+        .count();
+    let needs_you_count = list
+        .iter()
+        .filter(|folder| folder.status == Status::NeedsYou)
+        .count();
+    let rows = list
+        .iter()
+        .map(|folder| {
+            let (completed, total) = folder.view.as_ref().map(progress).unwrap_or_default();
+            let (completed_bytes, total_bytes) =
+                folder.view.as_ref().map(progress_bytes).unwrap_or_default();
+            let percent = (completed * 100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100) as u8;
+            PopoverFolderRow {
+                slot: folder.slot.clone(),
+                name: folder.name.clone(),
+                status: folder.status,
+                reason: folder.reason,
+                completed,
+                total,
+                completed_bytes,
+                total_bytes,
+                percent,
+                eta_seconds: folder.eta_seconds,
+                eta_text: folder.eta_text.clone(),
+            }
+        })
+        .collect();
+    PopoverFolders {
+        title: sum.title,
+        sub: sum.sub,
+        tone,
+        total_count: list.len(),
+        uploading_count,
+        needs_you_count,
+        all_paused: sum.all_paused,
+        timed_pause_remaining_secs: timed_pause_remaining_secs.filter(|&secs| secs > 0),
+        rows,
+    }
+}
+
+pub(crate) fn popover_overview_folders(app: &AppHandle) -> PopoverFolders {
+    let list = current(app);
+    build_popover_folders(&list, timed_pause_remaining_secs(app))
+}
+
+// ------------------------------------------------------------------------------- timed pause
+
+fn save_timed_pause(base: &Path, record: &TimedPause) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(base).map_err(|_| "folder_options_unavailable")?;
+    let bytes = serde_json::to_vec(record).map_err(|_| "folder_options_unavailable")?;
+    let path = base.join(TIMED_PAUSE);
+    let tmp = base.join(format!(".{TIMED_PAUSE}.tmp.{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| "folder_options_unavailable")?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "folder_options_unavailable")?;
+        std::fs::rename(&tmp, &path).map_err(|_| "folder_options_unavailable")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn load_timed_pause(base: &Path) -> Option<TimedPause> {
+    let bytes = std::fs::read(base.join(TIMED_PAUSE)).ok()?;
+    let mut record: TimedPause = serde_json::from_slice(&bytes).ok()?;
+    if record.scope.is_empty()
+        || record.slots.is_empty()
+        || !record.slots.iter().all(|slot| is_valid_folder_slot(slot))
+    {
+        return None;
+    }
+    let mut unique = Vec::with_capacity(record.slots.len());
+    for slot in record.slots {
+        if !unique.contains(&slot) {
+            unique.push(slot);
+        }
+    }
+    record.slots = unique;
+    Some(record)
+}
+
+fn clear_timed_pause(base: &Path) {
+    let _ = std::fs::remove_file(base.join(TIMED_PAUSE));
+}
+
+fn clear_timed_pause_matching(base: &Path, scope: Option<&str>) {
+    match scope {
+        None => clear_timed_pause(base),
+        Some(expected) => match load_timed_pause(base) {
+            Some(record) if record.scope != expected => {}
+            _ => clear_timed_pause(base),
+        },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TimedPauseAction {
+    None,
+    OtherScope,
+    ResumeNow(Vec<String>),
+    ClearStale,
+    Schedule {
+        record: TimedPause,
+        remaining_secs: u64,
+    },
+}
+
+fn evaluate_timed_pause(
+    record: Option<TimedPause>,
+    scope: &str,
+    paused_slots: &[String],
+    now: u64,
+) -> TimedPauseAction {
+    let Some(mut record) = record else {
+        return TimedPauseAction::None;
+    };
+    if record.scope != scope {
+        return TimedPauseAction::OtherScope;
+    }
+    record.slots.retain(|slot| paused_slots.contains(slot));
+    if record.slots.is_empty() {
+        return TimedPauseAction::ClearStale;
+    }
+    if now >= record.resume_at {
+        TimedPauseAction::ResumeNow(record.slots)
+    } else {
+        let remaining_secs = record.resume_at - now;
+        TimedPauseAction::Schedule {
+            record,
+            remaining_secs,
+        }
+    }
+}
+
+fn active_timed_pause(app: &AppHandle) -> Option<TimedPause> {
+    let now = now_secs();
+    app.state::<FolderWatches>()
+        .timed
+        .lock()
+        .ok()
+        .and_then(|state| state.active.as_ref().map(|(_, record)| record.clone()))
+        .filter(|record| !record.slots.is_empty() && record.resume_at > now)
+}
+
+pub(crate) fn timed_pause_remaining_secs(app: &AppHandle) -> Option<u64> {
+    let now = now_secs();
+    active_timed_pause(app).map(|record| record.resume_at.saturating_sub(now))
+}
+
+/// Clears any in-memory and persisted timed pause matching `scope` (or any scope when `None`).
+pub(crate) fn clear_timed_pause_for_scope(app: &AppHandle, scope: Option<&str>) {
+    let watches = app.state::<FolderWatches>();
+    if let Ok(mut state) = watches.timed.lock() {
+        let should_clear = match (scope, state.active.as_ref()) {
+            (None, Some(_)) => true,
+            (Some(expected), Some((_, record))) => record.scope == expected,
+            _ => false,
+        };
+        if should_clear {
+            state.active = None;
+            watches.timed_notify.notify_waiters();
+        }
+    }
+    if let Ok(base) = crate::import_base(app) {
+        clear_timed_pause_matching(&base, scope);
+    }
+}
+
+fn schedule_timed_resume(app: &AppHandle, record: TimedPause) {
+    let watches = app.state::<FolderWatches>();
+    let seq = {
+        let Ok(mut state) = watches.timed.lock() else {
+            return;
+        };
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|(_, existing)| existing == &record)
+        {
+            return;
+        }
+        state.seq = state.seq.wrapping_add(1);
+        let seq = state.seq;
+        state.active = Some((seq, record.clone()));
+        seq
+    };
+    watches.timed_notify.notify_waiters();
+
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let remaining = record.resume_at.saturating_sub(now_secs());
+            if remaining == 0 {
+                break;
+            }
+            let wait = Duration::from_secs(remaining.min(60));
+            let watches = app.state::<FolderWatches>();
+            let notified = watches.timed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !watches
+                .timed
+                .lock()
+                .is_ok_and(|state| state.active.as_ref().is_some_and(|(id, _)| *id == seq))
+            {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+            if !watches
+                .timed
+                .lock()
+                .is_ok_and(|state| state.active.as_ref().is_some_and(|(id, _)| *id == seq))
+            {
+                return;
+            }
+        }
+        let taken = {
+            let watches = app.state::<FolderWatches>();
+            let Ok(mut state) = watches.timed.lock() else {
+                return;
+            };
+            match state.active.take() {
+                Some((id, current)) if id == seq => current,
+                other => {
+                    state.active = other;
+                    return;
+                }
+            }
+        };
+        let desktop = app.state::<DesktopState>();
+        let current = desktop.0.lock().await;
+        if let Some(saved) = current.as_ref() {
+            if crate::connection::photo_session_scope(saved) == taken.scope {
+                if let Ok(base) = crate::import_base(&app) {
+                    clear_timed_pause_matching(&base, Some(&taken.scope));
+                }
+                resume_every(&app, saved, Some(&taken.slots)).await;
+                let _ = reload(&app, saved);
+            }
+        }
+        drop(current);
+        changed(&app);
+    });
+}
+
 // ------------------------------------------------------------------------------- jobs
 
 /// Every folder job: the first (which may also be a one-time copy) and the watched folders.
-pub(crate) fn all(app: &AppHandle) -> Vec<&SourceJobs> {
-    let mut all = vec![app.state::<SourceJobs>().inner()];
-    all.extend(app.state::<FolderWatches>().inner().jobs.iter());
+pub(crate) fn all(app: &AppHandle) -> Vec<SourceJobs> {
+    let watches = app.state::<FolderWatches>();
+    if let Ok(slots) = credentials::watch_slots() {
+        for slot in slots {
+            let _ = watches.ensure_job(&slot);
+        }
+    }
+    let mut all = vec![app.state::<SourceJobs>().inner().clone()];
+    all.extend(watches.jobs_snapshot());
     all
 }
 
-fn job<'a>(app: &'a AppHandle, slot: &str) -> Result<&'a SourceJobs, String> {
-    all(app)
-        .into_iter()
-        .find(|job| job.credential() == slot)
-        .ok_or_else(|| "source_control_invalid".into())
+fn job(app: &AppHandle, slot: &str) -> Result<SourceJobs, String> {
+    if slot == source_consent::CREDENTIAL {
+        return Ok(app.state::<SourceJobs>().inner().clone());
+    }
+    app.state::<FolderWatches>().ensure_job(slot)
 }
 
 /// Stops the watched folders after the first (the first is stopped where it always was).
-/// `keep_pause`: Pause for 1 Hour goes on, for the same sign-in at another address.
+/// `keep_pause`: Pause for 1 Hour goes on in memory, for the same sign-in at another address.
+/// The persisted timed pause file on disk is kept across stops/restarts and cleared only on
+/// explicit Resume All, Pause All (indefinite), sign-out, or scope removal.
 pub(crate) async fn stop_watches(app: &AppHandle, keep_pause: bool) {
+    let watches = app.state::<FolderWatches>();
     if !keep_pause {
-        if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
-            *timed = None;
+        if let Ok(mut state) = watches.timed.lock() {
+            if state.active.take().is_some() {
+                watches.timed_notify.notify_waiters();
+            }
         }
     }
-    for job in &app.state::<FolderWatches>().jobs {
+    if let Ok(mut etas) = watches.etas.lock() {
+        etas.clear();
+    }
+    for job in watches.jobs_snapshot() {
         job.stop().await;
     }
 }
@@ -487,17 +1115,21 @@ pub(crate) async fn park_watches(app: &AppHandle) {
     // Keep `timed` intact across `park_watches`: it is already bound to `photo_session_scope`
     // so it cannot resume a different library, while preserving "Pause for 1 Hour" if library
     // activation fails and rolls back.
-    for job in &app.state::<FolderWatches>().jobs {
+    let watches = app.state::<FolderWatches>();
+    for job in watches.jobs_snapshot() {
         job.park().await;
     }
-    if let Ok(mut known) = app.state::<FolderWatches>().known.lock() {
+    if let Ok(mut known) = watches.known.lock() {
         known.clear();
+    }
+    if let Ok(mut etas) = watches.etas.lock() {
+        etas.clear();
     }
     changed(app);
 }
 /// A watched folder after the first is watching or uploading.
 pub(crate) fn watches_active(app: &AppHandle) -> (bool, bool) {
-    let jobs = &app.state::<FolderWatches>().jobs;
+    let jobs = app.state::<FolderWatches>().jobs_snapshot();
     (
         jobs.iter().any(SourceJobs::watching),
         jobs.iter().any(SourceJobs::copying),
@@ -508,10 +1140,55 @@ fn load(slot: &str) -> Result<Option<Consent>, String> {
     credentials::load::<Consent>(slot)
 }
 
+fn allocate_watch_slot_with<T>(
+    existing_slots: &[String],
+    mut load_slot: impl FnMut(&str) -> Result<Option<T>, String>,
+) -> Result<String, String> {
+    const MAX_UNREADABLE_PROBES: u32 = 32;
+    // A corrupted record (`credential_record_invalid`) is never overwritten; reuse freed slots
+    // before growing. Any store-wide failure (locked/unavailable) aborts immediately.
+    for slot in existing_slots {
+        match load_slot(slot) {
+            Ok(None) => return Ok(slot.clone()),
+            Ok(Some(_)) => {}
+            Err(code) if code == "credential_record_invalid" => {}
+            Err(code) => return Err(code),
+        }
+    }
+    let mut next = existing_slots
+        .iter()
+        .filter_map(|slot| slot_number(slot))
+        .max()
+        .unwrap_or(8)
+        .max(8);
+    let mut unreadable = 0u32;
+    loop {
+        next = next.checked_add(1).ok_or("credential_store_unavailable")?;
+        let candidate = format!("{WATCH_SLOT_PREFIX}{next}");
+        match load_slot(&candidate) {
+            Ok(None) => return Ok(candidate),
+            Ok(Some(_)) => {}
+            Err(code) if code == "credential_record_invalid" => {
+                unreadable += 1;
+                if unreadable >= MAX_UNREADABLE_PROBES {
+                    return Err(code);
+                }
+            }
+            Err(code) => return Err(code),
+        }
+    }
+}
+
 /// Reads every watched folder's approval once and keeps what the page and menu show.
 fn reload(app: &AppHandle, saved: &SavedConnection) -> Vec<Known> {
     let known = read_known(app, saved);
-    if let Ok(mut slot) = app.state::<FolderWatches>().known.lock() {
+    let watches = app.state::<FolderWatches>();
+    for folder in &known {
+        if folder.slot != source_consent::CREDENTIAL {
+            let _ = watches.ensure_job(&folder.slot);
+        }
+    }
+    if let Ok(mut slot) = watches.known.lock() {
         *slot = known.clone();
     }
     known
@@ -520,10 +1197,12 @@ fn reload(app: &AppHandle, saved: &SavedConnection) -> Vec<Known> {
 fn read_known(app: &AppHandle, saved: &SavedConnection) -> Vec<Known> {
     let identity = credentials::identity().ok();
     let base = crate::import_base(app).ok();
-    let known: Vec<Known> = std::iter::once(source_consent::CREDENTIAL)
-        .chain(SLOTS)
+    let watch_slots = credentials::watch_slots_for(saved)
+        .unwrap_or_else(|_| SLOTS.into_iter().map(str::to_owned).collect());
+    std::iter::once(source_consent::CREDENTIAL.to_owned())
+        .chain(watch_slots)
         .filter_map(|slot| {
-            let consent = load(slot).ok()??;
+            let consent = credentials::load_source::<Consent>(&slot, saved).ok()??;
             if !consent.watch || consent.require(saved, identity.as_ref()?).is_err() {
                 return None;
             }
@@ -541,23 +1220,54 @@ fn read_known(app: &AppHandle, saved: &SavedConnection) -> Vec<Known> {
                 registered: view.registered,
             })
         })
-        .collect();
-    known
+        .collect()
 }
 
 fn current(app: &AppHandle) -> Vec<WatchedFolder> {
-    let known = app
-        .state::<FolderWatches>()
+    let watches = app.state::<FolderWatches>();
+    let known = watches
         .known
         .lock()
         .map(|known| known.clone())
         .unwrap_or_default();
-    folders(&known, |known| {
-        job(app, known.slot)
+    let mut list = folders(&known, |known| {
+        job(app, &known.slot)
             .ok()?
             .live()
             .filter(|view| view.source_id == known.id)
-    })
+    });
+    let now_ms = crate::worker_control::now();
+    if let Ok(mut etas) = watches.etas.lock() {
+        let uploading_ids: std::collections::HashSet<&str> = list
+            .iter()
+            .filter(|folder| folder.status == Status::Uploading)
+            .map(|folder| folder.id.as_str())
+            .collect();
+        etas.retain(|id, _| uploading_ids.contains(id.as_str()));
+        for folder in list
+            .iter_mut()
+            .filter(|folder| folder.status == Status::Uploading)
+        {
+            if let Some((unit, done, total)) = folder.view.as_ref().and_then(eta_progress) {
+                let tracker = etas
+                    .entry(folder.id.clone())
+                    .or_insert_with(|| EtaTracker::new(unit, done, total, now_ms));
+                if let Some(secs) = tracker.update(unit, done, total, now_ms) {
+                    folder.eta_seconds = Some(secs);
+                    folder.eta_text = Some(format_eta(secs));
+                }
+            }
+        }
+    }
+    if let Some(timed) = active_timed_pause(app) {
+        for folder in list
+            .iter_mut()
+            .filter(|folder| folder.status == Status::Paused && timed.slots.contains(&folder.slot))
+        {
+            folder.paused_until = Some(timed.resume_at);
+        }
+    }
+    list
 }
 
 /// A folder's job published progress, or a folder changed: refresh the menu and the page.
@@ -569,21 +1279,65 @@ pub(crate) fn changed(app: &AppHandle) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let list = current(app);
-    crate::tray::set_folders(app, &summary(&list));
+    let remaining = timed_pause_remaining_secs(app);
+    crate::tray::set_folders(app, &summary_with_pause(&list, remaining));
     let _ = app.emit_to("main", "folder-watch", &list);
+    if app
+        .get_webview_window("popover")
+        .is_some_and(|window| window.is_visible().unwrap_or(false))
+    {
+        let _ = app.emit_to("popover", "folder-watch", ());
+    }
 }
 
-/// At sign-in and launch: start every watched folder that isn't paused.
+/// At sign-in, launch, or library switch: reconcile any persisted "Pause for 1 Hour" for this
+/// library and start every watched folder that isn't paused.
 pub(crate) async fn resume_all(app: &AppHandle, saved: &SavedConnection, checking: bool) {
-    let known = reload(app, saved);
+    let mut known = reload(app, saved);
     let Ok(base) = crate::import_base(app) else {
         return;
     };
+    let scope = crate::connection::photo_session_scope(saved);
+    let paused_slots: Vec<String> = known
+        .iter()
+        .filter(|folder| folder.paused)
+        .map(|folder| folder.slot.clone())
+        .collect();
+    match evaluate_timed_pause(load_timed_pause(&base), &scope, &paused_slots, now_secs()) {
+        TimedPauseAction::None => {}
+        TimedPauseAction::OtherScope => {
+            // Leave the other library's persisted pause intact on disk, but clear any stale
+            // in-memory timer belonging to a different scope.
+            let watches = app.state::<FolderWatches>();
+            if let Ok(mut state) = watches.timed.lock() {
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, record)| record.scope != scope)
+                {
+                    state.active = None;
+                    watches.timed_notify.notify_waiters();
+                }
+            };
+        }
+        TimedPauseAction::ClearStale => {
+            clear_timed_pause_for_scope(app, Some(&scope));
+        }
+        TimedPauseAction::ResumeNow(slots) => {
+            clear_timed_pause_for_scope(app, Some(&scope));
+            resume_every(app, saved, Some(&slots)).await;
+            known = reload(app, saved);
+        }
+        TimedPauseAction::Schedule { record, .. } => {
+            let _ = save_timed_pause(&base, &record);
+            schedule_timed_resume(app, record);
+        }
+    }
     for folder in known
         .iter()
         .filter(|folder| folder.registered && !folder.paused)
     {
-        let Ok(job) = job(app, folder.slot) else {
+        let Ok(job) = job(app, &folder.slot) else {
             continue;
         };
         if checking && (job.watching() || job.copying()) {
@@ -652,15 +1406,15 @@ async fn add(
     catalog: Option<source_consent::CatalogMarker>,
 ) -> Result<(String, Result<(), String>), String> {
     let identity = credentials::identity()?;
-    // A record that can't be read is never overwritten.
-    let slot = SLOTS
-        .into_iter()
-        .find(|slot| matches!(load(slot), Ok(None)))
-        .ok_or("folder_watch_limit")?;
+    let existing_slots = credentials::watch_slots_for(saved)?;
+    // A record that can't be read is never overwritten; reuse freed slots before growing.
+    let slot = allocate_watch_slot_with(&existing_slots, |candidate| {
+        credentials::load_source::<Consent>(candidate, saved)
+    })?;
     let destination = import_album::approve(saved, album).await?;
-    let existing_paths: Vec<String> = std::iter::once(source_consent::CREDENTIAL)
-        .chain(SLOTS)
-        .filter_map(|s| load(s).ok().flatten())
+    let existing_paths: Vec<String> = std::iter::once(source_consent::CREDENTIAL.to_owned())
+        .chain(existing_slots)
+        .filter_map(|s| credentials::load_source::<Consent>(&s, saved).ok().flatten())
         .filter(|consent| consent.watch && consent.require(saved, &identity).is_ok())
         .map(|consent| consent.view().path)
         .collect();
@@ -676,15 +1430,16 @@ async fn add(
             if existing_paths.iter().any(|path| path == &candidate) {
                 return Err("folder_already_watched".into());
             }
-            credentials::save(slot, value)
+            credentials::register_watch_slot(&slot)?;
+            credentials::save(&slot, value)
         },
     )?;
     consent.catalog = catalog;
     // Saved before registering: a server that can't be reached leaves a folder that says so.
     let registered = consent.register(saved, &identity).await;
-    credentials::save(slot, &consent)?;
+    credentials::save(&slot, &consent)?;
     if registered.is_ok() {
-        job(app, slot)?
+        job(app, &slot)?
             .start(app.clone(), crate::import_base(app)?, saved.clone())
             .await?;
     }
@@ -728,12 +1483,12 @@ pub(crate) async fn add_for_catalog(
     if let Some(known) = find(app, saved, path) {
         let mut registered = Ok(());
         if !known.registered {
-            let mut consent = load(known.slot)?.ok_or("source_approval_required")?;
+            let mut consent = load(&known.slot)?.ok_or("source_approval_required")?;
             registered = consent.register(saved, &credentials::identity()?).await;
             if registered.is_ok() {
-                credentials::save(known.slot, &consent)?;
+                credentials::save(&known.slot, &consent)?;
                 if !known.paused {
-                    job(app, known.slot)?
+                    job(app, &known.slot)?
                         .start(app.clone(), crate::import_base(app)?, saved.clone())
                         .await?;
                 }
@@ -807,11 +1562,35 @@ async fn pause(app: &AppHandle, saved: &SavedConnection, slot: &str) -> Result<(
 }
 
 fn forget_timed_slot(app: &AppHandle, slot: &str) {
-    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
-        if let Some((_, _, slots)) = timed.as_mut() {
-            slots.retain(|entry| *entry != slot);
-            if slots.is_empty() {
-                *timed = None;
+    let watches = app.state::<FolderWatches>();
+    let updated = {
+        let Ok(mut state) = watches.timed.lock() else {
+            return;
+        };
+        let Some((_, record)) = state.active.as_mut() else {
+            return;
+        };
+        let before = record.slots.len();
+        record.slots.retain(|entry| entry != slot);
+        if record.slots.len() == before {
+            return;
+        }
+        if record.slots.is_empty() {
+            let scope = record.scope.clone();
+            state.active = None;
+            watches.timed_notify.notify_waiters();
+            Err(scope)
+        } else {
+            Ok(record.clone())
+        }
+    };
+    if let Ok(base) = crate::import_base(app) {
+        match updated {
+            Ok(record) => {
+                let _ = save_timed_pause(&base, &record);
+            }
+            Err(scope) => {
+                clear_timed_pause_matching(&base, Some(&scope));
             }
         }
     }
@@ -852,9 +1631,11 @@ pub(crate) async fn remove_watched_folder(
         jobs.stop().await;
         let consent = load(&slot);
         if let Ok(base) = crate::import_base(&app) {
-            source_import::history::retire(&base, saved, jobs);
+            source_import::history::retire(&base, saved, &jobs);
         }
         credentials::delete(&slot)?;
+        let _ = credentials::unregister_watch_slot(&slot);
+        app.state::<FolderWatches>().remove_job(&slot);
         if slot == source_consent::CREDENTIAL {
             crate::tray::set_import_status(&app, None);
         }
@@ -912,13 +1693,13 @@ pub(crate) async fn show_watched_folder(
     .await
 }
 
-async fn pause_every(app: &AppHandle, saved: &SavedConnection) -> Vec<&'static str> {
+async fn pause_every(app: &AppHandle, saved: &SavedConnection) -> Vec<String> {
     let mut paused = Vec::new();
     for folder in reload(app, saved)
         .into_iter()
         .filter(|folder| !folder.paused)
     {
-        if pause(app, saved, folder.slot).await.is_ok() {
+        if pause(app, saved, &folder.slot).await.is_ok() {
             paused.push(folder.slot);
         }
     }
@@ -926,61 +1707,51 @@ async fn pause_every(app: &AppHandle, saved: &SavedConnection) -> Vec<&'static s
 }
 
 /// Resumes every paused folder, or only those a timed pause paused.
-async fn resume_every(app: &AppHandle, saved: &SavedConnection, only: Option<&[&str]>) {
+async fn resume_every(app: &AppHandle, saved: &SavedConnection, only: Option<&[String]>) {
     for folder in reload(app, saved)
         .into_iter()
         .filter(|folder| folder.paused)
     {
-        if only.is_none_or(|only| only.contains(&folder.slot)) {
-            let _ = resume(app, saved, folder.slot).await;
+        if only.is_none_or(|only| only.iter().any(|slot| slot == &folder.slot)) {
+            let _ = resume(app, saved, &folder.slot).await;
         }
     }
 }
 
-/// Pause All on the page, and Pause for 1 Hour in the menu (`hour`).
+/// Pause All on the page, and Pause for 1 Hour in the menu / popover (`hour`).
 pub(crate) async fn pause_all(app: &AppHandle, hour: bool) -> Result<(), String> {
     let desktop = app.state::<DesktopState>();
     let current = desktop.0.lock().await;
     let saved = current.as_ref().ok_or("sign_in_required")?;
     let scope = crate::connection::photo_session_scope(saved);
-    let paused = pause_every(app, saved).await;
-    let watches = app.state::<FolderWatches>();
-    let until = crate::worker_control::now().saturating_add(HOUR_MS);
-    if let Ok(mut timed) = watches.timed.lock() {
-        *timed = hour.then_some((until, scope.clone(), paused));
-    }
-    drop(current);
-    changed(app);
+    let mut paused = pause_every(app, saved).await;
     if hour {
-        // ponytail: the timer lives in memory; after a restart the folders stay paused until
-        // Resume. Persist `until` if that turns out to surprise people.
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(HOUR_MS)).await;
-            let (expected_scope, slots) = {
-                let watches = app.state::<FolderWatches>();
-                let Ok(mut timed) = watches.timed.lock() else {
-                    return;
-                };
-                match timed.take() {
-                    Some((due, saved_scope, slots)) if due == until => (saved_scope, slots),
-                    other => {
-                        *timed = other;
-                        return;
-                    }
-                }
-            };
-            let desktop = app.state::<DesktopState>();
-            let current = desktop.0.lock().await;
-            if let Some(saved) = current.as_ref() {
-                if crate::connection::photo_session_scope(saved) == expected_scope {
-                    resume_every(&app, saved, Some(&slots)).await;
+        if let Some(existing) = active_timed_pause(app).filter(|record| record.scope == scope) {
+            for slot in existing.slots {
+                if !paused.contains(&slot) {
+                    paused.push(slot);
                 }
             }
-            drop(current);
-            changed(&app);
-        });
+        }
+        if paused.is_empty() {
+            clear_timed_pause_for_scope(app, Some(&scope));
+        } else {
+            let record = TimedPause {
+                resume_at: now_secs().saturating_add(HOUR_SECS),
+                scope: scope.clone(),
+                slots: paused,
+            };
+            if let Ok(base) = crate::import_base(app) {
+                let _ = save_timed_pause(&base, &record);
+            }
+            schedule_timed_resume(app, record);
+        }
+    } else {
+        clear_timed_pause_for_scope(app, Some(&scope));
     }
+    let _ = reload(app, saved);
+    drop(current);
+    changed(app);
     Ok(())
 }
 
@@ -988,16 +1759,16 @@ pub(crate) async fn resume_all_folders(app: &AppHandle) -> Result<(), String> {
     let desktop = app.state::<DesktopState>();
     let current = desktop.0.lock().await;
     let saved = current.as_ref().ok_or("sign_in_required")?;
-    if let Ok(mut timed) = app.state::<FolderWatches>().timed.lock() {
-        *timed = None;
-    }
+    let scope = crate::connection::photo_session_scope(saved);
+    clear_timed_pause_for_scope(app, Some(&scope));
     resume_every(app, saved, None).await;
+    let _ = reload(app, saved);
     drop(current);
     changed(app);
     Ok(())
 }
 
-/// Pause All, Resume All, and Try Now (start every folder that isn't paused again, now).
+/// Pause All, Pause for 1 Hour, Resume All, and Try Now (start every folder that isn't paused again, now).
 #[tauri::command]
 pub(crate) async fn control_all_folders(
     window: WebviewWindow,
@@ -1008,6 +1779,7 @@ pub(crate) async fn control_all_folders(
     crate::require_local(&window)?;
     match action.as_str() {
         "pause" => pause_all(&app, false).await?,
+        "pause-hour" => pause_all(&app, true).await?,
         "resume" => resume_all_folders(&app).await?,
         "try" => {
             let current = state.0.lock().await;
@@ -1223,7 +1995,7 @@ mod tests {
 
     fn known(name: &str) -> Known {
         Known {
-            slot: SLOTS[0],
+            slot: SLOTS[0].into(),
             id: format!("{name}-id"),
             name: name.into(),
             path: format!("/nowhere/{name}"),
@@ -1478,5 +2250,218 @@ mod tests {
             "<string>/usr/bin/open</string><string>-a</string><string>/Apps/A&amp;B.app</string>"
         ));
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+    }
+
+    #[test]
+    fn timed_pause_persists_atomically_and_handles_expired_future_and_manual_clear() {
+        let base = std::env::temp_dir().join(format!("folder-timed-pause-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(load_timed_pause(&base), None);
+
+        let record = TimedPause {
+            resume_at: 2_000,
+            scope: "scope-library-a".into(),
+            slots: vec!["photo-folder-watch-2".into(), "photo-folder-watch-9".into()],
+        };
+        save_timed_pause(&base, &record).unwrap();
+        assert_eq!(load_timed_pause(&base), Some(record.clone()));
+
+        // Future resume: reschedule for the exact remaining time and drop manually resumed slots.
+        let paused_only_first = vec!["photo-folder-watch-2".to_string()];
+        assert_eq!(
+            evaluate_timed_pause(
+                load_timed_pause(&base),
+                "scope-library-a",
+                &paused_only_first,
+                1_400,
+            ),
+            TimedPauseAction::Schedule {
+                record: TimedPause {
+                    resume_at: 2_000,
+                    scope: "scope-library-a".into(),
+                    slots: vec!["photo-folder-watch-2".into()],
+                },
+                remaining_secs: 600,
+            }
+        );
+
+        // Expired while closed: automatically resume only affected paused slots.
+        let paused_both = vec![
+            "photo-folder-watch-2".to_string(),
+            "photo-folder-watch-9".to_string(),
+            "photo-folder-watch-3".to_string(), // manually paused separately
+        ];
+        assert_eq!(
+            evaluate_timed_pause(load_timed_pause(&base), "scope-library-a", &paused_both, 2_000),
+            TimedPauseAction::ResumeNow(vec![
+                "photo-folder-watch-2".into(),
+                "photo-folder-watch-9".into(),
+            ])
+        );
+
+        // Different library scope: never resumes and leaves the persisted file untouched.
+        assert_eq!(
+            evaluate_timed_pause(load_timed_pause(&base), "scope-library-b", &paused_both, 2_500),
+            TimedPauseAction::OtherScope
+        );
+        clear_timed_pause_matching(&base, Some("scope-library-b"));
+        assert_eq!(load_timed_pause(&base), Some(record.clone()));
+
+        // All affected slots manually resumed already: mark stale so the record gets cleared.
+        assert_eq!(
+            evaluate_timed_pause(load_timed_pause(&base), "scope-library-a", &[], 1_500),
+            TimedPauseAction::ClearStale
+        );
+
+        // Clearing matching scope removes the persisted record cleanly.
+        clear_timed_pause_matching(&base, Some("scope-library-a"));
+        assert_eq!(load_timed_pause(&base), None);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn eta_tracker_waits_for_enough_data_smooths_rate_and_formats_cleanly() {
+        let mut tracker = EtaTracker::new(ProgressUnit::Bytes, 0, 100_000_000, 1_000);
+        // Too early (only 1s elapsed): omitted.
+        assert_eq!(
+            tracker.update(ProgressUnit::Bytes, 5_000_000, 100_000_000, 2_000),
+            None
+        );
+        // After 5s total with 25 MB uploaded (5 MB/s): remaining 75 MB -> ~15s.
+        let eta = tracker
+            .update(ProgressUnit::Bytes, 25_000_000, 100_000_000, 6_000)
+            .unwrap();
+        assert!((14..=16).contains(&eta), "unexpected eta: {eta}");
+
+        // A brief spike shouldn't make ETA jump wildly due to EMA + run-average smoothing.
+        let eta_after_spike = tracker
+            .update(ProgressUnit::Bytes, 26_000_000, 100_000_000, 7_000)
+            .unwrap();
+        assert!(
+            (15..=25).contains(&eta_after_spike),
+            "smoothed eta should resist wild jitter: {eta_after_spike}"
+        );
+
+        // Resumed upload starting mid-way at 50/100 items doesn't count pre-existing 50 items.
+        let mut resumed = EtaTracker::new(ProgressUnit::Items, 50, 100, 10_000);
+        assert_eq!(resumed.update(ProgressUnit::Items, 51, 100, 12_000), None);
+        // 1 item in first 2s (0.5/s), then 4 items in next 3s (1.33/s); smoothed rate ~0.875/s -> ~51s.
+        let resumed_eta = resumed
+            .update(ProgressUnit::Items, 55, 100, 15_000)
+            .unwrap();
+        assert!((45..=55).contains(&resumed_eta), "resumed eta: {resumed_eta}");
+
+        // Formatting covers sub-minute, minutes, hours, and days.
+        assert_eq!(format_eta(12), "< 1 min left");
+        assert_eq!(format_eta(59), "< 1 min left");
+        assert_eq!(format_eta(60), "~1 min left");
+        assert_eq!(format_eta(125), "~2 min left");
+        assert_eq!(format_eta(3_600), "~1 hr left");
+        assert_eq!(format_eta(5_100), "~1 hr 25 min left");
+        assert_eq!(format_eta(7_200), "~2 hrs left");
+        assert_eq!(format_eta(90_000), "~1 day left");
+        assert_eq!(format_pause_remaining(30), "< 1 min");
+        assert_eq!(format_pause_remaining(2_520), "42 min");
+        assert_eq!(format_pause_remaining(3_600), "1 hr");
+    }
+
+    #[test]
+    fn dynamic_slots_lift_the_eight_folder_cap_and_reuse_freed_slots() {
+        assert!(is_watch_slot("photo-folder-watch-2"));
+        assert!(is_watch_slot("photo-folder-watch-8"));
+        assert!(is_watch_slot("photo-folder-watch-9"));
+        assert!(is_watch_slot("photo-folder-watch-42"));
+        assert!(!is_watch_slot("photo-folder-watch-0"));
+        assert!(!is_watch_slot("photo-folder-watch-1"));
+        assert!(!is_watch_slot("photo-folder-watch-09"));
+        assert!(!is_watch_slot("photo-source-copy"));
+
+        let legacy: Vec<String> = SLOTS.into_iter().map(str::to_owned).collect();
+        // When all 7 legacy slots are occupied (or one is corrupted), allocate photo-folder-watch-9.
+        let ninth = allocate_watch_slot_with(&legacy, |slot| {
+            if slot == "photo-folder-watch-3" {
+                Err("credential_record_invalid".into())
+            } else if legacy.iter().any(|existing| existing == slot) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        assert_eq!(ninth, "photo-folder-watch-9");
+
+        // Growing past 9 allocates 10, 11, ...
+        let mut ten_slots = legacy.clone();
+        ten_slots.push("photo-folder-watch-9".into());
+        let tenth = allocate_watch_slot_with(&ten_slots, |slot| {
+            if ten_slots.iter().any(|existing| existing == slot) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        assert_eq!(tenth, "photo-folder-watch-10");
+
+        // Removing an earlier slot reuses it before allocating a higher number.
+        let reused = allocate_watch_slot_with(&ten_slots, |slot| {
+            if slot == "photo-folder-watch-4" {
+                Ok(None)
+            } else if ten_slots.iter().any(|existing| existing == slot) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        assert_eq!(reused, "photo-folder-watch-4");
+
+        // A locked credential store aborts immediately instead of probing forever.
+        let locked = allocate_watch_slot_with::<()>(&legacy, |_| {
+            Err("credential_store_locked_or_unavailable".into())
+        });
+        assert_eq!(
+            locked.unwrap_err(),
+            "credential_store_locked_or_unavailable"
+        );
+
+        // Even unbounded corrupted records stop cleanly after the probe limit.
+        let corrupt = allocate_watch_slot_with::<()>(&legacy, |_| {
+            Err("credential_record_invalid".into())
+        });
+        assert_eq!(corrupt.unwrap_err(), "credential_record_invalid");
+    }
+
+    #[test]
+    fn popover_folders_reports_progress_eta_and_timed_pause() {
+        let mut list = folders(&[known("Pictures"), known("Archive")], |folder| {
+            (folder.name == "Pictures").then(|| ImportView {
+                completed: 340,
+                total: 1_212,
+                logical_bytes: 1_000_000,
+                completed_bytes: 280_000,
+                ..view("copying", None)
+            })
+        });
+        list[0].eta_seconds = Some(125);
+        list[0].eta_text = Some(format_eta(125));
+        let pop = build_popover_folders(&list, None);
+        assert_eq!(pop.tone, "busy");
+        assert_eq!(pop.title, "Uploading 340 of 1,212");
+        assert_eq!(pop.sub, "Pictures · 28% done · ~2 min left");
+        assert_eq!(pop.total_count, 2);
+        assert_eq!(pop.uploading_count, 1);
+        assert!(!pop.all_paused);
+        assert_eq!(pop.rows[0].percent, 28);
+        assert_eq!(pop.rows[0].completed_bytes, 280_000);
+        assert_eq!(pop.rows[0].total_bytes, 1_000_000);
+        assert_eq!(pop.rows[0].eta_text.as_deref(), Some("~2 min left"));
+
+        let mut paused = [known("Pictures")];
+        paused[0].paused = true;
+        let pop_paused = build_popover_folders(&folders(&paused, |_| None), Some(2_520));
+        assert!(pop_paused.all_paused);
+        assert_eq!(pop_paused.timed_pause_remaining_secs, Some(2_520));
+        assert_eq!(pop_paused.sub, "Resumes in 42 min");
     }
 }

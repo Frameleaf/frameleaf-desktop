@@ -917,7 +917,8 @@ main.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min
 
 /* ---------- menubar / tray companion popover ---------- */
 .pop-shell { height: 100vh; width: 100vw; display: flex; flex-direction: column; background: var(--glass-bg); color: var(--text); overflow: hidden; }
-.pop-hero { padding: 15px 16px; border-bottom: 1px solid var(--border); background: radial-gradient(circle at top right, var(--accent-soft), transparent 68%); display: flex; flex-direction: column; gap: 12px; }
+.pop-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.pop-hero { padding: 15px 16px; border-bottom: 1px solid var(--border); background: radial-gradient(circle at top right, var(--accent-soft), transparent 68%); display: flex; flex-direction: column; gap: 12px; flex-shrink: 0; }
 .pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .pop-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .pop-brand img { width: 26px; height: 26px; flex-shrink: 0; }
@@ -925,13 +926,24 @@ main.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min
 .pop-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pop-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .pop-section { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
-.pop-row-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
-.pop-label { font-weight: 600; display: inline-flex; align-items: center; gap: 7px; }
-.pop-stat { font-size: 11.5px; color: var(--muted); }
+.pop-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.pop-label { font-weight: 600; display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; }
+.pop-stat { font-size: 11.5px; color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pop-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .pop-dot.ai { background: var(--ai); }
 .pop-dot.teal { background: var(--teal); }
 .pop-seg { width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); }
+.pop-uploads { display: flex; flex-direction: column; gap: 8px; max-height: 140px; overflow-y: auto; padding-right: 2px; }
+.pop-upload-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 9px; background: color-mix(in srgb, var(--raised) 65%, transparent); border: 1px solid var(--border); }
+.pop-upload-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.pop-upload-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-upload-pct { font-size: 11.5px; font-weight: 600; color: var(--accent-ink); flex-shrink: 0; }
+.pop-progress { height: 5px; background: color-mix(in srgb, var(--muted) 22%, transparent); }
+.pop-upload-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+.pop-upload-eta { color: var(--text-soft); flex-shrink: 0; }
+.pop-folder-note { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.pop-folder-controls { display: flex; gap: 6px; }
+.pop-folder-btn { width: 100%; }
 .pop-links { display: flex; flex-direction: column; gap: 4px; }
 .pop-link-btn { width: 100%; border: 0; background: transparent; padding: 6px 8px; border-radius: 7px; display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 500; text-align: left; }
 .pop-link-btn:hover:not(:disabled) { background: var(--raised); }
@@ -940,7 +952,7 @@ main.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min
 .pop-url-info { min-width: 0; flex: 1; }
 .pop-eyebrow { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--subtle); }
 .pop-url { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
-.pop-foot { margin-top: auto; padding: 8px 12px; background: color-mix(in srgb, var(--raised) 55%, transparent); display: flex; align-items: center; justify-content: space-between; }
+.pop-foot { margin-top: auto; padding: 8px 12px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--raised) 55%, transparent); display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
 .danger-quiet { color: var(--danger) !important; }
 
 /* ---------- de-boxed groups and flat editorial rows ---------- */

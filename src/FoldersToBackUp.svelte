@@ -13,7 +13,7 @@
   import type { AlbumDestination } from './import-destination';
   import { formatBytes, platformFromUserAgent } from './ui-state';
   import { explainError } from './errors';
-  import { destination as whereTo, folderIcon, folderRow, pagePill, serverBanner, type Fix, type WatchedFolder } from './folder-watch';
+  import { destination as whereTo, folderIcon, folderRow, formatEta, formatPauseRemaining, pagePill, serverBanner, type Fix, type WatchedFolder } from './folder-watch';
 
   type Inventory = { selectionId: string; path: string; photos: number; logicalBytes: number; truncated: boolean };
   type Options = { metered: boolean; hideStatusIcon: boolean; battery: boolean; openAtLogin: boolean };
@@ -28,10 +28,10 @@
   let albumMode = $state(false);
   let album = $state<AlbumDestination | null>(null);
   let removing = $state<WatchedFolder | null>(null);
+  let nowSecs = $state(Math.floor(Date.now() / 1000));
   let alive = true;
 
   const errors: Record<string, string> = {
-    folder_watch_limit: 'Frameleaf backs up eight folders at a time. Remove one to add another.',
     source_watch_local_required: 'Choose a folder on this computer or a connected drive. Folders kept only in the cloud can be copied from Photo sources.',
   };
   const explain = (error: unknown) => errors[String(error)] ?? explainError(error, 'That didn’t work. Check the connection to your server and try again.');
@@ -53,7 +53,12 @@
         [folders, options] = await Promise.all([invoke<WatchedFolder[]>('watched_folders'), invoke<Options>('folder_options')]);
       });
     })();
-    return () => { alive = false; unlisten?.(); };
+    const tick = setInterval(() => {
+      if (alive && folders.some(folder => folder.pausedUntil)) {
+        nowSecs = Math.floor(Date.now() / 1000);
+      }
+    }, 30_000);
+    return () => { alive = false; clearInterval(tick); unlisten?.(); };
   });
 
   async function choose() {
@@ -96,18 +101,25 @@
   const pill = $derived(pagePill(folders));
   const allPaused = $derived(folders.length > 0 && folders.every(folder => folder.status === 'paused'));
   function inspectFolder(folder: WatchedFolder, open = true) {
-    const row = folderRow(folder);
+    const row = folderRow(folder, nowSecs);
     const slot = folder.slot;
+    const eta = folder.status === 'uploading' ? (folder.etaText || formatEta(folder.etaSeconds)) : null;
+    const resumeIn = folder.status === 'paused' && typeof folder.pausedUntil === 'number' && folder.pausedUntil > nowSecs
+      ? formatPauseRemaining(folder.pausedUntil - nowSecs)
+      : null;
+    const facts: { label: string; value: string; tone?: 'ok' | 'ai' | 'warn' | 'bad' | 'muted' }[] = [
+      { label: 'Status', value: row.pill, tone: row.tone === 'ok' ? 'ok' : row.tone === 'bad' ? 'warn' : 'muted' },
+      { label: 'Destination', value: whereTo(folder) },
+    ];
+    if (eta) facts.push({ label: 'Time left', value: eta });
+    if (resumeIn) facts.push({ label: 'Resumes in', value: resumeIn });
     studio.inspect({
       id: `watched-folder-${slot}`,
       eyebrow: 'Watched folder',
       title: folder.name,
       subtitle: row.line,
       tone: row.tone === 'bad' ? 'warn' : 'accent',
-      facts: [
-        { label: 'Status', value: row.pill, tone: row.tone === 'ok' ? 'ok' : row.tone === 'bad' ? 'warn' : 'muted' },
-        { label: 'Destination', value: whereTo(folder) },
-      ],
+      facts,
       path: folder.path,
       note: 'Frameleaf reads this folder where it is. Deleting or moving files here never removes them from your library.',
       actions: folder.status === 'paused'
@@ -165,7 +177,7 @@
         <div class="group-head"><h2 class="group-title">Folders</h2></div>
         <div class="folder-grid">
           {#each folders as folder (folder.slot)}
-            {@const row = folderRow(folder)}
+            {@const row = folderRow(folder, nowSecs)}
             <div class="folder-card" aria-label={folder.name}>
               <button type="button" class="row-open folder-card-top" onclick={() => inspectFolder(folder)}>
                 <span class="ic" class:bad={row.tone === 'bad'} aria-hidden="true"><Icon name={folderIcon(folder.path)} /></span>
@@ -237,7 +249,7 @@
       <button class="btn" type="button" disabled={busy} onclick={choose}>Choose…</button>
     </div>
     {#if chosen}<p class="muted">{chosen.photos.toLocaleString('en-US')} {chosen.photos === 1 ? 'photo or video' : 'photos and videos'}{chosen.truncated ? ' or more' : ''} · {formatBytes(chosen.logicalBytes)} · subfolders included</p>{/if}
-    <PhotoImportDestination checkbox bind:albumMode bind:destination={album} disabled={busy} />
+    <PhotoImportDestination checkbox allowCreate bind:albumMode bind:destination={album} disabled={busy} />
     <p>Everything in this folder is backed up now, then each new photo or video as it arrives. Deleting or moving a file here never removes it from your library.</p>
     {#snippet actions()}
       <button class="btn" type="button" disabled={busy} onclick={() => { sheet = null; }}>Cancel</button>

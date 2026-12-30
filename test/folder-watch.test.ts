@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { destination, folderIcon, folderRow, pagePill, serverBanner, type WatchedFolder } from '../src/folder-watch.ts';
+import { readFileSync } from 'node:fs';
+import {
+  destination,
+  folderIcon,
+  folderRow,
+  formatEta,
+  formatPauseRemaining,
+  formatPopoverProgress,
+  pagePill,
+  popoverBackgroundStat,
+  serverBanner,
+  type PopoverFolders,
+  type WatchedFolder,
+} from '../src/folder-watch.ts';
 
 const folder = (overrides: Partial<WatchedFolder> = {}): WatchedFolder => ({
   slot: 'photo-source-copy', id: 'a', name: 'Pictures', path: '/Users/taylor/Pictures', album: null,
@@ -63,4 +76,82 @@ test('no queue, hash, job or run wording in the copy', () => {
     .flatMap(status => [null, 'server', 'metered', 'battery', 'drive', 'access', 'unregistered', 'revoked', 'other'].map(reason => folderRow(folder({ status, reason: reason as WatchedFolder['reason'] }))))
     .flatMap(row => [row.line, row.pill, row.fix?.label ?? '']);
   for (const line of lines) assert.doesNotMatch(line, /\b(queue|hash|job|run)s?\b/i);
+});
+
+test('ETA and timed-pause formatting are clean and fold into uploading and paused rows', () => {
+  assert.equal(formatEta(null), null);
+  assert.equal(formatEta(0), null);
+  assert.equal(formatEta(25), '< 1 min left');
+  assert.equal(formatEta(125), '~2 min left');
+  assert.equal(formatEta(3_600), '~1 hr left');
+  assert.equal(formatEta(5_100), '~1 hr 25 min left');
+  assert.equal(formatEta(7_200), '~2 hrs left');
+  assert.equal(formatEta(90_000), '~1 day left');
+
+  assert.equal(formatPauseRemaining(null), null);
+  assert.equal(formatPauseRemaining(40), '< 1 min');
+  assert.equal(formatPauseRemaining(2_520), '42 min');
+  assert.equal(formatPauseRemaining(3_600), '1 hr');
+
+  const withEta = folderRow(folder({
+    status: 'uploading',
+    view: { state: 'copying', total: 1_212, completed: 340, logicalBytes: 0, code: null },
+    etaSeconds: 125,
+    etaText: '~2 min left',
+  }));
+  assert.deepEqual(withEta.progress, { percent: 28, left: '872 to go · ~2 min left' });
+
+  const timedPaused = folderRow(folder({ status: 'paused', pausedUntil: 1_000 + 2_520 }), 1_000);
+  assert.equal(timedPaused.line, 'Paused for 1 hour · resumes in 42 min. New photos are noted and wait until then.');
+
+  // Once the timestamp has passed, fall back to ordinary paused wording until backend resumes.
+  const expiredPaused = folderRow(folder({ status: 'paused', pausedUntil: 900 }), 1_000);
+  assert.equal(expiredPaused.line, 'Paused by you. New photos are noted and wait until you resume.');
+});
+
+test('popover folder helpers summarize uploads, timed pause, and progress rows', () => {
+  const base: PopoverFolders = {
+    title: 'Up to date',
+    sub: '2 folders watched',
+    tone: 'clear',
+    totalCount: 2,
+    uploadingCount: 0,
+    needsYouCount: 0,
+    allPaused: false,
+    timedPauseRemainingSecs: null,
+    rows: [],
+  };
+  assert.equal(popoverBackgroundStat(base, false), 'Up to date');
+  assert.equal(popoverBackgroundStat(base, true), 'Copying photos…');
+  assert.equal(
+    popoverBackgroundStat({ ...base, uploadingCount: 1, title: 'Uploading 340 of 1,212', tone: 'busy' }, true),
+    'Uploading 340 of 1,212',
+  );
+  assert.equal(
+    popoverBackgroundStat({ ...base, allPaused: true, timedPauseRemainingSecs: 2_520, title: 'Backing up is paused' }, false),
+    'Paused · 42 min',
+  );
+  assert.equal(
+    popoverBackgroundStat({ ...base, allPaused: true, timedPauseRemainingSecs: null, title: 'Backing up is paused' }, false),
+    'Paused',
+  );
+  assert.equal(
+    formatPopoverProgress({ completed: 340, total: 1_212, completedBytes: 0, totalBytes: 0 }),
+    '340 of 1,212',
+  );
+  assert.equal(
+    formatPopoverProgress({ completed: 340, total: 1_212, completedBytes: 280_000_000, totalBytes: 1_000_000_000 }),
+    '340 of 1,212 · 280 MB / 1 GB',
+  );
+});
+
+test('Add Folder sheet supports inline album creation and popover wires upload bars + pause controls', () => {
+  const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+  assert.match(read('src/FoldersToBackUp.svelte'), /<PhotoImportDestination checkbox allowCreate/);
+  assert.match(read('src/PhotoImportDestination.svelte'), /invoke<AlbumDestination>\('create_photo_import_album'/);
+  assert.match(read('src/Popover.svelte'), /role="progressbar"/);
+  assert.match(read('src/Popover.svelte'), /control_all_folders/);
+  assert.ok(read('src-tauri/build.rs').includes('"create_photo_import_album"'));
+  assert.ok(JSON.parse(read('src-tauri/capabilities/main.json')).permissions.includes('allow-create-photo-import-album'));
+  assert.ok(JSON.parse(read('src-tauri/capabilities/popover.json')).permissions.includes('allow-control-all-folders'));
 });
