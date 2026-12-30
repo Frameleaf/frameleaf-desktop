@@ -820,10 +820,7 @@ pub(crate) fn build_popover_folders(
             let (completed, total) = folder.view.as_ref().map(progress).unwrap_or_default();
             let (completed_bytes, total_bytes) =
                 folder.view.as_ref().map(progress_bytes).unwrap_or_default();
-            let percent = (completed * 100)
-                .checked_div(total)
-                .unwrap_or(0)
-                .min(100) as u8;
+            let percent = (completed * 100).checked_div(total).unwrap_or(0).min(100) as u8;
             PopoverFolderRow {
                 slot: folder.slot.clone(),
                 name: folder.name.clone(),
@@ -1571,7 +1568,11 @@ async fn add(
     let destination = import_album::approve(saved, album).await?;
     let existing_paths: Vec<String> = std::iter::once(source_consent::CREDENTIAL.to_owned())
         .chain(existing_slots)
-        .filter_map(|s| credentials::load_source::<Consent>(&s, saved).ok().flatten())
+        .filter_map(|s| {
+            credentials::load_source::<Consent>(&s, saved)
+                .ok()
+                .flatten()
+        })
         .filter(|consent| consent.watch && consent.require(saved, &identity).is_ok())
         .map(|consent| consent.view().path)
         .collect();
@@ -2456,7 +2457,8 @@ mod tests {
 
     #[test]
     fn timed_pause_persists_per_library_handles_errors_and_keeps_failed_resumes_retryable() {
-        let base = std::env::temp_dir().join(format!("folder-timed-pause-{}", uuid::Uuid::new_v4()));
+        let base =
+            std::env::temp_dir().join(format!("folder-timed-pause-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         assert_eq!(load_timed_pause(&base, "scope-library-a"), None);
 
@@ -2605,7 +2607,10 @@ mod tests {
         let resumed_eta = resumed
             .update(ProgressUnit::Items, 55, 100, 15_000)
             .unwrap();
-        assert!((45..=55).contains(&resumed_eta), "resumed eta: {resumed_eta}");
+        assert!(
+            (45..=55).contains(&resumed_eta),
+            "resumed eta: {resumed_eta}"
+        );
 
         // Formatting covers sub-minute, minutes, hours, and days.
         assert_eq!(format_eta(12), "< 1 min left");
@@ -2682,9 +2687,8 @@ mod tests {
         );
 
         // Even unbounded corrupted records stop cleanly after the probe limit.
-        let corrupt = allocate_watch_slot_with::<()>(&legacy, |_| {
-            Err("credential_record_invalid".into())
-        });
+        let corrupt =
+            allocate_watch_slot_with::<()>(&legacy, |_| Err("credential_record_invalid".into()));
         assert_eq!(corrupt.unwrap_err(), "credential_record_invalid");
     }
 

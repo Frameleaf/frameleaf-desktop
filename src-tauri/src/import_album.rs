@@ -419,7 +419,10 @@ mod tests {
 
     #[test]
     fn album_name_validation_trims_and_rejects_blank_control_or_overlong_names() {
-        assert_eq!(validate_album_name("  Summer 2026  ").unwrap(), "Summer 2026");
+        assert_eq!(
+            validate_album_name("  Summer 2026  ").unwrap(),
+            "Summer 2026"
+        );
         assert_eq!(
             validate_album_name("   ").unwrap_err(),
             "source_album_name_empty"
