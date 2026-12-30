@@ -1,6 +1,28 @@
-//! Measured per-workload and per-model throughput (`perHour`, items/hour) observed on this
+//! Measured per-workload and per-model device throughput (`perHour`, items/hour) observed on this
 //! computer from qualification runs and completed inference tasks, persisted locally across
 //! restarts so the server and Setup can estimate scan times from real hardware speed.
+//!
+//! # Measurement contract
+//!
+//! - **Units:** Every value in `workloadRates` is **whole-device throughput in items completed per
+//!   hour on this computer** (clamped to `1..=MAX_PER_HOUR`). The server's
+//!   `desktopFleet[].qualifiedWorkloads[].perHour` and Setup's first-scan estimator consume this
+//!   rate directly without multiplying by slot concurrency.
+//! - **Measured stage:** Every sample times **local inference execution only** — excluding
+//!   batch-claim queue wait, input download/decoding/temp-file staging, and result upload:
+//!   - Qualification runs record `warmMilliseconds` (ONNX) or the second `qwenExecution.coldMilliseconds`
+//!     run (llama.cpp), which time local inference on the qualification fixture.
+//!   - Live direct (`native_predictor::run_pipelined`) and legacy (`native_predictor::run_claimed`)
+//!     tasks wrap only the local prediction call with [`start_inference`] / [`InferenceGuard`].
+//! - **Multi-slot concurrency:** Live inference tracks active slots per key across concurrent lanes.
+//!   Each completed wave records `busy_elapsed_ms / completed_items` as the effective device interval
+//!   per item (`completed_items / busy_elapsed_hours`), so e.g. 8 concurrent slots each taking 1 s
+//!   report 28,800 items/hour rather than a single slot's 3,600 items/hour, while idle gaps between
+//!   bursts and failed/cancelled attempts are excluded.
+//! - **Keying:** Measurements update both the exact `model_key` (`<workload>:<sha256>`) and its bare
+//!   workload prefix (`clip`, `face`, `description`, `ocr`, `transcription`), except CLIP text
+//!   queries (`skip_workload_aggregate = true`), which update only their exact model key so fast
+//!   text lookups do not skew image-scan throughput.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,11 +114,34 @@ fn workload_prefix(model_key: &str) -> Option<&str> {
     valid_rate_key(prefix).then_some(prefix)
 }
 
-/// Rolling EMA store for measured per-model and per-workload throughput rates.
+fn for_each_tracked_key(model_key: &str, skip_workload_aggregate: bool, mut f: impl FnMut(&str)) {
+    if !valid_rate_key(model_key) {
+        return;
+    }
+    f(model_key);
+    if !skip_workload_aggregate {
+        if let Some(workload) = workload_prefix(model_key) {
+            if workload != model_key {
+                f(workload);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveWindow {
+    active: u32,
+    peak_active: u32,
+    completed: u32,
+    busy_since: Instant,
+}
+
+/// Rolling EMA store for measured per-model and per-workload device throughput rates.
 #[derive(Debug)]
 pub(crate) struct WorkloadRateStore {
     path: Option<PathBuf>,
     entries: BTreeMap<String, RateEntry>,
+    active_windows: BTreeMap<String, ActiveWindow>,
     dirty_updates: u32,
     last_saved: Option<Instant>,
 }
@@ -112,6 +157,7 @@ impl WorkloadRateStore {
         Self {
             path: None,
             entries: BTreeMap::new(),
+            active_windows: BTreeMap::new(),
             dirty_updates: 0,
             last_saved: None,
         }
@@ -123,6 +169,7 @@ impl WorkloadRateStore {
         Self {
             path: Some(path),
             entries,
+            active_windows: BTreeMap::new(),
             dirty_updates: 0,
             last_saved: None,
         }
@@ -179,16 +226,93 @@ impl WorkloadRateStore {
                 }
             }
         }
+        self.maybe_persist(is_first, flush_now, Instant::now());
+        Some(rate)
+    }
+
+    /// Mark one local inference call as in flight for `model_key` (and its bare workload key unless
+    /// `skip_workload_aggregate` is set).
+    pub(crate) fn begin_inference_at(
+        &mut self,
+        model_key: &str,
+        skip_workload_aggregate: bool,
+        now: Instant,
+    ) {
+        for_each_tracked_key(model_key, skip_workload_aggregate, |key| {
+            let window = self
+                .active_windows
+                .entry(key.to_owned())
+                .or_insert(ActiveWindow {
+                    active: 0,
+                    peak_active: 0,
+                    completed: 0,
+                    busy_since: now,
+                });
+            window.active = window.active.saturating_add(1);
+            window.peak_active = window.peak_active.max(window.active);
+        });
+    }
+
+    /// Mark one local inference call as finished. Completed waves fold `busy_elapsed_ms / completed`
+    /// into the EMA so concurrent slots report true whole-device throughput in items/hour.
+    pub(crate) fn finish_inference_at(
+        &mut self,
+        model_key: &str,
+        skip_workload_aggregate: bool,
+        succeeded: bool,
+        now: Instant,
+    ) {
+        let mut recorded_any = false;
+        let mut any_first = false;
+        for_each_tracked_key(model_key, skip_workload_aggregate, |key| {
+            let Some(window) = self.active_windows.get_mut(key) else {
+                return;
+            };
+            window.active = window.active.saturating_sub(1);
+            if succeeded {
+                window.completed = window.completed.saturating_add(1);
+            }
+            let close_window = window.active == 0 || window.completed >= window.peak_active.max(1);
+            if !close_window {
+                return;
+            }
+            let completed = window.completed;
+            let elapsed_ms = now
+                .saturating_duration_since(window.busy_since)
+                .as_secs_f64()
+                * 1000.0;
+            let still_active = window.active;
+            if still_active == 0 {
+                self.active_windows.remove(key);
+            } else {
+                window.busy_since = now;
+                window.completed = 0;
+                window.peak_active = still_active;
+            }
+            if completed > 0 {
+                let effective_ms = elapsed_ms / (completed as f64);
+                let is_first = !self.entries.contains_key(key);
+                if self.record_key_ms(key, effective_ms).is_some() {
+                    recorded_any = true;
+                    any_first |= is_first;
+                }
+            }
+        });
+        if recorded_any {
+            self.maybe_persist(any_first, false, now);
+        }
+    }
+
+    fn maybe_persist(&mut self, is_first: bool, flush_now: bool, now: Instant) {
         let due = flush_now
             || is_first
             || self.dirty_updates >= PERSIST_EVERY_UPDATES
             || self
                 .last_saved
-                .is_none_or(|saved| saved.elapsed() >= PERSIST_MIN_INTERVAL);
+                .is_none_or(|saved| now.saturating_duration_since(saved) >= PERSIST_MIN_INTERVAL);
         if due {
-            self.save();
+            self.save_at(now);
         }
-        Some(rate)
     }
 
     /// Record a qualification fixture report's timing and persist immediately.
@@ -214,6 +338,10 @@ impl WorkloadRateStore {
 
     /// Persist the current rate table atomically to disk when backed by a file path.
     pub(crate) fn save(&mut self) {
+        self.save_at(Instant::now());
+    }
+
+    fn save_at(&mut self, now: Instant) {
         let Some(ref path) = self.path else {
             return;
         };
@@ -230,7 +358,7 @@ impl WorkloadRateStore {
         let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         if std::fs::write(&temporary, raw).is_ok() && std::fs::rename(&temporary, path).is_ok() {
             self.dirty_updates = 0;
-            self.last_saved = Some(Instant::now());
+            self.last_saved = Some(now);
         } else {
             let _ = std::fs::remove_file(temporary);
         }
@@ -315,12 +443,69 @@ pub(crate) fn init(data_dir: &Path) {
     guard.path = Some(path);
 }
 
-pub(crate) fn record_task(model_key: &str, took: Duration, skip_workload_aggregate: bool) {
-    let ms = took.as_secs_f64() * 1000.0;
+/// RAII guard timing one in-flight local inference call for whole-device throughput accounting.
+///
+/// Call [`InferenceGuard::complete`] when inference succeeds. Dropping the guard without calling
+/// `complete` releases the active slot without counting a completion (failures, timeouts, cancels).
+pub(crate) struct InferenceGuard {
+    model_key: String,
+    skip_workload_aggregate: bool,
+    active: bool,
+}
+
+impl InferenceGuard {
+    pub(crate) fn complete(mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut guard = global_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finish_inference_at(
+            &self.model_key,
+            self.skip_workload_aggregate,
+            true,
+            Instant::now(),
+        );
+    }
+}
+
+impl Drop for InferenceGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut guard = global_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finish_inference_at(
+            &self.model_key,
+            self.skip_workload_aggregate,
+            false,
+            Instant::now(),
+        );
+    }
+}
+
+pub(crate) fn start_inference(model_key: &str, skip_workload_aggregate: bool) -> InferenceGuard {
+    if !valid_rate_key(model_key) {
+        return InferenceGuard {
+            model_key: String::new(),
+            skip_workload_aggregate,
+            active: false,
+        };
+    }
     let mut guard = global_store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = guard.record_sample(model_key, ms, skip_workload_aggregate, false);
+    guard.begin_inference_at(model_key, skip_workload_aggregate, Instant::now());
+    InferenceGuard {
+        model_key: model_key.to_owned(),
+        skip_workload_aggregate,
+        active: true,
+    }
 }
 
 pub(crate) fn record_qualification(model_key: &str, report: &Value, skip_workload_aggregate: bool) {
@@ -467,5 +652,140 @@ mod tests {
         // Significant shift (>= 15%) triggers refresh.
         cur.insert("clip".to_owned(), 9500);
         assert!(rates_meaningfully_changed(&prev, &cur));
+    }
+
+    #[test]
+    fn concurrent_inference_slots_report_device_throughput_not_single_slot_rate() {
+        let mut store = WorkloadRateStore::in_memory();
+        let key = format!("clip:{}", "d".repeat(64));
+        let t0 = Instant::now();
+
+        // Eight concurrent slots each taking 1,000 ms complete 28,800 items/hour on the device,
+        // not a single slot's 3,600 items/hour.
+        for _ in 0..8 {
+            store.begin_inference_at(&key, false, t0);
+        }
+        let t1 = t0 + Duration::from_secs(1);
+        for _ in 0..8 {
+            store.finish_inference_at(&key, false, true, t1);
+        }
+
+        let snap = store.snapshot();
+        assert_eq!(snap.get(&key), Some(&28_800));
+        assert_eq!(snap.get("clip"), Some(&28_800));
+        assert!(store.active_windows.is_empty());
+    }
+
+    #[test]
+    fn sustained_multi_slot_pipeline_emits_steady_windows_and_excludes_idle_gaps() {
+        let mut store = WorkloadRateStore::in_memory();
+        let key = format!("face:{}", "e".repeat(64));
+        let t0 = Instant::now();
+
+        // 4 concurrent slots start together and refill each freed slot as tasks complete so
+        // active concurrency stays at 4 without ever dropping to 0.
+        for _ in 0..4 {
+            store.begin_inference_at(&key, false, t0);
+        }
+        let t1 = t0 + Duration::from_secs(1);
+        for _ in 0..4 {
+            store.finish_inference_at(&key, false, true, t1);
+            store.begin_inference_at(&key, false, t1);
+        }
+        assert_eq!(store.snapshot().get("face"), Some(&14_400));
+
+        // Second steady wave completes 1 second later and drains to idle.
+        let t2 = t1 + Duration::from_secs(1);
+        for _ in 0..4 {
+            store.finish_inference_at(&key, false, true, t2);
+        }
+        assert_eq!(store.snapshot().get("face"), Some(&14_400));
+        assert!(store.active_windows.is_empty());
+
+        // A 5-minute idle gap before the next 4-slot wave does not dilute measured throughput.
+        let t3 = t2 + Duration::from_secs(300);
+        for _ in 0..4 {
+            store.begin_inference_at(&key, false, t3);
+        }
+        let t4 = t3 + Duration::from_secs(1);
+        for _ in 0..4 {
+            store.finish_inference_at(&key, false, true, t4);
+        }
+        assert_eq!(store.snapshot().get("face"), Some(&14_400));
+    }
+
+    #[test]
+    fn failed_or_cancelled_inference_never_inflates_throughput() {
+        let mut store = WorkloadRateStore::in_memory();
+        let key = format!("ocr:{}", "f".repeat(64));
+        let t0 = Instant::now();
+
+        // Single failed task records nothing and clears its active window.
+        store.begin_inference_at(&key, false, t0);
+        store.finish_inference_at(&key, false, false, t0 + Duration::from_secs(1));
+        assert!(store.snapshot().is_empty());
+        assert!(store.active_windows.is_empty());
+
+        // 7 of 8 concurrent tasks succeed in 1 second -> 7 items/sec = 25,200 items/hour.
+        let t1 = t0 + Duration::from_secs(2);
+        for _ in 0..8 {
+            store.begin_inference_at(&key, false, t1);
+        }
+        let t2 = t1 + Duration::from_secs(1);
+        for _ in 0..7 {
+            store.finish_inference_at(&key, false, true, t2);
+        }
+        store.finish_inference_at(&key, false, false, t2);
+        assert_eq!(store.snapshot().get("ocr"), Some(&25_200));
+        assert!(store.active_windows.is_empty());
+    }
+
+    #[test]
+    fn clip_text_and_image_active_windows_stay_isolated() {
+        let mut store = WorkloadRateStore::in_memory();
+        let image_key = format!("clip:{}", "1".repeat(64));
+        let text_key = format!("clip:{}", "2".repeat(64));
+        let t0 = Instant::now();
+
+        store.begin_inference_at(&image_key, false, t0);
+        store.begin_inference_at(&text_key, true, t0);
+        // Fast text query finishes in 10 ms while image embedding takes 500 ms.
+        store.finish_inference_at(&text_key, true, true, t0 + Duration::from_millis(10));
+        assert_eq!(store.snapshot().get(&text_key), Some(&360_000));
+        assert!(!store.snapshot().contains_key("clip"));
+
+        store.finish_inference_at(&image_key, false, true, t0 + Duration::from_millis(500));
+        assert_eq!(store.snapshot().get(&image_key), Some(&7_200));
+        assert_eq!(store.snapshot().get("clip"), Some(&7_200));
+    }
+
+    #[test]
+    fn deferred_persistence_waits_for_flush_between_recent_waves() {
+        let path = temp_path("deferred");
+        let key = format!("clip:{}", "9".repeat(64));
+        let t0 = Instant::now();
+        {
+            let mut store = WorkloadRateStore::load(path.clone());
+            // First wave persists immediately because the key is new.
+            store.begin_inference_at(&key, false, t0);
+            store.finish_inference_at(&key, false, true, t0 + Duration::from_millis(500));
+            assert_eq!(store.dirty_updates, 0);
+
+            // Second wave 1 second later stays deferred in memory (not written on every task).
+            let t1 = t0 + Duration::from_secs(1);
+            store.begin_inference_at(&key, false, t1);
+            store.finish_inference_at(&key, false, true, t1 + Duration::from_millis(250));
+            assert!(store.dirty_updates > 0);
+
+            let on_disk_before_flush = WorkloadRateStore::load(path.clone()).snapshot();
+            assert_eq!(on_disk_before_flush.get("clip"), Some(&7_200));
+
+            // Flushing on worker stop persists the updated rolling estimate (375 ms -> 9,600/h).
+            store.save();
+            assert_eq!(store.dirty_updates, 0);
+        }
+        let reloaded = WorkloadRateStore::load(path.clone()).snapshot();
+        assert_eq!(reloaded.get("clip"), Some(&9_600));
+        let _ = std::fs::remove_file(path);
     }
 }
