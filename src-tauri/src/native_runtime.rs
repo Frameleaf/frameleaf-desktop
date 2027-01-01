@@ -1198,6 +1198,12 @@ impl VerifiedRuntime {
                 (is_direct && self.provider() == "CoreMLExecutionProvider")
                     .then_some(("MACHINE_LEARNING_MAX_BATCH_SIZE__FACIAL_RECOGNITION", "1")),
             )
+            // Smooth motion reads and writes video with this runtime's own FFmpeg.
+            .envs(
+                self.ffmpeg()
+                    .and_then(|ffmpeg| ffmpeg.check().ok())
+                    .map(|path| ("FRAMELEAF_RESTORATION_FFMPEG", path)),
+            )
             .envs(
                 crate::hardware_profile::cuda_card(&hardware)
                     .map(|card| ("CUDA_VISIBLE_DEVICES", card)),
