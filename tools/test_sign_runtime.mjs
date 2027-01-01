@@ -336,7 +336,7 @@ test("PR274 CPU source is packageable only through its qualified macOS ARM64 app
   const released = "f2c451a6bf71ca3f3aec986e07f0852937268e2f";
   assert.equal(
     profiles["cpu-ort"].sourceRevision,
-    "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf",
+    "c14b772a3dadca377d84316f2154b0402f999603",
   );
   assert.deepEqual(profiles["cpu-ort"].additionalSources, {
     "macos-aarch64": [released, source, "f93c34d196955da3e2760c095c08b27ccbf53315"],

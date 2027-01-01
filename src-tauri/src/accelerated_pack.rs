@@ -420,7 +420,6 @@ pub(crate) fn pro_gpu_ready(data: &Path) -> PathBuf {
     pro_gpu_root(data).join("ready")
 }
 /// Installable Pro GPU pack directory (`pro-gpu/ready`) when present and verified against release trust.
-#[allow(dead_code)]
 pub(crate) fn pro_gpu_installable(
     bundle: &Path,
     data: &Path,

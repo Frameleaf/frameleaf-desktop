@@ -58,6 +58,8 @@ const DIRECT_MODE_RUNTIMES: &[&str] = &[
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
     "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
     "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf",
+    "c14b772a3dadca377d84316f2154b0402f999603",
+    "49cd52ffcb3a82267947ae29e0da316c907b372a",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -1197,6 +1199,12 @@ impl VerifiedRuntime {
             .envs(
                 (is_direct && self.provider() == "CoreMLExecutionProvider")
                     .then_some(("MACHINE_LEARNING_MAX_BATCH_SIZE__FACIAL_RECOGNITION", "1")),
+            )
+            // Smooth motion reads and writes video with this runtime's own FFmpeg.
+            .envs(
+                self.ffmpeg()
+                    .and_then(|ffmpeg| ffmpeg.check().ok())
+                    .map(|path| ("FRAMELEAF_RESTORATION_FFMPEG", path)),
             )
             .envs(
                 crate::hardware_profile::cuda_card(&hardware)

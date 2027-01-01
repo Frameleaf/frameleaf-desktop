@@ -453,7 +453,7 @@ admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
 The CPU and accelerated profiles build the pinned revisions in `runtime/profiles.json`
-(currently synced to catalogue epoch 45 at `efe40ba972`), with the CPU pack also carrying the pinned
+(currently synced to catalogue epoch 48 at `c14b772a3d`), with the CPU pack also carrying the pinned
 `llama-server` for photo descriptions built by `.github/workflows/factory-runtime.yml`.
 Every accelerated profile verifies the model bytes a session loads.
 
@@ -466,15 +466,15 @@ default`; choose `none` for the processor pack alone), and signs both manifests
 (`manifest-accelerated.sig`) after Apple code signing; packaging ships the second
 manifest beside the first. Both manifests of that pack name the accelerated
 profile's source, so the server's catalogue must have profiles for that source.
-The current one (`efe40ba9`) has been there since epoch 45 (adding `object-removal`
-via `objectclear` on `ProGpuCuda` and `ProGpuMps`, alongside all epoch 32 workloads):
-against a server older than epoch 45, neither manifest is known and that Mac has no AI
-processing until the server is updated. Epochs 33 to 44 added profiles only for the
-server's own AI build, so an epoch 32 server still knows the earlier `64eae8b8` runtimes.
+The current one (`c14b772a`) has been there since epoch 48 (adding photo upscaling,
+photo repair, color and Smooth motion, and leaving out models that are not published):
+against a server older than epoch 48, neither manifest is known and that Mac has no AI
+processing until the server is updated. Epochs 46 and 47 added profiles only for the
+server's own AI build, so an epoch 45 server still knows the earlier `efe40ba9` runtimes.
 
 The release check is stricter and compares only epochs. Release the server first:
 a tagged release run stops in `prepare` with `catalogue_ahead_of_server` when
-`runtime/model-catalogue.json` (epoch 45 today) has a higher epoch than the
+`runtime/model-catalogue.json` (epoch 48 today) has a higher epoch than the
 catalogue in the latest published `frameleaf-v<version>` release of
 `Frameleaf/frameleaf-app`, unless `allow_unreleased_catalogue` is set.
 

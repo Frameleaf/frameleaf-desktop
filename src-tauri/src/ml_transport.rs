@@ -568,6 +568,11 @@ impl DirectTask {
         }
         None
     }
+    /// An input too large for a request: it is saved to disk first, and the runtime reads it there.
+    pub fn saved_input(&self) -> Option<MediaGrantInput> {
+        self.resolve_media_grant()
+            .filter(|grant| grant.bytes > MAX_INPUT as u64)
+    }
     pub fn is_interactive(&self) -> bool {
         self.priority.unwrap_or(0) >= 10
     }

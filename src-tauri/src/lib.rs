@@ -1233,6 +1233,7 @@ pub fn run() {
             worker_setup_status,
             accelerated_pack_status,
             pro_gpu_pack_status,
+            pro_gpu_pack_offer,
             download_pro_gpu_pack,
             decline_pro_gpu_pack,
             cancel_pro_gpu_pack_download,
@@ -1532,6 +1533,27 @@ async fn pro_gpu_pack_status(
         std::env::consts::ARCH,
         &provider_selection::Host,
     ))
+}
+
+/// What this computer could download of the Pro GPU pack, and where that download stands.
+#[tauri::command]
+async fn pro_gpu_pack_offer(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<accelerated_pack::PackStatus, String> {
+    require_local(&window)?;
+    let paths = worker_paths(&app)?;
+    let mut status = app.state::<accelerated_pack::ProGpuPack>().status(
+        &paths.bundle,
+        &paths.data,
+        &provider_selection::Host,
+    );
+    if status.state == "available" {
+        status.metered = tauri::async_runtime::spawn_blocking(resource_policy::sample)
+            .await
+            .is_ok_and(|network| network.unmetered == Some(false));
+    }
+    Ok(status)
 }
 
 #[tauri::command]

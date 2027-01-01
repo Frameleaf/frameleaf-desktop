@@ -872,6 +872,15 @@ def build(
             target = site / Path(name).relative_to("machine-learning")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(git_blob(git, source, revision, name, env))
+        # The photo rules the restoration container shares with `native_restoration`, beside the library.
+        rules = "machine-learning/video-restoration/runtimes"
+        if "machine-learning/frameleaf_ml/native_restoration.py" in tracked:
+            folder = site / "frameleaf_ml/video_restoration/runtimes"
+            folder.mkdir()
+            for name in ("photo_repair.py", "colourise.py"):
+                (folder / name).write_bytes(
+                    git_blob(git, source, revision, f"{rules}/{name}", env)
+                )
         if metal_observer:
             component = work / "metal-observer"
             run(
