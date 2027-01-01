@@ -31,6 +31,17 @@ pub(crate) const ACCELERATED_STORE: &str = "runtimes-accelerated";
 /// `tools/check_windows_cuda_libraries.py` holds every pack to the same arithmetic.
 #[cfg(windows)]
 pub(crate) const ACCELERATED_STORE: &str = "gpu";
+/// The Pro GPU pack's own store, as short on Windows as the one above and for the same reason.
+#[cfg(not(windows))]
+pub(crate) const PRO_GPU_STORE: &str = "runtimes-pro-gpu";
+#[cfg(windows)]
+pub(crate) const PRO_GPU_STORE: &str = "pro";
+/// What the worker runs on the Pro GPU pack. The pack's restoration models are `render_worker`'s:
+/// asked for here, they would be downloaded and then refused.
+const PRO_GPU_WORKLOADS: [&str; 3] = ["generative-edit", "object-removal", "semantic-mask"];
+pub(crate) fn pro_gpu_workload(workload: &str) -> bool {
+    PRO_GPU_WORKLOADS.contains(&workload)
+}
 const REMEMBERED: &str = "provider-failures.json";
 /// How Windows names an Intel or NVIDIA display adapter (the PCI vendor of its hardware id).
 const INTEL_ADAPTER: &str = "pci\\ven_8086&";
@@ -689,6 +700,10 @@ pub(crate) struct Plan {
     /// order the server offered them.
     workloads: Vec<String>,
     offer: Option<Offer>,
+    /// The Pro GPU pack's workloads. No other runtime has them, so nothing is measured, and a
+    /// failure leaves them out for this run only.
+    // ponytail: a crash is not remembered or rested between runs; share `RESTS` if packs crash-loop
+    pro_gpu: Option<Offer>,
     /// Why a bundled accelerated runtime is not usable at all on this computer.
     unavailable: Option<String>,
     failures: Option<Failures>,
@@ -755,12 +770,24 @@ impl Plan {
             cpu,
             workloads,
             offer,
+            pro_gpu: None,
             unavailable,
             failures,
             refused,
             remembered,
             resting,
         }
+    }
+    /// The same plan with what the Pro GPU pack runs beside the other runtimes.
+    pub(crate) fn with_pro_gpu(mut self, mut offer: Offer) -> Self {
+        offer.groups.retain(|group| {
+            let workload = workload_of(group);
+            pro_gpu_workload(workload) && !self.workloads.iter().any(|own| own == workload)
+        });
+        let added = offer.groups.iter().map(|group| workload_of(group).into());
+        self.workloads.extend(added);
+        self.pro_gpu = Some(offer);
+        self
     }
     /// When the accelerated runtime, resting after crashes, is to be tried again. The worker
     /// then sets up again, and the plan made then chooses the provider as if nothing happened.
@@ -827,6 +854,7 @@ impl Plan {
     pub(crate) fn accelerated_models(&self) -> BTreeSet<String> {
         self.workloads
             .iter()
+            .filter(|workload| self.pro_gpu_group(workload).is_none())
             .filter(|workload| self.choice(workload).0 != CPU)
             .flat_map(|workload| self.accelerated_keys(workload))
             .collect()
@@ -864,13 +892,23 @@ impl Plan {
         self.resting = Some(until);
     }
     fn accelerated_group(&self, workload: &str) -> Option<&Vec<ApprovedProfile>> {
-        self.offer
-            .as_ref()?
-            .groups
-            .iter()
+        [&self.offer, &self.pro_gpu]
+            .into_iter()
+            .flatten()
+            .flat_map(|offer| &offer.groups)
             .find(|group| workload_of(group) == workload)
     }
+    fn pro_gpu_group(&self, workload: &str) -> Option<&Vec<ApprovedProfile>> {
+        let mut groups = self.pro_gpu.as_ref()?.groups.iter();
+        groups.find(|group| workload_of(group) == workload)
+    }
     fn choice(&self, workload: &str) -> (String, Option<String>) {
+        if let Some(group) = self.pro_gpu_group(workload) {
+            return match self.refused.get(workload) {
+                Some(code) => (CPU.into(), Some(code.clone())),
+                None => (group[0].provider().into(), None),
+            };
+        }
         let failure = self
             .failures
             .as_ref()
@@ -993,6 +1031,8 @@ impl Plan {
         if self.choice(workload).0 == CPU {
             return false;
         }
+        // What is remembered is the other graphics runtime's.
+        let remember = remember && self.pro_gpu_group(workload).is_none();
         match (&mut self.failures, remember) {
             (Some(failures), true) => {
                 failures.hold(workload, code);
@@ -1028,11 +1068,13 @@ impl Plan {
         manifest_sha256: &str,
         failed: Vec<(String, String)>,
     ) -> bool {
-        if self
-            .offer
-            .as_ref()
-            .is_none_or(|offer| offer.manifest_sha256 != manifest_sha256)
-        {
+        let runs = |offer: &Option<Offer>| {
+            offer
+                .as_ref()
+                .is_some_and(|offer| offer.manifest_sha256 == manifest_sha256)
+        };
+        let pro_gpu = runs(&self.pro_gpu);
+        if !pro_gpu && !runs(&self.offer) {
             return false;
         }
         let mut changed = false;
@@ -1041,9 +1083,13 @@ impl Plan {
             if code.ends_with("_cancelled") || code.starts_with("resource_") {
                 continue;
             }
+            // Each runtime answers for its own workloads.
+            if self.pro_gpu_group(&workload).is_some() != pro_gpu {
+                continue;
+            }
             if self.demote(&workload, &code, !passing(&code) && !crashed(&code)) {
                 changed = true;
-                if crashed(&code) {
+                if crashed(&code) && !pro_gpu {
                     crashes.insert(workload, code);
                 }
             }
@@ -1064,12 +1110,14 @@ pub(crate) struct Lane {
 pub(crate) struct Runtimes {
     cpu: Lane,
     accelerated: Option<Lane>,
+    pro_gpu: Option<Lane>,
 }
 impl Runtimes {
     pub(crate) fn new(
         installed: InstalledRuntime,
         attestation: RuntimeAttestation,
         accelerated: Option<Lane>,
+        pro_gpu: Option<Lane>,
     ) -> Self {
         Self {
             cpu: Lane {
@@ -1077,6 +1125,7 @@ impl Runtimes {
                 attestation,
             },
             accelerated,
+            pro_gpu,
         }
     }
     pub(crate) fn cpu(&self) -> &InstalledRuntime {
@@ -1084,6 +1133,9 @@ impl Runtimes {
     }
     pub(crate) fn accelerated(&self) -> Option<&InstalledRuntime> {
         self.accelerated.as_ref().map(|lane| &lane.installed)
+    }
+    pub(crate) fn pro_gpu(&self) -> Option<&InstalledRuntime> {
+        self.pro_gpu.as_ref().map(|lane| &lane.installed)
     }
     fn lane(&self, provider: &str) -> Result<&Lane, String> {
         std::iter::once(&self.cpu)
@@ -1151,6 +1203,11 @@ impl Runtimes {
                     profile.provider(),
                 )
             })
+            .or_else(|| {
+                // Only what is made for it: it could run the other graphics runtime's models too.
+                let own = |lane: &&Lane| lane.installed.provider() == profile.provider();
+                self.pro_gpu.as_ref().filter(own)
+            })
             .unwrap_or(&self.cpu)
     }
     /// The signed manifest of the direct lane that `start_direct` assigns `group` to.
@@ -1181,33 +1238,35 @@ impl Runtimes {
         private_root: &Path,
         threads: u32,
     ) -> Result<crate::native_predictor::DirectPredictor, (Option<String>, String)> {
-        let mut cpu_models: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut accel_models: Vec<(String, Vec<u8>)> = Vec::new();
+        let lanes = || {
+            std::iter::once(&self.cpu)
+                .chain(&self.accelerated)
+                .chain(&self.pro_gpu)
+        };
+        let mut assigned: Vec<(&Lane, DirectModels)> =
+            lanes().map(|lane| (lane, Vec::new())).collect();
         for profile in groups.iter().flatten() {
             let lane = self.direct_lane(profile);
-            let (models, provider) = match std::ptr::eq(lane, &self.cpu) {
+            let provider = match std::ptr::eq(lane, &self.cpu) {
                 // As it is: a graphics model must never be started on the processor.
-                true => (&mut cpu_models, profile.provider()),
-                false => (&mut accel_models, lane.installed.provider()),
+                true => profile.provider(),
+                false => lane.installed.provider(),
             };
+            let models = assigned
+                .iter_mut()
+                .find(|(own, _)| std::ptr::eq(*own, lane))
+                .map(|(_, models)| models)
+                .ok_or_else(|| (None, "worker_provider_unavailable".to_owned()))?;
             let spec = profile.spec_json(provider).map_err(|code| (None, code))?;
             models.push((profile.model_key().to_owned(), spec));
         }
-        let lane_count =
-            usize::from(!cpu_models.is_empty()) + usize::from(!accel_models.is_empty());
-        let ports = Self::reserve_ports(lane_count).map_err(|code| (None, code))?;
-        let mut port_iter = ports.into_iter();
-        let mut runtimes: Vec<crate::native_predictor::DirectLaneSpec<'_>> = Vec::new();
-        if !cpu_models.is_empty() {
-            runtimes.push((&self.cpu.installed, port_iter.next().unwrap(), cpu_models));
-        }
-        if !accel_models.is_empty() {
-            let lane = self
-                .accelerated
-                .as_ref()
-                .ok_or_else(|| (None, "worker_provider_unavailable".to_owned()))?;
-            runtimes.push((&lane.installed, port_iter.next().unwrap(), accel_models));
-        }
+        assigned.retain(|(_, models)| !models.is_empty());
+        let ports = Self::reserve_ports(assigned.len()).map_err(|code| (None, code))?;
+        let runtimes: Vec<crate::native_predictor::DirectLaneSpec<'_>> = assigned
+            .into_iter()
+            .zip(ports)
+            .map(|((lane, models), port)| (&lane.installed, port, models))
+            .collect();
         crate::native_predictor::DirectPredictor::start_lanes(
             &runtimes,
             cache,
@@ -1290,7 +1349,40 @@ fn install_accelerated(
             }
         }
         Err(_) => Err("runtime_store_read_failed".into()),
-        Ok(_) => install_from(bundle, data, cpu_release, None, &with).map(Some),
+        Ok(_) => install_from(bundle, data, ACCELERATED_STORE, cpu_release, None, &with).map(Some),
+    }
+}
+
+/// Install the downloaded Pro GPU pack for the worker, if there is one. Its unpacked files stay
+/// where they are, because `render_worker` runs from them; the store links the same files.
+fn install_pro_gpu(
+    bundle: &Path,
+    data: &Path,
+    cpu_release: &str,
+    cpu_epoch: u64,
+    probe: &dyn Probe,
+) -> Result<Option<Lane>, String> {
+    let Some(directory) = crate::accelerated_pack::pro_gpu_installable(bundle, data, probe) else {
+        return Ok(None);
+    };
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let with = Installer {
+        eligible: &|provider| device_eligible(provider, os, arch, probe),
+        outdated: &|provider| driver_outdated(provider, os, probe),
+        store: &|path| crate::release_policy::open_runtime_store(path),
+    };
+    let lane = install_from(
+        &directory,
+        data,
+        PRO_GPU_STORE,
+        cpu_release,
+        Some(cpu_epoch),
+        &with,
+    )?;
+    // The server approves none of its models one by one, so it runs with direct starts or not at all.
+    match lane.installed.supports_direct_mode() {
+        true => Ok(Some(lane)),
+        false => Err("runtime_manifest_incompatible".into()),
     }
 }
 
@@ -1305,7 +1397,14 @@ pub(crate) fn install_downloaded(
     cpu_epoch: u64,
     with: &Installer,
 ) -> Result<Lane, String> {
-    match install_from(directory, data, cpu_release, Some(cpu_epoch), with) {
+    match install_from(
+        directory,
+        data,
+        ACCELERATED_STORE,
+        cpu_release,
+        Some(cpu_epoch),
+        with,
+    ) {
         Ok(lane) => {
             crate::accelerated_pack::installed(directory);
             Ok(lane)
@@ -1324,6 +1423,7 @@ pub(crate) fn install_downloaded(
 fn install_from(
     source: &Path,
     data: &Path,
+    store: &str,
     cpu_release: &str,
     downloaded: Option<u64>,
     with: &Installer,
@@ -1345,7 +1445,7 @@ fn install_from(
     if let Some(cpu_epoch) = downloaded {
         crate::accelerated_pack::epoch_admissible(&manifest, cpu_epoch)?;
     }
-    let store = (with.store)(&data.join(ACCELERATED_STORE))?;
+    let store = (with.store)(&data.join(store))?;
     // A stale release (older epoch than the processor runtime) cannot load; the bundle replaces it.
     let loaded = store.load_active_fast();
     let unreadable = loaded.as_ref().err().cloned();
@@ -1488,9 +1588,94 @@ impl Offered {
     }
 }
 
+/// Open the Pro GPU pack (if this computer has one) and ask the server what it offers it.
+async fn open_pro_gpu(
+    paths: &crate::worker_setup::SetupPaths,
+    cpu: &InstalledRuntime,
+    worker: &WorkerTransport,
+) -> Result<Option<(Lane, Offer, Offered)>, String> {
+    let (bundle, data) = (paths.bundle.clone(), paths.data.clone());
+    let (release, epoch) = (cpu.manifest_sha256().to_owned(), cpu.epoch());
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let lane = install_pro_gpu(&bundle, &data, &release, epoch, &Host)?;
+        Ok::<_, String>(lane.map(|lane| {
+            let context = crate::hardware_profile::HardwareContext {
+                installed_engines: vec![lane.installed.provider().to_owned()],
+                pro_gpu_pack: Some(crate::accelerated_pack::pro_gpu_status(
+                    &bundle, &data, os, arch, &Host,
+                )),
+                runtime_epoch: u32::try_from(lane.installed.epoch()).ok(),
+                catalogue_epoch: None,
+                workload_rates: Default::default(),
+            };
+            let device = device_identity(lane.installed.provider(), os, &Host);
+            (lane, device, crate::hardware_profile::probe_live(context))
+        }))
+    })
+    .await
+    .unwrap_or_else(|_| Err("runtime_preparation_failed".into()));
+    let (lane, device, hardware) = match opened {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return Ok(None),
+        Err(code) => {
+            eprintln!("worker_pro_gpu_unavailable: {code}");
+            return Ok(None);
+        }
+    };
+    let (source, provider) = (
+        lane.installed.source_revision().to_owned(),
+        lane.installed.provider().to_owned(),
+    );
+    let answer = worker
+        .model_inventory_v3(&source, &provider, Some(&hardware))
+        .await
+        .and_then(|inventory| Offered::read(&inventory, &source, &provider));
+    let mut offered = match answer {
+        Ok(offered) => offered,
+        Err(code) => {
+            let code = inventory_failure(code)?;
+            eprintln!("worker_pro_gpu_offer_unavailable: {code}");
+            return Ok(None);
+        }
+    };
+    let offer = Offer {
+        provider,
+        manifest_sha256: lane.installed.manifest_sha256().into(),
+        device,
+        groups: std::mem::take(&mut offered.groups),
+    };
+    Ok(Some((lane, offer, offered)))
+}
+
+/// Models by key, each with the specification its runtime is started with.
+type DirectModels = Vec<(String, Vec<u8>)>;
+
+/// Everything `open` found: the graphics runtimes, the plan, and what the server said of each
+/// graphics runtime's workloads.
+pub(crate) type Opened = (Option<Lane>, Option<Lane>, Plan, Vec<Offered>);
+
+/// Open the graphics runtimes this computer has beside the processor one and plan what each runs.
+pub(crate) async fn open(
+    paths: &crate::worker_setup::SetupPaths,
+    cpu: &InstalledRuntime,
+    worker: &WorkerTransport,
+    cpu_groups: Vec<Vec<ApprovedProfile>>,
+) -> Result<Opened, String> {
+    let (accelerated, mut plan, offered) = open_accelerated(paths, cpu, worker, cpu_groups).await?;
+    let mut offered: Vec<_> = offered.into_iter().collect();
+    let mut pro_gpu = None;
+    if let Some((lane, offer, answer)) = open_pro_gpu(paths, cpu, worker).await? {
+        plan = plan.with_pro_gpu(offer);
+        offered.push(answer);
+        pro_gpu = Some(lane);
+    }
+    Ok((accelerated, pro_gpu, plan, offered))
+}
+
 /// Open the accelerated runtime (if the app ships one this computer can use), ask the server
 /// which workloads it offers that provider, and plan each workload's provider.
-pub(crate) async fn open(
+async fn open_accelerated(
     paths: &crate::worker_setup::SetupPaths,
     cpu: &InstalledRuntime,
     worker: &WorkerTransport,
@@ -1597,6 +1782,12 @@ pub(crate) fn reclaim_superseded(data: &Path, bundle: &Path, active: &str) {
     if let Ok(store) = crate::release_policy::open_runtime_store(&data.join(ACCELERATED_STORE)) {
         let rollback = crate::release_policy::bundled_release(bundle, ACCELERATED_MANIFEST);
         let _ = store.prune(active, rollback.as_deref());
+    }
+}
+/// The same for the Pro GPU pack, which the app itself never carries.
+pub(crate) fn reclaim_superseded_pro_gpu(data: &Path, active: &str) {
+    if let Ok(store) = crate::release_policy::open_runtime_store(&data.join(PRO_GPU_STORE)) {
+        let _ = store.prune(active, None);
     }
 }
 
@@ -2291,6 +2482,51 @@ pub(crate) mod tests {
         assert!(!only.is_empty());
         assert_eq!(running(&only), [pair("description", METAL)]);
         assert!(Plan::new(Vec::new(), None, None, &record).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_pro_gpu_pack_runs_only_its_own_work_and_fails_without_touching_the_rest() {
+        const PRO: &str = "ProGpuCuda";
+        const SHIPPED: &str = "64eae8b8b2d8ef62db65f75bcc863f36667dd598";
+        let (root, manifest, pro) = (directory(), "a".repeat(64), "b".repeat(64));
+        let generate = crate::model_catalogue::setup_profiles("qwen-image-2.1", SHIPPED, PRO);
+        let generate = generate.unwrap();
+        let key = generate[0].model_key().to_owned();
+        let offer = |groups| Offer {
+            provider: PRO.into(),
+            manifest_sha256: pro.clone(),
+            device: String::new(),
+            groups,
+        };
+        // A task another runtime already has stays there.
+        let mut plan = super::tests::plan(&root, &manifest).with_pro_gpu(offer(vec![
+            group("ViT-B-32__openai", CPU),
+            generate.clone(),
+        ]));
+        assert_eq!(
+            chosen(&plan),
+            [
+                row("clip", COREML, None),
+                row("ocr", CPU, None),
+                row("face", COREML, None),
+                row("generative-edit", PRO, None),
+            ]
+        );
+        assert!(!plan.unmeasured("generative-edit"));
+        assert!(!plan.accelerated_models().contains(&key) && !plan.accelerates(&pro));
+        // The other graphics runtime crashing out leaves it alone,
+        let mut other = super::tests::plan(&root, &manifest).with_pro_gpu(offer(vec![generate]));
+        assert!(other.demote_runtime(&manifest, "runtime_process_stopped"));
+        assert_eq!(other.choice("generative-edit"), (PRO.into(), None));
+        assert_eq!(other.choice("clip").0, CPU);
+        end_rest(&root);
+        // and it crashing out leaves the others, with nothing to rest or remember.
+        assert!(plan.demote_runtime(&pro, "runtime_process_stopped"));
+        assert!(!plan.demote_runtime(&pro, "runtime_process_stopped"));
+        assert_eq!(plan.stranded().collect::<Vec<_>>(), ["generative-edit"]);
+        assert_eq!(plan.choice("clip").0, COREML);
+        assert!(plan.rest_ends().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

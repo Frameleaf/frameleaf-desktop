@@ -1528,7 +1528,7 @@ fn render_kinds_and_digest(profile: &DesktopHardwareProfile) -> (Vec<String>, St
     let mut kinds: Vec<String> = Vec::new();
     if profile.pro_gpu_pack.installed {
         // Restoration is not here: the server runs the job and sends each photo as an AI task.
-        kinds.push("quick_edit".to_owned());
+        kinds.extend(["quick_edit"].into_iter().map(str::to_owned));
     }
     let engine_digest = format!(
         "desktop-render:{}:{}:{}",

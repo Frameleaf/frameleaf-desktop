@@ -81,6 +81,24 @@ test('each workload shows the provider the backend chose and why the processor s
   assert.equal(workloadProvider([{ workload: 'description', provider: 'CPUExecutionProvider', fallback: null }], 'enrichment'), 'Runs on CPU');
 });
 
+test('the Pro GPU pack is offered by what it adds, and nothing claims the processor stands in', async () => {
+  const { proGpuPackView } = await import('../src/ai-processing.ts');
+  const view = (pack: Record<string, unknown>) => proGpuPackView(
+    { provider: 'ProGpuCuda', bytes: 4e9, receivedBytes: 0, code: null, declined: false, metered: false, ...pack } as never,
+    bytes => `${(bytes / 1e9).toFixed(1)} GB`, code => `[${code}]`);
+  assert.equal(proGpuPackView(null, String, String), null);
+  assert.equal(view({ state: 'none', provider: null }), null);
+  assert.equal(view({ state: 'available', provider: 'CUDAExecutionProvider' }), null);
+  assert.match(view({ state: 'available' })!.detail, /^Download 4\.0 GB so your NVIDIA graphics card can remove objects/);
+  assert.deepEqual(view({ state: 'available' })!.actions, ['download', 'decline']);
+  assert.deepEqual(view({ state: 'available', declined: true })!.actions, ['download']);
+  assert.equal(view({ state: 'downloading', receivedBytes: 1e9 })!.progress, 25);
+  assert.equal(view({ state: 'failed', code: 'x' })!.detail, '[x] Other AI processing continues.');
+  assert.deepEqual(view({ state: 'ready' })!.actions, []);
+  for (const state of ['available', 'downloading', 'unpacking', 'failed', 'outdated', 'ready'])
+    assert.doesNotMatch(view({ state })!.detail, /processor/);
+});
+
 // FD-60: the downloadable GPU pack is offered with its size, never fetched without the person
 // choosing Download, and a failure always says the processor keeps the work.
 test('the GPU pack is offered with its size, shows progress and failure, and says when it is in use', async () => {

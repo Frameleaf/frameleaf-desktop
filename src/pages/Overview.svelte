@@ -13,7 +13,7 @@
   import { studio } from '../studio/store.svelte';
   import type { StepUpRequest } from '../sign-in-steps';
   import { workerView, workloadReason } from '../mode-state';
-  import { workloadProvider, acceleratedPackView, type AcceleratedPack } from '../ai-processing';
+  import { workloadProvider, acceleratedPackView, proGpuPackView, type AcceleratedPack, type AcceleratedPackAction, type AcceleratedPackView } from '../ai-processing';
   import { describeError, explainError } from '../errors';
   import { workloadName, workloadPill, hostOf, connectionTransport, formatBytes, formatMemoryGb, relativeTime, percent, computerWord, platformFromUserAgent, importProgress, importProgressText, type OverallProgress } from '../ui-state';
   import type { Connection, SetupStatus, ServerSummary, AttentionItem, Workload } from '../server-types';
@@ -247,22 +247,33 @@
   let pack = $state<AcceleratedPack | null>(null);
   let packBusy = $state(false);
   const packView = $derived(acceleratedPackView(pack, setup?.providers, formatBytes, code => explainError(code)));
+  // The Pro GPU pack, offered the same way.
+  let proPack = $state<AcceleratedPack | null>(null);
+  let proPackBusy = $state(false);
+  const proPackView = $derived(proGpuPackView(proPack, formatBytes, code => explainError(code)));
+  function followPack(event: string, read: () => Promise<AcceleratedPack>, set: (value: AcceleratedPack) => void) {
+    let shown = true;
+    let unlisten: UnlistenFn | undefined;
+    void (async () => {
+      try {
+        const stop = await listen<AcceleratedPack>(event, received => { if (shown) set(received.payload); });
+        if (!shown) { stop(); return; }
+        unlisten = stop;
+        const status = await read();
+        if (shown) set(status);
+      } catch { /* the offer is best-effort: AI processing does not depend on it */ }
+    })();
+    return () => { shown = false; unlisten?.(); };
+  }
   // App keeps this one component across My computer and AI processing, so the offer follows
   // `section` rather than the mount: the app usually opens on My computer.
   $effect(() => {
     if (!native || section !== 'ai') return;
-    let shown = true;
-    let unlistenPack: UnlistenFn | undefined;
-    void (async () => {
-      try {
-        const stop = await listen<AcceleratedPack>('accelerated-pack', event => { if (shown) pack = event.payload; });
-        if (!shown) { stop(); return; }
-        unlistenPack = stop;
-        const status = await invoke<AcceleratedPack>('accelerated_pack_status');
-        if (shown) pack = status;
-      } catch { /* the offer is best-effort: AI processing does not depend on it */ }
-    })();
-    return () => { shown = false; unlistenPack?.(); };
+    const stops = [
+      followPack('accelerated-pack', () => invoke<AcceleratedPack>('accelerated_pack_status'), value => { pack = value; }),
+      followPack('pro-gpu-pack', () => invoke<AcceleratedPack>('pro_gpu_pack_offer'), value => { proPack = value; }),
+    ];
+    return () => { for (const stop of stops) stop(); };
   });
   $effect(() => {
     if (!native || section !== 'all') return;
@@ -303,6 +314,23 @@
       fail(error);
       pack = await invoke<AcceleratedPack>('accelerated_pack_status').catch(() => pack);
     } finally { packBusy = false; }
+  }
+
+  async function proPackAction(action: AcceleratedPackAction) {
+    if (!native || (proPackBusy && action !== 'cancel')) return;
+    failure = '';
+    if (action === 'cancel') {
+      try { await invoke('cancel_pro_gpu_pack_download'); } catch (error) { fail(error); }
+      return;
+    }
+    proPackBusy = true;
+    try {
+      if (action === 'decline') proPack = await invoke<AcceleratedPack>('decline_pro_gpu_pack');
+      else proPack = await invoke<AcceleratedPack>('download_pro_gpu_pack');
+    } catch (error) {
+      fail(error);
+      proPack = await invoke<AcceleratedPack>('pro_gpu_pack_offer').catch(() => proPack);
+    } finally { proPackBusy = false; }
   }
 
   async function photos() {
@@ -371,6 +399,23 @@
     }
   }
 </script>
+
+{#snippet packRow(view: AcceleratedPackView | null, pack: AcceleratedPack | null, busy: boolean, act: (action: AcceleratedPackAction) => void)}
+  {#if view}
+    <div class="row top">
+      <span class="l">
+        <b>{view.title}</b>
+        <small>{view.detail}</small>
+        {#if view.progress !== null}
+          <span class="progress" role="progressbar" aria-valuenow={view.progress} aria-valuemin="0" aria-valuemax="100" aria-label={view.title}><span style="width:{view.progress}%"></span></span>
+        {/if}
+      </span>
+      {#each view.actions as action, index (action)}
+        <button class="btn" class:primary={index === 0 && action === 'download' && !pack?.declined} class:quiet={index > 0} disabled={!native || (busy && action !== 'cancel')} onclick={() => act(action)}>{action === 'download' ? (pack?.state === 'failed' ? 'Try again' : 'Download') : action === 'decline' ? 'Not now' : action === 'cancel' ? 'Cancel' : 'Try again'}</button>
+      {/each}
+    </div>
+  {/if}
+{/snippet}
 
 <section class="page" aria-labelledby="page-title">
   <header class="toolbar" data-tauri-drag-region>
@@ -577,19 +622,9 @@
             </span>
           </div>
         {/if}
-        {#if section === 'ai' && packView && canControl}
-          <div class="row top">
-            <span class="l">
-              <b>{packView.title}</b>
-              <small>{packView.detail}</small>
-              {#if packView.progress !== null}
-                <span class="progress" role="progressbar" aria-valuenow={packView.progress} aria-valuemin="0" aria-valuemax="100" aria-label="Graphics card support download"><span style="width:{packView.progress}%"></span></span>
-              {/if}
-            </span>
-            {#each packView.actions as action, index (action)}
-              <button class="btn" class:primary={index === 0 && action === 'download' && !pack?.declined} class:quiet={index > 0} disabled={!native || (packBusy && action !== 'cancel')} onclick={() => packAction(action)}>{action === 'download' ? (pack?.state === 'failed' ? 'Try again' : 'Download') : action === 'decline' ? 'Not now' : action === 'cancel' ? 'Cancel' : 'Try again'}</button>
-            {/each}
-          </div>
+        {#if section === 'ai' && canControl}
+          {@render packRow(packView, pack, packBusy, packAction)}
+          {@render packRow(proPackView, proPack, proPackBusy, proPackAction)}
         {/if}
         <!-- Read out when AI processing stops and needs the person; routine changes (working, idle) stay quiet. -->
         <span class="visually-hidden" role="status">{worker.attention === 'needs-you' ? `${worker.headline}. ${worker.detail}` : ''}</span>

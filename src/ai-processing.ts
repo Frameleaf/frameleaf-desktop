@@ -73,6 +73,8 @@ export const providerNames: Readonly<Record<string, string>> = {
   CoreMLExecutionProvider: 'Apple graphics',
   CUDAExecutionProvider: 'NVIDIA graphics',
   OpenVINOExecutionProvider: 'Intel graphics',
+  ProGpuCuda: 'NVIDIA graphics',
+  ProGpuMps: 'Apple graphics',
 };
 
 /** Why the processor stands in for a GPU provider this app could have used. */
@@ -180,6 +182,40 @@ export function acceleratedPackView(
         return { title: `${short} not in use`, detail: `AI processing uses the processor: ${fallbackReason(fallback)}.`, progress: null, actions: ['retry-provider'], tone: 'off' };
       return { title: `Support for your ${device} is downloaded`, detail: 'It is checked on this computer when AI processing next starts.', progress: null, actions: [], tone: 'wait' };
     }
+    default:
+      return null;
+  }
+}
+
+const proGpuDevices: Readonly<Record<string, string>> = { ProGpuCuda: 'NVIDIA graphics card', ProGpuMps: 'Mac’s graphics' };
+
+/** The same for the Pro GPU pack: what only it can do, so nothing stands in for it on this computer. */
+export function proGpuPackView(
+  pack: AcceleratedPack | null | undefined, size: (bytes: number) => string, reason: (code: string) => string,
+): AcceleratedPackView | null {
+  const device = pack?.provider ? proGpuDevices[pack.provider] : undefined;
+  if (!pack || !device) return null;
+  switch (pack.state) {
+    case 'available':
+      return {
+        title: 'Advanced photo editing',
+        detail: pack.declined
+          ? `Not downloaded (${size(pack.bytes)}).`
+          : `Download ${size(pack.bytes)} so your ${device} can remove objects with their shadows, make generative edits and mask subjects. The models are downloaded after that and are much larger.${pack.metered ? ' This connection may be metered.' : ''}`,
+        progress: null, actions: pack.declined ? ['download'] : ['download', 'decline'], tone: pack.declined ? 'off' : 'wait',
+      };
+    case 'downloading': {
+      const percent = pack.bytes > 0 ? Math.min(100, Math.floor(pack.receivedBytes / pack.bytes * 100)) : 0;
+      return { title: 'Downloading advanced photo editing', detail: `${size(pack.receivedBytes)} of ${size(pack.bytes)}. Other AI processing continues.`, progress: percent, actions: ['cancel'], tone: 'wait' };
+    }
+    case 'unpacking':
+      return { title: 'Checking advanced photo editing', detail: 'Every file is verified before it is used. This can take a few minutes.', progress: null, actions: [], tone: 'wait' };
+    case 'failed':
+      return { title: 'Advanced photo editing could not be set up', detail: `${reason(pack.code ?? '')} Other AI processing continues.`, progress: null, actions: ['download'], tone: 'bad' };
+    case 'outdated':
+      return { title: `Update the driver for your ${device}`, detail: `${reason(pack.code ?? '')} Advanced photo editing needs it.`, progress: null, actions: [], tone: 'off' };
+    case 'ready':
+      return { title: 'Advanced photo editing is downloaded', detail: `Your ${device} is used for it when your server asks this computer.`, progress: null, actions: [], tone: 'ok' };
     default:
       return null;
   }

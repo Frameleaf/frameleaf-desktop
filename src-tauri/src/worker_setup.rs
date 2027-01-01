@@ -2005,6 +2005,11 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+/// Models so large, and needed so rarely, that the other tasks start without them.
+fn fetched_beside_work(profile: &crate::model_catalogue::ApprovedProfile) -> bool {
+    let workload = profile.model_key().split(':').next().unwrap_or_default();
+    workload == "description" || crate::provider_selection::pro_gpu_workload(workload)
+}
 /// Download models while other tasks work (`fetch` gets one). A pause keeps what was received and
 /// carries on from there. One that fails is put in `failed` with its reason and the rest go on; a
 /// network that turns metered ends them all unless the person allowed the download, and so does a
@@ -3727,9 +3732,7 @@ async fn after_failed_start(
         .iter()
         .filter_map(|group| group[0].model_key().split(':').next().map(str::to_owned))
         .collect();
-    let accelerated = installed
-        .accelerated()
-        .is_some_and(|runtime| runtime.manifest_sha256() == lane);
+    let accelerated = installed.cpu().manifest_sha256() != lane;
     let isolated = isolate_failed_direct_lane(
         installed,
         &lane_groups,
@@ -4058,7 +4061,7 @@ async fn serve(
     progress.workloads(statuses);
     // FD-52: an accelerated runtime beside the processor one, where the app ships one this
     // computer can use. Any fault on that side leaves every workload on the processor.
-    let (accelerated, mut plan, offered) =
+    let (accelerated, pro_gpu, mut plan, offered) =
         crate::provider_selection::open(&paths, &installed, &worker, groups).await?;
     if plan.is_empty() {
         // The server offers every enabled task it can: none means none is turned on for computers.
@@ -4066,7 +4069,7 @@ async fn serve(
     }
     // Models too big for the processor, or never made for it, that the graphics card can run.
     let gpu_only = GpuOnly::of(&plan);
-    if let Some(offered) = offered {
+    for offered in offered {
         for workload in gpu_only.iter().flat_map(|only| &only.workloads) {
             if let Some(limit) = offered.limits.get(workload) {
                 limits.insert(workload.clone(), *limit);
@@ -4082,7 +4085,7 @@ async fn serve(
         }
     }
     let mut installed =
-        crate::provider_selection::Runtimes::new(installed, attestation, accelerated);
+        crate::provider_selection::Runtimes::new(installed, attestation, accelerated, pro_gpu);
     // FD-95: static hardware-spec defense-in-depth BEFORE downloading models so Desktop never
     // downloads a model that exceeds this computer's static usable memory spec (even against an
     // older server that did not filter by hardware profile). When an accelerated GPU twin exceeds
@@ -4159,8 +4162,7 @@ async fn serve(
     let mut later = Vec::new();
     let others = profiles.iter().any(|profile| {
         let workload = profile.model_key().split(':').next().unwrap_or("");
-        !hardware_unsupported_workloads.contains(workload)
-            && !profile.model_key().starts_with("description:")
+        !hardware_unsupported_workloads.contains(workload) && !fetched_beside_work(profile)
     });
     for profile in &profiles {
         let profile_workload = profile.model_key().split(':').next().unwrap_or("");
@@ -4176,7 +4178,7 @@ async fn serve(
         }
         if others
             && allow_download
-            && profile.model_key().starts_with("description:")
+            && fetched_beside_work(profile)
             && profile
                 .prepare_cache_fast(
                     &paths.data.join("models"),
@@ -4330,6 +4332,7 @@ async fn serve(
     let mut startup_quarantined = std::collections::BTreeMap::<String, String>::new();
     let mut startup_transient_retries = 0u32;
     let mut startup_unresolved_retries = 0u32;
+    let mut pro_gpu_crashes = 0u32;
     let llama_refusals = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
 
     // Production direct workflow: register ready models directly on the server and launch
@@ -4561,6 +4564,9 @@ async fn serve(
         let accelerated_runtime = installed
             .accelerated()
             .map(|runtime| runtime.manifest_sha256().to_owned());
+        let pro_gpu_runtime = installed
+            .pro_gpu()
+            .map(|runtime| runtime.manifest_sha256().to_owned());
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let now = std::time::SystemTime::now();
             let _ = crate::model_cache::prune(&models_dir, &referenced, now);
@@ -4570,10 +4576,13 @@ async fn serve(
                 let accel_prefix = accelerated_runtime
                     .as_deref()
                     .map(|sha| &sha[..sha.len().min(16)]);
+                let pro_gpu_prefix = pro_gpu_runtime
+                    .as_deref()
+                    .map(|sha| &sha[..sha.len().min(16)]);
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let keep = name.to_str().is_some_and(|s| {
-                        s == cpu_prefix || accel_prefix.is_some_and(|accel| s == accel)
+                        s == cpu_prefix || accel_prefix == Some(s) || pro_gpu_prefix == Some(s)
                     });
                     if !keep {
                         let _ = std::fs::remove_dir_all(entry.path());
@@ -4582,6 +4591,9 @@ async fn serve(
             }
             if let Some(active) = accelerated_runtime {
                 crate::provider_selection::reclaim_superseded(&data_dir, &bundle_dir, &active);
+            }
+            if let Some(active) = pro_gpu_runtime {
+                crate::provider_selection::reclaim_superseded_pro_gpu(&data_dir, &active);
             }
             crate::release_policy::reclaim_superseded(
                 &data_dir,
@@ -5078,15 +5090,29 @@ async fn serve(
             let accelerated_ended = failed_lane
                 .as_deref()
                 .is_some_and(|lane| plan.accelerates(lane));
-            let crash = judge(
-                &mut trouble,
-                &progress,
-                &plan,
-                &run_result,
-                last_dropped.as_deref(),
-                in_hand_at_crash,
-                failed_lane.as_deref(),
-            );
+            let pro_gpu_ended = installed
+                .pro_gpu()
+                .is_some_and(|runtime| failed_lane.as_deref() == Some(runtime.manifest_sha256()));
+            let crash = if pro_gpu_ended {
+                // Counted apart, so its crashes never slow or stop the other runtimes' work.
+                // ponytail: three in this whole run, however far apart; reset on a finished
+                // task if that proves too strict
+                pro_gpu_crashes += 1;
+                Some(match pro_gpu_crashes < CRASH_LIMIT {
+                    true => AfterCrash::Once,
+                    false => AfterCrash::Failing,
+                })
+            } else {
+                judge(
+                    &mut trouble,
+                    &progress,
+                    &plan,
+                    &run_result,
+                    last_dropped.as_deref(),
+                    in_hand_at_crash,
+                    failed_lane.as_deref(),
+                )
+            };
             if keeps_recovery(recovered, crash, accelerated_ended) {
                 plan.recovered();
             }
@@ -11078,7 +11104,9 @@ fn main() {
         };
         let (cpu_rt, cpu_att) = install_lane("store-cpu", "CPUExecutionProvider");
         let (accel_rt, accel_att) = install_lane("store-accel", "CoreMLExecutionProvider");
+        let (pro_rt, pro_att) = install_lane("store-pro", "ProGpuMps");
         let cpu_manifest = cpu_rt.manifest_sha256().to_owned();
+        let pro_manifest = pro_rt.manifest_sha256().to_owned();
         let runtimes = crate::provider_selection::Runtimes::new(
             cpu_rt,
             cpu_att,
@@ -11086,7 +11114,31 @@ fn main() {
                 installed: accel_rt,
                 attestation: accel_att,
             }),
+            Some(crate::provider_selection::Lane {
+                installed: pro_rt,
+                attestation: pro_att,
+            }),
         );
+
+        // The Pro GPU pack runs beside both, and takes only what is made for it.
+        let generate = crate::model_catalogue::setup_profiles(
+            "qwen-image-2.1",
+            "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
+            "ProGpuMps",
+        )
+        .unwrap();
+        assert_eq!(runtimes.direct_lane_manifest(&generate), pro_manifest);
+        assert_ne!(runtimes.direct_lane_manifest(&clip_coreml), pro_manifest);
+        let three = [ocr_cpu.clone(), clip_coreml.clone(), generate];
+        let mut predictor = runtimes
+            .start_direct(&three, &root.join("cache"), &root.join("scratch"), 1)
+            .unwrap();
+        let (_tx, mut three_cancel) = tokio::sync::watch::channel(false);
+        predictor
+            .wait_ready_with_deadline(&mut three_cancel, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(predictor.stop(), Ok(()));
 
         // A Metal description model runs on the CoreML runtime, under the name that one takes.
         let desc_metal = vec![desc_cpu[0].twin("MetalExecutionProvider", 1)];
