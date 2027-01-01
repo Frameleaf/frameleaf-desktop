@@ -923,11 +923,7 @@ async fn execute_pro_gpu_operation(
     if signals.stop_work() {
         return Err("worker_cancelled".into());
     }
-    let output_path = workspace.join(if claim.kind == "quick_edit" {
-        "output.png"
-    } else {
-        "output.mp4"
-    });
+    let output_path = workspace.join("output.png");
     let settings_path = workspace.join("settings.json");
     let settings_bytes = serde_json::to_vec(&serde_json::json!({
         "operationId": claim.operation_id,
@@ -1178,9 +1174,7 @@ async fn execute_operation_body(
     admitted_generation: Option<&str>,
     op_signals: OpSignals<'_>,
 ) {
-    let is_pro =
-        ["restoration", "restoration_preview", "quick_edit"].contains(&claim.kind.as_str());
-    if is_pro && !profile.pro_gpu_pack.installed {
+    if claim.kind == "quick_edit" && !profile.pro_gpu_pack.installed {
         let _ = control_wait(
             op_signals,
             client.fail(
@@ -1273,7 +1267,7 @@ async fn execute_operation_body(
     };
 
     let rendered = match claim.kind.as_str() {
-        "restoration" | "restoration_preview" | "quick_edit" => {
+        "quick_edit" => {
             execute_pro_gpu_operation(
                 claim,
                 data,
@@ -1533,11 +1527,8 @@ pub(crate) async fn wait_to_retry(
 fn render_kinds_and_digest(profile: &DesktopHardwareProfile) -> (Vec<String>, String) {
     let mut kinds: Vec<String> = Vec::new();
     if profile.pro_gpu_pack.installed {
-        kinds.extend(
-            ["restoration", "restoration_preview", "quick_edit"]
-                .into_iter()
-                .map(str::to_owned),
-        );
+        // Restoration is not here: the server runs the job and sends each photo as an AI task.
+        kinds.push("quick_edit".to_owned());
     }
     let engine_digest = format!(
         "desktop-render:{}:{}:{}",
@@ -2128,7 +2119,7 @@ mod tests {
         assert!(shared_kinds(&own, &offered, &list(&["studio_export"])).is_empty());
         assert_eq!(
             shared_kinds(&own, &offered, &list(&["restoration", "quick_edit"])),
-            ["restoration", "quick_edit"]
+            ["quick_edit"]
         );
     }
 
