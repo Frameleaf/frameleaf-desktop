@@ -2279,6 +2279,12 @@ impl DirectLaneClient {
             form = form.text("runtimeOptions", serialized);
         }
         let form = match task.input_kind {
+            // The input is then a note of where the file was saved, in a field of its own: text a person
+            // wrote must never be able to name a file for the runtime to read.
+            _ if task.saved_input().is_some() => form.text(
+                "mediaGrant",
+                String::from_utf8(input).map_err(|_| "worker_input_invalid")?,
+            ),
             InputKind::Text => form.text(
                 "text",
                 String::from_utf8(input).map_err(|_| "worker_text_invalid")?,
@@ -3417,34 +3423,32 @@ impl DirectPredictor {
                                             ) => Err("worker_cancelled".to_owned()),
                                             code = lease.wait_lost() => Err(code),
                                             res = async {
-                                                if let Some(grant) = task.resolve_media_grant() {
-                                                    if grant.bytes > 16 * 1024 * 1024 {
-                                                        if io_backoff > 0 {
-                                                            tokio::time::sleep(Duration::from_millis(
-                                                                500 * u64::from(io_backoff.min(10)),
-                                                            ))
-                                                            .await;
-                                                        }
-                                                        if crate::runtime_store::private_directory(&dl_grants_dir).is_err() {
-                                                            return Err("worker_input_io_failed".to_owned());
-                                                        }
-                                                        let path = dl_grants_dir.join(format!(
-                                                            "frameleaf-grant-{}.bin",
-                                                            uuid::Uuid::new_v4()
-                                                        ));
-                                                        let temp_guard = Arc::new(TempGrantGuard(Some(path.clone())));
-                                                        let verified = t.download_media_grant_to_file(&task, &path).await?;
-                                                        let descriptor = serde_json::json!({
-                                                            "kind": "media-grant",
-                                                            "mediaGrantPath": path.to_string_lossy(),
-                                                            "fileSha256": verified.file_sha256,
-                                                            "bytes": verified.bytes,
-                                                            "mimeType": verified.mime_type,
-                                                        })
-                                                        .to_string()
-                                                        .into_bytes();
-                                                        return Ok((descriptor, Some(temp_guard)));
+                                                if task.saved_input().is_some() {
+                                                    if io_backoff > 0 {
+                                                        tokio::time::sleep(Duration::from_millis(
+                                                            500 * u64::from(io_backoff.min(10)),
+                                                        ))
+                                                        .await;
                                                     }
+                                                    if crate::runtime_store::private_directory(&dl_grants_dir).is_err() {
+                                                        return Err("worker_input_io_failed".to_owned());
+                                                    }
+                                                    let path = dl_grants_dir.join(format!(
+                                                        "frameleaf-grant-{}.bin",
+                                                        uuid::Uuid::new_v4()
+                                                    ));
+                                                    let temp_guard = Arc::new(TempGrantGuard(Some(path.clone())));
+                                                    let verified = t.download_media_grant_to_file(&task, &path).await?;
+                                                    let descriptor = serde_json::json!({
+                                                        "kind": "media-grant",
+                                                        "mediaGrantPath": path.to_string_lossy(),
+                                                        "fileSha256": verified.file_sha256,
+                                                        "bytes": verified.bytes,
+                                                        "mimeType": verified.mime_type,
+                                                    })
+                                                    .to_string()
+                                                    .into_bytes();
+                                                    return Ok((descriptor, Some(temp_guard)));
                                                 }
                                                 t.input_direct(&task).await.map(|b| (b, None))
                                             } => res,
@@ -4793,6 +4797,52 @@ mod direct_tests {
             "executionDeadline": deadline,
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_saved_file_is_named_in_a_field_of_its_own() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, _, body) = read_http_request(&mut stream).unwrap();
+                bodies.push(String::from_utf8_lossy(&body).into_owned());
+                write_json(&mut stream, 200, r#"{"info":{}}"#);
+            }
+            bodies
+        });
+        let client = DirectLaneClient::new(port, "a".repeat(64)).unwrap();
+        let mut large = sample_direct_task("large-sound");
+        large.input_base64 = None;
+        large.input_grant = Some(
+            serde_json::from_value(json!({
+                "kind": "media-grant",
+                "bytes": 17 * 1024 * 1024,
+                "fileSha256": "b".repeat(64),
+                "mimeType": "audio/wav",
+            }))
+            .unwrap(),
+        );
+        assert!(large.saved_input().is_some());
+        let mut small = large.clone();
+        small.input_grant.as_mut().unwrap().bytes = 1024;
+        assert!(small.saved_input().is_none());
+        let wait = Duration::from_secs(5);
+        client
+            .predict_once(&large, b"{}".to_vec(), wait)
+            .await
+            .unwrap();
+        client
+            .predict_once(&small, b"sound".to_vec(), wait)
+            .await
+            .unwrap();
+        let bodies = server.join().unwrap();
+        assert!(bodies[0].contains("name=\"mediaGrant\""));
+        assert!(!bodies[0].contains("name=\"image\""));
+        assert!(bodies[1].contains("name=\"image\""));
+        assert!(!bodies[1].contains("name=\"mediaGrant\""));
     }
 
     fn noop_hooks() -> DirectHooks {
