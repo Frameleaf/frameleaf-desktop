@@ -1878,7 +1878,9 @@ mod tests {
         let (epoch30, rest) = rest.split_at(9);
         let (epoch31, rest) = rest.split_at(60);
         let (epoch32, rest) = rest.split_at(337);
-        let (server_only, epoch45) = rest.split_at(228);
+        let (server_only, rest) = rest.split_at(228);
+        let (epoch45, rest) = rest.split_at(339);
+        let (server_later, epoch48) = rest.split_at(38);
         for (index, profile) in server_ai.iter().enumerate() {
             assert_eq!(
                 profile.runtime_source_revision,
@@ -1970,7 +1972,9 @@ mod tests {
             - epoch31.len()
             - epoch32.len()
             - server_only.len()
-            - epoch45.len()]
+            - epoch45.len()
+            - server_later.len()
+            - epoch48.len()]
             .iter()
             .filter(|profile| {
                 sources
@@ -2143,6 +2147,26 @@ mod tests {
                 .is_ok());
         }
         assert_eq!(object_removal_providers, ["ProGpuCuda", "ProGpuMps"]);
+        // Epochs 46 and 47: the server's own AI build twice more.
+        for (index, profile) in server_later.iter().enumerate() {
+            let sources = [
+                "da0399e4b682b3bae6f29f01114abaa9c039ba63",
+                "01d29b2f8e0b0974baf601a0d104a3658f3bdb71",
+            ];
+            assert_eq!(profile.runtime_source_revision, sources[index / 19]);
+            assert_eq!(profile.workload, "clip");
+        }
+        // Epoch 48 (FD-129): every model this runtime source runs, each one published.
+        assert_eq!(epoch48.len(), 295);
+        for profile in epoch48 {
+            assert_eq!(
+                profile.runtime_source_revision,
+                "1e3da43d0e06a9050545bc45593686ced98b3332"
+            );
+            assert!(profile
+                .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
+                .is_ok());
+        }
     }
     #[test]
     fn current_profiles_preserve_all_released_bindings_and_select_only_the_qualified_source() {

@@ -993,6 +993,26 @@ const HUGGING_FACE_REVISIONS: &[(&str, &str, &str)] = &[
         "759aeb0888c2700d725add70e7e2640f91d299b6",
         "759aeb0888c2700d725add70e7e2640f91d299b6",
     ),
+    (
+        "realesr-general-x4v3",
+        "a07796c26ae159d057a7d72c6e121c16acde4951",
+        "a07796c26ae159d057a7d72c6e121c16acde4951",
+    ),
+    (
+        "rife-4.25-onnx",
+        "0e63eb92b47c7d5752c64ff5ca9155020eee54b6",
+        "0e63eb92b47c7d5752c64ff5ca9155020eee54b6",
+    ),
+    (
+        "frameleaf-photo-repair",
+        "04667978da4703d885e8e6fcd954395110d19d5a",
+        "04667978da4703d885e8e6fcd954395110d19d5a",
+    ),
+    (
+        "ddcolor-onnx",
+        "ce0058897eb0d0c751f689c605a86f35a6ae5c9e",
+        "ce0058897eb0d0c751f689c605a86f35a6ae5c9e",
+    ),
 ];
 /// The tests' stand-in model: catalogue revision `1…1`, served at commit `2…2`.
 #[cfg(test)]
@@ -1016,6 +1036,7 @@ const DECISIVE_RUNTIMES: &[&str] = &[
     "172bdf687cba1f0a041a9c6d92497af355d4896c",
     "64eae8b8b2d8ef62db65f75bcc863f36667dd598",
     "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf",
+    "1e3da43d0e06a9050545bc45593686ced98b3332",
     #[cfg(test)]
     "dddddddddddddddddddddddddddddddddddddddd",
 ];
@@ -2400,10 +2421,11 @@ mod tests {
                 commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{name}: {commit} is not a commit"
             );
-            // Expanded (protocol 3) profiles and Epoch 32/45 desktop packs name the Hugging Face
+            // Expanded (protocol 3) profiles and Epoch 32/45/48 desktop packs name the Hugging Face
             // commit itself, as do their twins for the server's own AI build.
             if profile["runtimeSourceRevision"] != "64eae8b8b2d8ef62db65f75bcc863f36667dd598"
                 && profile["runtimeSourceRevision"] != "efe40ba9722bc39d1bb79ebc7764197e60c8e5cf"
+                && profile["runtimeSourceRevision"] != "1e3da43d0e06a9050545bc45593686ced98b3332"
                 && profile["spec"]["protocolVersion"] != 3
             {
                 assert_ne!(commit, revision, "{name}");
@@ -2418,7 +2440,7 @@ mod tests {
                 !decisive || !artifacts.keys().any(|file| non_deciding(file)),
                 "{name} {runtime}"
             );
-            // Epochs 33 to 44 are the server's own AI build: no desktop runtime has these sources, so
+            // Epochs 33 to 44, 46 and 47 are the server's own AI build: no desktop runtime has these sources, so
             // Desktop never stages these profiles and carries no card for the models only they keep
             // one for.
             let server_only = [
@@ -2434,6 +2456,8 @@ mod tests {
                 "761e1a283974a38fdcc4095c3a591208dca76cfe",
                 "6e528585c9c998a722d177336172f4b117131eae",
                 "4e54a3244556ca5036e40a6a0dc0c992f51b0326",
+                "da0399e4b682b3bae6f29f01114abaa9c039ba63",
+                "01d29b2f8e0b0974baf601a0d104a3658f3bdb71",
             ]
             .contains(&runtime);
             for file in artifacts.keys().filter(|file| non_deciding(file)) {
@@ -2464,8 +2488,9 @@ mod tests {
         );
         // FL-1839 (epoch 22: 77 profiles) + direct-mode port (epoch 29: 77 profiles) +
         // concurrent CoreML accelerated runtime (epoch 31: 60 profiles) +
-        // Epoch 32 GPU expansion (337 profiles) + Epoch 45 efe40ba972 + objectclear (339 profiles).
-        assert_eq!(decisive_profiles, 890);
+        // Epoch 32 GPU expansion (337 profiles) + Epoch 45 efe40ba972 + objectclear (339 profiles) +
+        // Epoch 48 every model Desktop runs (295 profiles).
+        assert_eq!(decisive_profiles, 1185);
         assert_eq!(hugging_face_revision("buffalo_l", &"0".repeat(40)), None);
         assert_eq!(
             hugging_face_revision("buffalo_s", "d09715916a0778919a770c343533641e250b8699"),
