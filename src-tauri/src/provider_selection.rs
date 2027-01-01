@@ -859,6 +859,16 @@ impl Plan {
             .flat_map(|workload| self.accelerated_keys(workload))
             .collect()
     }
+    /// The models this plan runs on the Pro GPU pack.
+    pub(crate) fn pro_gpu_models(&self) -> BTreeSet<String> {
+        self.workloads
+            .iter()
+            .filter(|workload| self.choice(workload).0 != CPU)
+            .filter_map(|workload| self.pro_gpu_group(workload))
+            .flatten()
+            .map(|profile| profile.model_key().to_owned())
+            .collect()
+    }
     /// Start a rest after the runtime crashed out: twice as long as its last one, if it has
     /// not worked well since. What was resting already goes on to the end of this one.
     fn rest(&mut self, mut codes: BTreeMap<String, String>) {
@@ -1542,6 +1552,8 @@ pub(crate) fn vulkan_usable(
 /// What the server offers one provider: a profile group per workload it can run, what it says of
 /// every workload, and how many tasks of each it lets this computer run at once.
 pub(crate) struct Offered {
+    /// The provider of the runtime this is about.
+    provider: String,
     groups: Vec<Vec<ApprovedProfile>>,
     pub rows: Vec<crate::worker_setup::WorkloadStatus>,
     pub limits: BTreeMap<String, u32>,
@@ -1551,10 +1563,30 @@ impl Offered {
         let (groups, rows) = crate::worker_setup::inventory_profiles(inventory, source, provider)?;
         let limits = crate::worker_setup::inventory_concurrency(inventory);
         Ok(Self {
+            provider: provider.to_owned(),
             groups,
             rows,
             limits,
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn sample(
+        provider: &str,
+        rows: Vec<crate::worker_setup::WorkloadStatus>,
+        limits: BTreeMap<String, u32>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            groups: Vec::new(),
+            rows,
+            limits,
+        }
+    }
+    /// Whether this is the answer about `provider`'s models: the runtime's own, or those of the
+    /// llama.cpp it carries.
+    pub(crate) fn is_about(&self, provider: &str) -> bool {
+        self.provider == provider
+            || crate::native_runtime::llama_provider(&self.provider) == Some(provider)
     }
     /// Add the llama.cpp models offered to the same runtime under their own provider's name, in
     /// the order the server lists its workloads.
@@ -2515,6 +2547,7 @@ pub(crate) mod tests {
         );
         assert!(!plan.unmeasured("generative-edit"));
         assert!(!plan.accelerated_models().contains(&key) && !plan.accelerates(&pro));
+        assert_eq!(plan.pro_gpu_models(), [key].into());
         // The other graphics runtime crashing out leaves it alone,
         let mut other = super::tests::plan(&root, &manifest).with_pro_gpu(offer(vec![generate]));
         assert!(other.demote_runtime(&manifest, "runtime_process_stopped"));
@@ -2525,6 +2558,7 @@ pub(crate) mod tests {
         assert!(plan.demote_runtime(&pro, "runtime_process_stopped"));
         assert!(!plan.demote_runtime(&pro, "runtime_process_stopped"));
         assert_eq!(plan.stranded().collect::<Vec<_>>(), ["generative-edit"]);
+        assert!(plan.pro_gpu_models().is_empty());
         assert_eq!(plan.choice("clip").0, COREML);
         assert!(plan.rest_ends().is_none());
         std::fs::remove_dir_all(root).unwrap();
@@ -2543,6 +2577,7 @@ pub(crate) mod tests {
             device_total_memory_bytes: None,
         };
         let mut offered = Offered {
+            provider: OPENVINO.into(),
             groups: vec![group("ViT-B-32__openai", OPENVINO)],
             rows: vec![
                 status("description", "unsupported"),
@@ -2551,6 +2586,7 @@ pub(crate) mod tests {
             limits: [("clip".to_owned(), 3)].into(),
         };
         offered.add_llama(Offered {
+            provider: "VulkanExecutionProvider".into(),
             groups: vec![
                 description("VulkanExecutionProvider"),
                 // Not llama.cpp's: that runtime has these under its own name or not at all.
@@ -2562,6 +2598,9 @@ pub(crate) mod tests {
             ],
             limits: [("description".to_owned(), 2), ("clip".to_owned(), 9)].into(),
         });
+        // Still one answer: about that runtime and its llama.cpp, and about no other.
+        assert!(offered.is_about(OPENVINO) && offered.is_about("VulkanExecutionProvider"));
+        assert!(!offered.is_about("ProGpuCuda") && !offered.is_about(COREML));
         let workloads: Vec<_> = offered.groups.iter().map(|g| workload_of(g)).collect();
         assert_eq!(workloads, ["description", "clip"]);
         assert!(offered.rows.iter().all(|row| row.state == "eligible"));

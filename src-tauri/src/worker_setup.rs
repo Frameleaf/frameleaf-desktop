@@ -640,6 +640,29 @@ impl GpuOnly {
         found
     }
 }
+/// Take the limits and progress rows of the graphics-only workloads from `offered`, for its own
+/// provider's workloads only: each graphics runtime is told about every workload, also those
+/// another one runs.
+fn apply_offer(
+    gpu_only: &[GpuOnly],
+    offered: &crate::provider_selection::Offered,
+    limits: &mut std::collections::BTreeMap<String, u32>,
+    shown: &mut [WorkloadStatus],
+) {
+    let own = gpu_only
+        .iter()
+        .filter(|only| offered.is_about(&only.provider));
+    for workload in own.flat_map(|only| &only.workloads) {
+        if let Some(limit) = offered.limits.get(workload) {
+            limits.insert(workload.clone(), *limit);
+        }
+        let same = |row: &WorkloadStatus| key_workload(&row.workload) == workload;
+        let shown = shown.iter_mut().find(|row| same(row));
+        if let (Some(shown), Some(row)) = (shown, offered.rows.iter().find(|row| same(row))) {
+            *shown = row.clone();
+        }
+    }
+}
 /// The limits in `latest`, the reply about the processor's models, with those of the graphics-only
 /// workloads asked for as well. A question that fails leaves what was known (`before`).
 async fn current_limits(
@@ -1082,6 +1105,28 @@ const CLEAN_RUN: u32 = 50;
 /// The processor's own runtime, at one task at a time after stepping down, is started once
 /// more before it is treated as failing (as it always was).
 const PROCESSOR_CRASHES_AT_ONE: u32 = 2;
+/// The runtime a finished task ran on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RanOn {
+    Processor,
+    /// The graphics card's or neural engine's own runtime.
+    Accelerated,
+    /// The Pro GPU pack, whose crashes are counted apart.
+    ProGpu,
+}
+fn ran_on(
+    model: &str,
+    accelerated: &std::collections::BTreeSet<String>,
+    pro_gpu: &std::collections::BTreeSet<String>,
+) -> RanOn {
+    if pro_gpu.contains(model) {
+        RanOn::ProGpu
+    } else if accelerated.contains(model) {
+        RanOn::Accelerated
+    } else {
+        RanOn::Processor
+    }
+}
 /// How the runtime has fared since AI processing started, for how many tasks to run at once
 /// and whether a graphics card keeps the work.
 #[derive(Default)]
@@ -1139,23 +1184,25 @@ impl RuntimeTrouble {
             self.clean_accelerated = 0;
         }
     }
-    /// A task finished; `accelerated`: on the graphics card's or neural engine's runtime.
+    /// A task finished on the runtime `ran_on`.
     /// First `true` after a long run of tasks without trouble: one more may run at once.
     /// Second `true` after as long a run on the accelerated runtime: it has recovered from
     /// its crashes. Only its own tasks say so, and only they end a row of its crashes: the
-    /// processor finishing other work beside it says nothing about the graphics card.
-    fn completed(&mut self, accelerated: bool) -> (bool, bool) {
+    /// processor finishing other work beside it says nothing about the graphics card, and the
+    /// Pro GPU pack says nothing about either.
+    fn completed(&mut self, ran_on: RanOn) -> (bool, bool) {
         self.clean += 1;
         let raise = self.clean >= CLEAN_RUN;
         if raise {
             self.clean = 0;
         }
-        match accelerated {
-            true => {
+        match ran_on {
+            RanOn::Accelerated => {
                 self.at_one = 0;
                 self.clean_accelerated += 1;
             }
-            false => self.processor_at_one = 0,
+            RanOn::Processor => self.processor_at_one = 0,
+            RanOn::ProGpu => {}
         }
         let recovered = self.clean_accelerated >= CLEAN_RUN;
         if recovered {
@@ -4069,20 +4116,10 @@ async fn serve(
     }
     // Models too big for the processor, or never made for it, that the graphics card can run.
     let gpu_only = GpuOnly::of(&plan);
-    for offered in offered {
-        for workload in gpu_only.iter().flat_map(|only| &only.workloads) {
-            if let Some(limit) = offered.limits.get(workload) {
-                limits.insert(workload.clone(), *limit);
-            }
-            progress.update(|status| {
-                let same = |row: &WorkloadStatus| key_workload(&row.workload) == workload;
-                let shown = status.workloads.iter_mut().find(|row| same(row));
-                if let (Some(shown), Some(row)) = (shown, offered.rows.iter().find(|row| same(row)))
-                {
-                    *shown = row.clone();
-                }
-            });
-        }
+    for offered in &offered {
+        progress.update(|status| {
+            apply_offer(&gpu_only, offered, &mut limits, &mut status.workloads);
+        });
     }
     let mut installed =
         crate::provider_selection::Runtimes::new(installed, attestation, accelerated, pro_gpu);
@@ -4942,6 +4979,7 @@ async fn serve(
             let dropped_limits = server_limits.clone();
             let completed_trouble = direct_trouble.clone();
             let completed_accel = accelerated_models.clone();
+            let completed_pro_gpu = plan.pro_gpu_models();
             let dropped_trouble = direct_trouble.clone();
             let dropped_accel = accelerated_models.clone();
             let dropped_regrant = ready_offer.regrant.clone();
@@ -5013,10 +5051,11 @@ async fn serve(
                                         .unwrap()
                                         .insert(model_key.to_owned(), LLAMA_WORKS);
                                 }
-                                let on_accel = completed_accel.contains(model_key);
+                                let ran_on =
+                                    ran_on(model_key, &completed_accel, &completed_pro_gpu);
                                 let mut state = completed_trouble.lock().unwrap();
                                 state.refused_in_a_row = 0;
-                                let (clean, well) = state.trouble.completed(on_accel);
+                                let (clean, well) = state.trouble.completed(ran_on);
                                 state.recovered |= well;
                                 if clean && completed_progress.capacity_ceiling().is_some() {
                                     completed_progress.raise_capacity();
@@ -5953,6 +5992,7 @@ async fn serve(
                 let mut recovered = false;
                 // The models the graphics card or neural engine is working on in this plan.
                 let accelerated_models = plan.accelerated_models();
+                let pro_gpu_models = plan.pro_gpu_models();
                 let (limits_now, ready_now) = (&limits, &ready);
                 let mut on_task = |task: crate::native_predictor::TaskStep| match task.step {
                     Step::Completed => {
@@ -5963,11 +6003,12 @@ async fn serve(
                         refused_in_a_row = 0;
                         // A long run without trouble: one more at once than it last ran
                         // short at, up to what the server allows and this computer can take.
-                        let on_accelerated = task
-                            .model
-                            .as_deref()
-                            .is_some_and(|model| accelerated_models.contains(model));
-                        let (clean, well) = trouble.completed(on_accelerated);
+                        let ran_on = ran_on(
+                            task.model.as_deref().unwrap_or_default(),
+                            &accelerated_models,
+                            &pro_gpu_models,
+                        );
+                        let (clean, well) = trouble.completed(ran_on);
                         recovered |= well;
                         if clean && progress.capacity_ceiling().is_some() {
                             progress.raise_capacity();
@@ -8752,24 +8793,24 @@ mod tests {
         assert_eq!(trouble.crashed(1, true, false), AfterCrash::Again(1));
         assert_eq!(trouble.crashed(1, true, false), AfterCrash::Again(2));
         // The processor finishing other work in between does not end the row.
-        assert_eq!(trouble.completed(false), (false, false));
+        assert_eq!(trouble.completed(RanOn::Processor), (false, false));
         assert_eq!(trouble.crashed(1, true, false), AfterCrash::Failing);
         assert_eq!(trouble.crashed(1, true, false), AfterCrash::Again(1));
-        assert_eq!(trouble.completed(true), (false, false));
+        assert_eq!(trouble.completed(RanOn::Accelerated), (false, false));
         assert_eq!(trouble.crashed(1, true, false), AfterCrash::Again(1));
         // The processor's runtime crashing does not undo the graphics card's run of
         // finished tasks; a crash of its own does.
         let mut trouble = RuntimeTrouble::default();
         for _ in 1..CLEAN_RUN {
-            assert!(!trouble.completed(true).1);
+            assert!(!trouble.completed(RanOn::Accelerated).1);
         }
         assert_eq!(trouble.crashed(2, false, false), AfterCrash::Fewer(1));
-        assert!(trouble.completed(true).1);
+        assert!(trouble.completed(RanOn::Accelerated).1);
         for _ in 1..CLEAN_RUN {
-            assert!(!trouble.completed(true).1);
+            assert!(!trouble.completed(RanOn::Accelerated).1);
         }
         assert_eq!(trouble.crashed(2, true, false), AfterCrash::Fewer(1));
-        assert!(!trouble.completed(true).1);
+        assert!(!trouble.completed(RanOn::Accelerated).1);
         // The third crash under a task dropped for its own reason is still the runtime
         // crashing out; a hand-back and a crash code are kept as they are.
         let out = |crash, code: &str| crashed_out(crash, code.to_owned());
@@ -8859,33 +8900,44 @@ mod tests {
         // task finished in between starts that count again.
         // Started again at once, with no wait, as it always was.
         assert_eq!(trouble.crashed(1, false, true), AfterCrash::Once);
-        assert_eq!(trouble.completed(false), (false, false));
+        assert_eq!(trouble.completed(RanOn::Processor), (false, false));
         assert_eq!(trouble.crashed(1, false, true), AfterCrash::Once);
         assert_eq!(trouble.crashed(1, false, true), AfterCrash::Failing);
+        // The Pro GPU pack finishing its own work in between ends neither row of crashes.
+        let mut trouble = RuntimeTrouble::default();
+        let (accelerated, pro_gpu) = (["clip:a".into()].into(), ["matte:b".into()].into());
+        let on = |model| ran_on(model, &accelerated, &pro_gpu);
+        assert_eq!(on("clip:a"), RanOn::Accelerated);
+        assert_eq!(on("ocr:c"), RanOn::Processor);
+        assert_eq!(trouble.crashed(1, false, true), AfterCrash::Once);
+        assert_eq!(trouble.crashed(1, true, false), AfterCrash::Again(1));
+        assert_eq!(trouble.completed(on("matte:b")), (false, false));
+        assert_eq!(trouble.crashed(1, false, true), AfterCrash::Failing);
+        assert_eq!(trouble.crashed(1, true, false), AfterCrash::Again(2));
 
         // A long run of finished tasks lets one more run at once; trouble starts the run again.
         let mut trouble = RuntimeTrouble::default();
         for _ in 1..CLEAN_RUN {
-            assert_eq!(trouble.completed(false), (false, false));
+            assert_eq!(trouble.completed(RanOn::Processor), (false, false));
         }
         trouble.refused(false);
         for _ in 1..CLEAN_RUN {
-            assert_eq!(trouble.completed(false), (false, false));
+            assert_eq!(trouble.completed(RanOn::Processor), (false, false));
         }
         // Only the processor's tasks: one more at once, and no word on the graphics card.
-        assert_eq!(trouble.completed(false), (true, false));
+        assert_eq!(trouble.completed(RanOn::Processor), (true, false));
         // The graphics card has recovered after as long a run of its own tasks.
         for _ in 1..CLEAN_RUN {
-            assert!(!trouble.completed(true).1);
+            assert!(!trouble.completed(RanOn::Accelerated).1);
         }
-        assert!(trouble.completed(true).1);
+        assert!(trouble.completed(RanOn::Accelerated).1);
         // A task of its own dropped in between starts that run again; the processor's does not.
         for _ in 1..CLEAN_RUN {
-            assert!(!trouble.completed(true).1);
+            assert!(!trouble.completed(RanOn::Accelerated).1);
         }
         trouble.refused(false);
         trouble.refused(true);
-        assert!(!trouble.completed(true).1);
+        assert!(!trouble.completed(RanOn::Accelerated).1);
         let progress = quiet();
         progress.raise_capacity();
         assert_eq!(progress.capacity_ceiling(), None);
@@ -10054,6 +10106,60 @@ mod tests {
         // The models stay loaded.
         let (reason, restart) = watch.finish().await;
         assert!(reason.is_none() && !restart);
+    }
+
+    #[test]
+    fn each_graphics_runtime_sets_only_its_own_limits_and_rows() {
+        let row = |workload: &str, state: &str| WorkloadStatus {
+            workload: workload.into(),
+            state: state.into(),
+            model_names: Vec::new(),
+            code: None,
+            reason: None,
+            required_memory_bytes: None,
+            device_memory_bytes: None,
+            device_total_memory_bytes: None,
+        };
+        let only = |provider: &str, workload: &str| GpuOnly {
+            source: "a".repeat(40),
+            provider: provider.into(),
+            workloads: [workload.to_owned()].into(),
+        };
+        let gpu_only = [
+            only("MetalExecutionProvider", "description"),
+            only("ProGpuMps", "semantic-mask"),
+        ];
+        // Each answer lists both workloads, and a limit of one for the work it does not do.
+        let answer = |provider: &str, description: (&str, u32), mask: (&str, u32)| {
+            crate::provider_selection::Offered::sample(
+                provider,
+                vec![
+                    row("description", description.0),
+                    row("semantic-mask", mask.0),
+                ],
+                [
+                    ("description".to_owned(), description.1),
+                    ("semantic-mask".to_owned(), mask.1),
+                ]
+                .into(),
+            )
+        };
+        let (mut limits, mut shown) = (
+            std::collections::BTreeMap::new(),
+            vec![row("description", "?"), row("semantic-mask", "?")],
+        );
+        for offered in [
+            answer(
+                "CoreMLExecutionProvider",
+                ("eligible", 4),
+                ("unsupported", 1),
+            ),
+            answer("ProGpuMps", ("unsupported", 1), ("eligible", 2)),
+        ] {
+            apply_offer(&gpu_only, &offered, &mut limits, &mut shown);
+        }
+        assert_eq!((limits["description"], limits["semantic-mask"]), (4, 2));
+        assert!(shown.iter().all(|row| row.state == "eligible"));
     }
 
     #[tokio::test]
