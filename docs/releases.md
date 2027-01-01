@@ -453,7 +453,7 @@ admit, and every source in it has profiles in the catalogue (the parity check
 fails otherwise). Today that is the CPU runtime on every target, `coreml-ort` on
 Apple Silicon, and `cuda-ort` and `openvino-ort` on Windows and Linux x86_64.
 The CPU and accelerated profiles build the pinned revisions in `runtime/profiles.json`
-(currently synced to catalogue epoch 48 at `1e3da43d0e`), with the CPU pack also carrying the pinned
+(currently synced to catalogue epoch 48 at `c14b772a3d`), with the CPU pack also carrying the pinned
 `llama-server` for photo descriptions built by `.github/workflows/factory-runtime.yml`.
 Every accelerated profile verifies the model bytes a session loads.
 
@@ -466,7 +466,7 @@ default`; choose `none` for the processor pack alone), and signs both manifests
 (`manifest-accelerated.sig`) after Apple code signing; packaging ships the second
 manifest beside the first. Both manifests of that pack name the accelerated
 profile's source, so the server's catalogue must have profiles for that source.
-The current one (`1e3da43d`) has been there since epoch 48 (adding photo upscaling,
+The current one (`c14b772a`) has been there since epoch 48 (adding photo upscaling,
 photo repair, color and Smooth motion, and leaving out models that are not published):
 against a server older than epoch 48, neither manifest is known and that Mac has no AI
 processing until the server is updated. Epochs 46 and 47 added profiles only for the

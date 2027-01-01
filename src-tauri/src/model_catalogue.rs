@@ -2161,7 +2161,7 @@ mod tests {
         for profile in epoch48 {
             assert_eq!(
                 profile.runtime_source_revision,
-                "1e3da43d0e06a9050545bc45593686ced98b3332"
+                "c14b772a3dadca377d84316f2154b0402f999603"
             );
             assert!(profile
                 .challenge("d621bd72-ad35-4199-95ab-76300756a38e")
